@@ -12,10 +12,43 @@ add_executable(tinyrpc_tests
     varint_test.cpp
     frame_test.cpp
     idl_codec_test.cpp
-    idl_parser_test.cpp)
+    idl_parser_test.cpp
+    idl_generator_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_link_libraries(tinyrpc_tests PRIVATE GTest::gtest_main Threads::Threads)
 
 include(GoogleTest)
 gtest_discover_tests(tinyrpc_tests DISCOVERY_TIMEOUT 30)
+
+# End to end check for the IDL compiler: idlc turns tests/data/echo.idl into a
+# typed header at build time, and the test below compiles and exercises it.
+if(TARGET idlc)
+    set(TINYRPC_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    set(TINYRPC_ECHO_IDL "${CMAKE_CURRENT_SOURCE_DIR}/data/echo.idl")
+    set(TINYRPC_ECHO_HEADER "${TINYRPC_GENERATED_DIR}/echo.idl.hpp")
+
+    add_custom_command(
+        OUTPUT "${TINYRPC_ECHO_HEADER}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${TINYRPC_GENERATED_DIR}"
+        COMMAND $<TARGET_FILE:idlc>
+                --input "${TINYRPC_ECHO_IDL}"
+                --output "${TINYRPC_ECHO_HEADER}"
+                --namespace demo::echo
+                --guard TINYRPC_GENERATED_ECHO_IDL_HPP_
+        DEPENDS idlc "${TINYRPC_ECHO_IDL}"
+        COMMENT "Generating typed header from echo.idl"
+        VERBATIM)
+
+    add_executable(tinyrpc_idlc_generated_tests
+        idl_generated_compile_test.cpp
+        "${TINYRPC_ECHO_HEADER}")
+    tinyrpc_apply_build_options(tinyrpc_idlc_generated_tests)
+    target_include_directories(tinyrpc_idlc_generated_tests PRIVATE "${TINYRPC_GENERATED_DIR}")
+    target_compile_definitions(tinyrpc_idlc_generated_tests
+        PRIVATE TINYRPC_TEST_IDL_PATH="${TINYRPC_ECHO_IDL}")
+    target_link_libraries(tinyrpc_idlc_generated_tests
+        PRIVATE GTest::gtest_main Threads::Threads)
+
+    gtest_discover_tests(tinyrpc_idlc_generated_tests DISCOVERY_TIMEOUT 30)
+endif()

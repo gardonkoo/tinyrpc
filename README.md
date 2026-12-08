@@ -13,7 +13,8 @@ include/tinyrpc/        public headers (the whole core library)
   expected.hpp          Expected<T, E> result type (no exceptions)
   util/                 RAII helpers and buffers
   codec/                endian, zigzag, varint, frame codec
-  idl/                  field types, descriptors, schema, IDL parser, binary codec
+  idl/                  field types, descriptors, schema, parser, code generator
+tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
 fuzz/                   fuzz targets (libFuzzer entry points)
@@ -73,6 +74,39 @@ add_subdirectory(tinyrpc)
 target_link_libraries(your_target PRIVATE tinyrpc::tinyrpc)
 ```
 
+## IDL compiler
+
+`idlc` parses a `.idl` file and emits a typed header: one `enum class` per enum,
+one struct per message, plus `descriptor()`, `to_message()`, `from_message()`
+and `encode()` / `decode()` helpers driven by the descriptors.
+
+```bash
+build/release/tools/idlc/idlc \
+    --input echo.idl \
+    --output echo.idl.hpp \
+    --namespace demo::echo
+```
+
+At runtime the generated code needs the schema built from the same IDL:
+
+```cpp
+tinyrpc::idl::Schema schema;
+tinyrpc::Expected<void> parsed = tinyrpc::idl::parse_idl(echo_idl_text, schema);
+
+demo::echo::EchoRequest request;
+request.text = "hello";
+request.count = 42;
+
+tinyrpc::Buffer wire;
+demo::echo::encode(request, schema, wire);
+demo::echo::EchoRequest decoded;
+demo::echo::decode(wire.view(), schema, decoded);
+```
+
+Messages are emitted in dependency order so nested messages are stored by
+value. Cyclic message graphs are rejected with `IDL_CYCLIC_MESSAGE`; model
+recursive data with `repeated` or a hand written descriptor instead.
+
 ## Implemented so far
 
 - Build system with all project options (tests, benchmark, fuzz, idlc,
@@ -92,9 +126,14 @@ target_link_libraries(your_target PRIVATE tinyrpc::tinyrpc)
   `//` and `/* */` comments, `[packed = true]` field options, two phase
   descriptor construction with duplicate, unknown type and field number
   validation; failures surface as `IDL_*` error codes and clear the schema.
-- Unit tests, codec benchmarks and four fuzz entry points (varint, frame,
-  message, IDL parser).
+- `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
+  emits typed structs and `enum class` declarations, resolves message nesting in
+  dependency order, and generates `to_message` / `from_message` / `encode` /
+  `decode` helpers over the dynamic message API.
+- Unit tests (59 cases) including an end to end idlc test that generates a header
+  from `tests/data/echo.idl` at build time and round trips it, plus codec
+  benchmarks and four fuzz entry points (varint, frame, message, IDL parser).
 
 Next: `map` and `oneof` field support, INI/JSON parsers, async logger, thread
 pool and memory pool, epoll reactor, connection pool, load balancer, HTTP admin
-service, `idlc`.
+service, and wiring message codecs into the RPC call path.

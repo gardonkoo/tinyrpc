@@ -79,6 +79,10 @@ endfunction()
 # ---------------------------------------------------------------------------
 # Subprojects
 # ---------------------------------------------------------------------------
+if(TINYRPC_BUILD_IDLC AND EXISTS "${PROJECT_SOURCE_DIR}/tools/idlc/CMakeLists.txt")
+    add_subdirectory(tools/idlc)
+endif()
+
 if(TINYRPC_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
@@ -90,10 +94,6 @@ endif()
 
 if(TINYRPC_BUILD_FUZZ)
     add_subdirectory(fuzz)
-endif()
-
-if(TINYRPC_BUILD_IDLC AND EXISTS "${PROJECT_SOURCE_DIR}/tools/idlc/CMakeLists.txt")
-    add_subdirectory(tools/idlc)
 endif()
 
 if(TINYRPC_BUILD_EXAMPLES AND EXISTS "${PROJECT_SOURCE_DIR}/examples/CMakeLists.txt")

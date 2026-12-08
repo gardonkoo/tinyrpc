@@ -711,6 +711,24 @@ private:
         schema_.clear();
         schema_.package_ = spec_.package;
 
+        // Messages, enums and services share one symbol namespace.
+        std::unordered_set<std::string_view> symbols;
+        for (const MessageSpec& message : spec_.messages) {
+            if (!symbols.insert(message.name).second) {
+                return ErrorCode::IDL_DUPLICATE_SYMBOL;
+            }
+        }
+        for (const EnumSpec& enumeration : spec_.enums) {
+            if (!symbols.insert(enumeration.name).second) {
+                return ErrorCode::IDL_DUPLICATE_SYMBOL;
+            }
+        }
+        for (const ServiceSpec& service : spec_.services) {
+            if (!symbols.insert(service.name).second) {
+                return ErrorCode::IDL_DUPLICATE_SYMBOL;
+            }
+        }
+
         for (std::size_t index = 0; index < spec_.messages.size(); ++index) {
             const MessageSpec& message = spec_.messages[index];
             if (schema_.message_index_.find(message.name) != schema_.message_index_.end()) {
@@ -773,11 +791,13 @@ private:
                     descriptor.type = builtin;
                 } else {
                     const auto message_it = schema_.message_index_.find(field.type);
+                    const auto enum_it = schema_.enum_index_.find(field.type);
                     if (message_it != schema_.message_index_.end()) {
                         descriptor.type = FieldType::MESSAGE;
                         descriptor.message_type = &schema_.messages_[message_it->second];
-                    } else if (schema_.enum_index_.find(field.type) != schema_.enum_index_.end()) {
+                    } else if (enum_it != schema_.enum_index_.end()) {
                         descriptor.type = FieldType::ENUM;
+                        descriptor.enum_type = &schema_.enums_[enum_it->second];
                     } else {
                         return ErrorCode::IDL_UNKNOWN_TYPE;
                     }

@@ -69,6 +69,7 @@ enum class ErrorCode : std::uint16_t {
     IDL_UNKNOWN_TYPE = 142,
     IDL_INVALID_FIELD_NUMBER = 143,
     IDL_DUPLICATE_FIELD = 144,
+    IDL_CYCLIC_MESSAGE = 145,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -161,6 +162,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "IDL_INVALID_FIELD_NUMBER";
         case ErrorCode::IDL_DUPLICATE_FIELD:
             return "IDL_DUPLICATE_FIELD";
+        case ErrorCode::IDL_CYCLIC_MESSAGE:
+            return "IDL_CYCLIC_MESSAGE";
     }
     return "UNKNOWN_ERROR";
 }
