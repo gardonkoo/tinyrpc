@@ -1,0 +1,172 @@
+#ifndef TINYRPC_NET_SOCKET_HPP
+#define TINYRPC_NET_SOCKET_HPP
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
+
+namespace tinyrpc {
+
+// Switches fd to non-blocking mode; every reactor managed socket needs it.
+inline Expected<void> set_nonblocking(int fd) {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    if (::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    return make_ok();
+}
+
+// Builds a sockaddr_in from a dotted IPv4 literal; the port is host byte order.
+inline Expected<sockaddr_in> make_ipv4_address(std::string_view ip, std::uint16_t port) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    const std::string text(ip);
+    if (::inet_pton(AF_INET, text.c_str(), &address.sin_addr) != 1) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    return address;
+}
+
+// Creates a listening socket bound to ip:port. Port 0 asks the kernel for a
+// free port; read it back with bound_port().
+inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t port,
+                                             std::uint32_t backlog = SERVER_LISTEN_BACKLOG) {
+    const auto address = make_ipv4_address(ip, port);
+    if (!address.has_value()) {
+        return address.error();
+    }
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    FdGuard guard(fd);
+
+    int reuse = 1;
+    if (::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    if (::listen(fd, static_cast<int>(backlog)) < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    return guard;
+}
+
+// Accepts one pending connection as a non-blocking descriptor.
+inline Expected<FdGuard> accept_connection(int listener_fd) {
+    const int fd = ::accept4(listener_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    FdGuard guard(fd);
+    int nodelay = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    return guard;
+}
+
+// Connects to ip:port with a bounded wait, then leaves the socket non-blocking.
+inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
+                                     std::uint32_t timeout_ms = CLIENT_DEFAULT_CONNECT_TIMEOUT_MS) {
+    const auto address = make_ipv4_address(ip, port);
+    if (!address.has_value()) {
+        return address.error();
+    }
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    FdGuard guard(fd);
+
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) == 0) {
+        return guard;
+    }
+    if (errno != EINPROGRESS) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+
+    pollfd pending{};
+    pending.fd = fd;
+    pending.events = POLLOUT;
+    int ready = 0;
+    do {
+        ready = ::poll(&pending, 1, static_cast<int>(timeout_ms));
+    } while (ready < 0 && errno == EINTR);
+    if (ready <= 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+
+    int error = 0;
+    socklen_t length = sizeof(error);
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error != 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    return guard;
+}
+
+// Reads back the local port of a bound socket, useful when binding port 0.
+inline Expected<std::uint16_t> bound_port(int fd) {
+    sockaddr_in address{};
+    socklen_t length = sizeof(address);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    return ntohs(address.sin_port);
+}
+
+// Drains a socket until it would block, the buffer is full or the peer closed.
+inline Expected<std::size_t> read_available(int fd, std::uint8_t* buffer, std::size_t capacity,
+                                            bool& peer_closed) {
+    peer_closed = false;
+    if (capacity == 0) {
+        return std::size_t{0};
+    }
+    std::size_t total = 0;
+    for (;;) {
+        const ssize_t received = ::recv(fd, buffer + total, capacity - total, 0);
+        if (received > 0) {
+            total += static_cast<std::size_t>(received);
+            if (total == capacity) {
+                return total;
+            }
+            continue;
+        }
+        if (received == 0) {
+            peer_closed = true;
+            return total;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return total;
+        }
+        return ErrorCode::SOCKET_ERROR;
+    }
+}
+
+}  // namespace tinyrpc
+
+#endif  // TINYRPC_NET_SOCKET_HPP

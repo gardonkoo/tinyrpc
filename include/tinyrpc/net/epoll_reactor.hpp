@@ -1,0 +1,208 @@
+#ifndef TINYRPC_NET_EPOLL_REACTOR_HPP
+#define TINYRPC_NET_EPOLL_REACTOR_HPP
+
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
+
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
+
+namespace tinyrpc {
+
+// Callbacks invoked by the reactor on the IO thread.
+//
+// Returning false unregisters the descriptor from the reactor; the owner is then
+// responsible for destroying the handler (and closing its socket). Handlers must
+// not delete themselves from inside a callback.
+class EventHandler {
+public:
+    virtual ~EventHandler() = default;
+
+    virtual bool handle_read() = 0;
+
+    virtual bool handle_write() = 0;
+
+    virtual void handle_error() = 0;
+
+    virtual int fd() const = 0;
+};
+
+// Single threaded epoll reactor with edge triggered notifications.
+//
+// One reactor belongs to one IO thread: run() blocks on epoll_wait() and
+// dispatches every ready descriptor. add() / modify() / remove() must be called
+// on that thread; stop() is the only method safe to call from another thread,
+// and it wakes the loop through an eventfd.
+class EpollReactor {
+public:
+    static constexpr std::uint32_t READ_EVENTS = EPOLLIN | EPOLLRDHUP;
+    static constexpr std::uint32_t WRITE_EVENTS = EPOLLOUT;
+    static constexpr std::uint32_t ALL_EVENTS = READ_EVENTS | WRITE_EVENTS;
+
+    EpollReactor() = default;
+
+    ~EpollReactor() = default;
+
+    EpollReactor(const EpollReactor&) = delete;
+    EpollReactor& operator=(const EpollReactor&) = delete;
+
+    // Creates the epoll instance and the internal wake eventfd; idempotent.
+    Expected<void> open() {
+        if (epoll_.valid()) {
+            return make_ok();
+        }
+        const int epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
+        if (epoll_fd < 0) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        epoll_.reset(epoll_fd);
+
+        const int wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (wake_fd < 0) {
+            epoll_.reset();
+            return ErrorCode::SOCKET_ERROR;
+        }
+        wake_.reset(wake_fd);
+
+        epoll_event wake_event{};
+        wake_event.events = EPOLLIN;
+        wake_event.data.ptr = nullptr;
+        if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, wake_.get(), &wake_event) < 0) {
+            wake_.reset();
+            epoll_.reset();
+            return ErrorCode::SOCKET_ERROR;
+        }
+        return make_ok();
+    }
+
+    bool is_open() const noexcept { return epoll_.valid() && wake_.valid(); }
+
+    // Registers fd with the given epoll events (edge triggered by default).
+    Expected<void> add(int fd, EventHandler* handler,
+                       std::uint32_t events = READ_EVENTS | EPOLLET) {
+        if (!is_open() || fd < 0 || handler == nullptr) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        epoll_event event{};
+        event.events = events;
+        event.data.ptr = handler;
+        if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, fd, &event) < 0) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        return make_ok();
+    }
+
+    Expected<void> modify(int fd, std::uint32_t events) {
+        if (!is_open() || fd < 0) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        epoll_event event{};
+        event.events = events;
+        event.data.ptr = nullptr;  // ignored by EPOLL_CTL_MOD
+        if (::epoll_ctl(epoll_.get(), EPOLL_CTL_MOD, fd, &event) < 0) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        return make_ok();
+    }
+
+    Expected<void> remove(int fd) {
+        if (!is_open() || fd < 0) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        if (::epoll_ctl(epoll_.get(), EPOLL_CTL_DEL, fd, nullptr) < 0) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        return make_ok();
+    }
+
+    // Blocks and dispatches until stop() is called; returns SOCKET_ERROR when
+    // epoll_wait() fails for a reason other than EINTR.
+    Expected<void> run() {
+        if (!is_open()) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        running_.store(true, std::memory_order_release);
+        epoll_event events[REACTOR_MAX_EVENT_COUNT];
+        while (running_.load(std::memory_order_acquire)) {
+            const int ready =
+                ::epoll_wait(epoll_.get(), events, static_cast<int>(REACTOR_MAX_EVENT_COUNT),
+                             static_cast<int>(REACTOR_POLL_TIMEOUT_MS));
+            if (ready < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                running_.store(false, std::memory_order_release);
+                return ErrorCode::SOCKET_ERROR;
+            }
+            dispatch(events, ready);
+            dispatched_.fetch_add(static_cast<std::uint64_t>(ready), std::memory_order_relaxed);
+        }
+        return make_ok();
+    }
+
+    // Thread-safe: flips the running flag and wakes epoll_wait().
+    void stop() {
+        running_.store(false, std::memory_order_release);
+        if (wake_.valid()) {
+            const std::uint64_t one = 1;
+            const ssize_t written = ::write(wake_.get(), &one, sizeof(one));
+            (void)written;
+        }
+    }
+
+    bool running() const noexcept { return running_.load(std::memory_order_acquire); }
+
+    int epoll_fd() const noexcept { return epoll_.get(); }
+
+    std::uint64_t dispatched_event_count() const noexcept {
+        return dispatched_.load(std::memory_order_relaxed);
+    }
+
+private:
+    void drain_wakeup() {
+        std::uint64_t value = 0;
+        while (::read(wake_.get(), &value, sizeof(value)) > 0) {
+        }
+    }
+
+    void dispatch(epoll_event* events, int count) {
+        for (int index = 0; index < count; ++index) {
+            if (events[index].data.ptr == nullptr) {
+                drain_wakeup();
+                continue;
+            }
+            auto* handler = static_cast<EventHandler*>(events[index].data.ptr);
+            const std::uint32_t mask = events[index].events;
+            if ((mask & (EPOLLERR | EPOLLHUP)) != 0) {
+                handler->handle_error();
+                continue;
+            }
+            bool keep = true;
+            if ((mask & WRITE_EVENTS) != 0) {
+                keep = handler->handle_write();
+            }
+            if (keep && (mask & READ_EVENTS) != 0) {
+                keep = handler->handle_read();
+            }
+            if (!keep) {
+                (void)remove(handler->fd());
+            }
+        }
+    }
+
+    FdGuard epoll_;
+    FdGuard wake_;
+    std::atomic<bool> running_{false};
+    std::atomic<std::uint64_t> dispatched_{0};
+};
+
+}  // namespace tinyrpc
+
+#endif  // TINYRPC_NET_EPOLL_REACTOR_HPP
