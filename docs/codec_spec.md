@@ -132,6 +132,32 @@ A byte string is a varint length followed by that many raw bytes
   `LIMIT_EXCEEDED` before the bytes are touched.
 - Declared length greater than the remaining input is `TRUNCATED`.
 
+### 4.1 Map fields
+
+A `map<K, V>` field travels as a repeated synthetic entry message, matching
+the protobuf map layout:
+
+- Each entry is itself a length-delimited message carried under the map
+  field's field number. Inside the entry, the key is field `1` and the value
+  is field `2`, both `optional`.
+- An empty map serializes to nothing. On decode, entries that share a key
+  are deduplicated: the later entry on the wire overwrites the earlier one
+  (last-wins).
+- Key types are the scalar integral types and `string`; messages, enums,
+  `bytes`, `float` and `double` are rejected by the parser with
+  `IDL_INVALID_MAP_KEY_TYPE`.
+
+### 4.2 Oneof groups
+
+A `oneof` groups fields that are mutually exclusive:
+
+- Every member keeps its own field number, and only the active member is
+  serialized. Setting one member clears the rest of the group.
+- On decode, when a second member of the same oneof appears, the previously
+  active member is cleared and the new member wins (last-wins on the wire).
+- A oneof member cannot be `repeated` or `required`, and a map cannot be a
+  oneof member.
+
 ## 5. Size limits
 
 ### 5.1 Frame and connection limits
@@ -152,6 +178,7 @@ A byte string is a varint length followed by that many raw bytes
 | Maximum field number | `(1 << 29) - 1` | `MESSAGE_MAX_FIELD_NUMBER` |
 | Maximum nesting depth | 16 | `MESSAGE_MAX_NESTING_DEPTH` |
 | Maximum repeated elements | 65536 | `MESSAGE_MAX_REPEATED_ELEMENTS` |
+| Maximum map entries | 65536 | `MESSAGE_MAX_MAP_ENTRIES` |
 | Maximum string/bytes length | 1 MiB | `MESSAGE_MAX_STRING_BYTES` |
 
 ### 5.3 IDL source limits
@@ -166,6 +193,8 @@ A byte string is a varint length followed by that many raw bytes
 | Enum values per enum | 256 | `IDL_MAX_ENUM_VALUE_COUNT` |
 | Services per source | 64 | `IDL_MAX_SERVICE_COUNT` |
 | Methods per service | 128 | `IDL_MAX_METHOD_COUNT_PER_SERVICE` |
+| Oneof blocks per message | 16 | `IDL_MAX_ONEOF_COUNT_PER_MESSAGE` |
+| Members per oneof | 64 | `IDL_MAX_ONEOF_MEMBER_COUNT` |
 
 ## 6. Header validation checkpoints
 

@@ -31,6 +31,16 @@ cmake/Dependencies.cmake pinned third-party downloads
 scripts/build.sh        build helper
 ```
 
+## Documentation
+
+| Document | Contents |
+| --- | --- |
+| [docs/design.md](docs/design.md) | Layered structure, thread model, ownership/RAII conventions, error propagation, backpressure and limits |
+| [docs/codec_spec.md](docs/codec_spec.md) | Frame header layout, varint and ZigZag encoding, message limits, validation checkpoints and illegal-input handling |
+| [docs/config_spec.md](docs/config_spec.md) | Static INI keys and HTTP dynamic config keys, defaults, ranges and read-only parameters |
+| [docs/security.md](docs/security.md) | Boundary checkpoints, enforced upper bounds, DoS surface and mitigations, known gaps |
+| [docs/http_admin_api.md](docs/http_admin_api.md) | Admin HTTP routes, metrics and status codes |
+
 ## Third-party dependencies
 
 Nothing below is linked into the core library; each package is fetched only when
@@ -194,6 +204,50 @@ demo::echo::decode(wire.view(), schema, decoded);
 Messages are emitted in dependency order so nested messages are stored by
 value. Cyclic message graphs are rejected with `IDL_CYCLIC_MESSAGE`; model
 recursive data with `repeated` or a hand written descriptor instead.
+
+## IDL map and oneof
+
+### `map<K, V>`
+
+Maps are declared with `map<key_type, value_type>`. On the wire a map is a
+repeated synthetic entry message: each entry is length-delimited and carries
+`key = 1` and `value = 2`, matching the protobuf map layout.
+
+```idl
+message Catalog {
+    map<string, int32> counts = 1;
+    map<int32, string> names_by_id = 2;
+    map<string, EntryMeta> metas = 3;
+}
+```
+
+- Key types are the scalar integral types and `string`; messages, enums,
+  `bytes`, `float` and `double` are rejected by the parser with
+  `IDL_INVALID_MAP_KEY_TYPE`.
+- On decode, entries sharing a key are deduplicated: the later entry on the
+  wire overwrites the earlier one (last-wins). An empty map serializes to
+  nothing. The number of entries is bounded by `MESSAGE_MAX_MAP_ENTRIES`.
+
+### `oneof`
+
+A `oneof` groups fields that are mutually exclusive. Every member keeps its
+own field number, and only the active member is serialized.
+
+```idl
+message Choice {
+    oneof payload {
+        int32 id = 1;
+        string name = 2;
+        EntryMeta meta = 3;
+    }
+}
+```
+
+- Setting one member clears the rest. On the decode side, when a second member
+  of the same oneof appears, the previously active member is cleared and the
+  new member wins (last-wins on the wire).
+- Members cannot be `repeated` or `required`, and a map cannot be a oneof
+  member.
 
 ## Logging
 
@@ -522,11 +576,12 @@ and gauges. `render()` produces Prometheus text exposition (`# HELP`, `# TYPE`),
 names are validated and truncated to the documented limits, and access is
 serialized by a mutex so scrape and update can run on different threads.
 
-`include/tinyrpc/http/http_server.hpp` is a deliberately small HTTP/1.0 server
-on top of the same reactor: incremental reads, one request per connection,
-bounded request line (1 KiB), headers (8 KiB / 64 fields) and body (64 KiB),
-`Connection: close`, and `TRUNCATED` returned to the caller when more bytes are
-needed. `include/tinyrpc/http/admin_server.hpp` adds the fixed routes:
+`include/tinyrpc/http/http_server.hpp` is a deliberately small HTTP/1.x server
+on top of the same reactor: incremental reads, bounded request line (1 KiB),
+headers (8 KiB / 64 fields) and body (64 KiB), optional keep-alive reuse per
+the negotiation rules below, and `TRUNCATED` returned to the caller when more
+bytes are needed. `include/tinyrpc/http/admin_server.hpp` adds the fixed
+routes:
 
 ```cpp
 tinyrpc::metrics::Registry registry;
@@ -557,6 +612,104 @@ frame sizing (`server.listen_port`, `server.max_frame_size`,
 invalid value rejects the entire request instead of applying half of it. The
 full contract is in `docs/http_admin_api.md`.
 
+### HTTP keep-alive
+
+The HTTP server can reuse one TCP connection for several requests: after a
+response is written, any remaining bytes in the connection buffer are parsed
+for the next request, and incomplete bytes stay buffered until the rest
+arrives.
+
+**Negotiation.** Reuse is decided per request, following HTTP/1.x semantics:
+
+- HTTP/1.1 keeps the connection alive by default; a request with
+  `Connection: close` closes it after the response.
+- HTTP/1.0 closes by default; a request with `Connection: keep-alive` reuses
+  the connection.
+- The response `Connection` header matches the actual behaviour exactly:
+  `keep-alive` when the socket stays open, `close` when it will be shut.
+
+**Idle timeout.** An idle reused connection is closed by a `TimerWheel`
+deadline (it is not discovered lazily on the next request). The default is
+`HTTP_KEEP_ALIVE_TIMEOUT_SECONDS` (10 s); configure it through
+`HttpServer::set_keep_alive_idle_timeout_ms` or
+`Options::keep_alive_idle_timeout_ms`.
+
+**Maximum requests per connection.** A connection serves at most
+`HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION` requests (default 1000); the
+response that reaches the limit carries `Connection: close` and the socket
+shuts down afterward. Adjust it with
+`HttpServer::set_max_requests_per_connection`.
+
+**Legacy one-shot mode.** `HttpServer::set_keep_alive_enabled(false)` (or
+`Options::keep_alive_enabled = false`) restores the previous
+one-request-per-connection behaviour: every response carries
+`Connection: close` and the socket closes as soon as the response is out.
+
+## HTTP client
+
+`include/tinyrpc/http/http_client.hpp` is a synchronous, blocking HTTP/1.x
+client that mirrors the server's transport style: one request owns one
+connection, the socket stays non-blocking and every wait is bounded by an
+explicit deadline. All failures travel through `Expected<T, ErrorCode>`; the
+client never throws.
+
+```cpp
+#include "tinyrpc/http/http_client.hpp"
+
+tinyrpc::http::HttpClient client("127.0.0.1", 9100);
+
+auto health = client.get("/health");
+if (!health) {
+    // health.error() classifies the failure; see the tables below.
+}
+
+const std::string body = R"({"rate_limiter.burst":16})";
+auto posted = client.post("/admin/config", body, "application/json");
+
+client.set_header("Authorization", "Bearer token");  // overrides defaults
+```
+
+### Supported request and response shapes
+
+- Methods: `GET` and `POST`. A POST body writes `Content-Length`
+  automatically; an optional `Content-Type` can be supplied.
+- Headers: caller supplied entries are sent with the request; a custom
+  `Host`, `User-Agent` or `Connection` entry overrides the matching default.
+- Response: the status line, headers and the body framed by `Content-Length`
+  are parsed into `HttpResponseMessage` (`status`, `reason_phrase`,
+  `headers`, `body`), with a case-insensitive `header(name)` accessor.
+
+### Timeouts
+
+`HttpClientOptions` keeps the connect, write and read budgets separate:
+
+| Field | Meaning |
+| --- | --- |
+| `connect_timeout_ms` | dial deadline; `CONNECTION_TIMEOUT` on expiry |
+| `write_timeout_ms` | deadline to send the whole request |
+| `read_timeout_ms` | deadline to receive the complete response |
+
+### Error classification
+
+| Error code | Meaning |
+| --- | --- |
+| `HTTP_CONNECTION_REFUSED` | peer rejected the dial (`ECONNREFUSED`) |
+| `CONNECTION_TIMEOUT` | connect or read wait expired |
+| `ADDRESS_INVALID` | IPv4 literal unparseable, host or network unreachable |
+| `HTTP_PROTOCOL_UNSUPPORTED` | chunked transfer encoding or a `101` upgrade answer |
+| `HTTP_PARTIAL_RESPONSE` | peer closed before the declared body arrived |
+| `HTTP_MALFORMED_RESPONSE` | status line, headers or `Content-Length` invalid |
+| `IO_ERROR` / `SOCKET_ERROR` | other socket or OS failure |
+
+### Not supported
+
+- `Transfer-Encoding: chunked` bodies are refused with
+  `HTTP_PROTOCOL_UNSUPPORTED` instead of being silently truncated.
+- HTTP/1.1 upgrades: a `101 Switching Protocols` answer is refused with
+  `HTTP_PROTOCOL_UNSUPPORTED`; the client has no handshake to continue with.
+- TLS, keep-alive connection reuse, hostname / DNS resolution (the host must
+  be an IPv4 literal) and streaming bodies: one request per connection.
+
 ## Implemented so far
 
 - Build system with all project options (tests, benchmark, fuzz, idlc,
@@ -569,13 +722,16 @@ full contract is in `docs/http_admin_api.md`.
   for `bool`, `int32`, `int64`, `uint32`, `uint64`, `sint32`, `sint64`,
   `fixed32`, `fixed64`, `sfixed32`, `sfixed64`, `float`, `double`, `string`,
   `bytes`, `enum` and nested messages; `optional` / `required` / `repeated`
-  labels; packed and unpacked repeated fields; unknown field skipping; limits on
-  nesting depth, repeated element count and string size.
+  labels; packed and unpacked repeated fields; `map<K,V>` entries (repeated
+  entry messages, key deduplication with last-wins) and `oneof` mutual
+  exclusion; unknown field skipping; limits on nesting depth, repeated element
+  count, map entry count and string size.
 - IDL parser (`include/tinyrpc/idl/parser.hpp`): hand written lexer and
   recursive descent parser for `package` / `message` / `enum` / `service`,
-  `//` and `/* */` comments, `[packed = true]` field options, two phase
-  descriptor construction with duplicate, unknown type and field number
-  validation; failures surface as `IDL_*` error codes and clear the schema.
+  `map<K, V>` fields and `oneof` blocks, `//` and `/* */` comments,
+  `[packed = true]` field options, two phase descriptor construction with
+  duplicate, unknown type, invalid map key type and field number validation;
+  failures surface as `IDL_*` error codes and clear the schema.
 - Async logger (`include/tinyrpc/log/logger.hpp`): bounded multi-producer
   lock-free queue with per-slot sequence numbers, one writer thread draining
   batches, producer-side formatting (`YYYY-MM-DD HH:MM:SS.mmm [LEVEL] tid=...
@@ -633,11 +789,13 @@ full contract is in `docs/http_admin_api.md`.
   that starts full, refills from an explicit millisecond clock, clamps at the
   burst capacity, supports fractional costs and counts rejections.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
-  emits typed structs and `enum class` declarations, resolves message nesting in
-  dependency order, generates `to_message` / `from_message` / `encode` /
-  `decode` helpers over the dynamic message API, and splits services into a
-  client stub header (`<Service>Client` over an injected call callback) and a
-  server header (`<Service>` interface plus `<Service>Dispatcher`).
+  emits typed structs and `enum class` declarations, including `std::map`
+  containers for map fields and `std::optional` members for oneof groups;
+  resolves message nesting in dependency order, generates `to_message` /
+  `from_message` / `encode` / `decode` helpers over the dynamic message API, and
+  splits services into a client stub header (`<Service>Client` over an injected
+  call callback) and a server header (`<Service>` interface plus
+  `<Service>Dispatcher`).
 - Unary RPC (`include/tinyrpc/rpc/rpc_server.hpp`,
   `rpc_channel.hpp`): service registry with duplicate and limit checks, frame
   dispatch with `RpcStatus` mapping and request id echo, request / failure /
@@ -653,14 +811,29 @@ full contract is in `docs/http_admin_api.md`.
   idle counters.
 - Metrics and HTTP admin service (`include/tinyrpc/metrics`,
   `include/tinyrpc/http`): counter / gauge registry with Prometheus rendering,
-  bounded HTTP/1.0 request parsing and serialization, a reactor served admin
+  bounded HTTP/1.x request parsing and serialization, a reactor served admin
   endpoint with `/health`, `/metrics` and `GET`/`POST` `/admin/config`,
   allowlist and range validation with read only keys, version bumped snapshots
   and a change callback, plus `RpcServer::set_metrics` /
   `publish_metrics` wiring request, failure, connection, reactor and service
   metrics into the registry.
-- Unit tests (178 cases) including an end to end idlc test that generates message,
-  client and server headers from `tests/data/echo.idl` at build time, round trips
+- Synchronous HTTP client (`include/tinyrpc/http/http_client.hpp`): blocking
+  one-request-one-connection client with separate connect / write / read
+  deadlines, `GET` and `POST` with automatic `Content-Length`, response
+  parsing into `HttpResponseMessage`; chunked bodies and `101` upgrades are
+  refused with `HTTP_PROTOCOL_UNSUPPORTED`; no TLS, keep-alive reuse or DNS
+  resolution (the host must be an IPv4 literal).
+- HTTP server keep-alive (`include/tinyrpc/http/http_server.hpp`): one TCP
+  connection serves several requests under HTTP/1.x negotiation semantics;
+  an idle reused connection is reaped by a `TimerWheel` deadline, each
+  connection is capped at `HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION`
+  requests, and `Options::keep_alive_enabled = false` restores the legacy
+  one-shot mode.
+- Unit tests (210 cases in `tinyrpc_tests`, 7 in the echo idlc generated
+  target, 2 in the map/oneof features generated target) including end to end
+  idlc tests that generate message,
+  client and server headers from `tests/data/echo.idl` and
+  `tests/data/map_oneof.idl` at build time, round trips
   a typed request through the generated client, dispatcher and service, a
   loopback echo round trip through the reactor, framed request/response round
   trips through the connection manager, a typed client stub calling a typed
@@ -671,8 +844,7 @@ full contract is in `docs/http_admin_api.md`.
   scaling, pooled channels, 1 to 8 concurrent clients) and five fuzz entry
   points (varint, frame, message, IDL parser, HTTP request parser).
 
-Next: `map` and `oneof` field support, keep-alive reuse in the HTTP server, and
-labeled metrics.
+Next: labeled metrics.
 
 ## License
 

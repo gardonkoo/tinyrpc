@@ -105,6 +105,22 @@ Sample file: `examples/client.ini`.
 | `request_timeout_ms` | integer | 3000 (`CLIENT_DEFAULT_REQUEST_TIMEOUT_MS`) | Per-call deadline; 0 normalized to default | `ConnectionPoolOptions.request_timeout_ms` |
 | `idle_timeout_ms` | integer | 30000 (`CLIENT_CONNECTION_IDLE_TIMEOUT_MS`) | Channels idle past this are closed instead of reused | `ConnectionPoolOptions.idle_timeout_ms` |
 
+### 2.6 HTTP server keep-alive (programmatic interface only)
+
+The HTTP server's keep-alive behaviour has **no static INI key and no dynamic
+admin key**. It is configured entirely through the `HttpServer` programmatic
+interface (`http/http_server.hpp`):
+
+| Option / setter | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `Options::keep_alive_enabled` / `set_keep_alive_enabled(bool)` | bool | `true` | `false` restores one-request-per-connection mode; every response carries `Connection: close` |
+| `Options::keep_alive_idle_timeout_ms` / `set_keep_alive_idle_timeout_ms(uint32_t)` | `std::uint32_t` | `HTTP_KEEP_ALIVE_TIMEOUT_SECONDS * 1000` (10000 ms) | Idle deadline for a reused connection, armed by a `TimerWheel`; 0 disables the idle deadline |
+| `Options::max_requests_per_connection` / `set_max_requests_per_connection(size_t)` | `std::size_t` | `HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION` (1000) | A connection serves at most this many requests before the response carries `Connection: close` |
+
+These are C++ constructor options or setters called before `start()`; they are
+not parsed from any INI section and cannot be changed through
+`POST /admin/config`.
+
 ## 3. HTTP dynamic configuration
 
 The admin server (`http/admin_server.hpp`) exposes `GET /admin/config` and

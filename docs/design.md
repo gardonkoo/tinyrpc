@@ -25,7 +25,7 @@ downward: a layer may use the layers below it, but never the ones above.
 | Concurrency | `concurrency/thread_pool.hpp` | Business thread pool with bounded queue, soft growth, idle reclaim | Base, `log`, `mpsc_queue` |
 | Log | `log/logger.hpp` | Asynchronous logger: caller-side formatting, one background writer thread | Base, `mpsc_queue` |
 | Net | `net/socket.hpp`, `net/epoll_reactor.hpp`, `net/connection.hpp`, `net/connection_manager.hpp` | Non-blocking socket helpers, epoll reactor, framed connection, connection lifecycle manager | Base, Codec, Timer, Log |
-| HTTP | `http/http_message.hpp`, `http/http_server.hpp`, `http/admin_server.hpp` | Bounded HTTP/1.0 request/response parsing, admin routes and dynamic config | Net, Config, Metrics |
+| HTTP | `http/http_message.hpp`, `http/http_server.hpp`, `http/admin_server.hpp`, `http/http_client.hpp` | Bounded HTTP/1.x request/response parsing, admin routes and dynamic config, plus a synchronous one-shot HTTP client | Net, Config, Metrics |
 | RPC | `rpc/rpc_channel.hpp`, `rpc/connection_pool.hpp`, `rpc/rpc_server.hpp` | Synchronous client channel, per-node channel pool, unary RPC server | Codec, Net, Log, Metrics |
 | IDL | `idl/field_type.hpp`, `idl/descriptor.hpp`, `idl/schema.hpp`, `idl/dynamic_message.hpp`, `idl/parser.hpp`, `idl/binary_codec.hpp`, `idl/generator.hpp` | Schema model, descriptor-driven message codec, IDL parser and code generator | Codec, Base |
 | Metrics | `metrics/registry.hpp` | Counter/gauge registry with Prometheus rendering | Base |
@@ -128,6 +128,32 @@ downward: a layer may use the layers below it, but never the ones above.
   window. `flush()` is a barrier that waits for accepted records to reach
   the sink.
 
+### 2.6 HTTP server reuse and HTTP client
+
+The HTTP layer has two sides:
+
+- **`HttpServer`** (`http/http_server.hpp`) is the reactor driven admin
+  server. Each accepted connection runs a small request/response state
+  machine on the reactor thread: bytes are drained incrementally, a complete
+  request is dispatched, and after the response is written any bytes already
+  buffered are parsed for the next request; incomplete bytes stay buffered
+  until the rest arrives. Reuse is negotiated per request: HTTP/1.1 keeps the
+  connection alive by default, HTTP/1.0 closes by default, and an explicit
+  `Connection: close` / `Connection: keep-alive` overrides the default. The
+  connection is closed once either the idle `TimerWheel` deadline
+  (`keep_alive_idle_timeout_ms`) fires or
+  `max_requests_per_connection` is reached; the closing response carries
+  `Connection: close`. `Options::keep_alive_enabled = false` restores the
+  legacy one-request-per-connection mode.
+- **`HttpClient`** (`http/http_client.hpp`) is the client half. It is a
+  synchronous, blocking call: one request owns one dialed connection, the
+  socket is kept non-blocking and every wait (connect, write, read) is bounded
+  by its own deadline in `HttpClientOptions`. Failures travel through
+  `Expected<T, ErrorCode>`; the client never throws. It refuses chunked
+  transfer bodies and `101 Switching Protocols` answers with
+  `HTTP_PROTOCOL_UNSUPPORTED`, has no connection reuse, no TLS and no DNS
+  resolution (the host must be an IPv4 literal).
+
 ## 3. Ownership and RAII conventions
 
 ### 3.1 File descriptors
@@ -197,8 +223,9 @@ All framework failures travel through `Expected<T, ErrorCode>` (or the
 generic argument/state errors (0..7), buffer and parsing errors (20..25),
 frame protocol errors (40..42), configuration errors (60..64), network and
 IO errors (80..85), RPC level errors (100..106), message serialization
-errors (120..124), IDL compiler errors (140..145), logger, thread pool,
-memory pool, socket and HTTP admin errors (160..214). `to_string(ErrorCode)`
+errors (120..124), IDL compiler errors (140..147), logger, thread pool,
+memory pool, socket and HTTP admin errors (160..214), synchronous HTTP
+client errors (215..218). `to_string(ErrorCode)`
 maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
 
 ### 4.3 Server and client status mapping

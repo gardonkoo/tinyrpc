@@ -9,7 +9,7 @@ partial protections are collected in section 6, explicitly marked as
 
 ## 1. Scope
 
-The framework covers a unary RPC over TCP, a bounded HTTP/1.0 admin
+The framework covers a unary RPC over TCP, a bounded HTTP/1.x admin
 endpoint, the INI/JSON config parsers, the descriptor-driven message codec
 and the process-side governance components (circuit breaker, token bucket,
 load balancer). It does not provide TLS, authentication, authorization or
@@ -43,8 +43,13 @@ Decode happens in three staged checkpoints, before any body allocation:
   route is dispatched.
 - Body size limit after headers are parsed.
 - Only `GET` and `POST` are routed; any other method answers `405`.
-- One request per connection; the response carries `Connection: close`, and
-  the connection is dropped after the response.
+- Connection reuse is negotiated per request: HTTP/1.1 keeps the connection
+  alive by default and HTTP/1.0 closes by default; an explicit
+  `Connection: close` / `Connection: keep-alive` overrides the default. The
+  response `Connection` header matches the actual behaviour.
+- An idle reused connection is closed by a `TimerWheel` deadline; a reused
+  connection also stops after
+  `HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION` requests.
 - Undeclared paths answer `404`.
 
 ### 2.3 Config parsers
@@ -86,7 +91,8 @@ element count and string/bytes length limits during encode and decode.
 | Header field count | 64 | `HTTP_MAX_HEADER_COUNT` |
 | Body size | 64 KiB | `HTTP_MAX_BODY_SIZE` |
 | Response size | 256 KiB | `HTTP_MAX_RESPONSE_SIZE` |
-| Keep-alive timeout constant | 10 s | `HTTP_KEEP_ALIVE_TIMEOUT_SECONDS` |
+| Keep-alive idle timeout | 10 s | `HTTP_KEEP_ALIVE_TIMEOUT_SECONDS` |
+| Max requests per reused connection | 1000 | `HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION` |
 
 HTTP error mapping: `405` for unsupported methods, `413` for body above
 64 KiB, `431` for header block above 8 KiB or more than 64 headers, `400`
@@ -152,10 +158,14 @@ for other malformed requests, `404` for unknown paths.
 ### 4.3 Slow connection (slowloris-style)
 
 - **Surface**: a peer trickles bytes to keep the connection alive.
-- **Mitigation**: server idle deadlines reap inactive connections; the HTTP
-  admin server closes the connection immediately after one response and
-  does not hold it open between requests. There is no byte-level minimum
-  read rate; see section 6.
+- **Mitigation**: server idle deadlines reap inactive connections. The HTTP
+  admin server may reuse a connection across several requests, so one peer can
+  hold a connection longer than a single response; reuse is still bounded: an
+  idle reused connection is closed after `HTTP_KEEP_ALIVE_TIMEOUT_SECONDS` (10
+  s, configurable through `HttpServer::Options` / its setters), and a
+  connection serves at most `HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION`
+  (1000) requests before the response carries `Connection: close` and the
+  socket shuts down. There is no byte-level minimum read rate; see section 6.
 
 ### 4.4 Connection exhaustion
 
@@ -238,21 +248,18 @@ they are not mistaken for existing protection:
    `STREAM_MESSAGE`, `STREAM_END`, `STREAM_CANCEL` and `PING` are
    recognized but rejected with `UNSUPPORTED_FRAME_TYPE`; no server
    streaming, client streaming, bidi streaming or keepalive probe exists.
-6. **No HTTP connection reuse.** The admin server serves one request per
-   connection and closes after the response. `HTTP_KEEP_ALIVE_TIMEOUT_SECONDS`
-   is defined but no reused-connection timeout path exists in this revision.
-7. **Dynamic config is not auto-applied to existing components.** A valid
+6. **Dynamic config is not auto-applied to existing components.** A valid
    POST only updates the admin snapshot and invokes the change callback.
    Already-constructed circuit breakers, limiters and balancers do not
    adopt new values unless the callback reconfigures them.
-8. **No global client-side connection cap.** Pools are capped per backend
+7. **No global client-side connection cap.** Pools are capped per backend
    node; there is no process-wide ceiling on pooled client channels.
-9. **No sandboxing of decoded payloads.** Decoded messages and buffers are
+8. **No sandboxing of decoded payloads.** Decoded messages and buffers are
    ordinary in-process memory; there is no isolate, seccomp policy or
    resource cgroup around untrusted peers.
-10. **Reactor spreading relies on the kernel.** `SO_REUSEPORT` distributes
-    accepted connections by kernel scheduling; the framework does not
-    enforce a fair per-reactor balance.
-11. **No audit trail for admin changes.** The config version increments and
+9. **Reactor spreading relies on the kernel.** `SO_REUSEPORT` distributes
+   accepted connections by kernel scheduling; the framework does not
+   enforce a fair per-reactor balance.
+10. **No audit trail for admin changes.** The config version increments and
     the change callback fires, but there is no persistent audit log of who
     changed which key.
