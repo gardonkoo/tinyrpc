@@ -13,6 +13,7 @@ include/tinyrpc/        public headers (the whole core library)
   expected.hpp          Expected<T, E> result type (no exceptions)
   util/                 RAII helpers, buffers, bounded lock-free MPSC queue
   codec/                endian, zigzag, varint, frame codec
+  config/               INI configuration parser
   idl/                  field types, descriptors, schema, parser, code generator
   log/                  asynchronous logger (lock-free queue, batch writes)
   concurrency/          thread pool (bounded queue, soft growth, idle reclaim)
@@ -20,6 +21,7 @@ include/tinyrpc/        public headers (the whole core library)
   net/                  reactor, sockets, connections (Linux)
   timer/                hashed timing wheel for timeouts and heartbeats
 tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
+examples/               runnable samples (server.ini configuration)
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
 fuzz/                   fuzz targets (libFuzzer entry points)
@@ -227,11 +229,37 @@ header, an oversized frame announcement or a recv error closes the connection
 instead of desynchronizing the stream. Writes are attempted inline and only fall
 back to `EPOLLOUT` when the socket buffer is full; the write backlog is capped.
 
-`ConnectionManager` owns the listener, the accepted connections and a periodic
-timerfd. It enforces `max_connections` (extra peers are accepted and immediately
-closed), reaps closed and idle connections, and exposes atomic counters for
-accepted, rejected and idle-closed connections. Lifecycle events (listening
-endpoint, rejected peers, idle evictions) are written through the async logger.
+`ConnectionManager` owns the listener and the accepted connections and drives
+all time based work from a `TimerWheel`. Every connection receives its own idle
+deadline, and peers that closed themselves are reaped by a periodic wheel timer;
+a single low frequency timerfd only advances the wheel, so no per tick table
+scan happens. The manager enforces `max_connections` (extra peers are accepted
+and immediately closed) and exposes atomic counters for accepted, rejected and
+idle-closed connections. An idle deadline is lazy: a connection that was active
+when its deadline fired is simply rescheduled for the remaining time. Lifecycle
+events (listening endpoint, rejected peers, idle evictions) are written through
+the async logger.
+## Configuration
+
+```cpp
+#include "tinyrpc/config/ini.hpp"
+
+auto document = tinyrpc::config::IniDocument::load_file("examples/server.ini");
+if (!document) {
+    // document.error() is CONFIG_PARSE_ERROR / LIMIT_EXCEEDED / ...
+}
+const auto port = document->get_int("server", "port");   // Expected<int, ErrorCode>
+const auto level = document->get_or("log", "level", "info");
+```
+
+The parser handles `[section]`, `key = value`, `;` and `#` comments, blank
+lines, CRLF input and duplicate keys (the later value wins). Parsing is bounded
+by file size, line length, section count and keys per section; violations fail
+with `LIMIT_EXCEEDED` before allocation runs away. Typed accessors report
+`CONFIG_KEY_NOT_FOUND` for missing entries and `CONFIG_PARSE_ERROR` or
+`CONFIG_VALUE_OUT_OF_RANGE` for bad numbers. `examples/server.ini` is a complete
+sample covering the server, thread pool, memory pool and log settings.
+
 ## Timers
 
 ```cpp
@@ -297,25 +325,32 @@ safe.
 - Connection layer (`include/tinyrpc/net/connection.hpp`,
   `connection_manager.hpp`): incremental frame decoding per connection, bounded
   read and write buffers, inline writes with `EPOLLOUT` fallback, protocol errors
-  closing the stream, connection cap, periodic idle eviction, and atomic
-  accepted / rejected / idle-closed counters. Lifecycle events are logged.
+  closing the stream, connection cap, timer wheel driven per-connection idle
+  deadlines and closed-peer reaping, and atomic accepted / rejected / idle-closed
+  counters. Lifecycle events are logged.
 - Timing wheel (`include/tinyrpc/timer/timer_wheel.hpp`): hashed wheel with an
   explicit millisecond clock, carry-over for delays spanning multiple rounds,
   full-round scan on large clock jumps, cancellation, callback driven
-  rescheduling, and scheduled / fired / cancelled counters.
+  rescheduling, and scheduled / fired / cancelled counters. The connection
+  manager uses it for idle deadlines and periodic reaping; `clear()` drops all
+  pending timers on shutdown.
+- INI configuration (`include/tinyrpc/config/ini.hpp`): bounded parser for
+  sections and key/value pairs, typed `get_int` / `get_bool` accessors, tolerant
+  comment, blank line, CRLF and whitespace handling, plus hard limits on file
+  size, line length, section count and keys per section.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, resolves message nesting in
   dependency order, and generates `to_message` / `from_message` / `encode` /
   `decode` helpers over the dynamic message API.
-- Unit tests (101 cases) including an end to end idlc test that generates a header
+- Unit tests (114 cases) including an end to end idlc test that generates a header
   from `tests/data/echo.idl` at build time and round trips it, a loopback echo
   round trip through the reactor, framed request/response round trips through the
-  connection manager, plus codec benchmarks and four fuzz entry points (varint,
-  frame, message, IDL parser).
+  connection manager, INI parsing against `examples/server.ini`, plus codec
+  benchmarks and four fuzz entry points (varint, frame, message, IDL parser).
 
-Next: `map` and `oneof` field support, INI/JSON parsers, client side connection
-pool and load balancer, HTTP admin service, and wiring services into the RPC
-dispatch path.
+Next: `map` and `oneof` field support, JSON and command line configuration
+sources, client side connection pool and load balancer, HTTP admin service, and
+wiring services into the RPC dispatch path.
 
 ## License
 
