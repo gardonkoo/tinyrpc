@@ -100,6 +100,7 @@ inline constexpr std::size_t HTTP_MAX_HEADER_COUNT = 64;
 inline constexpr std::size_t HTTP_MAX_BODY_SIZE = 64U * 1024U;
 inline constexpr std::size_t HTTP_MAX_RESPONSE_SIZE = 256U * 1024U;
 inline constexpr std::uint32_t HTTP_KEEP_ALIVE_TIMEOUT_SECONDS = 10;
+inline constexpr std::size_t HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION = 1000;
 
 // ---------------------------------------------------------------------------
 // Runtime component limits

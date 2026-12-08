@@ -2,9 +2,12 @@
 #define TINYRPC_HTTP_HTTP_SERVER_HPP
 
 #include <sys/socket.h>
+#include <sys/timerfd.h>
+#include <time.h>
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -20,21 +23,93 @@
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/timer/timer_wheel.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc::http {
 
+// Periodic timerfd that clocks the timing wheel; one tick per advance.
+class HttpPeriodicTimer : public EventHandler {
+public:
+    HttpPeriodicTimer(EpollReactor& reactor, std::uint32_t interval_ms,
+                      std::function<void()> on_tick)
+        : reactor_(reactor), on_tick_(std::move(on_tick)) {
+        fd_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+        if (!fd_.valid()) {
+            return;
+        }
+        itimerspec spec{};
+        spec.it_interval.tv_sec = interval_ms / 1000U;
+        spec.it_interval.tv_nsec = static_cast<long>(interval_ms % 1000U) * 1000000L;
+        spec.it_value = spec.it_interval;
+        if (::timerfd_settime(fd_.get(), 0, &spec, nullptr) < 0) {
+            fd_.reset();
+        }
+    }
+
+    ~HttpPeriodicTimer() override {
+        if (fd_.valid()) {
+            (void)reactor_.remove(fd_.get());
+        }
+    }
+
+    bool valid() const noexcept { return fd_.valid(); }
+
+    bool handle_read() override {
+        std::uint64_t expirations = 0;
+        const ssize_t ignored = ::read(fd_.get(), &expirations, sizeof(expirations));
+        (void)ignored;
+        if (on_tick_) {
+            on_tick_();
+        }
+        return true;
+    }
+
+    bool handle_write() override { return true; }
+
+    void handle_error() override { (void)reactor_.remove(fd_.get()); }
+
+    int fd() const override { return fd_.get(); }
+
+private:
+    EpollReactor& reactor_;
+    FdGuard fd_;
+    std::function<void()> on_tick_;
+};
+
 // Minimal HTTP/1.x server for the admin interface: GET / POST only, no TLS, no
-// chunked bodies, one request per connection (the response always carries
-// Connection: close, which is valid HTTP/1.0 behavior). Requests are parsed
-// incrementally and bounded by the HTTP_MAX_* limits, so an oversized or
-// malformed request gets a 4xx and the connection is dropped.
+// chunked bodies. Requests are parsed incrementally and bounded by the
+// HTTP_MAX_* limits, so an oversized or malformed request gets a 4xx and the
+// connection is dropped.
+//
+// Connection reuse (keep-alive) is on by default and negotiated per request:
+// HTTP/1.1 keeps the connection open unless the request carries
+// `Connection: close`; HTTP/1.0 closes unless the request carries
+// `Connection: keep-alive`. An idle reused connection is closed by a TimerWheel
+// deadline, and a connection serves at most a configurable number of requests
+// before its response carries `Connection: close`. Incomplete bytes stay in the
+// connection buffer until the remainder arrives; nothing is dropped or parsed
+// twice. Disable reuse with `Options::keep_alive_enabled = false` to restore
+// the legacy one-request-per-connection behaviour.
 class HttpServer {
 public:
+    struct Options {
+        // Master switch for connection reuse. When false every response carries
+        // Connection: close and the socket closes after the response is out.
+        bool keep_alive_enabled = true;
+        // Idle gap before an open keep-alive connection is closed by the timer.
+        std::uint32_t keep_alive_idle_timeout_ms = HTTP_KEEP_ALIVE_TIMEOUT_SECONDS * 1000U;
+        // Maximum requests served on one reused connection; the response that
+        // reaches the limit carries Connection: close.
+        std::size_t max_requests_per_connection = HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION;
+    };
+
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
 
-    explicit HttpServer(EpollReactor& reactor) : reactor_(reactor) {}
+    explicit HttpServer(EpollReactor& reactor) : HttpServer(reactor, Options{}) {}
+
+    HttpServer(EpollReactor& reactor, Options options) : reactor_(reactor), options_(options) {}
 
     ~HttpServer() { stop(); }
 
@@ -64,6 +139,22 @@ public:
             return added.error();
         }
         port_ = bound.value();
+
+        clock_ = std::make_unique<HttpPeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS,
+                                                     [this] { wheel_.advance(now_ms()); });
+        if (!clock_->valid()) {
+            acceptor_.reset();
+            clock_.reset();
+            return ErrorCode::SOCKET_ERROR;
+        }
+        const auto clock_added =
+            reactor_.add(clock_->fd(), clock_.get(), EpollReactor::READ_EVENTS | EPOLLET);
+        if (!clock_added.has_value()) {
+            acceptor_.reset();
+            clock_.reset();
+            return clock_added.error();
+        }
+        wheel_ms_base_ = steady_now_ms();
         TINYRPC_LOG_INFO("http admin server listening on %s:%u", std::string(ip).c_str(), port_);
         return make_ok();
     }
@@ -73,7 +164,10 @@ public:
             (void)reactor_.remove(acceptor_->fd());
             acceptor_.reset();
         }
+        clock_.reset();
+        wheel_.clear();
         for (auto& entry : connections_) {
+            (void)reactor_.remove(entry.second->fd());
             entry.second->close();
         }
         connections_.clear();
@@ -87,6 +181,18 @@ public:
     }
 
     std::uint64_t error_count() const noexcept { return errors_.load(std::memory_order_relaxed); }
+
+    std::size_t connection_count() const noexcept { return connections_.size(); }
+
+    void set_keep_alive_enabled(bool enabled) noexcept { options_.keep_alive_enabled = enabled; }
+
+    void set_keep_alive_idle_timeout_ms(std::uint32_t timeout_ms) noexcept {
+        options_.keep_alive_idle_timeout_ms = timeout_ms;
+    }
+
+    void set_max_requests_per_connection(std::size_t max_requests) noexcept {
+        options_.max_requests_per_connection = max_requests;
+    }
 
 private:
     friend class HttpConnection;
@@ -109,23 +215,30 @@ private:
 
     class HttpConnection : public EventHandler {
     public:
-        HttpConnection(HttpServer& server, FdGuard fd) : server_(server), fd_(std::move(fd)) {}
+        HttpConnection(HttpServer& server, std::uint64_t id, FdGuard fd)
+            : server_(server), id_(id), fd_(std::move(fd)) {}
 
         int fd() const override { return fd_.get(); }
 
         void close() noexcept {
-            fd_.reset();
-            closed_ = true;
-        }
-
-        // Closes the socket as soon as the response is out, so the peer sees
-        // EOF instead of waiting for the next sweep.
-        void close_now() noexcept {
+            if (timer_id_ != 0) {
+                server_.wheel_.cancel(timer_id_);
+                timer_id_ = 0;
+            }
             fd_.reset();
             closed_ = true;
         }
 
         bool closed() const noexcept { return closed_; }
+
+        // (Re)arms the idle deadline on the server's timing wheel.
+        void arm_idle(std::uint32_t timeout_ms) {
+            if (timer_id_ != 0) {
+                server_.wheel_.cancel(timer_id_);
+            }
+            timer_id_ =
+                server_.wheel_.schedule(timeout_ms, [this] { server_.on_idle_timeout(id_); });
+        }
 
         bool handle_read() override {
             std::uint8_t chunk[4096];
@@ -136,7 +249,7 @@ private:
                     continue;
                 }
                 if (received == 0) {
-                    close_now();
+                    finish();
                     return false;
                 }
                 if (errno == EINTR) {
@@ -145,57 +258,73 @@ private:
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     break;
                 }
-                close_now();
+                finish();
                 return false;
             }
-            return consume_requests();
+            return process_incoming();
         }
 
         bool handle_write() override {
             if (!flush()) {
-                close_now();
+                finish();
                 return false;
             }
-            if (out_offset_ >= outgoing_.size()) {
-                close_now();
+            if (out_offset_ < outgoing_.size()) {
+                return true;
+            }
+            if (!wants_keep_alive_) {
+                finish();
                 return false;
             }
-            return true;
+            reactor_modify_read();
+            return process_incoming();
         }
 
-        void handle_error() override { close_now(); }
+        void handle_error() override { finish(); }
 
     private:
-        bool consume_requests() {
+        bool process_incoming() {
             while (!closed_ && !incoming_.empty()) {
                 const Expected<HttpRequest> parsed = parse_http_request(incoming_.view());
                 if (!parsed.has_value()) {
                     if (parsed.error() == ErrorCode::TRUNCATED) {
+                        // Partial request: keep the bytes, wait for the remainder.
+                        server_.arm_idle_timer(id_);
                         return true;
                     }
                     server_.errors_.fetch_add(1, std::memory_order_relaxed);
                     respond_error(parsed.error());
-                    close_now();
+                    finish();
                     return false;
                 }
                 const HttpRequest& request = parsed.value();
                 incoming_.consume(request.encoded_size);
                 server_.requests_.fetch_add(1, std::memory_order_relaxed);
-                const HttpResponse response = server_.dispatch(request);
-                outgoing_ = response.serialize(false);
+                ++requests_on_connection_;
+
+                const bool keep_alive =
+                    server_.options_.keep_alive_enabled && request.keep_alive() &&
+                    requests_on_connection_ < server_.options_.max_requests_per_connection;
+                HttpResponse response = server_.dispatch(request);
+                outgoing_ = response.serialize(keep_alive);
                 out_offset_ = 0;
+                wants_keep_alive_ = keep_alive;
+
                 if (!flush()) {
-                    close_now();
+                    finish();
                     return false;
                 }
                 if (out_offset_ < outgoing_.size()) {
                     reactor_modify_write();
                     return true;
                 }
-                // One request per connection: close after the response is out.
-                close_now();
-                return false;
+                if (!keep_alive) {
+                    finish();
+                    return false;
+                }
+                // Reused connection: loop to parse any pipelined leftover bytes.
             }
+            server_.arm_idle_timer(id_);
             return true;
         }
 
@@ -211,7 +340,7 @@ private:
             outgoing_ = response.serialize(false);
             out_offset_ = 0;
             if (!flush()) {
-                close_now();
+                finish();
             }
         }
 
@@ -236,15 +365,35 @@ private:
 
         void reactor_modify_write() {
             if (!server_.reactor_.modify(fd_.get(), EpollReactor::WRITE_EVENTS).has_value()) {
-                closed_ = true;
+                finish();
             }
         }
 
+        void reactor_modify_read() {
+            if (!server_.reactor_.modify(fd_.get(), EpollReactor::READ_EVENTS | EPOLLET)
+                     .has_value()) {
+                finish();
+            }
+        }
+
+        void finish() noexcept {
+            if (timer_id_ != 0) {
+                server_.wheel_.cancel(timer_id_);
+                timer_id_ = 0;
+            }
+            fd_.reset();
+            closed_ = true;
+        }
+
         HttpServer& server_;
+        std::uint64_t id_;
         FdGuard fd_;
         Buffer incoming_;
         std::string outgoing_;
         std::size_t out_offset_ = 0;
+        std::size_t requests_on_connection_ = 0;
+        std::uint64_t timer_id_ = 0;
+        bool wants_keep_alive_ = false;
         bool closed_ = false;
     };
 
@@ -265,6 +414,38 @@ private:
         return iterator->second(request);
     }
 
+    void arm_idle_timer(std::uint64_t id) {
+        if (options_.keep_alive_idle_timeout_ms == 0) {
+            return;
+        }
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end()) {
+            return;
+        }
+        HttpConnection& connection = *iterator->second;
+        if (connection.closed()) {
+            return;
+        }
+        connection.arm_idle(options_.keep_alive_idle_timeout_ms);
+    }
+
+    void on_idle_timeout(std::uint64_t id) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end()) {
+            return;
+        }
+        HttpConnection& connection = *iterator->second;
+        if (connection.closed()) {
+            connections_.erase(iterator);
+            return;
+        }
+        TINYRPC_LOG_INFO("http connection id=%llu idle timeout after %u ms",
+                         static_cast<unsigned long long>(id), options_.keep_alive_idle_timeout_ms);
+        (void)reactor_.remove(connection.fd());
+        connection.close();
+        connections_.erase(iterator);
+    }
+
     bool accept_pending() {
         for (;;) {
             auto accepted = accept_connection(acceptor_->fd());
@@ -283,7 +464,7 @@ private:
                 continue;
             }
             const std::uint64_t id = next_id_++;
-            auto connection = std::make_unique<HttpConnection>(*this, std::move(*accepted));
+            auto connection = std::make_unique<HttpConnection>(*this, id, std::move(*accepted));
             const auto added = reactor_.add(connection->fd(), connection.get(),
                                             EpollReactor::READ_EVENTS | EPOLLET);
             if (!added.has_value()) {
@@ -293,6 +474,7 @@ private:
             TINYRPC_LOG_DEBUG("http accepted fd=%d id=%llu", connection->fd(),
                               static_cast<unsigned long long>(id));
             connections_.emplace(id, std::move(connection));
+            arm_idle_timer(id);
         }
     }
 
@@ -306,12 +488,24 @@ private:
         }
     }
 
+    static std::uint64_t steady_now_ms() noexcept {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+    }
+
+    std::uint64_t now_ms() const noexcept { return steady_now_ms() - wheel_ms_base_; }
+
     EpollReactor& reactor_;
     std::unique_ptr<Acceptor> acceptor_;
+    std::unique_ptr<HttpPeriodicTimer> clock_;
+    TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};
+    std::uint64_t wheel_ms_base_ = 0;
     std::uint16_t port_ = 0;
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, std::unique_ptr<HttpConnection>> connections_;
     std::unordered_map<std::string, Handler> routes_;
+    Options options_;
     std::atomic<std::uint64_t> requests_{0};
     std::atomic<std::uint64_t> errors_{0};
 };
