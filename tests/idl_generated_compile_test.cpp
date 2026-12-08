@@ -1,0 +1,121 @@
+#include "echo.idl.hpp"
+
+#include <cstdint>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include <gtest/gtest.h>
+
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/idl/parser.hpp"
+#include "tinyrpc/idl/schema.hpp"
+#include "tinyrpc/util/buffer.hpp"
+
+namespace {
+
+using demo::echo::EchoRequest;
+using demo::echo::EchoResponse;
+using demo::echo::Meta;
+using demo::echo::State;
+using tinyrpc::Buffer;
+using tinyrpc::ErrorCode;
+
+std::string load_idl() {
+    std::ifstream stream(TINYRPC_TEST_IDL_PATH, std::ios::binary);
+    std::ostringstream buffer;
+    buffer << stream.rdbuf();
+    return buffer.str();
+}
+
+TEST(IdlcGeneratedTest, RoundTripsTypedStructs) {
+    tinyrpc::idl::Schema schema;
+    const auto parsed = tinyrpc::idl::parse_idl(load_idl(), schema);
+    ASSERT_TRUE(parsed.has_value()) << std::string(tinyrpc::to_string(parsed.error()));
+
+    EXPECT_NE(EchoRequest::descriptor(schema), nullptr);
+    EXPECT_NE(EchoResponse::descriptor(schema), nullptr);
+    EXPECT_NE(Meta::descriptor(schema), nullptr);
+
+    EchoRequest request;
+    request.text = "hello";
+    request.count = 42;
+    request.tags = {"alpha", "beta"};
+    request.meta.emplace();
+    request.meta->trace_id = "trace-1";
+    request.meta->created_at = 1700000000;
+    request.numbers = {7, -9};
+    request.ratio = 0.25F;
+    request.blob = std::string("\x01\x02", 2);
+    request.state = State::FAILED;
+    request.history.emplace_back();
+    request.history.back().created_at = 5;
+
+    Buffer encoded;
+    const auto encoded_result = demo::echo::encode(request, schema, encoded);
+    ASSERT_TRUE(encoded_result.has_value())
+        << std::string(tinyrpc::to_string(encoded_result.error()));
+
+    EchoRequest decoded;
+    const auto decoded_result = demo::echo::decode(encoded.view(), schema, decoded);
+    ASSERT_TRUE(decoded_result.has_value())
+        << std::string(tinyrpc::to_string(decoded_result.error()));
+
+    EXPECT_EQ(decoded.text, "hello");
+    ASSERT_TRUE(decoded.count.has_value());
+    EXPECT_EQ(*decoded.count, 42);
+    ASSERT_EQ(decoded.tags.size(), 2U);
+    EXPECT_EQ(decoded.tags[1], "beta");
+    ASSERT_TRUE(decoded.meta.has_value());
+    EXPECT_EQ(decoded.meta->trace_id, "trace-1");
+    EXPECT_EQ(decoded.meta->created_at, 1700000000);
+    ASSERT_EQ(decoded.numbers.size(), 2U);
+    EXPECT_EQ(decoded.numbers[1], -9);
+    ASSERT_TRUE(decoded.ratio.has_value());
+    EXPECT_FLOAT_EQ(*decoded.ratio, 0.25F);
+    EXPECT_EQ(decoded.blob, std::string("\x01\x02", 2));
+    EXPECT_EQ(decoded.state, State::FAILED);
+    ASSERT_EQ(decoded.history.size(), 1U);
+    EXPECT_EQ(decoded.history[0].created_at, 5);
+}
+
+TEST(IdlcGeneratedTest, DecodesResponseWithTypedOverloads) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    EchoResponse response;
+    response.text = "pong";
+    response.meta.emplace();
+    response.meta->created_at = 3;
+
+    Buffer encoded;
+    ASSERT_TRUE(demo::echo::encode(response, schema, encoded).has_value());
+
+    EchoResponse decoded;
+    ASSERT_TRUE(demo::echo::decode(encoded.view(), schema, decoded).has_value());
+    EXPECT_EQ(decoded.text, "pong");
+    ASSERT_TRUE(decoded.meta.has_value());
+    EXPECT_EQ(decoded.meta->created_at, 3);
+}
+
+TEST(IdlcGeneratedTest, ReportsMissingRequiredField) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    const Buffer empty;
+    EchoRequest decoded;
+    const auto result = demo::echo::decode(empty.view(), schema, decoded);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::MESSAGE_MISSING_REQUIRED_FIELD);
+}
+
+TEST(IdlcGeneratedTest, ReportsUnknownSchema) {
+    tinyrpc::idl::Schema empty_schema;
+    EchoRequest request;
+    Buffer encoded;
+    const auto result = demo::echo::encode(request, empty_schema, encoded);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::IDL_UNKNOWN_TYPE);
+}
+
+}  // namespace

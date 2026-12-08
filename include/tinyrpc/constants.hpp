@@ -1,0 +1,131 @@
+#ifndef TINYRPC_CONSTANTS_HPP
+#define TINYRPC_CONSTANTS_HPP
+
+#include <cstddef>
+#include <cstdint>
+
+namespace tinyrpc {
+
+// ---------------------------------------------------------------------------
+// RPC frame protocol
+//
+// Frame header layout (little endian, fixed 20 bytes):
+//   offset 0  : magic       u16   RPC_FRAME_MAGIC ('T','R')
+//   offset 2  : version     u8    RPC_FRAME_VERSION
+//   offset 3  : type        u8    MessageType
+//   offset 4  : flags       u8    FrameFlags bit set (streaming reserved)
+//   offset 5  : status      u8    RpcStatus
+//   offset 6  : reserved    u16   must be zero
+//   offset 8  : request_id  u64   client generated correlation id
+//   offset 16 : frame_size  u32   total frame size including this header
+// ---------------------------------------------------------------------------
+inline constexpr std::uint16_t RPC_FRAME_MAGIC = 0x5452;  // 'T' | ('R' << 8)
+inline constexpr std::uint8_t RPC_FRAME_VERSION = 1;
+inline constexpr std::size_t RPC_FRAME_HEADER_SIZE = 20;
+inline constexpr std::size_t RPC_FRAME_MAX_TOTAL_SIZE = 8U * 1024U * 1024U;
+inline constexpr std::size_t RPC_FRAME_MAX_PAYLOAD_SIZE =
+    RPC_FRAME_MAX_TOTAL_SIZE - RPC_FRAME_HEADER_SIZE;
+inline constexpr std::size_t RPC_MAX_SERVICE_NAME_LENGTH = 128;
+inline constexpr std::size_t RPC_MAX_METHOD_NAME_LENGTH = 128;
+inline constexpr std::size_t VARINT_MAX_ENCODED_BYTES = 10;
+
+// ---------------------------------------------------------------------------
+// Server side limits
+// ---------------------------------------------------------------------------
+inline constexpr std::size_t SERVER_MAX_ENDPOINT_COUNT = 64;
+inline constexpr std::size_t SERVER_MAX_CONNECTION_COUNT = 65536;
+inline constexpr std::size_t SERVER_MAX_SERVICE_COUNT = 256;
+inline constexpr std::size_t SERVER_MAX_METHOD_COUNT_PER_SERVICE = 256;
+inline constexpr std::uint32_t SERVER_LISTEN_BACKLOG = 1024;
+inline constexpr std::uint32_t SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS = 120;
+
+// ---------------------------------------------------------------------------
+// Client side limits
+// ---------------------------------------------------------------------------
+inline constexpr std::size_t CLIENT_MAX_BACKEND_NODE_COUNT = 256;
+inline constexpr std::size_t CLIENT_MAX_CONNECTION_PER_NODE = 64;
+inline constexpr std::uint32_t CLIENT_DEFAULT_CONNECT_TIMEOUT_MS = 1000;
+inline constexpr std::uint32_t CLIENT_DEFAULT_REQUEST_TIMEOUT_MS = 3000;
+inline constexpr std::uint32_t CLIENT_HEALTH_CHECK_INTERVAL_MS = 2000;
+inline constexpr std::uint32_t CLIENT_ISOLATION_WINDOW_MS = 5000;
+inline constexpr std::uint32_t CLIENT_FAILURE_THRESHOLD = 3;
+inline constexpr std::uint32_t CLIENT_MAX_REQUEST_ID = 0x7FFFFFFFU;
+
+// ---------------------------------------------------------------------------
+// Pool limits
+// ---------------------------------------------------------------------------
+inline constexpr std::size_t MEMORY_POOL_BLOCK_SIZE = 4096;
+inline constexpr std::size_t MEMORY_POOL_MAX_BLOCK_COUNT = 65536;
+inline constexpr std::size_t MEMORY_POOL_PREALLOCATED_BLOCK_COUNT = 1024;
+inline constexpr std::size_t THREAD_POOL_MIN_WORKER_COUNT = 2;
+inline constexpr std::size_t THREAD_POOL_MAX_WORKER_COUNT = 64;
+inline constexpr std::size_t THREAD_POOL_MAX_PENDING_TASK_COUNT = 65536;
+inline constexpr std::uint32_t THREAD_POOL_IDLE_TIMEOUT_MS = 60000;
+
+// ---------------------------------------------------------------------------
+// Configuration input limits
+// ---------------------------------------------------------------------------
+inline constexpr std::size_t INI_MAX_FILE_SIZE = 256U * 1024U;
+inline constexpr std::size_t INI_MAX_LINE_LENGTH = 1024;
+inline constexpr std::size_t INI_MAX_SECTION_COUNT = 64;
+inline constexpr std::size_t INI_MAX_KEY_COUNT_PER_SECTION = 128;
+inline constexpr std::size_t INI_MAX_KEY_LENGTH = 64;
+inline constexpr std::size_t INI_MAX_VALUE_LENGTH = 512;
+
+inline constexpr std::size_t JSON_MAX_DOCUMENT_SIZE = 64U * 1024U;
+inline constexpr std::size_t JSON_MAX_RECURSION_DEPTH = 16;
+inline constexpr std::size_t JSON_MAX_STRING_LENGTH = 4096;
+inline constexpr std::size_t JSON_MAX_ARRAY_ELEMENTS = 256;
+inline constexpr std::size_t JSON_MAX_OBJECT_MEMBERS = 256;
+
+// ---------------------------------------------------------------------------
+// HTTP management interface limits
+// ---------------------------------------------------------------------------
+inline constexpr std::size_t HTTP_MAX_REQUEST_LINE_LENGTH = 1024;
+inline constexpr std::size_t HTTP_MAX_HEADER_SIZE = 8U * 1024U;
+inline constexpr std::size_t HTTP_MAX_HEADER_COUNT = 64;
+inline constexpr std::size_t HTTP_MAX_BODY_SIZE = 64U * 1024U;
+inline constexpr std::size_t HTTP_MAX_RESPONSE_SIZE = 256U * 1024U;
+inline constexpr std::uint32_t HTTP_KEEP_ALIVE_TIMEOUT_SECONDS = 10;
+
+// ---------------------------------------------------------------------------
+// Runtime component limits
+// ---------------------------------------------------------------------------
+inline constexpr std::size_t LOG_RING_BUFFER_CAPACITY = 8192;  // power of two
+inline constexpr std::size_t LOG_MAX_MESSAGE_LENGTH = 1024;
+inline constexpr std::size_t LOG_BATCH_FLUSH_COUNT = 256;
+inline constexpr std::uint32_t LOG_FLUSH_INTERVAL_MS = 200;
+inline constexpr std::size_t LOG_MAX_FILE_SIZE = 64U * 1024U * 1024U;
+
+inline constexpr std::size_t TIMER_WHEEL_SLOT_COUNT = 512;  // power of two
+inline constexpr std::uint32_t TIMER_WHEEL_TICK_MS = 100;
+
+inline constexpr std::size_t METRICS_MAX_LABEL_COUNT = 16;
+inline constexpr std::size_t METRICS_MAX_METRIC_COUNT = 1024;
+inline constexpr std::size_t METRICS_MAX_NAME_LENGTH = 128;
+
+// ---------------------------------------------------------------------------
+// Message serialization limits
+// ---------------------------------------------------------------------------
+inline constexpr std::uint32_t MESSAGE_MAX_FIELD_NUMBER = (1U << 29U) - 1U;
+inline constexpr std::size_t MESSAGE_MAX_NESTING_DEPTH = 16;
+inline constexpr std::size_t MESSAGE_MAX_REPEATED_ELEMENTS = 65536;
+inline constexpr std::size_t MESSAGE_MAX_STRING_BYTES = 1U << 20;
+
+// ---------------------------------------------------------------------------
+// IDL parsing limits
+// ---------------------------------------------------------------------------
+inline constexpr std::size_t IDL_MAX_SOURCE_SIZE = 1U << 20;
+inline constexpr std::size_t IDL_MAX_IDENTIFIER_LENGTH = 128;
+inline constexpr std::size_t IDL_MAX_MESSAGE_COUNT = 256;
+inline constexpr std::size_t IDL_MAX_FIELD_COUNT_PER_MESSAGE = 256;
+inline constexpr std::size_t IDL_MAX_ENUM_COUNT = 128;
+inline constexpr std::size_t IDL_MAX_ENUM_VALUE_COUNT = 256;
+inline constexpr std::size_t IDL_MAX_SERVICE_COUNT = 64;
+inline constexpr std::size_t IDL_MAX_METHOD_COUNT_PER_SERVICE = 128;
+
+
+
+}  // namespace tinyrpc
+
+#endif  // TINYRPC_CONSTANTS_HPP

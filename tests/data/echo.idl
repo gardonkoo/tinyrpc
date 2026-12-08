@@ -1,0 +1,30 @@
+package demo.echo;
+
+// Nested message used by requests and responses.
+message Meta {
+    optional string trace_id = 1;
+    required int64 created_at = 2;
+}
+
+enum State {
+    UNKNOWN = 0;
+    RUNNING = 1;
+    FAILED = -1;
+}
+
+message EchoRequest {
+    required string text = 1;
+    optional int32 count = 2;
+    repeated string tags = 3;
+    optional Meta meta = 4;
+    repeated int32 numbers = 5 [packed = true];
+    optional float ratio = 6;
+    optional bytes blob = 7;
+    optional State state = 8;
+    repeated Meta history = 9;
+}
+
+message EchoResponse {
+    required string text = 1;
+    optional Meta meta = 2;
+}

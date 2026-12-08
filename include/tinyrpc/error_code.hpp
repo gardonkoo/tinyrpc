@@ -1,0 +1,181 @@
+#ifndef TINYRPC_ERROR_CODE_HPP
+#define TINYRPC_ERROR_CODE_HPP
+
+#include <cstdint>
+#include <string_view>
+
+namespace tinyrpc {
+
+// All framework failures are reported through error codes. Business code paths
+// never rely on C++ exceptions; errors travel through Expected<T, ErrorCode>.
+enum class ErrorCode : std::uint16_t {
+    OK = 0,
+
+    // Generic argument and state errors.
+    INVALID_ARGUMENT = 1,
+    OUT_OF_RANGE = 2,
+    NOT_FOUND = 3,
+    ALREADY_EXISTS = 4,
+    NOT_SUPPORTED = 5,
+    RESOURCE_EXHAUSTED = 6,
+    INTERNAL_ERROR = 7,
+
+    // Buffer and parsing errors.
+    BUFFER_TOO_SMALL = 20,
+    TRUNCATED = 21,
+    MALFORMED_VARINT = 22,
+    VALUE_OVERFLOW = 23,
+    LIMIT_EXCEEDED = 24,
+    PARSE_ERROR = 25,
+
+    // Frame protocol errors.
+    MALFORMED_FRAME = 40,
+    UNSUPPORTED_FRAME_TYPE = 41,
+    UNSUPPORTED_VERSION = 42,
+
+    // Configuration errors.
+    CONFIG_PARSE_ERROR = 60,
+    CONFIG_KEY_NOT_FOUND = 61,
+    CONFIG_VALUE_OUT_OF_RANGE = 62,
+    CONFIG_READ_ONLY = 63,
+
+    // Network and IO errors.
+    CONNECTION_CLOSED = 80,
+    CONNECTION_TIMEOUT = 81,
+    IO_ERROR = 82,
+    ADDRESS_IN_USE = 83,
+    ADDRESS_INVALID = 84,
+    WOULD_BLOCK = 85,
+
+    // RPC level errors.
+    SERVICE_NOT_FOUND = 100,
+    METHOD_NOT_FOUND = 101,
+    DEADLINE_EXCEEDED = 102,
+    OVERLOADED = 103,
+    CIRCUIT_OPEN = 104,
+    NO_AVAILABLE_BACKEND = 105,
+    RPC_CANCELLED = 106,
+
+    // Message serialization errors.
+    MESSAGE_INVALID_TAG = 120,
+    MESSAGE_INVALID_WIRE_TYPE = 121,
+    MESSAGE_WIRE_TYPE_MISMATCH = 122,
+    MESSAGE_MISSING_REQUIRED_FIELD = 123,
+    MESSAGE_VALUE_TYPE_MISMATCH = 124,
+
+    // IDL compiler errors.
+    IDL_SYNTAX_ERROR = 140,
+    IDL_DUPLICATE_SYMBOL = 141,
+    IDL_UNKNOWN_TYPE = 142,
+    IDL_INVALID_FIELD_NUMBER = 143,
+    IDL_DUPLICATE_FIELD = 144,
+    IDL_CYCLIC_MESSAGE = 145,
+};
+
+inline std::string_view to_string(ErrorCode code) noexcept {
+    switch (code) {
+        case ErrorCode::OK:
+            return "OK";
+        case ErrorCode::INVALID_ARGUMENT:
+            return "INVALID_ARGUMENT";
+        case ErrorCode::OUT_OF_RANGE:
+            return "OUT_OF_RANGE";
+        case ErrorCode::NOT_FOUND:
+            return "NOT_FOUND";
+        case ErrorCode::ALREADY_EXISTS:
+            return "ALREADY_EXISTS";
+        case ErrorCode::NOT_SUPPORTED:
+            return "NOT_SUPPORTED";
+        case ErrorCode::RESOURCE_EXHAUSTED:
+            return "RESOURCE_EXHAUSTED";
+        case ErrorCode::INTERNAL_ERROR:
+            return "INTERNAL_ERROR";
+        case ErrorCode::BUFFER_TOO_SMALL:
+            return "BUFFER_TOO_SMALL";
+        case ErrorCode::TRUNCATED:
+            return "TRUNCATED";
+        case ErrorCode::MALFORMED_VARINT:
+            return "MALFORMED_VARINT";
+        case ErrorCode::VALUE_OVERFLOW:
+            return "VALUE_OVERFLOW";
+        case ErrorCode::LIMIT_EXCEEDED:
+            return "LIMIT_EXCEEDED";
+        case ErrorCode::PARSE_ERROR:
+            return "PARSE_ERROR";
+        case ErrorCode::MALFORMED_FRAME:
+            return "MALFORMED_FRAME";
+        case ErrorCode::UNSUPPORTED_FRAME_TYPE:
+            return "UNSUPPORTED_FRAME_TYPE";
+        case ErrorCode::UNSUPPORTED_VERSION:
+            return "UNSUPPORTED_VERSION";
+        case ErrorCode::CONFIG_PARSE_ERROR:
+            return "CONFIG_PARSE_ERROR";
+        case ErrorCode::CONFIG_KEY_NOT_FOUND:
+            return "CONFIG_KEY_NOT_FOUND";
+        case ErrorCode::CONFIG_VALUE_OUT_OF_RANGE:
+            return "CONFIG_VALUE_OUT_OF_RANGE";
+        case ErrorCode::CONFIG_READ_ONLY:
+            return "CONFIG_READ_ONLY";
+        case ErrorCode::CONNECTION_CLOSED:
+            return "CONNECTION_CLOSED";
+        case ErrorCode::CONNECTION_TIMEOUT:
+            return "CONNECTION_TIMEOUT";
+        case ErrorCode::IO_ERROR:
+            return "IO_ERROR";
+        case ErrorCode::ADDRESS_IN_USE:
+            return "ADDRESS_IN_USE";
+        case ErrorCode::ADDRESS_INVALID:
+            return "ADDRESS_INVALID";
+        case ErrorCode::WOULD_BLOCK:
+            return "WOULD_BLOCK";
+        case ErrorCode::SERVICE_NOT_FOUND:
+            return "SERVICE_NOT_FOUND";
+        case ErrorCode::METHOD_NOT_FOUND:
+            return "METHOD_NOT_FOUND";
+        case ErrorCode::DEADLINE_EXCEEDED:
+            return "DEADLINE_EXCEEDED";
+        case ErrorCode::OVERLOADED:
+            return "OVERLOADED";
+        case ErrorCode::CIRCUIT_OPEN:
+            return "CIRCUIT_OPEN";
+        case ErrorCode::NO_AVAILABLE_BACKEND:
+            return "NO_AVAILABLE_BACKEND";
+        case ErrorCode::RPC_CANCELLED:
+            return "RPC_CANCELLED";
+        case ErrorCode::MESSAGE_INVALID_TAG:
+            return "MESSAGE_INVALID_TAG";
+        case ErrorCode::MESSAGE_INVALID_WIRE_TYPE:
+            return "MESSAGE_INVALID_WIRE_TYPE";
+        case ErrorCode::MESSAGE_WIRE_TYPE_MISMATCH:
+            return "MESSAGE_WIRE_TYPE_MISMATCH";
+        case ErrorCode::MESSAGE_MISSING_REQUIRED_FIELD:
+            return "MESSAGE_MISSING_REQUIRED_FIELD";
+        case ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH:
+            return "MESSAGE_VALUE_TYPE_MISMATCH";
+        case ErrorCode::IDL_SYNTAX_ERROR:
+            return "IDL_SYNTAX_ERROR";
+        case ErrorCode::IDL_DUPLICATE_SYMBOL:
+            return "IDL_DUPLICATE_SYMBOL";
+        case ErrorCode::IDL_UNKNOWN_TYPE:
+            return "IDL_UNKNOWN_TYPE";
+        case ErrorCode::IDL_INVALID_FIELD_NUMBER:
+            return "IDL_INVALID_FIELD_NUMBER";
+        case ErrorCode::IDL_DUPLICATE_FIELD:
+            return "IDL_DUPLICATE_FIELD";
+        case ErrorCode::IDL_CYCLIC_MESSAGE:
+            return "IDL_CYCLIC_MESSAGE";
+    }
+    return "UNKNOWN_ERROR";
+}
+
+inline constexpr bool is_ok(ErrorCode code) noexcept {
+    return code == ErrorCode::OK;
+}
+
+inline constexpr bool is_error(ErrorCode code) noexcept {
+    return code != ErrorCode::OK;
+}
+
+}  // namespace tinyrpc
+
+#endif  // TINYRPC_ERROR_CODE_HPP

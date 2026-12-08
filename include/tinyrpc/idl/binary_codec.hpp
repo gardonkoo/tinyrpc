@@ -1,0 +1,705 @@
+#ifndef TINYRPC_IDL_BINARY_CODEC_HPP
+#define TINYRPC_IDL_BINARY_CODEC_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <string_view>
+
+#include "tinyrpc/codec/endian.hpp"
+#include "tinyrpc/codec/varint.hpp"
+#include "tinyrpc/codec/zigzag.hpp"
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/idl/dynamic_message.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+
+namespace tinyrpc::idl {
+
+// Descriptor driven binary message codec.
+//
+// Wire format (proto compatible):
+//   tag            varint  (field_number << 3) | wire_type
+//   VARINT         varint  bool / int32 / int64 / uint32 / uint64 / sint / enum
+//   FIXED32        4 bytes little endian  fixed32 / sfixed32 / float
+//   FIXED64        8 bytes little endian  fixed64 / sfixed64 / double
+//   LEN            varint length + bytes  string / bytes / nested message /
+//                                         packed repeated numeric
+//
+// Repeated numeric fields are written packed when the descriptor sets packed,
+// and both packed and unpacked input are accepted on decode. Unknown fields are
+// skipped, so newer peers can add fields without breaking older readers.
+namespace detail {
+
+inline void append_tag(std::uint32_t number, WireType wire, Buffer& output) {
+    const std::uint64_t tag =
+        (static_cast<std::uint64_t>(number) << 3U) | static_cast<std::uint64_t>(wire);
+    codec::append_varint(tag, output);
+}
+
+inline void append_fixed32(std::uint32_t value, Buffer& output) {
+    std::uint8_t bytes[4] = {};
+    codec::store_u32_le(bytes, value);
+    output.append(bytes, sizeof(bytes));
+}
+
+inline void append_fixed64(std::uint64_t value, Buffer& output) {
+    std::uint8_t bytes[8] = {};
+    codec::store_u64_le(bytes, value);
+    output.append(bytes, sizeof(bytes));
+}
+
+inline std::uint32_t float_to_bits(float value) noexcept {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+inline float bits_to_float(std::uint32_t bits) noexcept {
+    float value = 0.0F;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+inline std::uint64_t double_to_bits(double value) noexcept {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+inline double bits_to_double(std::uint64_t bits) noexcept {
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+inline std::int32_t truncate_to_int32(std::uint64_t raw) noexcept {
+    const std::uint32_t low = static_cast<std::uint32_t>(raw & 0xFFFFFFFFULL);
+    std::int32_t value = 0;
+    std::memcpy(&value, &low, sizeof(value));
+    return value;
+}
+
+inline std::int64_t bit_cast_int64(std::uint64_t raw) noexcept {
+    std::int64_t value = 0;
+    std::memcpy(&value, &raw, sizeof(value));
+    return value;
+}
+
+Expected<void> encode_message_internal(const DynamicMessage& message, Buffer& output,
+                                       std::size_t depth);
+Expected<void> validate_required_internal(const DynamicMessage& message, std::size_t depth);
+Expected<void> decode_message_internal(BufferView input, DynamicMessage& message,
+                                       std::size_t depth);
+
+// Appends the raw value of one field occurrence, without its tag.
+inline Expected<void> append_scalar(const FieldDescriptor& field, const FieldValue& value,
+                                    Buffer& output, std::size_t depth) {
+    switch (field.type) {
+        case FieldType::BOOL:
+            codec::append_varint(value.as_bool() ? 1U : 0U, output);
+            return make_ok();
+
+        case FieldType::INT32:
+        case FieldType::ENUM: {
+            const std::int64_t raw = value.as_int64();
+            if (raw < INT32_MIN || raw > INT32_MAX) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            const std::int32_t narrowed = static_cast<std::int32_t>(raw);
+            codec::append_varint(static_cast<std::uint64_t>(static_cast<std::int64_t>(narrowed)),
+                                 output);
+            return make_ok();
+        }
+
+        case FieldType::INT64:
+            codec::append_varint(static_cast<std::uint64_t>(value.as_int64()), output);
+            return make_ok();
+
+        case FieldType::UINT32: {
+            const std::uint64_t raw = value.as_uint64();
+            if (raw > UINT32_MAX) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            codec::append_varint(raw, output);
+            return make_ok();
+        }
+
+        case FieldType::UINT64:
+            codec::append_varint(value.as_uint64(), output);
+            return make_ok();
+
+        case FieldType::SINT32: {
+            const std::int64_t raw = value.as_int64();
+            if (raw < INT32_MIN || raw > INT32_MAX) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            codec::append_varint(codec::zigzag_encode(static_cast<std::int32_t>(raw)), output);
+            return make_ok();
+        }
+
+        case FieldType::SINT64:
+            codec::append_varint(codec::zigzag_encode(value.as_int64()), output);
+            return make_ok();
+
+        case FieldType::FIXED32: {
+            const std::uint64_t raw = value.as_uint64();
+            if (raw > UINT32_MAX) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            append_fixed32(static_cast<std::uint32_t>(raw), output);
+            return make_ok();
+        }
+
+        case FieldType::FIXED64:
+            append_fixed64(value.as_uint64(), output);
+            return make_ok();
+
+        case FieldType::SFIXED32: {
+            const std::int64_t raw = value.as_int64();
+            if (raw < INT32_MIN || raw > INT32_MAX) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            append_fixed32(static_cast<std::uint32_t>(static_cast<std::int32_t>(raw)), output);
+            return make_ok();
+        }
+
+        case FieldType::SFIXED64:
+            append_fixed64(static_cast<std::uint64_t>(value.as_int64()), output);
+            return make_ok();
+
+        case FieldType::FLOAT:
+            append_fixed32(float_to_bits(static_cast<float>(value.as_double())), output);
+            return make_ok();
+
+        case FieldType::DOUBLE:
+            append_fixed64(double_to_bits(value.as_double()), output);
+            return make_ok();
+
+        case FieldType::STRING:
+        case FieldType::BYTES: {
+            const std::string& text = value.as_string();
+            if (text.size() > MESSAGE_MAX_STRING_BYTES) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            codec::append_length_prefixed(BufferView{std::string_view(text)}, output);
+            return make_ok();
+        }
+
+        case FieldType::MESSAGE: {
+            const DynamicMessage* nested = value.message();
+            if (nested == nullptr) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            Buffer encoded;
+            const Expected<void> result = encode_message_internal(*nested, encoded, depth + 1);
+            if (!result) {
+                return result.error();
+            }
+            codec::append_length_prefixed(encoded.view(), output);
+            return make_ok();
+        }
+    }
+    return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+}
+
+inline Expected<void> encode_message_internal(const DynamicMessage& message, Buffer& output,
+                                              std::size_t depth) {
+    if (depth > MESSAGE_MAX_NESTING_DEPTH) {
+        return ErrorCode::LIMIT_EXCEEDED;
+    }
+    const MessageDescriptor* descriptor = message.descriptor();
+    if (descriptor == nullptr) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+
+    for (std::size_t index = 0; index < descriptor->field_count; ++index) {
+        const FieldDescriptor& field = descriptor->fields[index];
+        const FieldValue& value = message.field_at(index);
+        if (field.number == 0 || field.number > MESSAGE_MAX_FIELD_NUMBER) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+
+        if (field.label == FieldLabel::REPEATED) {
+            const std::size_t count = value.element_count();
+            if (count == 0) {
+                continue;
+            }
+            if (count > MESSAGE_MAX_REPEATED_ELEMENTS) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+
+            if (field.packed && is_packable(field.type)) {
+                Buffer packed;
+                for (std::size_t element = 0; element < count; ++element) {
+                    const Expected<void> appended =
+                        append_scalar(field, value.element(element), packed, depth);
+                    if (!appended) {
+                        return appended.error();
+                    }
+                }
+                append_tag(field.number, WireType::LENGTH_DELIMITED, output);
+                codec::append_length_prefixed(packed.view(), output);
+                continue;
+            }
+
+            for (std::size_t element = 0; element < count; ++element) {
+                append_tag(field.number, wire_type_of(field.type), output);
+                const Expected<void> appended =
+                    append_scalar(field, value.element(element), output, depth);
+                if (!appended) {
+                    return appended.error();
+                }
+            }
+            continue;
+        }
+
+        if (!value.has_value()) {
+            continue;
+        }
+        append_tag(field.number, wire_type_of(field.type), output);
+        const Expected<void> appended = append_scalar(field, value, output, depth);
+        if (!appended) {
+            return appended.error();
+        }
+    }
+    return make_ok();
+}
+
+inline Expected<void> validate_required_internal(const DynamicMessage& message, std::size_t depth) {
+    if (depth > MESSAGE_MAX_NESTING_DEPTH) {
+        return ErrorCode::LIMIT_EXCEEDED;
+    }
+    const MessageDescriptor* descriptor = message.descriptor();
+    if (descriptor == nullptr) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+
+    for (std::size_t index = 0; index < descriptor->field_count; ++index) {
+        const FieldDescriptor& field = descriptor->fields[index];
+        const FieldValue& value = message.field_at(index);
+        const bool present = value.has_value() || value.element_count() != 0;
+
+        if (field.label == FieldLabel::REQUIRED && !present) {
+            return ErrorCode::MESSAGE_MISSING_REQUIRED_FIELD;
+        }
+        if (field.type == FieldType::MESSAGE) {
+            if (field.message_type == nullptr) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (field.label == FieldLabel::REPEATED) {
+                for (std::size_t element = 0; element < value.element_count(); ++element) {
+                    const DynamicMessage* nested = value.element(element).message();
+                    if (nested == nullptr) {
+                        return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+                    }
+                    const Expected<void> validated = validate_required_internal(*nested, depth + 1);
+                    if (!validated) {
+                        return validated.error();
+                    }
+                }
+            } else if (value.message() != nullptr) {
+                const Expected<void> validated =
+                    validate_required_internal(*value.message(), depth + 1);
+                if (!validated) {
+                    return validated.error();
+                }
+            }
+        }
+    }
+    return make_ok();
+}
+
+inline Expected<void> read_varint_value(BufferView& input, std::uint64_t& value) {
+    const Expected<std::size_t> consumed = codec::decode_varint(input, value);
+    if (!consumed) {
+        return consumed.error();
+    }
+    input = input.drop(consumed.value());
+    return make_ok();
+}
+
+inline Expected<void> read_fixed32_value(BufferView& input, std::uint32_t& value) {
+    if (input.size() < 4) {
+        return ErrorCode::TRUNCATED;
+    }
+    value = codec::load_u32_le(input.data());
+    input = input.drop(4);
+    return make_ok();
+}
+
+inline Expected<void> read_fixed64_value(BufferView& input, std::uint64_t& value) {
+    if (input.size() < 8) {
+        return ErrorCode::TRUNCATED;
+    }
+    value = codec::load_u64_le(input.data());
+    input = input.drop(8);
+    return make_ok();
+}
+
+inline Expected<void> skip_field(WireType wire, BufferView& input) {
+    switch (wire) {
+        case WireType::VARINT: {
+            std::uint64_t ignored = 0;
+            return read_varint_value(input, ignored);
+        }
+        case WireType::FIXED64:
+            if (input.size() < 8) {
+                return ErrorCode::TRUNCATED;
+            }
+            input = input.drop(8);
+            return make_ok();
+        case WireType::FIXED32:
+            if (input.size() < 4) {
+                return ErrorCode::TRUNCATED;
+            }
+            input = input.drop(4);
+            return make_ok();
+        case WireType::LENGTH_DELIMITED: {
+            BufferView ignored;
+            const Expected<std::size_t> consumed =
+                codec::decode_length_prefixed(input, RPC_FRAME_MAX_PAYLOAD_SIZE, ignored);
+            if (!consumed) {
+                return consumed.error();
+            }
+            input = input.drop(consumed.value());
+            return make_ok();
+        }
+    }
+    return ErrorCode::MESSAGE_INVALID_WIRE_TYPE;
+}
+
+// Reads one field occurrence into out, consuming the value bytes from input.
+inline Expected<void> read_value(const FieldDescriptor& field, BufferView& input, FieldValue& out,
+                                 std::size_t depth) {
+    switch (field.type) {
+        case FieldType::BOOL: {
+            std::uint64_t raw = 0;
+            const Expected<void> read = read_varint_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            if (raw > 1U) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            out.set_bool(raw != 0);
+            return make_ok();
+        }
+
+        case FieldType::INT32:
+        case FieldType::ENUM: {
+            std::uint64_t raw = 0;
+            const Expected<void> read = read_varint_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            out.set_int64(truncate_to_int32(raw));
+            return make_ok();
+        }
+
+        case FieldType::INT64: {
+            std::uint64_t raw = 0;
+            const Expected<void> read = read_varint_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            out.set_int64(bit_cast_int64(raw));
+            return make_ok();
+        }
+
+        case FieldType::UINT32: {
+            std::uint64_t raw = 0;
+            const Expected<void> read = read_varint_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            if (raw > UINT32_MAX) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            out.set_uint64(raw);
+            return make_ok();
+        }
+
+        case FieldType::UINT64: {
+            std::uint64_t raw = 0;
+            const Expected<void> read = read_varint_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            out.set_uint64(raw);
+            return make_ok();
+        }
+
+        case FieldType::SINT32: {
+            std::uint64_t raw = 0;
+            const Expected<void> read = read_varint_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            if (raw > UINT32_MAX) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            out.set_int64(codec::zigzag_decode(static_cast<std::uint32_t>(raw)));
+            return make_ok();
+        }
+
+        case FieldType::SINT64: {
+            std::uint64_t raw = 0;
+            const Expected<void> read = read_varint_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            out.set_int64(codec::zigzag_decode(raw));
+            return make_ok();
+        }
+
+        case FieldType::FIXED32: {
+            std::uint32_t raw = 0;
+            const Expected<void> read = read_fixed32_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            out.set_uint64(raw);
+            return make_ok();
+        }
+
+        case FieldType::SFIXED32: {
+            std::uint32_t raw = 0;
+            const Expected<void> read = read_fixed32_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            out.set_int64(truncate_to_int32(raw));
+            return make_ok();
+        }
+
+        case FieldType::FLOAT: {
+            std::uint32_t raw = 0;
+            const Expected<void> read = read_fixed32_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            out.set_double(static_cast<double>(bits_to_float(raw)));
+            return make_ok();
+        }
+
+        case FieldType::FIXED64: {
+            std::uint64_t raw = 0;
+            const Expected<void> read = read_fixed64_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            out.set_uint64(raw);
+            return make_ok();
+        }
+
+        case FieldType::SFIXED64: {
+            std::uint64_t raw = 0;
+            const Expected<void> read = read_fixed64_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            out.set_int64(bit_cast_int64(raw));
+            return make_ok();
+        }
+
+        case FieldType::DOUBLE: {
+            std::uint64_t raw = 0;
+            const Expected<void> read = read_fixed64_value(input, raw);
+            if (!read) {
+                return read.error();
+            }
+            out.set_double(bits_to_double(raw));
+            return make_ok();
+        }
+
+        case FieldType::STRING:
+        case FieldType::BYTES: {
+            BufferView text;
+            const Expected<std::size_t> consumed =
+                codec::decode_length_prefixed(input, MESSAGE_MAX_STRING_BYTES, text);
+            if (!consumed) {
+                return consumed.error();
+            }
+            input = input.drop(consumed.value());
+            out.set_string(std::string(text.as_string_view()));
+            return make_ok();
+        }
+
+        case FieldType::MESSAGE: {
+            if (depth + 1 > MESSAGE_MAX_NESTING_DEPTH) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            if (field.message_type == nullptr) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            BufferView encoded;
+            const Expected<std::size_t> consumed =
+                codec::decode_length_prefixed(input, RPC_FRAME_MAX_PAYLOAD_SIZE, encoded);
+            if (!consumed) {
+                return consumed.error();
+            }
+            input = input.drop(consumed.value());
+
+            auto nested = std::make_unique<DynamicMessage>(field.message_type);
+            const Expected<void> decoded = decode_message_internal(encoded, *nested, depth + 1);
+            if (!decoded) {
+                return decoded.error();
+            }
+            out.set_message(std::move(nested));
+            return make_ok();
+        }
+    }
+    return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+}
+
+inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& message,
+                                              std::size_t depth) {
+    if (depth > MESSAGE_MAX_NESTING_DEPTH) {
+        return ErrorCode::LIMIT_EXCEEDED;
+    }
+    const MessageDescriptor* descriptor = message.descriptor();
+    if (descriptor == nullptr) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+
+    BufferView remaining = input;
+    while (!remaining.empty()) {
+        std::uint64_t tag = 0;
+        const Expected<std::size_t> consumed = codec::decode_varint(remaining, tag);
+        if (!consumed) {
+            return consumed.error();
+        }
+        remaining = remaining.drop(consumed.value());
+
+        const std::uint32_t number = static_cast<std::uint32_t>(tag >> 3U);
+        if (number == 0 || number > MESSAGE_MAX_FIELD_NUMBER) {
+            return ErrorCode::MESSAGE_INVALID_TAG;
+        }
+
+        const std::uint8_t raw_wire = static_cast<std::uint8_t>(tag & 0x07U);
+        WireType wire = WireType::VARINT;
+        switch (raw_wire) {
+            case 0:
+                wire = WireType::VARINT;
+                break;
+            case 1:
+                wire = WireType::FIXED64;
+                break;
+            case 2:
+                wire = WireType::LENGTH_DELIMITED;
+                break;
+            case 5:
+                wire = WireType::FIXED32;
+                break;
+            default:
+                return ErrorCode::MESSAGE_INVALID_WIRE_TYPE;
+        }
+
+        const FieldDescriptor* field = descriptor->find_field(number);
+        if (field == nullptr) {
+            const Expected<void> skipped = skip_field(wire, remaining);
+            if (!skipped) {
+                return skipped.error();
+            }
+            continue;
+        }
+        if (field->type == FieldType::MESSAGE && field->message_type == nullptr) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+
+        FieldValue* target = message.mutable_field(number);
+        if (target == nullptr) {
+            return ErrorCode::MESSAGE_INVALID_TAG;
+        }
+
+        if (field->label == FieldLabel::REPEATED && is_packable(field->type) &&
+            wire == WireType::LENGTH_DELIMITED) {
+            BufferView packed;
+            const Expected<std::size_t> packed_size =
+                codec::decode_length_prefixed(remaining, RPC_FRAME_MAX_PAYLOAD_SIZE, packed);
+            if (!packed_size) {
+                return packed_size.error();
+            }
+            remaining = remaining.drop(packed_size.value());
+
+            while (!packed.empty()) {
+                if (target->element_count() >= MESSAGE_MAX_REPEATED_ELEMENTS) {
+                    return ErrorCode::LIMIT_EXCEEDED;
+                }
+                FieldValue element;
+                const Expected<void> read = read_value(*field, packed, element, depth);
+                if (!read) {
+                    return read.error();
+                }
+                target->add_element(std::move(element));
+            }
+            continue;
+        }
+
+        if (wire != wire_type_of(field->type)) {
+            return ErrorCode::MESSAGE_WIRE_TYPE_MISMATCH;
+        }
+
+        if (field->label == FieldLabel::REPEATED) {
+            if (target->element_count() >= MESSAGE_MAX_REPEATED_ELEMENTS) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            FieldValue element;
+            const Expected<void> read = read_value(*field, remaining, element, depth);
+            if (!read) {
+                return read.error();
+            }
+            target->add_element(std::move(element));
+            continue;
+        }
+
+        FieldValue value;
+        const Expected<void> read = read_value(*field, remaining, value, depth);
+        if (!read) {
+            return read.error();
+        }
+        *target = std::move(value);
+    }
+    return make_ok();
+}
+
+}  // namespace detail
+
+// Encodes a message to output. The message is validated first (required fields
+// and value ranges), and output is only touched on success.
+inline Expected<void> encode_message(const DynamicMessage& message, Buffer& output) {
+    const Expected<void> validated = detail::validate_required_internal(message, 0);
+    if (!validated) {
+        return validated.error();
+    }
+
+    Buffer encoded;
+    const Expected<void> result = detail::encode_message_internal(message, encoded, 0);
+    if (!result) {
+        return result.error();
+    }
+    output.append(encoded.view());
+    return make_ok();
+}
+
+// Decodes one message from input and validates its required fields.
+inline Expected<void> decode_message(BufferView input, DynamicMessage& message) {
+    const Expected<void> decoded = detail::decode_message_internal(input, message, 0);
+    if (!decoded) {
+        return decoded.error();
+    }
+    return detail::validate_required_internal(message, 0);
+}
+
+inline Expected<void> validate_required(const DynamicMessage& message) {
+    return detail::validate_required_internal(message, 0);
+}
+
+}  // namespace tinyrpc::idl
+
+#endif  // TINYRPC_IDL_BINARY_CODEC_HPP
