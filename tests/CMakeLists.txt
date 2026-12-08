@@ -19,9 +19,11 @@ add_executable(tinyrpc_tests
     memory_pool_test.cpp
     reactor_test.cpp
     connection_test.cpp
-    timer_wheel_test.cpp)
+    timer_wheel_test.cpp
+    ini_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
+target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(tinyrpc_tests PRIVATE GTest::gtest_main Threads::Threads)
 
 include(GoogleTest)

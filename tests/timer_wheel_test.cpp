@@ -114,4 +114,26 @@ TEST(TimerWheelTest, IgnoresBackwardsTimeAndTracksMetrics) {
     EXPECT_EQ(wheel.now_ms(), 60U);
 }
 
+TEST(TimerWheelTest, FiresDeadlineInsideElapsedTick) {
+    TimerWheel wheel(64, 100);
+    int fired = 0;
+    wheel.schedule(80, [&fired] { ++fired; });
+
+    EXPECT_EQ(wheel.advance(100), 1U);
+    EXPECT_EQ(fired, 1);
+    EXPECT_EQ(wheel.size(), 0U);
+}
+
+TEST(TimerWheelTest, ClearsPendingTimersWithoutFiring) {
+    TimerWheel wheel(64, 10);
+    int fired = 0;
+    wheel.schedule(10, [&fired] { ++fired; });
+    wheel.schedule(30, [&fired] { ++fired; });
+
+    wheel.clear();
+    EXPECT_EQ(wheel.size(), 0U);
+    EXPECT_EQ(wheel.advance(50), 0U);
+    EXPECT_EQ(fired, 0);
+}
+
 }  // namespace
