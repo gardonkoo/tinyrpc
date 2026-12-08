@@ -13,11 +13,12 @@ include/tinyrpc/        public headers (the whole core library)
   expected.hpp          Expected<T, E> result type (no exceptions)
   util/                 RAII helpers, buffers, bounded lock-free MPSC queue
   codec/                endian, zigzag, varint, frame codec
-  config/               INI configuration parser
+  config/               INI and restricted JSON parsers
   idl/                  field types, descriptors, schema, parser, code generator
   log/                  asynchronous logger (lock-free queue, batch writes)
   concurrency/          thread pool (bounded queue, soft growth, idle reclaim)
   memory/               fixed block memory pool (lock-free free list)
+  governance/           backend nodes, health isolation, load balancers
   net/                  reactor, sockets, connections (Linux)
   timer/                hashed timing wheel for timeouts and heartbeats
 tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
@@ -260,6 +261,52 @@ with `LIMIT_EXCEEDED` before allocation runs away. Typed accessors report
 `CONFIG_VALUE_OUT_OF_RANGE` for bad numbers. `examples/server.ini` is a complete
 sample covering the server, thread pool, memory pool and log settings.
 
+### Dynamic JSON
+
+```cpp
+#include "tinyrpc/config/json.hpp"
+
+auto document = tinyrpc::config::JsonParser::parse(payload);
+if (!document) {
+    // CONFIG_PARSE_ERROR / LIMIT_EXCEEDED / CONFIG_VALUE_OUT_OF_RANGE
+}
+const auto* level = document->find("log_level");       // nullptr when absent
+const auto text = level->as_string();                   // Expected<string_view>
+```
+
+The JSON parser is a hand-written recursive descent parser for the admin
+configuration subset: null, bool, integer and double numbers, strings with the
+full escape set (including `\uXXXX` and surrogate pairs), arrays and objects. It
+enforces a document size cap, recursion depth, string length, array element and
+object member limits, rejects trailing bytes, comments, trailing commas and
+non-standard numbers, and reports accessor type errors as
+`CONFIG_TYPE_MISMATCH`. Numbers that do not fit `int64` are kept as doubles so
+`as_int()` reports `CONFIG_VALUE_OUT_OF_RANGE` instead of failing the document.
+
+## Load balancing
+
+```cpp
+#include "tinyrpc/governance/load_balancer.hpp"
+
+tinyrpc::governance::RoundRobinLoadBalancer balancer;
+balancer.add_node({"node-a", "10.0.0.1", 9000, 2});   // name, host, port, weight
+balancer.add_node({"node-b", "10.0.0.2", 9000, 1});
+
+auto node = balancer.select(now_ms);                 // Expected<BackendNode*>
+if (!node) {
+    // NO_AVAILABLE_BACKEND
+}
+balancer.report_failure(**node, now_ms);             // isolates after the threshold
+```
+
+`BackendNode` tracks consecutive failures and an isolation deadline. Once the
+failure threshold is reached the node is skipped by every strategy; when the
+isolation window elapses it becomes selectable again and that attempt acts as
+the probe, restoring it on success or isolating it again on failure. Three
+strategies are provided: `RoundRobinLoadBalancer`, `RandomLoadBalancer` (seed
+injectable) and `WeightedRoundRobinLoadBalancer` (smooth weighted round robin).
+The node count is capped by `CLIENT_MAX_BACKEND_NODE_COUNT`.
+
 ## Timers
 
 ```cpp
@@ -338,19 +385,28 @@ safe.
   sections and key/value pairs, typed `get_int` / `get_bool` accessors, tolerant
   comment, blank line, CRLF and whitespace handling, plus hard limits on file
   size, line length, section count and keys per section.
+- Restricted JSON (`include/tinyrpc/config/json.hpp`): hand-written recursive
+  descent parser for the admin configuration subset, full string escape and
+  surrogate pair handling, bounded document size, depth, string length, array
+  and object sizes, and typed accessors that report `CONFIG_TYPE_MISMATCH`.
+- Client load balancing (`include/tinyrpc/governance/load_balancer.hpp`):
+  backend nodes with consecutive-failure isolation and timed recovery probes,
+  `NO_AVAILABLE_BACKEND` when nothing is healthy, and round robin, random and
+  smooth weighted round robin strategies under a node count cap.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, resolves message nesting in
   dependency order, and generates `to_message` / `from_message` / `encode` /
   `decode` helpers over the dynamic message API.
-- Unit tests (114 cases) including an end to end idlc test that generates a header
+- Unit tests (136 cases) including an end to end idlc test that generates a header
   from `tests/data/echo.idl` at build time and round trips it, a loopback echo
   round trip through the reactor, framed request/response round trips through the
-  connection manager, INI parsing against `examples/server.ini`, plus codec
-  benchmarks and four fuzz entry points (varint, frame, message, IDL parser).
+  connection manager, INI parsing against `examples/server.ini`, JSON parsing
+  with limit and unicode coverage, load balancer health and weighting checks,
+  plus codec benchmarks and four fuzz entry points (varint, frame, message, IDL
+  parser).
 
-Next: `map` and `oneof` field support, JSON and command line configuration
-sources, client side connection pool and load balancer, HTTP admin service, and
-wiring services into the RPC dispatch path.
+Next: HTTP admin server, client side connection pool, `map` and `oneof` field
+support, and wiring services into the RPC dispatch path.
 
 ## License
 

@@ -38,6 +38,7 @@ enum class ErrorCode : std::uint16_t {
     CONFIG_KEY_NOT_FOUND = 61,
     CONFIG_VALUE_OUT_OF_RANGE = 62,
     CONFIG_READ_ONLY = 63,
+    CONFIG_TYPE_MISMATCH = 64,
 
     // Network and IO errors.
     CONNECTION_CLOSED = 80,
@@ -128,6 +129,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "CONFIG_VALUE_OUT_OF_RANGE";
         case ErrorCode::CONFIG_READ_ONLY:
             return "CONFIG_READ_ONLY";
+        case ErrorCode::CONFIG_TYPE_MISMATCH:
+            return "CONFIG_TYPE_MISMATCH";
         case ErrorCode::CONNECTION_CLOSED:
             return "CONNECTION_CLOSED";
         case ErrorCode::CONNECTION_TIMEOUT:

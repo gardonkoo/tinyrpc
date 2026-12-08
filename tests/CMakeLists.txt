@@ -20,7 +20,9 @@ add_executable(tinyrpc_tests
     reactor_test.cpp
     connection_test.cpp
     timer_wheel_test.cpp
-    ini_test.cpp)
+    ini_test.cpp
+    json_test.cpp
+    load_balancer_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
