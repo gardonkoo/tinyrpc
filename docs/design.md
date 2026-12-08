@@ -1,0 +1,262 @@
+# Design
+
+This document describes the architecture, threading model, ownership rules,
+error propagation and backpressure strategy of the base revision
+(`feature/core-idl-pipeline` @ 3e25418). All numbers and behaviors are taken
+from the headers under `include/tinyrpc/`; anything not implemented yet is
+listed in `docs/security.md` under "Known gaps".
+
+## 1. Layered structure
+
+The core library is header only and has no external runtime dependency.
+Sources are grouped by responsibility, and dependencies point strictly
+downward: a layer may use the layers below it, but never the ones above.
+
+### 1.1 Layer inventory
+
+| Layer | Headers | Responsibility | Depends on |
+| --- | --- | --- | --- |
+| Base | `constants.hpp`, `error_code.hpp`, `expected.hpp`, `util/fd_guard.hpp`, `util/buffer.hpp`, `util/buffer_view.hpp`, `util/mpsc_queue.hpp` | Protocol constants, hard limits, `ErrorCode`, `Expected<T,E>`, RAII fd, byte buffers and views, bounded lock-free MPSC queue | — |
+| Codec | `codec/endian.hpp`, `codec/varint.hpp`, `codec/zigzag.hpp`, `codec/frame.hpp` | Little-endian load/store, LEB128 varint, ZigZag, frame header and body encode/decode | Base |
+| Config | `config/ini.hpp`, `config/json.hpp` | Bounded INI parser and restricted recursive-descent JSON parser | Base, `log` |
+| Governance | `governance/circuit_breaker.hpp`, `governance/rate_limiter.hpp`, `governance/load_balancer.hpp` | Circuit breaker, token bucket limiter, backend health isolation and load balancing | Base, `log` |
+| Memory | `memory/memory_pool.hpp` | Fixed-block pool with tagged free list and RAII blocks | Base |
+| Timer | `timer/timer_wheel.hpp` | Single-threaded hashed timing wheel with explicit clock | Base |
+| Concurrency | `concurrency/thread_pool.hpp` | Business thread pool with bounded queue, soft growth, idle reclaim | Base, `log`, `mpsc_queue` |
+| Log | `log/logger.hpp` | Asynchronous logger: caller-side formatting, one background writer thread | Base, `mpsc_queue` |
+| Net | `net/socket.hpp`, `net/epoll_reactor.hpp`, `net/connection.hpp`, `net/connection_manager.hpp` | Non-blocking socket helpers, epoll reactor, framed connection, connection lifecycle manager | Base, Codec, Timer, Log |
+| HTTP | `http/http_message.hpp`, `http/http_server.hpp`, `http/admin_server.hpp` | Bounded HTTP/1.0 request/response parsing, admin routes and dynamic config | Net, Config, Metrics |
+| RPC | `rpc/rpc_channel.hpp`, `rpc/connection_pool.hpp`, `rpc/rpc_server.hpp` | Synchronous client channel, per-node channel pool, unary RPC server | Codec, Net, Log, Metrics |
+| IDL | `idl/field_type.hpp`, `idl/descriptor.hpp`, `idl/schema.hpp`, `idl/dynamic_message.hpp`, `idl/parser.hpp`, `idl/binary_codec.hpp`, `idl/generator.hpp` | Schema model, descriptor-driven message codec, IDL parser and code generator | Codec, Base |
+| Metrics | `metrics/registry.hpp` | Counter/gauge registry with Prometheus rendering | Base |
+
+### 1.2 Dependency rules
+
+- `util/`, `constants.hpp`, `error_code.hpp` and `expected.hpp` are leaf
+  components and must not include any other framework header.
+- Codec never touches sockets, threads or logging sinks; it only works on
+  byte ranges and returns `Expected`.
+- The `net/` layer owns all file descriptors and epoll state. `rpc/` and
+  `http/` build on top of it; they do not call syscalls directly.
+- Net, RPC and HTTP are Linux-only: the reactor uses `epoll`, `eventfd`,
+  `timerfd` and `accept4()`, matching the platform note in
+  `net/socket.hpp`.
+- No layer includes a sibling in the same row unless explicitly listed
+  above.
+
+## 2. Thread model
+
+### 2.1 Reactor
+
+`EpollReactor` is a single-threaded event loop:
+
+- One reactor belongs to one IO thread. `run()` blocks on `epoll_wait()`
+  (edge triggered, up to `REACTOR_MAX_EVENT_COUNT = 256` events per wait,
+  `REACTOR_POLL_TIMEOUT_MS = 100` ms poll timeout) and dispatches every
+  ready descriptor on that thread.
+- `add()` / `modify()` / `remove()` must be called on the reactor thread.
+  Only `stop()` may be called from another thread: it flips the atomic
+  running flag and writes to the internal wake `eventfd` so the blocked
+  `epoll_wait()` returns.
+- Event handlers return `false` to have the reactor unregister the
+  descriptor; the owner then destroys the handler and closes the socket.
+  A handler must not delete itself from inside a callback.
+- `EPOLLERR` / `EPOLLHUP` route to `handle_error()`. When both writable and
+  readable readiness are signalled for the same event, writable readiness
+  is delivered before readable readiness.
+
+### 2.2 Multi-reactor pool
+
+`RpcServer` can own a reactor pool instead of borrowing one reactor:
+
+- Constructing with a reactor count of `N` (1..`SERVER_MAX_ENDPOINT_COUNT =
+  64`) creates `N` reactors, each driving its own thread. When `N > 1`, the
+  managers bind the same port through `SO_REUSEPORT`; the kernel spreads
+  accepted connections across the loops.
+- All reactors share one service table. Lookups take a `shared_mutex` shared
+  lock and copy a `shared_ptr<Handler>`; a user handler never runs under the
+  registry lock, so registration stays possible while the pool serves
+  traffic.
+- **Handler thread**: in this revision a registered handler is invoked
+  directly on the reactor thread that received the frame. The handler must
+  not block for long; see "Known gaps" in `docs/security.md` for the
+  server-side dispatch model.
+
+### 2.3 Business thread pool
+
+`ThreadPool` is a standalone business-task pool:
+
+- Fixed floor of `min_workers` (default `THREAD_POOL_MIN_WORKER_COUNT = 2`),
+  soft growth up to `max_workers` (default `THREAD_POOL_MAX_WORKER_COUNT =
+  64`) when the backlog is at least twice the worker count, and idle workers
+  are reclaimed after `idle_timeout_ms` (default 60000 ms) without work.
+- The task queue is a bounded lock-free MPSC ring of
+  `THREAD_POOL_MAX_PENDING_TASK_COUNT = 65536` slots. `submit()` never blocks:
+  a full queue fails fast with `RESOURCE_EXHAUSTED` so IO threads are not
+  stalled by slow consumers.
+- A task exception is contained per task: it is counted in `failed_count()`
+  and does not kill the worker.
+- In this revision `RpcServer` does not route service handlers through a
+  `ThreadPool`; the pool is available for caller-owned business work.
+
+### 2.4 Timer wheel
+
+`TimerWheel` is single threaded and clock driven:
+
+- A `ConnectionManager` owns one wheel (`TIMER_WHEEL_SLOT_COUNT = 512`
+  slots, `TIMER_WHEEL_TICK_MS = 100` ms) and a low-frequency `timerfd`
+  whose tick calls `wheel.advance(now_ms)` on the reactor thread.
+- All wheel callbacks therefore run on that reactor thread. Delays longer
+  than one wheel round are carried over to a later round; a clock jump of a
+  full round scans every slot so no deadline is stranded.
+- Callbacks may schedule or cancel timers: each slot is detached before its
+  entries run, which makes re-entrant scheduling safe.
+
+### 2.5 Logger
+
+`AsyncLogger` splits formatting and writing:
+
+- The calling thread formats the record (timestamp, level, thread token,
+  file/line, message; the message is truncated to
+  `LOG_MAX_MESSAGE_LENGTH = 1024`) and pushes the formatted string into the
+  bounded MPSC queue (`LOG_RING_BUFFER_CAPACITY = 8192`).
+- One background writer thread drains batches (up to
+  `LOG_BATCH_FLUSH_COUNT = 256` records, woken every `LOG_FLUSH_INTERVAL_MS =
+  200` ms) and writes to stderr or the owned file sink.
+- Before `start()` and after `stop()`, records are written synchronously on
+  the caller thread, so the logger is never silently lossy outside its active
+  window. `flush()` is a barrier that waits for accepted records to reach
+  the sink.
+
+## 3. Ownership and RAII conventions
+
+### 3.1 File descriptors
+
+- `FdGuard` (`util/fd_guard.hpp`) owns a POSIX fd. Its destructor calls
+  `close()`; `release()` gives up ownership and returns the raw fd,
+  `reset(fd)` closes the current fd and takes ownership of the new one.
+- Fd guards are move-only, never copied. Early returns and error paths
+  therefore cannot leak a socket or eventfd.
+- The reactor, listener, accepted connections and the wake/clock fds all
+  hold their fds through `FdGuard`.
+
+### 3.2 Connections
+
+- A server-side `Connection` is owned by its `ConnectionManager` through a
+  `std::unique_ptr` stored in the connection map.
+- The connection holds its socket `FdGuard`, an incremental read `Buffer`
+  (`in_`) and a write backlog `Buffer` (`write_`).
+- `close()` is idempotent: it marks the connection closed, removes the fd
+  from the reactor before releasing the guard, and clears both buffers.
+- The client half, `RpcChannel`, owns its socket guard and incoming buffer;
+  its destructor calls `close()`.
+
+### 3.3 Buffers and views
+
+- `Buffer` owns a `std::vector<std::uint8_t>` storage. `view()`,
+  `as_string_view()` and `to_string()` expose the bytes without copying.
+- `BufferView` is a non-owning, immutable byte range. It is the zero-copy
+  currency of the codec: frame fields, service/method names and payloads
+  are passed as views.
+- Lifetime rule: a view produced from a `Buffer` stays valid until the
+  owner buffer is modified or destroyed. Decoded `Frame` views point into
+  the caller's input buffer; they must not outlive it.
+- `Buffer::consume(n)` drops the first `n` bytes, used after a decoded
+  frame has been dispatched.
+
+### 3.4 Pooled handles
+
+- `MemoryBlock` is an RAII handle: returning from scope returns the block
+  to the pool; `release()` returns it early. A double release is rejected
+  with `MEMORY_POOL_INVALID_BLOCK` instead of corrupting the free list.
+- `ConnectionLease` is a move-only RAII handle over a pooled `RpcChannel`.
+  When the lease dies, the channel returns to the idle queue; a disconnected
+  channel is closed instead of parked, so a broken peer never re-enters the
+  idle queue.
+
+## 4. Error propagation
+
+### 4.1 Result type
+
+All framework failures travel through `Expected<T, ErrorCode>` (or the
+`Expected<void, ErrorCode>` specialization):
+
+- Constructing from a value means success; constructing from an `ErrorCode`
+  means failure. `has_value()` / `operator bool` report which side holds.
+- `value()` on an error, or `error()` on a value, terminates the process;
+  call sites must check `has_value()` first. `make_ok()` and `make_error()`
+  build the two sides explicitly.
+- Business code paths do not rely on C++ exceptions. The only places
+  exceptions are contained are `ThreadPool` task bodies (see 2.3) and
+  third-party allocator behavior; framework code never propagates an
+  exception out of an IO callback.
+
+### 4.2 Error codes
+
+`ErrorCode` (`error_code.hpp`) is a `std::uint16_t` enum grouped by domain:
+generic argument/state errors (0..7), buffer and parsing errors (20..25),
+frame protocol errors (40..42), configuration errors (60..64), network and
+IO errors (80..85), RPC level errors (100..106), message serialization
+errors (120..124), IDL compiler errors (140..145), logger, thread pool,
+memory pool, socket and HTTP admin errors (160..214). `to_string(ErrorCode)`
+maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
+
+### 4.3 Server and client status mapping
+
+- On the server, `RpcServer::status_for(ErrorCode)` translates an internal
+  error onto the wire `RpcStatus`: service/method/deadline/overload/
+  cancelled map to their counterparts; invalid argument, malformed frame and
+  limit exceeded map to `INVALID_REQUEST`; unsupported types and versions
+  map to `NOT_SUPPORTED`; everything else maps to `INTERNAL_ERROR`.
+- On the client, `RpcChannel::check_status(RpcStatus)` translates the wire
+  status back to an `ErrorCode`. A timeout, malformed frame, truncated
+  stream or peer close leaves the channel unusable, so the connection is
+  dropped and the next call reconnects.
+
+## 5. Backpressure and upper bounds
+
+### 5.1 Per-connection bounds
+
+- Read path: the incremental read buffer is closed at
+  `RPC_FRAME_MAX_TOTAL_SIZE * 2` (16 MiB). A connection that pushes past
+  this bound is closed instead of buffering an unbounded half-stream.
+- Write path: the write backlog is capped at
+  `CONNECTION_MAX_WRITE_BACKLOG_SIZE = 8 MiB`. When a frame would exceed the
+  cap, the backlog is rolled back to its pre-frame size and the send fails
+  with `RESOURCE_EXHAUSTED`.
+- Writes are attempted inline; only when the socket buffer is full does the
+  connection switch to `EPOLLOUT` interest and wait for writability.
+
+### 5.2 Connection and queue caps
+
+- Server connections are capped at `SERVER_MAX_CONNECTION_COUNT = 65536`.
+  Peers accepted beyond the cap are rejected immediately and counted in
+  `rejected_count()`; the listener keeps running.
+- The HTTP admin server applies the same connection cap.
+- The business thread pool queue holds at most
+  `THREAD_POOL_MAX_PENDING_TASK_COUNT = 65536` pending tasks; a full queue
+  rejects the task fast with `RESOURCE_EXHAUSTED`.
+- The logger queue holds `LOG_RING_BUFFER_CAPACITY = 8192` records. When it
+  is full the producer blocks briefly (bounded by `LOG_FLUSH_INTERVAL_MS`)
+  waiting for space; write failures are counted in `dropped_count()`.
+
+### 5.3 Idle reclamation
+
+- Each server connection carries an idle deadline, default
+  `SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS = 120` seconds, advanced by the
+  connection manager's wheel. The deadline is lazy: a connection that was
+  active when its deadline fired is rescheduled for the remaining time
+  instead of being evicted.
+- A periodic wheel timer (interval `CONNECTION_IDLE_SWEEP_INTERVAL_MS =
+  1000` ms) reaps peers that closed themselves.
+- Client-side pooled channels expire lazily on acquire: a channel idle
+  longer than `idle_timeout_ms` (default `CLIENT_CONNECTION_IDLE_TIMEOUT_MS =
+  30000`) is closed instead of parked.
+
+### 5.4 Memory pool ceiling
+
+Fixed blocks are `MEMORY_POOL_BLOCK_SIZE = 4096` bytes, preallocated
+`MEMORY_POOL_PREALLOCATED_BLOCK_COUNT = 1024`, capped at
+`MEMORY_POOL_MAX_BLOCK_COUNT = 65536`. Beyond the cap `acquire()` fails fast
+with `RESOURCE_EXHAUSTED` rather than growing without bound. Payloads larger
+than one block must not use the pool.
