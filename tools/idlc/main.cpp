@@ -17,8 +17,15 @@ constexpr int EXIT_USAGE_ERROR = 2;
 constexpr int EXIT_FAILURE_STATE = 1;
 
 void print_usage(std::ostream& stream) {
-    stream << "usage: idlc --input <file.idl> --output <file.hpp> [--namespace <ns>] "
-              "[--guard <macro>]\n";
+    stream << "usage: idlc --input <file.idl> [--output <messages.hpp>]\n"
+              "            [--client-output <client.hpp>] [--server-output <server.hpp>]\n"
+              "            [--include <messages.hpp>] [--namespace <ns>]\n"
+              "            [--guard <macro>]\n"
+              "  --output         message structs, enums and codecs\n"
+              "  --client-output  client stubs for every service\n"
+              "  --server-output  server interface and dispatcher for every service\n"
+              "  --include        message header included by the service headers\n"
+              "                   (defaults to the base name of --output)\n";
 }
 
 bool read_file(const std::string& path, std::string& content) {
@@ -73,6 +80,9 @@ std::string file_name_of(std::string_view path) {
 int main(int argc, char** argv) {
     std::string input_path;
     std::string output_path;
+    std::string client_output_path;
+    std::string server_output_path;
+    std::string include_name;
     std::string namespace_name;
     std::string guard;
 
@@ -90,6 +100,18 @@ int main(int argc, char** argv) {
             output_path = argv[++index];
             continue;
         }
+        if (argument == "--client-output" && index + 1 < argc) {
+            client_output_path = argv[++index];
+            continue;
+        }
+        if (argument == "--server-output" && index + 1 < argc) {
+            server_output_path = argv[++index];
+            continue;
+        }
+        if (argument == "--include" && index + 1 < argc) {
+            include_name = argv[++index];
+            continue;
+        }
         if (argument == "--namespace" && index + 1 < argc) {
             namespace_name = argv[++index];
             continue;
@@ -103,8 +125,17 @@ int main(int argc, char** argv) {
         return EXIT_USAGE_ERROR;
     }
 
-    if (input_path.empty() || output_path.empty()) {
+    if (input_path.empty() ||
+        (output_path.empty() && client_output_path.empty() && server_output_path.empty())) {
         print_usage(std::cerr);
+        return EXIT_USAGE_ERROR;
+    }
+    if (include_name.empty() && !output_path.empty()) {
+        include_name = file_name_of(output_path);
+    }
+    if ((!client_output_path.empty() || !server_output_path.empty()) && include_name.empty()) {
+        std::cerr << "idlc: --client-output / --server-output require --include when no "
+                     "--output is given\n";
         return EXIT_USAGE_ERROR;
     }
 
@@ -123,19 +154,55 @@ int main(int argc, char** argv) {
 
     tinyrpc::idl::GeneratorOptions options;
     options.namespace_name = namespace_name;
-    options.header_guard = guard.empty() ? header_guard_for(output_path) : guard;
     options.source_name = file_name_of(input_path);
+    options.include_name = include_name;
 
-    const tinyrpc::Expected<std::string> generated = tinyrpc::idl::generate_header(schema, options);
-    if (!generated) {
-        std::cerr << "idlc: " << input_path
-                  << ": code generation failed: " << tinyrpc::to_string(generated.error()) << '\n';
-        return EXIT_FAILURE_STATE;
+    if (!output_path.empty()) {
+        options.header_guard = guard.empty() ? header_guard_for(output_path) : guard;
+        const tinyrpc::Expected<std::string> generated =
+            tinyrpc::idl::generate_header(schema, options);
+        if (!generated) {
+            std::cerr << "idlc: " << input_path
+                      << ": code generation failed: " << tinyrpc::to_string(generated.error())
+                      << '\n';
+            return EXIT_FAILURE_STATE;
+        }
+        if (!write_file(output_path, generated.value())) {
+            std::cerr << "idlc: cannot write " << output_path << '\n';
+            return EXIT_FAILURE_STATE;
+        }
     }
 
-    if (!write_file(output_path, generated.value())) {
-        std::cerr << "idlc: cannot write " << output_path << '\n';
-        return EXIT_FAILURE_STATE;
+    if (!client_output_path.empty()) {
+        options.header_guard = header_guard_for(client_output_path);
+        const tinyrpc::Expected<std::string> generated = tinyrpc::idl::generate_service_header(
+            schema, options, tinyrpc::idl::ServiceRole::Client);
+        if (!generated) {
+            std::cerr << "idlc: " << input_path
+                      << ": client generation failed: " << tinyrpc::to_string(generated.error())
+                      << '\n';
+            return EXIT_FAILURE_STATE;
+        }
+        if (!write_file(client_output_path, generated.value())) {
+            std::cerr << "idlc: cannot write " << client_output_path << '\n';
+            return EXIT_FAILURE_STATE;
+        }
+    }
+
+    if (!server_output_path.empty()) {
+        options.header_guard = header_guard_for(server_output_path);
+        const tinyrpc::Expected<std::string> generated = tinyrpc::idl::generate_service_header(
+            schema, options, tinyrpc::idl::ServiceRole::Server);
+        if (!generated) {
+            std::cerr << "idlc: " << input_path
+                      << ": server generation failed: " << tinyrpc::to_string(generated.error())
+                      << '\n';
+            return EXIT_FAILURE_STATE;
+        }
+        if (!write_file(server_output_path, generated.value())) {
+            std::cerr << "idlc: cannot write " << server_output_path << '\n';
+            return EXIT_FAILURE_STATE;
+        }
     }
     return 0;
 }

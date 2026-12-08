@@ -13,9 +13,11 @@ namespace {
 
 using tinyrpc::ErrorCode;
 using tinyrpc::idl::generate_header;
+using tinyrpc::idl::generate_service_header;
 using tinyrpc::idl::GeneratorOptions;
 using tinyrpc::idl::parse_idl;
 using tinyrpc::idl::Schema;
+using tinyrpc::idl::ServiceRole;
 
 constexpr std::string_view SOURCE = R"IDL(
 package demo.sample;
@@ -100,6 +102,77 @@ TEST(IdlGeneratorTest, RequiresHeaderGuard) {
     GeneratorOptions options = make_options();
     options.header_guard.clear();
     const auto generated = generate_header(schema, options);
+    ASSERT_FALSE(generated.has_value());
+    EXPECT_EQ(generated.error(), ErrorCode::IDL_SYNTAX_ERROR);
+}
+
+constexpr std::string_view SERVICE_SOURCE = R"IDL(
+message Ping {
+    required string text = 1;
+}
+
+message Pong {
+    required string text = 1;
+}
+
+service PingService {
+    rpc Ping(Ping) returns (Pong);
+}
+)IDL";
+
+GeneratorOptions make_service_options() {
+    GeneratorOptions options;
+    options.namespace_name = "demo::svc";
+    options.header_guard = "TINYRPC_GENERATED_SVC_CLIENT_HPP_";
+    options.source_name = "svc.idl";
+    options.include_name = "svc.idl.hpp";
+    return options;
+}
+
+TEST(IdlGeneratorTest, EmitsClientServiceHeader) {
+    Schema schema;
+    ASSERT_TRUE(parse_idl(SERVICE_SOURCE, schema).has_value());
+
+    const auto generated =
+        generate_service_header(schema, make_service_options(), ServiceRole::Client);
+    ASSERT_TRUE(generated.has_value());
+    const std::string& header = generated.value();
+
+    EXPECT_NE(header.find("#include \"svc.idl.hpp\""), std::string::npos);
+    EXPECT_NE(header.find("class PingServiceClient {"), std::string::npos);
+    EXPECT_NE(header.find("using Call = std::function<tinyrpc::Expected<tinyrpc::Buffer>("),
+              std::string::npos);
+    EXPECT_NE(header.find("tinyrpc::Expected<Pong> Ping(const Ping& request) const {"),
+              std::string::npos);
+    EXPECT_NE(header.find("call_(service_name(), \"Ping\", payload.view())"), std::string::npos);
+    EXPECT_EQ(header.find("class PingServiceDispatcher"), std::string::npos);
+}
+
+TEST(IdlGeneratorTest, EmitsServerServiceHeader) {
+    Schema schema;
+    ASSERT_TRUE(parse_idl(SERVICE_SOURCE, schema).has_value());
+
+    const auto generated =
+        generate_service_header(schema, make_service_options(), ServiceRole::Server);
+    ASSERT_TRUE(generated.has_value());
+    const std::string& header = generated.value();
+
+    EXPECT_NE(header.find("class PingService {"), std::string::npos);
+    EXPECT_NE(header.find("virtual tinyrpc::Expected<Pong> Ping(const Ping& request) = 0;"),
+              std::string::npos);
+    EXPECT_NE(header.find("class PingServiceDispatcher {"), std::string::npos);
+    EXPECT_NE(header.find("if (method == \"Ping\")"), std::string::npos);
+    EXPECT_NE(header.find("tinyrpc::ErrorCode::METHOD_NOT_FOUND"), std::string::npos);
+    EXPECT_EQ(header.find("class PingServiceClient"), std::string::npos);
+}
+
+TEST(IdlGeneratorTest, ServiceHeaderRequiresIncludeName) {
+    Schema schema;
+    ASSERT_TRUE(parse_idl(SERVICE_SOURCE, schema).has_value());
+
+    GeneratorOptions options = make_service_options();
+    options.include_name.clear();
+    const auto generated = generate_service_header(schema, options, ServiceRole::Client);
     ASSERT_FALSE(generated.has_value());
     EXPECT_EQ(generated.error(), ErrorCode::IDL_SYNTAX_ERROR);
 }

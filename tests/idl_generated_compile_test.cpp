@@ -1,9 +1,12 @@
+#include "echo.idl.client.hpp"
 #include "echo.idl.hpp"
+#include "echo.idl.server.hpp"
 
 #include <cstdint>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 #include <gtest/gtest.h>
 
@@ -20,6 +23,16 @@ using demo::echo::Meta;
 using demo::echo::State;
 using tinyrpc::Buffer;
 using tinyrpc::ErrorCode;
+using tinyrpc::Expected;
+
+class EchoServiceImpl : public demo::echo::EchoService {
+public:
+    Expected<EchoResponse> Echo(const EchoRequest& request) override {
+        EchoResponse response;
+        response.text = "pong:" + request.text;
+        return response;
+    }
+};
 
 std::string load_idl() {
     std::ifstream stream(TINYRPC_TEST_IDL_PATH, std::ios::binary);
@@ -116,6 +129,39 @@ TEST(IdlcGeneratedTest, ReportsUnknownSchema) {
     const auto result = demo::echo::encode(request, empty_schema, encoded);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::IDL_UNKNOWN_TYPE);
+}
+
+TEST(IdlcGeneratedTest, ClientCallsServerDispatcher) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    EchoServiceImpl service;
+    demo::echo::EchoServiceDispatcher dispatcher(service, schema);
+    demo::echo::EchoServiceClient client(
+        [&dispatcher](std::string_view service_name, std::string_view method,
+                      tinyrpc::BufferView request) {
+            EXPECT_EQ(service_name, demo::echo::EchoServiceClient::service_name());
+            return dispatcher.dispatch(method, request);
+        },
+        schema);
+
+    EchoRequest request;
+    request.text = "ping";
+    const auto response = client.Echo(request);
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response.value().text, "pong:ping");
+}
+
+TEST(IdlcGeneratedTest, DispatcherRejectsUnknownMethod) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    EchoServiceImpl service;
+    demo::echo::EchoServiceDispatcher dispatcher(service, schema);
+    const Buffer empty;
+    const auto result = dispatcher.dispatch("Missing", empty.view());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::METHOD_NOT_FOUND);
 }
 
 }  // namespace

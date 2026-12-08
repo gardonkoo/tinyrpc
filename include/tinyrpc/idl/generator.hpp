@@ -25,7 +25,12 @@ struct GeneratorOptions {
     std::string header_guard;
     // Source file name, only used in the banner comment.
     std::string source_name;
+    // Header generated for the message types; service headers include it.
+    std::string include_name;
 };
+
+// Which side of a service a generated header belongs to.
+enum class ServiceRole { Client, Server };
 
 namespace detail {
 
@@ -570,6 +575,188 @@ inline Expected<std::string> generate_header(const Schema& schema,
         out.push_back('\n');
     }
     detail::append_line(out, "#endif  // " + guard);
+    return out;
+}
+
+namespace detail {
+
+inline void emit_client_method(std::string& out, const MethodDescriptor& method) {
+    const std::string name(method.name);
+    const std::string request(method.request != nullptr ? method.request->name : "void");
+    const std::string response(method.response != nullptr ? method.response->name : "void");
+    out += "    tinyrpc::Expected<" + response + "> " + name + "(const " + request +
+           "& request) const {\n";
+    append_line(out, "        tinyrpc::Buffer payload;");
+    append_line(
+        out, "        const tinyrpc::Expected<void> encoded = encode(request, schema_, payload);");
+    append_line(out, "        if (!encoded) {");
+    append_line(out, "            return encoded.error();");
+    append_line(out, "        }");
+    append_line(out, "        tinyrpc::Expected<tinyrpc::Buffer> reply =");
+    append_line(out, "            call_(service_name(), \"" + name + "\", payload.view());");
+    append_line(out, "        if (!reply) {");
+    append_line(out, "            return reply.error();");
+    append_line(out, "        }");
+    append_line(out, "        " + response + " response;");
+    append_line(out, "        const tinyrpc::Expected<void> decoded =");
+    append_line(out, "            decode(reply->view(), schema_, response);");
+    append_line(out, "        if (!decoded) {");
+    append_line(out, "            return decoded.error();");
+    append_line(out, "        }");
+    append_line(out, "        return response;");
+    append_line(out, "    }");
+    out.push_back('\n');
+}
+
+inline void emit_server_method(std::string& out, const MethodDescriptor& method) {
+    const std::string name(method.name);
+    const std::string request(method.request != nullptr ? method.request->name : "void");
+    const std::string response(method.response != nullptr ? method.response->name : "void");
+    out += "    virtual tinyrpc::Expected<" + response + "> " + name + "(const " + request +
+           "& request) = 0;\n";
+}
+
+inline void emit_dispatch_method(std::string& out, const MethodDescriptor& method) {
+    const std::string name(method.name);
+    const std::string request(method.request != nullptr ? method.request->name : "void");
+    const std::string response(method.response != nullptr ? method.response->name : "void");
+    append_line(out, "        if (method == \"" + name + "\") {");
+    append_line(out, "            " + request + " decoded;");
+    append_line(out, "            const tinyrpc::Expected<void> status =");
+    append_line(out, "                decode(request, schema_, decoded);");
+    append_line(out, "            if (!status) {");
+    append_line(out, "                return status.error();");
+    append_line(out, "            }");
+    append_line(out, "            tinyrpc::Expected<" + response + "> result = service_." + name +
+                         "(decoded);");
+    append_line(out, "            if (!result) {");
+    append_line(out, "                return result.error();");
+    append_line(out, "            }");
+    append_line(out, "            tinyrpc::Buffer payload;");
+    append_line(out, "            const tinyrpc::Expected<void> encoded =");
+    append_line(out, "                encode(*result, schema_, payload);");
+    append_line(out, "            if (!encoded) {");
+    append_line(out, "                return encoded.error();");
+    append_line(out, "            }");
+    append_line(out, "            return payload;");
+    append_line(out, "        }");
+}
+
+inline void emit_client_service(std::string& out, const ServiceDescriptor& service) {
+    const std::string name(service.name);
+    out += "class " + name + "Client {\n";
+    append_line(out, "public:");
+    append_line(out, "    using Call = std::function<tinyrpc::Expected<tinyrpc::Buffer>(");
+    append_line(out, "        std::string_view service, std::string_view method,");
+    append_line(out, "        tinyrpc::BufferView request)>;");
+    out.push_back('\n');
+    append_line(out, "    " + name + "Client(Call call, const tinyrpc::idl::Schema& schema)");
+    append_line(out, "        : call_(std::move(call)), schema_(schema) {}");
+    out.push_back('\n');
+    append_line(out, "    static constexpr std::string_view service_name() noexcept {");
+    append_line(out, "        return \"" + name + "\";");
+    append_line(out, "    }");
+    out.push_back('\n');
+    for (std::size_t index = 0; index < service.method_count; ++index) {
+        emit_client_method(out, service.methods[index]);
+    }
+    append_line(out, "private:");
+    append_line(out, "    Call call_;");
+    append_line(out, "    const tinyrpc::idl::Schema& schema_;");
+    append_line(out, "};");
+    out.push_back('\n');
+}
+
+inline void emit_server_service(std::string& out, const ServiceDescriptor& service) {
+    const std::string name(service.name);
+    out += "class " + name + " {\n";
+    append_line(out, "public:");
+    out += "    virtual ~" + name + "() = default;\n";
+    out.push_back('\n');
+    for (std::size_t index = 0; index < service.method_count; ++index) {
+        emit_server_method(out, service.methods[index]);
+    }
+    append_line(out, "};");
+    out.push_back('\n');
+
+    out += "class " + name + "Dispatcher {\n";
+    append_line(out, "public:");
+    append_line(out, "    " + name + "Dispatcher(" + name +
+                         "& service, const tinyrpc::idl::Schema& schema)");
+    append_line(out, "        : service_(service), schema_(schema) {}");
+    out.push_back('\n');
+    append_line(out, "    static constexpr std::string_view service_name() noexcept {");
+    append_line(out, "        return \"" + name + "\";");
+    append_line(out, "    }");
+    out.push_back('\n');
+    append_line(out, "    tinyrpc::Expected<tinyrpc::Buffer> dispatch(");
+    append_line(out, "        std::string_view method, tinyrpc::BufferView request) const {");
+    for (std::size_t index = 0; index < service.method_count; ++index) {
+        emit_dispatch_method(out, service.methods[index]);
+    }
+    append_line(out, "        return tinyrpc::ErrorCode::METHOD_NOT_FOUND;");
+    append_line(out, "    }");
+    out.push_back('\n');
+    append_line(out, "private:");
+    append_line(out, "    " + name + "& service_;");
+    append_line(out, "    const tinyrpc::idl::Schema& schema_;");
+    append_line(out, "};");
+    out.push_back('\n');
+}
+
+}  // namespace detail
+
+// Generates a client or server service header from the service descriptors of
+// the schema. The file includes the message header named in options.include_name
+// and only declares its own side of the service, so client and server targets
+// never pull in each other's dependencies.
+inline Expected<std::string> generate_service_header(const Schema& schema,
+                                                     const GeneratorOptions& options,
+                                                     ServiceRole role) {
+    if (options.header_guard.empty() || options.include_name.empty()) {
+        return ErrorCode::IDL_SYNTAX_ERROR;
+    }
+
+    std::string out;
+    out += role == ServiceRole::Client ? "// Generated tinyrpc client stubs by idlc"
+                                       : "// Generated tinyrpc server stubs by idlc";
+    if (!options.source_name.empty()) {
+        out += " from " + options.source_name;
+    }
+    out += ". Do not edit.\n";
+    detail::append_line(out, "// clang-format off");
+    detail::append_line(out, "#ifndef " + options.header_guard);
+    detail::append_line(out, "#define " + options.header_guard);
+    out.push_back('\n');
+    detail::append_line(out, "#include <functional>");
+    detail::append_line(out, "#include <string_view>");
+    detail::append_line(out, "#include <utility>");
+    out.push_back('\n');
+    detail::append_line(out, "#include \"tinyrpc/error_code.hpp\"");
+    detail::append_line(out, "#include \"tinyrpc/expected.hpp\"");
+    detail::append_line(out, "#include \"tinyrpc/idl/schema.hpp\"");
+    detail::append_line(out, "#include \"tinyrpc/util/buffer.hpp\"");
+    detail::append_line(out, "#include \"tinyrpc/util/buffer_view.hpp\"");
+    detail::append_line(out, "#include \"" + options.include_name + "\"");
+    out.push_back('\n');
+
+    if (!options.namespace_name.empty()) {
+        detail::append_line(out, "namespace " + options.namespace_name + " {");
+        out.push_back('\n');
+    }
+    for (std::size_t index = 0; index < schema.service_count(); ++index) {
+        const ServiceDescriptor* service = schema.service_at(index);
+        if (role == ServiceRole::Client) {
+            detail::emit_client_service(out, *service);
+        } else {
+            detail::emit_server_service(out, *service);
+        }
+    }
+    if (!options.namespace_name.empty()) {
+        detail::append_line(out, "}  // namespace " + options.namespace_name);
+        out.push_back('\n');
+    }
+    detail::append_line(out, "#endif  // " + options.header_guard);
     return out;
 }
 
