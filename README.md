@@ -307,6 +307,31 @@ strategies are provided: `RoundRobinLoadBalancer`, `RandomLoadBalancer` (seed
 injectable) and `WeightedRoundRobinLoadBalancer` (smooth weighted round robin).
 The node count is capped by `CLIENT_MAX_BACKEND_NODE_COUNT`.
 
+## Circuit breaking and rate limiting
+
+```cpp
+#include "tinyrpc/governance/circuit_breaker.hpp"
+#include "tinyrpc/governance/rate_limiter.hpp"
+
+tinyrpc::governance::CircuitBreaker breaker({5, 5000});
+if (!breaker.allow(now_ms)) {
+    // fail fast, the backend is unavailable
+}
+
+tinyrpc::governance::TokenBucketRateLimiter limiter(1000.0, 2000.0);
+if (!limiter.try_acquire(now_ms)) {
+    // OVERLOADED
+}
+```
+
+The breaker is a closed / open / half-open machine with a single half-open
+probe: the threshold opens it, the window elapses into half-open, and the probe
+either closes it or reopens it. `allow()` is safe from IO and worker threads and
+uses compare-exchange transitions; rejection, open and close counters are
+exposed for metrics. The rate limiter is a token bucket that starts full,
+refills at `rate_per_second` from the caller's millisecond clock, clamps at the
+burst capacity, accepts fractional costs and reports rejected acquisitions.
+
 ## Timers
 
 ```cpp
@@ -393,20 +418,27 @@ safe.
   backend nodes with consecutive-failure isolation and timed recovery probes,
   `NO_AVAILABLE_BACKEND` when nothing is healthy, and round robin, random and
   smooth weighted round robin strategies under a node count cap.
+- Circuit breaker (`include/tinyrpc/governance/circuit_breaker.hpp`): closed /
+  open / half-open state machine with a single half-open probe, compare-exchange
+  transitions, configurable failure threshold and open window, and rejection /
+  open / close counters.
+- Rate limiting (`include/tinyrpc/governance/rate_limiter.hpp`): token bucket
+  that starts full, refills from an explicit millisecond clock, clamps at the
+  burst capacity, supports fractional costs and counts rejections.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, resolves message nesting in
   dependency order, and generates `to_message` / `from_message` / `encode` /
   `decode` helpers over the dynamic message API.
-- Unit tests (136 cases) including an end to end idlc test that generates a header
+- Unit tests (150 cases) including an end to end idlc test that generates a header
   from `tests/data/echo.idl` at build time and round trips it, a loopback echo
   round trip through the reactor, framed request/response round trips through the
   connection manager, INI parsing against `examples/server.ini`, JSON parsing
   with limit and unicode coverage, load balancer health and weighting checks,
-  plus codec benchmarks and four fuzz entry points (varint, frame, message, IDL
-  parser).
+  circuit breaker state transitions, token bucket refill behavior, plus codec
+  benchmarks and four fuzz entry points (varint, frame, message, IDL parser).
 
-Next: HTTP admin server, client side connection pool, `map` and `oneof` field
-support, and wiring services into the RPC dispatch path.
+Next: HTTP admin server, client side connection pool, metrics export, `map` and
+`oneof` field support, and wiring services into the RPC dispatch path.
 
 ## License
 
