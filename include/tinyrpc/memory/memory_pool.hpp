@@ -10,6 +10,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
 namespace tinyrpc {
@@ -254,6 +255,7 @@ inline Expected<MemoryBlock> MemoryPool::acquire() {
 inline Expected<void> MemoryPool::release_block(std::size_t index) {
     if (index >= total_.load(std::memory_order_acquire)) {
         invalid_releases_.fetch_add(1, std::memory_order_relaxed);
+        TINYRPC_LOG_WARN("memory pool release of unknown block index=%zu", index);
         return ErrorCode::MEMORY_POOL_INVALID_BLOCK;
     }
     Block* block = block_at(index);
@@ -261,6 +263,7 @@ inline Expected<void> MemoryPool::release_block(std::size_t index) {
     if (!block->magic.compare_exchange_strong(expected, BLOCK_MAGIC_FREE, std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
         invalid_releases_.fetch_add(1, std::memory_order_relaxed);
+        TINYRPC_LOG_WARN("memory pool detected a double release of block index=%zu", index);
         return ErrorCode::MEMORY_POOL_INVALID_BLOCK;
     }
     push_index(index);
@@ -329,6 +332,8 @@ inline bool MemoryPool::grow() {
     for (std::size_t offset = 0; offset < GROUP_SIZE; ++offset) {
         push_index(groups * GROUP_SIZE + offset);
     }
+    TINYRPC_LOG_DEBUG("memory pool grew to %zu blocks (cap=%zu)",
+                      total_.load(std::memory_order_relaxed), max_blocks_);
     return true;
 }
 

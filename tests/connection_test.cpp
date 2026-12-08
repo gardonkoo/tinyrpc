@@ -1,0 +1,227 @@
+#include <poll.h>
+#include <sys/socket.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/net/connection_manager.hpp"
+#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
+
+namespace {
+
+using tinyrpc::codec::Frame;
+using tinyrpc::codec::FrameHeader;
+using tinyrpc::codec::MessageType;
+using tinyrpc::codec::RpcStatus;
+
+template <typename Predicate>
+bool wait_for(Predicate predicate, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return predicate();
+}
+
+bool send_all(int fd, tinyrpc::BufferView data) {
+    std::size_t offset = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (offset < data.size() && std::chrono::steady_clock::now() < deadline) {
+        const ssize_t sent = ::send(fd, data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
+        if (sent > 0) {
+            offset += static_cast<std::size_t>(sent);
+            continue;
+        }
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return offset == data.size();
+}
+
+// Owns the decoded strings so the frame survives the read buffer.
+struct ReceivedFrame {
+    FrameHeader header;
+    std::string service_name;
+    std::string method_name;
+    std::string payload;
+};
+
+// Reads until one complete frame is decoded or the deadline passes.
+bool receive_frame(int fd, ReceivedFrame& out) {
+    tinyrpc::Buffer incoming;
+    std::uint8_t chunk[1024];
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto decoded = tinyrpc::codec::decode_frame(incoming.view());
+        if (decoded.has_value()) {
+            out.header = decoded->header;
+            out.service_name = std::string(decoded->service_name.as_string_view());
+            out.method_name = std::string(decoded->method_name.as_string_view());
+            out.payload = std::string(decoded->payload.as_string_view());
+            return true;
+        }
+        if (decoded.error() != tinyrpc::ErrorCode::TRUNCATED) {
+            return false;
+        }
+        const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+        if (received > 0) {
+            incoming.append(chunk, static_cast<std::size_t>(received));
+            continue;
+        }
+        if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+tinyrpc::Buffer encode_request(std::uint64_t request_id, std::string_view payload) {
+    tinyrpc::Buffer encoded;
+    FrameHeader header;
+    header.type = MessageType::UNARY_REQUEST;
+    header.request_id = request_id;
+    const auto result =
+        tinyrpc::codec::encode_frame(header, "echo", "say", tinyrpc::BufferView(payload), encoded);
+    EXPECT_TRUE(result.has_value());
+    return encoded;
+}
+
+tinyrpc::Connection::FrameHandler echo_handler() {
+    return [](tinyrpc::Connection& connection, const Frame& frame) {
+        if (frame.header.type != MessageType::UNARY_REQUEST) {
+            return true;
+        }
+        FrameHeader header;
+        header.type = MessageType::UNARY_RESPONSE;
+        header.request_id = frame.header.request_id;
+        header.status = RpcStatus::OK;
+        return connection.send_frame(header, frame.service_name, frame.method_name, frame.payload)
+            .has_value();
+    };
+}
+
+struct ServerHarness {
+    tinyrpc::EpollReactor reactor;
+    tinyrpc::ConnectionManager manager;
+    std::thread loop;
+
+    explicit ServerHarness(tinyrpc::ConnectionManager::Options options)
+        : manager(reactor, echo_handler(), options) {}
+
+    ~ServerHarness() {
+        if (loop.joinable()) {
+            reactor.stop();
+            loop.join();
+        }
+        manager.stop();
+    }
+
+    void run() {
+        loop = std::thread([this] { (void)reactor.run(); });
+    }
+};
+
+TEST(ConnectionTest, EchoesFramesBack) {
+    ServerHarness server({16, 5000, 50});
+    ASSERT_TRUE(server.reactor.open().has_value());
+    ASSERT_TRUE(server.manager.start("127.0.0.1", 0).has_value());
+    ASSERT_NE(server.manager.port(), 0);
+    server.run();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(client.has_value());
+
+    tinyrpc::Buffer request = encode_request(7, "payload-bytes");
+    ASSERT_TRUE(send_all(client->get(), request.view()));
+
+    ReceivedFrame reply;
+    ASSERT_TRUE(receive_frame(client->get(), reply));
+    EXPECT_EQ(reply.header.type, MessageType::UNARY_RESPONSE);
+    EXPECT_EQ(reply.header.request_id, 7U);
+    EXPECT_EQ(reply.service_name, "echo");
+    EXPECT_EQ(reply.method_name, "say");
+    EXPECT_EQ(reply.payload, "payload-bytes");
+
+    EXPECT_TRUE(wait_for([&server] { return server.manager.accepted_count() == 1; },
+                         std::chrono::seconds(2)));
+    EXPECT_EQ(server.manager.rejected_count(), 0U);
+}
+
+TEST(ConnectionTest, ClosesOnMalformedFrame) {
+    ServerHarness server({16, 5000, 20});
+    ASSERT_TRUE(server.reactor.open().has_value());
+    ASSERT_TRUE(server.manager.start("127.0.0.1", 0).has_value());
+    server.run();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(client.has_value());
+
+    std::vector<std::uint8_t> garbage(tinyrpc::RPC_FRAME_HEADER_SIZE, 0x5A);
+    ASSERT_TRUE(send_all(client->get(), tinyrpc::BufferView(garbage.data(), garbage.size())));
+
+    EXPECT_TRUE(wait_for([&server] { return server.manager.connection_count() == 0; },
+                         std::chrono::seconds(2)));
+}
+
+TEST(ConnectionTest, EnforcesConnectionLimit) {
+    ServerHarness server({2, 5000, 20});
+    ASSERT_TRUE(server.reactor.open().has_value());
+    ASSERT_TRUE(server.manager.start("127.0.0.1", 0).has_value());
+    server.run();
+
+    auto first = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    auto second = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(wait_for([&server] { return server.manager.accepted_count() == 2; },
+                         std::chrono::seconds(2)));
+
+    auto third = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(third.has_value());
+    EXPECT_TRUE(wait_for([&server] { return server.manager.rejected_count() == 1; },
+                         std::chrono::seconds(2)));
+    EXPECT_EQ(server.manager.connection_count(), 2U);
+}
+
+TEST(ConnectionTest, EvictsIdleConnections) {
+    ServerHarness server({16, 80, 20});
+    ASSERT_TRUE(server.reactor.open().has_value());
+    ASSERT_TRUE(server.manager.start("127.0.0.1", 0).has_value());
+    server.run();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(wait_for([&server] { return server.manager.connection_count() == 1; },
+                         std::chrono::seconds(2)));
+
+    EXPECT_TRUE(wait_for([&server] { return server.manager.connection_count() == 0; },
+                         std::chrono::seconds(3)));
+    EXPECT_EQ(server.manager.idle_closed_count(), 1U);
+}
+
+}  // namespace
