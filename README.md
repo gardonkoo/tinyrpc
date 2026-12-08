@@ -13,6 +13,7 @@ include/tinyrpc/        public headers (the whole core library)
   expected.hpp          Expected<T, E> result type (no exceptions)
   util/                 RAII helpers and buffers
   codec/                endian, zigzag, varint, frame codec
+  idl/                  field types, descriptors, dynamic message, binary codec
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
 fuzz/                   fuzz targets (libFuzzer entry points)
@@ -80,7 +81,14 @@ target_link_libraries(your_target PRIVATE tinyrpc::tinyrpc)
 - Codec primitives: little endian load/store, ZigZag, Varint with bounded
   decoding, length prefixed strings, RPC frame encode/decode with hard size
   limits and streaming frames rejected as `UNSUPPORTED_FRAME_TYPE`.
-- Unit tests, codec benchmarks and the first two fuzz entry points.
+- Message codec (`include/tinyrpc/idl`): descriptor driven encoding and decoding
+  for `bool`, `int32`, `int64`, `uint32`, `uint64`, `sint32`, `sint64`,
+  `fixed32`, `fixed64`, `sfixed32`, `sfixed64`, `float`, `double`, `string`,
+  `bytes`, `enum` and nested messages; `optional` / `required` / `repeated`
+  labels; packed and unpacked repeated fields; unknown field skipping; limits on
+  nesting depth, repeated element count and string size.
+- Unit tests, codec benchmarks and three fuzz entry points (varint, frame,
+  message).
 
 Next: INI/JSON parsers, async logger, thread pool and memory pool, epoll
 reactor, connection pool, load balancer, HTTP admin service, `idlc`.

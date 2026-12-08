@@ -104,6 +104,15 @@ inline constexpr std::size_t METRICS_MAX_LABEL_COUNT = 16;
 inline constexpr std::size_t METRICS_MAX_METRIC_COUNT = 1024;
 inline constexpr std::size_t METRICS_MAX_NAME_LENGTH = 128;
 
+// ---------------------------------------------------------------------------
+// Message serialization limits
+// ---------------------------------------------------------------------------
+inline constexpr std::uint32_t MESSAGE_MAX_FIELD_NUMBER = (1U << 29U) - 1U;
+inline constexpr std::size_t MESSAGE_MAX_NESTING_DEPTH = 16;
+inline constexpr std::size_t MESSAGE_MAX_REPEATED_ELEMENTS = 65536;
+inline constexpr std::size_t MESSAGE_MAX_STRING_BYTES = 1U << 20;
+
+
 }  // namespace tinyrpc
 
 #endif  // TINYRPC_CONSTANTS_HPP

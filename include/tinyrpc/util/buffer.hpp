@@ -22,6 +22,8 @@ public:
 
     explicit Buffer(std::size_t capacity) { bytes_.reserve(capacity); }
 
+    explicit Buffer(BufferView view) { append(view); }
+
     void reserve(std::size_t capacity) { bytes_.reserve(capacity); }
 
     void clear() noexcept { bytes_.clear(); }

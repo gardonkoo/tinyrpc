@@ -55,6 +55,13 @@ enum class ErrorCode : std::uint16_t {
     CIRCUIT_OPEN = 104,
     NO_AVAILABLE_BACKEND = 105,
     RPC_CANCELLED = 106,
+
+    // Message serialization errors.
+    MESSAGE_INVALID_TAG = 120,
+    MESSAGE_INVALID_WIRE_TYPE = 121,
+    MESSAGE_WIRE_TYPE_MISMATCH = 122,
+    MESSAGE_MISSING_REQUIRED_FIELD = 123,
+    MESSAGE_VALUE_TYPE_MISMATCH = 124,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -127,6 +134,16 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "NO_AVAILABLE_BACKEND";
         case ErrorCode::RPC_CANCELLED:
             return "RPC_CANCELLED";
+        case ErrorCode::MESSAGE_INVALID_TAG:
+            return "MESSAGE_INVALID_TAG";
+        case ErrorCode::MESSAGE_INVALID_WIRE_TYPE:
+            return "MESSAGE_INVALID_WIRE_TYPE";
+        case ErrorCode::MESSAGE_WIRE_TYPE_MISMATCH:
+            return "MESSAGE_WIRE_TYPE_MISMATCH";
+        case ErrorCode::MESSAGE_MISSING_REQUIRED_FIELD:
+            return "MESSAGE_MISSING_REQUIRED_FIELD";
+        case ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH:
+            return "MESSAGE_VALUE_TYPE_MISMATCH";
     }
     return "UNKNOWN_ERROR";
 }

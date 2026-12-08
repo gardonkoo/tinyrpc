@@ -1,0 +1,108 @@
+#ifndef TINYRPC_IDL_FIELD_TYPE_HPP
+#define TINYRPC_IDL_FIELD_TYPE_HPP
+
+#include <cstdint>
+
+namespace tinyrpc::idl {
+
+// Field types supported by the message codec. The set mirrors the scalar types
+// of the IDL: signed / unsigned integers, zigzag signed integers, fixed width
+// integers, IEEE-754 floating point, strings, byte blobs, enums and nested
+// messages. Repeated fields use FieldLabel::REPEATED instead of a separate type.
+enum class FieldType : std::uint8_t {
+    BOOL,
+    INT32,
+    INT64,
+    UINT32,
+    UINT64,
+    SINT32,
+    SINT64,
+    FIXED32,
+    FIXED64,
+    SFIXED32,
+    SFIXED64,
+    FLOAT,
+    DOUBLE,
+    STRING,
+    BYTES,
+    ENUM,
+    MESSAGE,
+};
+
+// Proto-style presence labels.
+//   OPTIONAL  absent unless explicitly set, never encoded when absent
+//   REQUIRED  must be present, validated on encode and decode
+//   REPEATED  zero or more elements, numeric types may be packed
+enum class FieldLabel : std::uint8_t { OPTIONAL, REQUIRED, REPEATED };
+
+// Wire representation of a field, encoded in the low three bits of the tag.
+enum class WireType : std::uint8_t {
+    VARINT = 0,
+    FIXED64 = 1,
+    LENGTH_DELIMITED = 2,
+    FIXED32 = 5,
+};
+
+constexpr bool is_packable(FieldType type) noexcept {
+    switch (type) {
+        case FieldType::BOOL:
+        case FieldType::INT32:
+        case FieldType::INT64:
+        case FieldType::UINT32:
+        case FieldType::UINT64:
+        case FieldType::SINT32:
+        case FieldType::SINT64:
+        case FieldType::FIXED32:
+        case FieldType::FIXED64:
+        case FieldType::SFIXED32:
+        case FieldType::SFIXED64:
+        case FieldType::FLOAT:
+        case FieldType::DOUBLE:
+        case FieldType::ENUM:
+            return true;
+        case FieldType::STRING:
+        case FieldType::BYTES:
+        case FieldType::MESSAGE:
+            return false;
+    }
+    return false;
+}
+
+constexpr WireType wire_type_of(FieldType type) noexcept {
+    switch (type) {
+        case FieldType::BOOL:
+        case FieldType::INT32:
+        case FieldType::INT64:
+        case FieldType::UINT32:
+        case FieldType::UINT64:
+        case FieldType::SINT32:
+        case FieldType::SINT64:
+        case FieldType::ENUM:
+            return WireType::VARINT;
+        case FieldType::FIXED64:
+        case FieldType::SFIXED64:
+        case FieldType::DOUBLE:
+            return WireType::FIXED64;
+        case FieldType::FIXED32:
+        case FieldType::SFIXED32:
+        case FieldType::FLOAT:
+            return WireType::FIXED32;
+        case FieldType::STRING:
+        case FieldType::BYTES:
+        case FieldType::MESSAGE:
+            return WireType::LENGTH_DELIMITED;
+    }
+    return WireType::VARINT;
+}
+
+constexpr bool is_fixed64(FieldType type) noexcept {
+    return type == FieldType::FIXED64 || type == FieldType::SFIXED64 || type == FieldType::DOUBLE;
+}
+
+constexpr bool is_fixed32(FieldType type) noexcept {
+    return type == FieldType::FIXED32 || type == FieldType::SFIXED32 || type == FieldType::FLOAT;
+}
+
+}  // namespace tinyrpc::idl
+
+#endif  // TINYRPC_IDL_FIELD_TYPE_HPP
