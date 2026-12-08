@@ -1,0 +1,247 @@
+#ifndef TINYRPC_NET_CONNECTION_HPP
+#define TINYRPC_NET_CONNECTION_HPP
+
+#include <sys/epoll.h>
+#include <sys/socket.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
+
+#include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
+
+namespace tinyrpc {
+
+// One accepted TCP connection owned by the reactor thread.
+//
+// The connection keeps an incremental read buffer and a write backlog. Reads are
+// drained until EAGAIN, then decoded frame by frame: every complete frame is
+// handed to the callback, incomplete tails stay buffered, and any protocol error
+// closes the connection instead of desynchronizing the stream. Writes are
+// attempted immediately and only fall back to EPOLLOUT when the socket is full.
+class Connection : public EventHandler {
+public:
+    // Returns false to close the connection after the frame is handled.
+    using FrameHandler = std::function<bool(Connection&, const codec::Frame&)>;
+
+    Connection(EpollReactor& reactor, FdGuard socket, std::uint64_t id, FrameHandler handler)
+        : reactor_(reactor),
+          socket_(std::move(socket)),
+          id_(id),
+          handler_(std::move(handler)),
+          last_active_(std::chrono::steady_clock::now()) {}
+
+    ~Connection() override { close(); }
+
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
+
+    bool handle_read() override {
+        std::uint8_t chunk[CONNECTION_READ_BUFFER_SIZE];
+        for (;;) {
+            const ssize_t received = ::recv(socket_.get(), chunk, sizeof(chunk), 0);
+            if (received > 0) {
+                in_.append(chunk, static_cast<std::size_t>(received));
+                last_active_ = std::chrono::steady_clock::now();
+                if (in_.size() > RPC_FRAME_MAX_TOTAL_SIZE * 2) {
+                    TINYRPC_LOG_WARN("connection id=%llu exceeded the read buffer bound", id_);
+                    closed_ = true;
+                    return false;
+                }
+                continue;
+            }
+            if (received == 0) {
+                TINYRPC_LOG_DEBUG("connection id=%llu closed by peer", id_);
+                closed_ = true;
+                return false;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            TINYRPC_LOG_WARN("connection id=%llu recv failed: errno=%d", id_, errno);
+            closed_ = true;
+            return false;
+        }
+        return decode_frames();
+    }
+
+    bool handle_write() override {
+        const auto flushed = flush_writes();
+        if (!flushed.has_value()) {
+            TINYRPC_LOG_WARN("connection id=%llu send failed: errno=%d", id_, errno);
+            closed_ = true;
+            return false;
+        }
+        return true;
+    }
+
+    void handle_error() override {
+        TINYRPC_LOG_WARN("connection id=%llu reported epoll error", id_);
+        // Epoll keeps reporting the failed descriptor until it is unregistered.
+        closed_ = true;
+        (void)reactor_.remove(socket_.get());
+    }
+
+    int fd() const override { return socket_.get(); }
+
+    std::uint64_t id() const noexcept { return id_; }
+
+    bool closed() const noexcept { return closed_ || !socket_.valid(); }
+
+    std::chrono::steady_clock::time_point last_active() const noexcept { return last_active_; }
+
+    std::uint64_t frames_received() const noexcept { return frames_received_; }
+
+    std::uint64_t frames_sent() const noexcept { return frames_sent_; }
+
+    // Queues one frame and flushes as much as the socket accepts.
+    Expected<void> send_frame(const codec::FrameHeader& header, BufferView service_name,
+                              BufferView method_name, BufferView payload) {
+        if (closed()) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        const std::size_t start = write_.size();
+        const auto encoded =
+            codec::encode_frame(header, service_name, method_name, payload, write_);
+        if (!encoded.has_value()) {
+            return encoded.error();
+        }
+        if (write_.size() > CONNECTION_MAX_WRITE_BACKLOG_SIZE) {
+            write_.resize(start);
+            TINYRPC_LOG_WARN("connection id=%llu write backlog limit reached (%zu)", id_,
+                             CONNECTION_MAX_WRITE_BACKLOG_SIZE);
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        ++frames_sent_;
+        return flush_writes();
+    }
+
+    // Queues raw bytes, used for management traffic that is not framed.
+    Expected<void> send_bytes(BufferView data) {
+        if (closed()) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        const std::size_t start = write_.size();
+        write_.append(data);
+        if (write_.size() > CONNECTION_MAX_WRITE_BACKLOG_SIZE) {
+            write_.resize(start);
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        return flush_writes();
+    }
+
+    // Idempotent close; unregisters the descriptor before releasing it.
+    void close() noexcept {
+        closed_ = true;
+        if (socket_.valid()) {
+            (void)reactor_.remove(socket_.get());
+            socket_.reset();
+        }
+        in_.clear();
+        write_.clear();
+    }
+
+private:
+    bool decode_frames() {
+        for (;;) {
+            if (in_.size() < RPC_FRAME_HEADER_SIZE) {
+                return true;
+            }
+            const auto header = codec::decode_frame_header(in_.view());
+            if (!header.has_value()) {
+                TINYRPC_LOG_WARN("connection id=%llu sent a malformed frame header: %s", id_,
+                                 std::string(tinyrpc::to_string(header.error())).c_str());
+                closed_ = true;
+                return false;
+            }
+            if (header->frame_size > RPC_FRAME_MAX_TOTAL_SIZE) {
+                TINYRPC_LOG_WARN("connection id=%llu announced oversized frame %u", id_,
+                                 header->frame_size);
+                closed_ = true;
+                return false;
+            }
+            if (in_.size() < header->frame_size) {
+                return true;
+            }
+
+            const auto frame = codec::decode_frame(in_.view());
+            if (!frame.has_value()) {
+                TINYRPC_LOG_WARN("connection id=%llu sent a malformed frame: %s", id_,
+                                 std::string(tinyrpc::to_string(frame.error())).c_str());
+                closed_ = true;
+                return false;
+            }
+
+            const bool keep = handler_ ? handler_(*this, *frame) : true;
+            in_.consume(frame->header.frame_size);
+            ++frames_received_;
+            if (!keep) {
+                closed_ = true;
+                return false;
+            }
+        }
+    }
+
+    Expected<void> flush_writes() {
+        while (!write_.empty()) {
+            const ssize_t sent = ::send(socket_.get(), write_.data(), write_.size(), MSG_NOSIGNAL);
+            if (sent > 0) {
+                write_.consume(static_cast<std::size_t>(sent));
+                continue;
+            }
+            if (sent < 0 && errno == EINTR) {
+                continue;
+            }
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                return set_write_interest(true);
+            }
+            return ErrorCode::SOCKET_ERROR;
+        }
+        return set_write_interest(false);
+    }
+
+    Expected<void> set_write_interest(bool enable) {
+        if (enable == write_interest_) {
+            return make_ok();
+        }
+        const std::uint32_t events =
+            (enable ? EpollReactor::ALL_EVENTS : EpollReactor::READ_EVENTS) | EPOLLET;
+        const auto result = reactor_.modify(socket_.get(), events);
+        if (!result.has_value()) {
+            return result.error();
+        }
+        write_interest_ = enable;
+        return make_ok();
+    }
+
+    EpollReactor& reactor_;
+    FdGuard socket_;
+    std::uint64_t id_ = 0;
+    FrameHandler handler_;
+    Buffer in_;
+    Buffer write_;
+    bool write_interest_ = false;
+    bool closed_ = false;
+    std::chrono::steady_clock::time_point last_active_;
+    std::uint64_t frames_received_ = 0;
+    std::uint64_t frames_sent_ = 0;
+};
+
+}  // namespace tinyrpc
+
+#endif  // TINYRPC_NET_CONNECTION_HPP

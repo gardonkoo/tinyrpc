@@ -17,7 +17,7 @@ include/tinyrpc/        public headers (the whole core library)
   log/                  asynchronous logger (lock-free queue, batch writes)
   concurrency/          thread pool (bounded queue, soft growth, idle reclaim)
   memory/               fixed block memory pool (lock-free free list)
-  net/                  epoll reactor and socket helpers (Linux)
+  net/                  reactor, sockets, connections (Linux)
 tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
@@ -201,6 +201,37 @@ listener creation with `SO_REUSEADDR`, `accept4()` with `TCP_NODELAY`, bounded
 `connect_tcp()`, `bound_port()` for ephemeral ports, and a `read_available()`
 drain helper. These headers are Linux only, matching the reactor.
 
+## Connections
+
+```cpp
+#include "tinyrpc/net/connection_manager.hpp"
+
+tinyrpc::EpollReactor reactor;
+reactor.open();
+tinyrpc::ConnectionManager manager(reactor, [](tinyrpc::Connection& connection,
+                                               const tinyrpc::codec::Frame& frame) {
+    tinyrpc::codec::FrameHeader reply;
+    reply.type = tinyrpc::codec::MessageType::UNARY_RESPONSE;
+    reply.request_id = frame.header.request_id;
+    return connection.send_frame(reply, frame.service_name, frame.method_name, frame.payload)
+        .has_value();
+});
+manager.start("127.0.0.1", 9000);
+reactor.run();                                  // blocks until reactor.stop()
+```
+
+`Connection` drains the socket, decodes frames incrementally, keeps incomplete
+tails buffered, and hands each complete frame to the callback. A malformed frame
+header, an oversized frame announcement or a recv error closes the connection
+instead of desynchronizing the stream. Writes are attempted inline and only fall
+back to `EPOLLOUT` when the socket buffer is full; the write backlog is capped.
+
+`ConnectionManager` owns the listener, the accepted connections and a periodic
+timerfd. It enforces `max_connections` (extra peers are accepted and immediately
+closed), reaps closed and idle connections, and exposes atomic counters for
+accepted, rejected and idle-closed connections. Lifecycle events (listening
+endpoint, rejected peers, idle evictions) are written through the async logger.
+
 ## Implemented so far
 
 - Build system with all project options (tests, benchmark, fuzz, idlc,
@@ -245,18 +276,24 @@ drain helper. These headers are Linux only, matching the reactor.
   `EPOLL_CTL_ADD/MOD/DEL`, callbacks that return `false` to unregister, and error
   and hangup routing. Socket helpers cover listener setup, `accept4()`,
   bounded connect and `read_available()` draining.
+- Connection layer (`include/tinyrpc/net/connection.hpp`,
+  `connection_manager.hpp`): incremental frame decoding per connection, bounded
+  read and write buffers, inline writes with `EPOLLOUT` fallback, protocol errors
+  closing the stream, connection cap, periodic idle eviction, and atomic
+  accepted / rejected / idle-closed counters. Lifecycle events are logged.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, resolves message nesting in
   dependency order, and generates `to_message` / `from_message` / `encode` /
   `decode` helpers over the dynamic message API.
-- Unit tests (90 cases) including an end to end idlc test that generates a header
+- Unit tests (94 cases) including an end to end idlc test that generates a header
   from `tests/data/echo.idl` at build time and round trips it, a loopback echo
-  round trip through the reactor, plus codec benchmarks and four fuzz entry
-  points (varint, frame, message, IDL parser).
+  round trip through the reactor, and framed request/response round trips through
+  the connection manager, plus codec benchmarks and four fuzz entry points
+  (varint, frame, message, IDL parser).
 
-Next: `map` and `oneof` field support, INI/JSON parsers, connection pool and
-manager on top of the reactor, load balancer, HTTP admin service, and wiring
-message codecs into the RPC call path.
+Next: `map` and `oneof` field support, INI/JSON parsers, timer wheel, client side
+connection pool, load balancer, HTTP admin service, and wiring services into the
+RPC dispatch path.
 
 ## License
 

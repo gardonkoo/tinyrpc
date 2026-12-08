@@ -14,6 +14,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/util/mpsc_queue.hpp"
 
 namespace tinyrpc {
@@ -52,6 +53,8 @@ public:
         for (std::size_t index = 0; index < options_.min_workers; ++index) {
             spawn_locked();
         }
+        TINYRPC_LOG_INFO("thread pool started: workers=%zu max_workers=%zu queue_capacity=%zu",
+                         workers_, options_.max_workers, options_.queue_capacity);
         return make_ok();
     }
 
@@ -68,6 +71,11 @@ public:
         std::unique_lock<std::mutex> lock(mutex_);
         idle_cv_.wait(lock, [this] { return workers_ == 0; });
         stopping_ = false;
+        TINYRPC_LOG_INFO(
+            "thread pool stopped: completed=%llu rejected=%llu failed=%llu",
+            static_cast<unsigned long long>(completed_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(rejected_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(failed_.load(std::memory_order_relaxed)));
     }
 
     bool running() const noexcept { return running_.load(std::memory_order_acquire); }
@@ -90,6 +98,8 @@ public:
             }
             if (!queue_.try_push(std::move(task))) {
                 rejected_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_DEBUG("task rejected: pending=%zu workers=%zu",
+                                  pending_.load(std::memory_order_relaxed), workers_);
                 return ErrorCode::RESOURCE_EXHAUSTED;
             }
         }
@@ -158,6 +168,8 @@ private:
             return;
         }
         spawn_locked();
+        TINYRPC_LOG_DEBUG("thread pool grew to %zu workers (pending=%zu)", workers_,
+                          pending_.load(std::memory_order_relaxed));
     }
 
     void worker_loop() {
@@ -189,6 +201,7 @@ private:
             if (!woken && workers_ > options_.min_workers &&
                 pending_.load(std::memory_order_relaxed) == 0) {
                 --workers_;
+                TINYRPC_LOG_DEBUG("thread pool reclaimed an idle worker, %zu remain", workers_);
                 idle_cv_.notify_all();
                 return;
             }

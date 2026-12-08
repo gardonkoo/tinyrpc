@@ -12,6 +12,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc {
@@ -79,6 +80,7 @@ public:
             epoll_.reset();
             return ErrorCode::SOCKET_ERROR;
         }
+        TINYRPC_LOG_DEBUG("reactor opened: epoll_fd=%d wake_fd=%d", epoll_.get(), wake_.get());
         return make_ok();
     }
 
@@ -138,12 +140,16 @@ public:
                 if (errno == EINTR) {
                     continue;
                 }
+                TINYRPC_LOG_ERROR("epoll_wait failed: errno=%d", errno);
                 running_.store(false, std::memory_order_release);
                 return ErrorCode::SOCKET_ERROR;
             }
             dispatch(events, ready);
             dispatched_.fetch_add(static_cast<std::uint64_t>(ready), std::memory_order_relaxed);
         }
+        TINYRPC_LOG_DEBUG(
+            "reactor stopped after %llu events",
+            static_cast<unsigned long long>(dispatched_.load(std::memory_order_relaxed)));
         return make_ok();
     }
 

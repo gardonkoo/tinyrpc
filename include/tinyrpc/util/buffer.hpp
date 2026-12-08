@@ -54,6 +54,15 @@ public:
 
     void append_byte(std::uint8_t byte) { bytes_.push_back(byte); }
 
+    // Drops the first count bytes, used after a decoded frame is dispatched.
+    void consume(std::size_t count) noexcept {
+        if (count >= bytes_.size()) {
+            bytes_.clear();
+            return;
+        }
+        bytes_.erase(bytes_.begin(), bytes_.begin() + static_cast<std::ptrdiff_t>(count));
+    }
+
     BufferView view() const noexcept { return BufferView(bytes_.data(), bytes_.size()); }
 
     std::string_view as_string_view() const noexcept {
