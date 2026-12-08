@@ -16,6 +16,7 @@ include/tinyrpc/        public headers (the whole core library)
   idl/                  field types, descriptors, schema, parser, code generator
   log/                  asynchronous logger (lock-free queue, batch writes)
   concurrency/          thread pool (bounded queue, soft growth, idle reclaim)
+  memory/               fixed block memory pool (lock-free free list)
 tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
@@ -150,6 +151,30 @@ thrown by a task are counted in `failed_count()` and do not kill the worker.
 Submitting concurrently with `stop()` is not supported: `stop()` drains only the
 tasks accepted while it was running.
 
+## Memory pool
+
+```cpp
+#include "tinyrpc/memory/memory_pool.hpp"
+
+tinyrpc::MemoryPool pool;                       // 1024 preallocated, 65536 cap
+auto block = pool.acquire();                    // Expected<MemoryBlock>
+if (!block.has_value()) {
+    // RESOURCE_EXHAUSTED: every block is checked out and the cap is reached
+}
+block->data()[0] = 0x42;
+const tinyrpc::BufferView view = block->view();
+// MemoryBlock returns the block on scope exit; release() returns it early.
+```
+
+Blocks are fixed at `MEMORY_POOL_BLOCK_SIZE` (4 KiB) and handed out from groups
+of `MEMORY_POOL_BLOCK_GROUP_SIZE` blocks, so the free list only carries a compact
+index. The index list is a Treiber stack with a tagged head counter against ABA;
+each block keeps a magic marker, so a double release is rejected with
+`MEMORY_POOL_INVALID_BLOCK` and counted in `invalid_release_count()` instead of
+corrupting the list. Groups are preallocated and appended on demand under a short
+mutex until `max_blocks`; beyond that `acquire()` fails fast rather than growing
+without bound. Payloads larger than one block must not use the pool.
+
 ## Implemented so far
 
 - Build system with all project options (tests, benchmark, fuzz, idlc,
@@ -184,17 +209,22 @@ tasks accepted while it was running.
   with `RESOURCE_EXHAUSTED`, idle timeout reclamation, drained `stop()`, and
   metrics for pending, completed, rejected and failed tasks. Exceptions are
   contained per task.
+- Memory pool (`include/tinyrpc/memory/memory_pool.hpp`): fixed 4 KiB blocks in
+  published groups, lock-free tagged Treiber free list, magic marker per block
+  that rejects double releases with `MEMORY_POOL_INVALID_BLOCK`, preallocation
+  plus on-demand growth up to a global block cap, and `MemoryBlock` RAII handles
+  that return the block on scope exit.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, resolves message nesting in
   dependency order, and generates `to_message` / `from_message` / `encode` /
   `decode` helpers over the dynamic message API.
-- Unit tests (77 cases) including an end to end idlc test that generates a header
+- Unit tests (86 cases) including an end to end idlc test that generates a header
   from `tests/data/echo.idl` at build time and round trips it, plus codec
   benchmarks and four fuzz entry points (varint, frame, message, IDL parser).
 
-Next: `map` and `oneof` field support, INI/JSON parsers, memory pool, epoll
-reactor, connection pool, load balancer, HTTP admin service, and wiring message
-codecs into the RPC call path.
+Next: `map` and `oneof` field support, INI/JSON parsers, epoll reactor,
+connection pool, load balancer, HTTP admin service, and wiring message codecs
+into the RPC call path.
 
 ## License
 

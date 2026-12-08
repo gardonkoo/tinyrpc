@@ -15,7 +15,8 @@ add_executable(tinyrpc_tests
     idl_parser_test.cpp
     idl_generator_test.cpp
     log_test.cpp
-    thread_pool_test.cpp)
+    thread_pool_test.cpp
+    memory_pool_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_link_libraries(tinyrpc_tests PRIVATE GTest::gtest_main Threads::Threads)

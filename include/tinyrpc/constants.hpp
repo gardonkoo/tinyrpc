@@ -57,6 +57,9 @@ inline constexpr std::uint32_t CLIENT_MAX_REQUEST_ID = 0x7FFFFFFFU;
 inline constexpr std::size_t MEMORY_POOL_BLOCK_SIZE = 4096;
 inline constexpr std::size_t MEMORY_POOL_MAX_BLOCK_COUNT = 65536;
 inline constexpr std::size_t MEMORY_POOL_PREALLOCATED_BLOCK_COUNT = 1024;
+// Blocks are handed out from fixed size groups so the free list index stays
+// compact and groups can be published without reallocating anything.
+inline constexpr std::size_t MEMORY_POOL_BLOCK_GROUP_SIZE = 256;
 inline constexpr std::size_t THREAD_POOL_MIN_WORKER_COUNT = 2;
 inline constexpr std::size_t THREAD_POOL_MAX_WORKER_COUNT = 64;
 inline constexpr std::size_t THREAD_POOL_MAX_PENDING_TASK_COUNT = 65536;
@@ -123,8 +126,6 @@ inline constexpr std::size_t IDL_MAX_ENUM_COUNT = 128;
 inline constexpr std::size_t IDL_MAX_ENUM_VALUE_COUNT = 256;
 inline constexpr std::size_t IDL_MAX_SERVICE_COUNT = 64;
 inline constexpr std::size_t IDL_MAX_METHOD_COUNT_PER_SERVICE = 128;
-
-
 
 }  // namespace tinyrpc
 
