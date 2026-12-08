@@ -3,7 +3,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -30,15 +32,26 @@ using tinyrpc::rpc::RpcServer;
 constexpr std::size_t BENCHMARK_CONCURRENT_PAYLOAD_SIZE = 256;
 constexpr std::uint32_t BENCHMARK_CALL_TIMEOUT_MS = 5000;
 
-// One loopback server per benchmark process: reactor on its own thread, a raw
-// echo service that returns the request payload unchanged.
+// One loopback server per benchmark process: reactor(s) on their own threads,
+// a raw echo service that returns the request payload unchanged.
 class EchoServer {
 public:
-    EchoServer() {
-        if (!reactor_.open().has_value()) {
-            return;
+    // reactors == 1 keeps an external reactor (classic layout); reactors > 1
+    // uses the RpcServer reactor pool with SO_REUSEPORT.
+    explicit EchoServer(std::size_t reactors = 1) {
+        if (reactors <= 1) {
+            reactor_ = std::make_unique<EpollReactor>();
+            if (!reactor_->open().has_value()) {
+                return;
+            }
+            server_ = std::make_unique<RpcServer>(*reactor_);
+        } else {
+            server_ = std::make_unique<RpcServer>(reactors);
+            if (server_->reactor_count() != reactors) {
+                return;
+            }
         }
-        const auto registered = server_.register_service(
+        const auto registered = server_->register_service(
             "Echo", [](std::string_view method, tinyrpc::BufferView request) -> Expected<Buffer> {
                 if (method != "Echo") {
                     return ErrorCode::METHOD_NOT_FOUND;
@@ -50,19 +63,27 @@ public:
         if (!registered.has_value()) {
             return;
         }
-        if (!server_.start("127.0.0.1", 0).has_value()) {
+        if (!server_->start("127.0.0.1", 0).has_value()) {
             return;
         }
         started_ = true;
-        loop_ = std::thread([this] { (void)reactor_.run(); });
+        if (reactor_ != nullptr) {
+            loop_ = std::thread([this] { (void)reactor_->run(); });
+        } else {
+            server_->start_background();
+        }
     }
 
     ~EchoServer() {
-        reactor_.stop();
-        if (loop_.joinable()) {
-            loop_.join();
+        if (reactor_ != nullptr) {
+            reactor_->stop();
+            if (loop_.joinable()) {
+                loop_.join();
+            }
         }
-        server_.stop();
+        if (server_ != nullptr) {
+            server_->stop();
+        }
     }
 
     EchoServer(const EchoServer&) = delete;
@@ -70,11 +91,11 @@ public:
 
     bool started() const noexcept { return started_; }
 
-    std::uint16_t port() const noexcept { return server_.port(); }
+    std::uint16_t port() const noexcept { return server_->port(); }
 
 private:
-    EpollReactor reactor_;
-    RpcServer server_{reactor_};
+    std::unique_ptr<EpollReactor> reactor_;
+    std::unique_ptr<RpcServer> server_;
     std::thread loop_;
     bool started_ = false;
 };
@@ -82,6 +103,18 @@ private:
 EchoServer& echo_server() {
     static EchoServer server;
     return server;
+}
+
+// One server per reactor count; benchmark threads share it.
+EchoServer& pooled_echo_server(std::size_t reactors) {
+    static std::mutex mutex;
+    static std::map<std::size_t, std::unique_ptr<EchoServer>> servers;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& server = servers[reactors];
+    if (server == nullptr) {
+        server = std::make_unique<EchoServer>(reactors);
+    }
+    return *server;
 }
 
 Buffer make_payload(std::size_t size) {
@@ -225,6 +258,50 @@ void bm_unary_echo_concurrent(benchmark::State& state) {
     report_payload(state, BENCHMARK_CONCURRENT_PAYLOAD_SIZE, started);
 }
 BENCHMARK(bm_unary_echo_concurrent)->ThreadRange(1, 8);
+
+// Reactor pool scaling: the same 8 client threads hit a server that owns N
+// reactors (SO_REUSEPORT, one accept loop each), so the aggregate QPS shows how
+// far the server side scales past a single epoll thread.
+void bm_unary_echo_reactor_pool(benchmark::State& state) {
+    const std::size_t reactors = static_cast<std::size_t>(state.range(0));
+    EchoServer& server = pooled_echo_server(reactors);
+    if (!server.started()) {
+        state.SkipWithError("failed to start the reactor pool");
+        return;
+    }
+    const Buffer payload = make_payload(BENCHMARK_CONCURRENT_PAYLOAD_SIZE);
+    static thread_local std::unique_ptr<RpcChannel> channel;
+    if (channel == nullptr || channel->port() != server.port()) {
+        channel =
+            std::make_unique<RpcChannel>("127.0.0.1", server.port(), BENCHMARK_CALL_TIMEOUT_MS);
+    }
+
+    const auto warmup = channel->call("Echo", "Echo", payload.view());
+    if (!warmup.has_value()) {
+        state.SkipWithError("warmup call failed");
+        return;
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    for (auto _ : state) {
+        const auto reply = channel->call("Echo", "Echo", payload.view());
+        if (!reply.has_value()) {
+            state.SkipWithError("reactor pool echo call failed");
+            break;
+        }
+        benchmark::DoNotOptimize(reply.value().size());
+    }
+    state.SetLabel(std::to_string(reactors) + " reactor(s), " + std::to_string(state.threads()) +
+                   " clients, qps is the sum over clients");
+    report_payload(state, BENCHMARK_CONCURRENT_PAYLOAD_SIZE, started);
+}
+BENCHMARK(bm_unary_echo_reactor_pool)
+    ->Arg(1)
+    ->Arg(2)
+    ->Arg(4)
+    ->Arg(8)
+    ->Threads(4)
+    ->ArgName("reactors");
 
 }  // namespace
 

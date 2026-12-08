@@ -26,7 +26,8 @@ add_executable(tinyrpc_tests
     circuit_breaker_test.cpp
     rate_limiter_test.cpp
     rpc_server_test.cpp
-    connection_pool_test.cpp)
+    connection_pool_test.cpp
+    multi_reactor_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

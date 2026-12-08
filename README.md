@@ -107,6 +107,7 @@ The RPC benchmark covers three axes:
 | `bm_unary_echo` | payload size vs QPS | 16 B, 256 B, 4 KiB, 64 KiB, 512 KiB, 1 MiB |
 | `bm_unary_echo_pooled` | pool acquire/release overhead | 256 B, 4 KiB, 64 KiB |
 | `bm_unary_echo_concurrent` | connection count | 1, 2, 4, 8 threads, 256 B payload |
+| `bm_unary_echo_reactor_pool` | server reactors (SO_REUSEPORT) | 1, 2, 4, 8 reactors, 4 clients |
 
 `qps` is measured as calls divided by the wall clock time of the loop itself
 (the concurrent case sums the per-thread rates), `us_per_call` is its reciprocal
@@ -135,7 +136,17 @@ bm_unary_echo_concurrent/1   qps=6.13k
 bm_unary_echo_concurrent/2   qps=7.96k
 bm_unary_echo_concurrent/4   qps=11.6k
 bm_unary_echo_concurrent/8   qps=12.6k   (aggregate; one reactor thread)
+bm_unary_echo_reactor_pool/1 qps=9.88k   (4 clients)
+bm_unary_echo_reactor_pool/2 qps=13.2k
+bm_unary_echo_reactor_pool/4 qps=10.1k
+bm_unary_echo_reactor_pool/8 qps=7.26k
 ```
+
+The reactor pool numbers come from a 4 core / 8 thread laptop CPU: beyond two
+reactors the four client threads plus the reactor threads oversubscribe the box
+and the extra loops mostly add scheduling latency, so 2 is the sweet spot here,
+not 8. The point of the row is that the server side can use more than one epoll
+loop; the absolute scaling depends on real core count.
 
 ## IDL compiler
 
@@ -345,6 +356,24 @@ back to an `ErrorCode` and returns the payload. Timeouts, malformed frames and
 peer closes drop the connection so the next call reconnects. Both ends are
 single threaded; run the reactor on its own thread when a caller also uses a
 channel in the same process.
+
+A server can also own a reactor pool instead of borrowing one reactor:
+
+```cpp
+tinyrpc::rpc::RpcServer server(4);              // 4 reactors, 4 threads
+server.register_service("Echo", handler);
+server.start("127.0.0.1", 9000);                // SO_REUSEPORT for every reactor
+server.start_background();                      // one run() thread per reactor
+// ...
+server.stop();                                  // stops the reactors and joins
+```
+
+Every reactor binds the same port through `SO_REUSEPORT`, so the kernel spreads
+accepted connections across the loops, and all of them share one service table
+(lookups take a shared lock and copy a `shared_ptr`, handlers never run under
+the registry lock). `accepted_count()` and `accepted_count(index)` expose the
+per endpoint accept counters for metrics. The single reactor constructor remains
+for callers that drive `reactor.run()` themselves.
 
 Generated stubs plug straight in: pass
 `[&channel](service, method, request) { return channel.call(service, method, request); }`
@@ -572,11 +601,15 @@ safe.
   dispatch with `RpcStatus` mapping and request id echo, request / failure /
   connection counters, plus a synchronous client channel with connect, request
   and response deadlines, status translation and reconnect on failure.
+- Multi reactor server (`include/tinyrpc/rpc/rpc_server.hpp`): the server can own
+  a reactor pool, binds the same port on every loop through `SO_REUSEPORT`, runs
+  one `run()` thread per reactor, shares one service table behind a shared lock
+  and exposes per endpoint accept counters.
 - Client connection pool (`include/tinyrpc/rpc/connection_pool.hpp`): per node  channel pool with a hard connection cap, move-only RAII leases that return the
   channel on scope exit, reuse of connected channels, lazy idle expiry and
   immediate retirement of disconnected channels, plus created / dropped / live /
   idle counters.
-- Unit tests (162 cases) including an end to end idlc test that generates message,
+- Unit tests (166 cases) including an end to end idlc test that generates message,
   client and server headers from `tests/data/echo.idl` at build time, round trips
   a typed request through the generated client, dispatcher and service, a
   loopback echo round trip through the reactor, framed request/response round
