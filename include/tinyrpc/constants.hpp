@@ -40,6 +40,14 @@ inline constexpr std::uint32_t SERVER_LISTEN_BACKLOG = 1024;
 inline constexpr std::uint32_t SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS = 120;
 
 // ---------------------------------------------------------------------------
+// Reactor and connection limits
+// ---------------------------------------------------------------------------
+inline constexpr std::size_t REACTOR_MAX_EVENT_COUNT = 256;
+inline constexpr std::uint32_t REACTOR_POLL_TIMEOUT_MS = 100;
+inline constexpr std::size_t CONNECTION_READ_BUFFER_SIZE = 8U * 1024U;
+inline constexpr std::size_t CONNECTION_MAX_WRITE_BACKLOG_SIZE = 8U * 1024U * 1024U;
+
+// ---------------------------------------------------------------------------
 // Client side limits
 // ---------------------------------------------------------------------------
 inline constexpr std::size_t CLIENT_MAX_BACKEND_NODE_COUNT = 256;

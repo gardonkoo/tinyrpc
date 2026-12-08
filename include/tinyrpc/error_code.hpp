@@ -79,6 +79,9 @@ enum class ErrorCode : std::uint16_t {
 
     // Memory pool errors.
     MEMORY_POOL_INVALID_BLOCK = 180,
+
+    // Network and reactor errors.
+    SOCKET_ERROR = 200,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -179,6 +182,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "THREAD_POOL_NOT_RUNNING";
         case ErrorCode::MEMORY_POOL_INVALID_BLOCK:
             return "MEMORY_POOL_INVALID_BLOCK";
+        case ErrorCode::SOCKET_ERROR:
+            return "SOCKET_ERROR";
     }
     return "UNKNOWN_ERROR";
 }

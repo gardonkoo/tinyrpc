@@ -17,6 +17,7 @@ include/tinyrpc/        public headers (the whole core library)
   log/                  asynchronous logger (lock-free queue, batch writes)
   concurrency/          thread pool (bounded queue, soft growth, idle reclaim)
   memory/               fixed block memory pool (lock-free free list)
+  net/                  epoll reactor and socket helpers (Linux)
 tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
@@ -175,6 +176,31 @@ corrupting the list. Groups are preallocated and appended on demand under a shor
 mutex until `max_blocks`; beyond that `acquire()` fails fast rather than growing
 without bound. Payloads larger than one block must not use the pool.
 
+## Reactor
+
+```cpp
+#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
+
+tinyrpc::EpollReactor reactor;
+reactor.open();
+auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 9000);
+reactor.add(listener->get(), &handler, tinyrpc::EpollReactor::READ_EVENTS | EPOLLET);
+reactor.run();                                  // blocks until reactor.stop()
+```
+
+The reactor is edge triggered and single threaded: one instance per IO thread,
+`add()` / `modify()` / `remove()` stay on that thread, and only `stop()` may be
+called from elsewhere. A callback returns `false` to have the reactor unregister
+the descriptor; the handler stays owned by its caller. `EPOLLERR` and `EPOLLHUP`
+route to `handle_error()`, and writable readiness is delivered before readable
+readiness for the same event.
+
+`include/tinyrpc/net/socket.hpp` wraps the syscalls the reactor needs: non-blocking
+listener creation with `SO_REUSEADDR`, `accept4()` with `TCP_NODELAY`, bounded
+`connect_tcp()`, `bound_port()` for ephemeral ports, and a `read_available()`
+drain helper. These headers are Linux only, matching the reactor.
+
 ## Implemented so far
 
 - Build system with all project options (tests, benchmark, fuzz, idlc,
@@ -214,17 +240,23 @@ without bound. Payloads larger than one block must not use the pool.
   that rejects double releases with `MEMORY_POOL_INVALID_BLOCK`, preallocation
   plus on-demand growth up to a global block cap, and `MemoryBlock` RAII handles
   that return the block on scope exit.
+- epoll reactor (`include/tinyrpc/net/epoll_reactor.hpp`): edge triggered
+  `epoll_wait()` loop, `eventfd` wakeup for `stop()`, handler registration with
+  `EPOLL_CTL_ADD/MOD/DEL`, callbacks that return `false` to unregister, and error
+  and hangup routing. Socket helpers cover listener setup, `accept4()`,
+  bounded connect and `read_available()` draining.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, resolves message nesting in
   dependency order, and generates `to_message` / `from_message` / `encode` /
   `decode` helpers over the dynamic message API.
-- Unit tests (86 cases) including an end to end idlc test that generates a header
-  from `tests/data/echo.idl` at build time and round trips it, plus codec
-  benchmarks and four fuzz entry points (varint, frame, message, IDL parser).
+- Unit tests (90 cases) including an end to end idlc test that generates a header
+  from `tests/data/echo.idl` at build time and round trips it, a loopback echo
+  round trip through the reactor, plus codec benchmarks and four fuzz entry
+  points (varint, frame, message, IDL parser).
 
-Next: `map` and `oneof` field support, INI/JSON parsers, epoll reactor,
-connection pool, load balancer, HTTP admin service, and wiring message codecs
-into the RPC call path.
+Next: `map` and `oneof` field support, INI/JSON parsers, connection pool and
+manager on top of the reactor, load balancer, HTTP admin service, and wiring
+message codecs into the RPC call path.
 
 ## License
 
