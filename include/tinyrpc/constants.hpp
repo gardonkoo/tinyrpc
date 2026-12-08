@@ -112,6 +112,19 @@ inline constexpr std::size_t MESSAGE_MAX_NESTING_DEPTH = 16;
 inline constexpr std::size_t MESSAGE_MAX_REPEATED_ELEMENTS = 65536;
 inline constexpr std::size_t MESSAGE_MAX_STRING_BYTES = 1U << 20;
 
+// ---------------------------------------------------------------------------
+// IDL parsing limits
+// ---------------------------------------------------------------------------
+inline constexpr std::size_t IDL_MAX_SOURCE_SIZE = 1U << 20;
+inline constexpr std::size_t IDL_MAX_IDENTIFIER_LENGTH = 128;
+inline constexpr std::size_t IDL_MAX_MESSAGE_COUNT = 256;
+inline constexpr std::size_t IDL_MAX_FIELD_COUNT_PER_MESSAGE = 256;
+inline constexpr std::size_t IDL_MAX_ENUM_COUNT = 128;
+inline constexpr std::size_t IDL_MAX_ENUM_VALUE_COUNT = 256;
+inline constexpr std::size_t IDL_MAX_SERVICE_COUNT = 64;
+inline constexpr std::size_t IDL_MAX_METHOD_COUNT_PER_SERVICE = 128;
+
+
 
 }  // namespace tinyrpc
 

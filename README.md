@@ -13,7 +13,7 @@ include/tinyrpc/        public headers (the whole core library)
   expected.hpp          Expected<T, E> result type (no exceptions)
   util/                 RAII helpers and buffers
   codec/                endian, zigzag, varint, frame codec
-  idl/                  field types, descriptors, dynamic message, binary codec
+  idl/                  field types, descriptors, schema, IDL parser, binary codec
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
 fuzz/                   fuzz targets (libFuzzer entry points)
@@ -87,8 +87,14 @@ target_link_libraries(your_target PRIVATE tinyrpc::tinyrpc)
   `bytes`, `enum` and nested messages; `optional` / `required` / `repeated`
   labels; packed and unpacked repeated fields; unknown field skipping; limits on
   nesting depth, repeated element count and string size.
-- Unit tests, codec benchmarks and three fuzz entry points (varint, frame,
-  message).
+- IDL parser (`include/tinyrpc/idl/parser.hpp`): hand written lexer and
+  recursive descent parser for `package` / `message` / `enum` / `service`,
+  `//` and `/* */` comments, `[packed = true]` field options, two phase
+  descriptor construction with duplicate, unknown type and field number
+  validation; failures surface as `IDL_*` error codes and clear the schema.
+- Unit tests, codec benchmarks and four fuzz entry points (varint, frame,
+  message, IDL parser).
 
-Next: INI/JSON parsers, async logger, thread pool and memory pool, epoll
-reactor, connection pool, load balancer, HTTP admin service, `idlc`.
+Next: `map` and `oneof` field support, INI/JSON parsers, async logger, thread
+pool and memory pool, epoll reactor, connection pool, load balancer, HTTP admin
+service, `idlc`.

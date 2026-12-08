@@ -11,7 +11,8 @@ add_executable(tinyrpc_tests
     buffer_view_test.cpp
     varint_test.cpp
     frame_test.cpp
-    idl_codec_test.cpp)
+    idl_codec_test.cpp
+    idl_parser_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_link_libraries(tinyrpc_tests PRIVATE GTest::gtest_main Threads::Threads)

@@ -41,6 +41,38 @@ struct MessageDescriptor {
     }
 };
 
+struct EnumValueDescriptor {
+    std::string_view name;
+    std::int32_t number = 0;
+};
+
+struct EnumDescriptor {
+    std::string_view name;
+    const EnumValueDescriptor* values = nullptr;
+    std::size_t value_count = 0;
+};
+
+struct MethodDescriptor {
+    std::string_view name;
+    const MessageDescriptor* request = nullptr;
+    const MessageDescriptor* response = nullptr;
+};
+
+struct ServiceDescriptor {
+    std::string_view name;
+    const MethodDescriptor* methods = nullptr;
+    std::size_t method_count = 0;
+
+    const MethodDescriptor* find_method(std::string_view method_name) const noexcept {
+        for (std::size_t index = 0; index < method_count; ++index) {
+            if (methods[index].name == method_name) {
+                return &methods[index];
+            }
+        }
+        return nullptr;
+    }
+};
+
 }  // namespace tinyrpc::idl
 
 #endif  // TINYRPC_IDL_DESCRIPTOR_HPP

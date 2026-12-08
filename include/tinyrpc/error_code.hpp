@@ -62,6 +62,13 @@ enum class ErrorCode : std::uint16_t {
     MESSAGE_WIRE_TYPE_MISMATCH = 122,
     MESSAGE_MISSING_REQUIRED_FIELD = 123,
     MESSAGE_VALUE_TYPE_MISMATCH = 124,
+
+    // IDL compiler errors.
+    IDL_SYNTAX_ERROR = 140,
+    IDL_DUPLICATE_SYMBOL = 141,
+    IDL_UNKNOWN_TYPE = 142,
+    IDL_INVALID_FIELD_NUMBER = 143,
+    IDL_DUPLICATE_FIELD = 144,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -144,6 +151,16 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "MESSAGE_MISSING_REQUIRED_FIELD";
         case ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH:
             return "MESSAGE_VALUE_TYPE_MISMATCH";
+        case ErrorCode::IDL_SYNTAX_ERROR:
+            return "IDL_SYNTAX_ERROR";
+        case ErrorCode::IDL_DUPLICATE_SYMBOL:
+            return "IDL_DUPLICATE_SYMBOL";
+        case ErrorCode::IDL_UNKNOWN_TYPE:
+            return "IDL_UNKNOWN_TYPE";
+        case ErrorCode::IDL_INVALID_FIELD_NUMBER:
+            return "IDL_INVALID_FIELD_NUMBER";
+        case ErrorCode::IDL_DUPLICATE_FIELD:
+            return "IDL_DUPLICATE_FIELD";
     }
     return "UNKNOWN_ERROR";
 }
