@@ -11,10 +11,11 @@ include/tinyrpc/        public headers (the whole core library)
   constants.hpp         protocol constants and hard limits
   error_code.hpp        ErrorCode enumeration
   expected.hpp          Expected<T, E> result type (no exceptions)
-  util/                 RAII helpers and buffers
+  util/                 RAII helpers, buffers, bounded lock-free MPSC queue
   codec/                endian, zigzag, varint, frame codec
   idl/                  field types, descriptors, schema, parser, code generator
   log/                  asynchronous logger (lock-free queue, batch writes)
+  concurrency/          thread pool (bounded queue, soft growth, idle reclaim)
 tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
@@ -125,6 +126,30 @@ The global logger starts on first use; `TINYRPC_LOG_DISABLE` removes the calls a
 compile time. Call `tinyrpc::log::logger().flush()` before aborting or when a test
 must observe the sink immediately.
 
+## Thread pool
+
+```cpp
+#include "tinyrpc/concurrency/thread_pool.hpp"
+
+tinyrpc::ThreadPool pool;                       // 2..64 workers, bounded queue
+pool.start();
+const auto queued = pool.submit([] { /* business work */ });
+if (!queued.has_value()) {
+    // THREAD_POOL_NOT_RUNNING or RESOURCE_EXHAUSTED: shed load, never block IO
+}
+pool.stop();                                    // drains accepted tasks
+```
+
+`submit()` never blocks: the task queue is a bounded lock-free MPSC ring, and a
+full queue fails fast with `RESOURCE_EXHAUSTED` so reactor threads are not
+stalled by slow consumers. The pool keeps `min_workers` threads, grows one at a
+time when the backlog is at least twice the worker count (up to `max_workers`),
+and retires surplus workers after `idle_timeout_ms` without work. Exceptions
+thrown by a task are counted in `failed_count()` and do not kill the worker.
+`submit()` before `start()` or after `stop()` returns `THREAD_POOL_NOT_RUNNING`.
+Submitting concurrently with `stop()` is not supported: `stop()` drains only the
+tasks accepted while it was running.
+
 ## Implemented so far
 
 - Build system with all project options (tests, benchmark, fuzz, idlc,
@@ -151,17 +176,25 @@ must observe the sink immediately.
   rotation or stderr, blocking back pressure when the queue is full, `flush()`
   barrier, and a synchronous fallback outside the running window.
   `TINYRPC_LOG_DISABLE` compiles every macro to a no-op.
+- Reusable bounded MPSC queue (`include/tinyrpc/util/mpsc_queue.hpp`): per-slot
+  sequence numbers, CAS producers, single consumer, capacity rounded up to a
+  power of two, shared by the logger and the thread pool.
+- Thread pool (`include/tinyrpc/concurrency/thread_pool.hpp`): fixed worker
+  floor, soft growth under backlog, hard worker cap, full-queue fast failure
+  with `RESOURCE_EXHAUSTED`, idle timeout reclamation, drained `stop()`, and
+  metrics for pending, completed, rejected and failed tasks. Exceptions are
+  contained per task.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, resolves message nesting in
   dependency order, and generates `to_message` / `from_message` / `encode` /
   `decode` helpers over the dynamic message API.
-- Unit tests (69 cases) including an end to end idlc test that generates a header
+- Unit tests (77 cases) including an end to end idlc test that generates a header
   from `tests/data/echo.idl` at build time and round trips it, plus codec
   benchmarks and four fuzz entry points (varint, frame, message, IDL parser).
 
-Next: `map` and `oneof` field support, INI/JSON parsers, thread pool and memory
-pool, epoll reactor, connection pool, load balancer, HTTP admin service, and
-wiring message codecs into the RPC call path.
+Next: `map` and `oneof` field support, INI/JSON parsers, memory pool, epoll
+reactor, connection pool, load balancer, HTTP admin service, and wiring message
+codecs into the RPC call path.
 
 ## License
 

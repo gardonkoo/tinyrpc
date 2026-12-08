@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <ctime>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -21,6 +20,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/util/mpsc_queue.hpp"
 
 namespace tinyrpc::log {
 
@@ -57,14 +57,6 @@ inline const char* level_name(Level level) noexcept {
 
 namespace detail {
 
-inline std::size_t next_power_of_two(std::size_t value) noexcept {
-    std::size_t result = 64;
-    while (result < value) {
-        result <<= 1;
-    }
-    return result;
-}
-
 inline unsigned long long current_thread_token() noexcept {
     return static_cast<unsigned long long>(
         std::hash<std::thread::id>{}(std::this_thread::get_id()));
@@ -90,76 +82,8 @@ inline void format_timestamp(std::chrono::system_clock::time_point now, char* bu
 
 }  // namespace detail
 
-// Bounded multi-producer single-consumer queue with per slot sequence numbers.
-//
-// Producers never take a lock; a full queue makes try_push return false so the
-// caller can apply its own back pressure policy. Slots hold the finished log
-// line, so formatting happens on the producer side and the consumer only writes.
-class LogQueue {
-public:
-    explicit LogQueue(std::size_t capacity)
-        : capacity_(detail::next_power_of_two(capacity)),
-          mask_(capacity_ - 1),
-          slots_(std::make_unique<Slot[]>(capacity_)) {
-        for (std::size_t index = 0; index < capacity_; ++index) {
-            slots_[index].sequence.store(index, std::memory_order_relaxed);
-        }
-    }
-
-    LogQueue(const LogQueue&) = delete;
-    LogQueue& operator=(const LogQueue&) = delete;
-
-    bool try_push(std::string&& text) noexcept {
-        std::size_t position = enqueue_position_.load(std::memory_order_relaxed);
-        for (;;) {
-            Slot& slot = slots_[position & mask_];
-            const std::size_t sequence = slot.sequence.load(std::memory_order_acquire);
-            const auto difference =
-                static_cast<std::intptr_t>(sequence) - static_cast<std::intptr_t>(position);
-            if (difference == 0) {
-                if (enqueue_position_.compare_exchange_weak(position, position + 1,
-                                                            std::memory_order_relaxed)) {
-                    slot.text = std::move(text);
-                    slot.sequence.store(position + 1, std::memory_order_release);
-                    return true;
-                }
-            } else if (difference < 0) {
-                return false;
-            } else {
-                position = enqueue_position_.load(std::memory_order_relaxed);
-            }
-        }
-    }
-
-    bool try_pop(std::string& text) noexcept {
-        const std::size_t position = dequeue_position_.load(std::memory_order_relaxed);
-        Slot& slot = slots_[position & mask_];
-        const std::size_t sequence = slot.sequence.load(std::memory_order_acquire);
-        const auto difference =
-            static_cast<std::intptr_t>(sequence) - static_cast<std::intptr_t>(position + 1);
-        if (difference != 0) {
-            return false;
-        }
-        dequeue_position_.store(position + 1, std::memory_order_relaxed);
-        text = std::move(slot.text);
-        slot.sequence.store(position + capacity_, std::memory_order_release);
-        return true;
-    }
-
-    std::size_t capacity() const noexcept { return capacity_; }
-
-private:
-    struct Slot {
-        std::atomic<std::size_t> sequence{0};
-        std::string text;
-    };
-
-    std::size_t capacity_;
-    std::size_t mask_;
-    std::unique_ptr<Slot[]> slots_;
-    std::atomic<std::size_t> enqueue_position_{0};
-    std::atomic<std::size_t> dequeue_position_{0};
-};
+// Queue used by the logger; also exercised directly by the unit tests.
+using LogQueue = tinyrpc::MpscQueue<std::string>;
 
 // Lightweight asynchronous logger.
 //
