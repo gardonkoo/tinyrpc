@@ -1,0 +1,86 @@
+# tinyrpc
+
+Lightweight header-only C++17 RPC framework. The core library has no external
+runtime dependency: INI / restricted JSON / IDL parsing, the frame codec, the
+reactor and the connection pools are all implemented in-house.
+
+## Layout
+
+```
+include/tinyrpc/        public headers (the whole core library)
+  constants.hpp         protocol constants and hard limits
+  error_code.hpp        ErrorCode enumeration
+  expected.hpp          Expected<T, E> result type (no exceptions)
+  util/                 RAII helpers and buffers
+  codec/                endian, zigzag, varint, frame codec
+tests/                  unit tests (gtest)
+bench/                  performance benchmarks (google-benchmark)
+fuzz/                   fuzz targets (libFuzzer entry points)
+cmake/Dependencies.cmake pinned third-party downloads
+scripts/build.sh        build helper
+```
+
+## Third-party dependencies
+
+Nothing below is linked into the core library; each package is fetched only when
+its feature is enabled. Downloads pin an upstream tag and a SHA256 checksum.
+
+| Dependency | Version | Used by | Option | Source |
+| --- | --- | --- | --- | --- |
+| googletest | v1.14.0 | unit tests | `TINYRPC_BUILD_TESTS` | github.com/google/googletest |
+| google-benchmark | v1.9.0 | benchmarks | `TINYRPC_BUILD_BENCHMARK` | github.com/google/benchmark |
+| libFuzzer | clang runtime | fuzz targets | `TINYRPC_BUILD_FUZZ` | compiler-rt shipped with clang |
+
+Notes:
+
+- googletest and google-benchmark are downloaded through CMake `FetchContent`.
+  If `github.com` is blocked, configure with `-DTINYRPC_DEPS_USE_MIRROR=ON` to
+  take googletest from the gitcode mirror instead.
+- libFuzzer is a compiler runtime, not a fetched package: clang links it via
+  `-fsanitize=fuzzer`. On Ubuntu install it with `sudo apt install
+  libfuzzer-18-dev` (or any `libfuzzer-<clang major>-dev`). Without the runtime,
+  the same entry points are built with a standalone driver
+  (`TINYRPC_FUZZ_STANDALONE=ON`, the default) so CI can replay corpus files.
+
+## Build
+
+```bash
+# Release build plus unit tests
+scripts/build.sh
+
+# Sanitizer builds
+scripts/build.sh asan
+scripts/build.sh tsan
+
+# Benchmarks and fuzz targets
+scripts/build.sh bench
+scripts/build.sh fuzz
+```
+
+Straight CMake usage:
+
+```bash
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_TESTS=ON
+cmake --build build/release -j
+ctest --test-dir build/release --output-on-failure
+```
+
+The core library is header only, so consuming code only needs:
+
+```cmake
+add_subdirectory(tinyrpc)
+target_link_libraries(your_target PRIVATE tinyrpc::tinyrpc)
+```
+
+## Implemented so far
+
+- Build system with all project options (tests, benchmark, fuzz, idlc,
+  ASAN/TSAN, Werror, debug symbols, log disable).
+- `ErrorCode`, `Expected<T, ErrorCode>`, `BufferView`, `Buffer`, `FdGuard`.
+- Codec primitives: little endian load/store, ZigZag, Varint with bounded
+  decoding, length prefixed strings, RPC frame encode/decode with hard size
+  limits and streaming frames rejected as `UNSUPPORTED_FRAME_TYPE`.
+- Unit tests, codec benchmarks and the first two fuzz entry points.
+
+Next: INI/JSON parsers, async logger, thread pool and memory pool, epoll
+reactor, connection pool, load balancer, HTTP admin service, `idlc`.
