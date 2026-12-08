@@ -92,6 +92,12 @@ enum class ErrorCode : std::uint16_t {
     HTTP_BODY_TOO_LARGE = 212,
     HTTP_METHOD_NOT_ALLOWED = 213,
     HTTP_TOO_MANY_HEADERS = 214,
+
+    // Synchronous HTTP client errors.
+    HTTP_CONNECTION_REFUSED = 215,
+    HTTP_PROTOCOL_UNSUPPORTED = 216,
+    HTTP_PARTIAL_RESPONSE = 217,
+    HTTP_MALFORMED_RESPONSE = 218,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -210,6 +216,14 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "IDL_INVALID_MAP_KEY_TYPE";
         case ErrorCode::IDL_INVALID_ONEOF_MEMBER:
             return "IDL_INVALID_ONEOF_MEMBER";
+        case ErrorCode::HTTP_CONNECTION_REFUSED:
+            return "HTTP_CONNECTION_REFUSED";
+        case ErrorCode::HTTP_PROTOCOL_UNSUPPORTED:
+            return "HTTP_PROTOCOL_UNSUPPORTED";
+        case ErrorCode::HTTP_PARTIAL_RESPONSE:
+            return "HTTP_PARTIAL_RESPONSE";
+        case ErrorCode::HTTP_MALFORMED_RESPONSE:
+            return "HTTP_MALFORMED_RESPONSE";
     }
     return "UNKNOWN_ERROR";
 }

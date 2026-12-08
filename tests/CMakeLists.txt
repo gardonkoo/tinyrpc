@@ -29,7 +29,8 @@ add_executable(tinyrpc_tests
     connection_pool_test.cpp
     multi_reactor_test.cpp
     http_test.cpp
-    idl_map_oneof_test.cpp)
+    idl_map_oneof_test.cpp
+    http_client_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
