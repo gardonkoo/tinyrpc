@@ -2,6 +2,7 @@
 #define TINYRPC_RPC_RPC_SERVER_HPP
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -183,6 +184,39 @@ public:
         }
     }
 
+    // Stops accepting new work, waits up to `grace` for requests that are
+    // already inside a handler to finish and write their response, then closes
+    // the reactor pool. Requests that arrive while draining are answered with
+    // OVERLOADED instead of being silently dropped. Idempotent.
+    void shutdown(std::chrono::milliseconds grace) {
+        if (shutdown_started_.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        draining_.store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + grace;
+        while (inflight_.load(std::memory_order_acquire) > 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const std::uint32_t remaining = inflight_.load(std::memory_order_acquire);
+        if (remaining > 0) {
+            TINYRPC_LOG_WARN("graceful shutdown timed out with %u request(s) in flight", remaining);
+        } else {
+            TINYRPC_LOG_INFO("graceful shutdown drained %zu reactor(s)", endpoints_.size());
+        }
+        if (owns_reactors_) {
+            stop();
+        } else {
+            TINYRPC_LOG_INFO("reactor is owned by the caller; stop the loop and call stop()");
+        }
+    }
+
+    bool draining() const noexcept { return draining_.load(std::memory_order_acquire); }
+
+    std::uint32_t inflight_requests() const noexcept {
+        return inflight_.load(std::memory_order_acquire);
+    }
+
     std::uint16_t port() const noexcept { return port_; }
 
     std::size_t service_count() const noexcept {
@@ -308,6 +342,19 @@ private:
             return false;
         }
 
+        if (draining_.load(std::memory_order_acquire)) {
+            codec::FrameHeader overloaded;
+            overloaded.type = codec::MessageType::UNARY_RESPONSE;
+            overloaded.status = codec::RpcStatus::OVERLOADED;
+            overloaded.request_id = frame.header.request_id;
+            const Buffer empty;
+            (void)connection.send_frame(overloaded, frame.service_name, frame.method_name,
+                                        empty.view());
+            note_failure();
+            return true;
+        }
+
+        inflight_.fetch_add(1, std::memory_order_acq_rel);
         note_request();
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
@@ -343,6 +390,7 @@ private:
 
         const Expected<void> sent =
             connection.send_frame(header, frame.service_name, frame.method_name, response.view());
+        inflight_.fetch_sub(1, std::memory_order_acq_rel);
         if (!sent) {
             TINYRPC_LOG_WARN("connection id=%llu response send failed: %s", connection.id(),
                              std::string(tinyrpc::to_string(sent.error())).c_str());
@@ -363,6 +411,9 @@ private:
     std::atomic<std::uint64_t> requests_{0};
     std::atomic<std::uint64_t> failures_{0};
     std::atomic<metrics::Registry*> metrics_{nullptr};
+    std::atomic<bool> draining_{false};
+    std::atomic<bool> shutdown_started_{false};
+    std::atomic<std::uint32_t> inflight_{0};
 };
 
 }  // namespace tinyrpc::rpc

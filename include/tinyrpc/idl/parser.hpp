@@ -1,6 +1,7 @@
 #ifndef TINYRPC_IDL_PARSER_HPP
 #define TINYRPC_IDL_PARSER_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -30,6 +31,8 @@ enum class TokenType : std::uint8_t {
     RPAREN,
     LBRACKET,
     RBRACKET,
+    LANGLE,
+    RANGLE,
     EQUALS,
     SEMICOLON,
     COMMA,
@@ -140,6 +143,14 @@ public:
             case ']':
                 ++offset_;
                 token.type = TokenType::RBRACKET;
+                return token;
+            case '<':
+                ++offset_;
+                token.type = TokenType::LANGLE;
+                return token;
+            case '>':
+                ++offset_;
+                token.type = TokenType::RANGLE;
                 return token;
             case '=':
                 ++offset_;
@@ -286,11 +297,21 @@ private:
         FieldLabel label = FieldLabel::OPTIONAL;
         std::uint32_t number = 0;
         bool packed = false;
+        bool is_map = false;
+        std::string key_type;
+        std::string value_type;
+        std::string oneof_name;
+    };
+
+    struct OneofSpec {
+        std::string name;
+        std::vector<std::uint32_t> members;
     };
 
     struct MessageSpec {
         std::string name;
         std::vector<FieldSpec> fields;
+        std::vector<OneofSpec> oneofs;
     };
 
     struct EnumValueSpec {
@@ -439,6 +460,20 @@ private:
             if (at(detail::TokenType::END)) {
                 return ErrorCode::IDL_SYNTAX_ERROR;
             }
+            if (at_keyword("map")) {
+                const Expected<void> parsed = parse_map_field(message);
+                if (!parsed) {
+                    return parsed.error();
+                }
+                continue;
+            }
+            if (at_keyword("oneof")) {
+                const Expected<void> parsed = parse_oneof(message);
+                if (!parsed) {
+                    return parsed.error();
+                }
+                continue;
+            }
             if (message.fields.size() >= IDL_MAX_FIELD_COUNT_PER_MESSAGE) {
                 return ErrorCode::LIMIT_EXCEEDED;
             }
@@ -545,6 +580,137 @@ private:
             break;
         }
         return expect(detail::TokenType::RBRACKET);
+    }
+
+    // Parses `map<K, V> name = number;` without an explicit label.
+    Expected<void> parse_map_field(MessageSpec& message) {
+        const Expected<void> consumed_map = advance();
+        if (!consumed_map) {
+            return consumed_map.error();
+        }
+        const Expected<void> open_angle = expect(detail::TokenType::LANGLE);
+        if (!open_angle) {
+            return open_angle.error();
+        }
+        Expected<std::string> key = read_dotted_name();
+        if (!key) {
+            return key.error();
+        }
+        const Expected<void> comma = expect(detail::TokenType::COMMA);
+        if (!comma) {
+            return comma.error();
+        }
+        Expected<std::string> value = read_dotted_name();
+        if (!value) {
+            return value.error();
+        }
+        const Expected<void> close_angle = expect(detail::TokenType::RANGLE);
+        if (!close_angle) {
+            return close_angle.error();
+        }
+        Expected<std::string> field_name = read_identifier();
+        if (!field_name) {
+            return field_name.error();
+        }
+        const Expected<void> equals = expect(detail::TokenType::EQUALS);
+        if (!equals) {
+            return equals.error();
+        }
+        Expected<std::int64_t> number = read_integer();
+        if (!number) {
+            return number.error();
+        }
+        if (number.value() <= 0 ||
+            static_cast<std::uint64_t>(number.value()) > MESSAGE_MAX_FIELD_NUMBER) {
+            return ErrorCode::IDL_INVALID_FIELD_NUMBER;
+        }
+        const Expected<void> terminated = expect(detail::TokenType::SEMICOLON);
+        if (!terminated) {
+            return terminated.error();
+        }
+
+        FieldSpec field;
+        field.is_map = true;
+        field.name = std::move(field_name.value());
+        field.key_type = std::move(key.value());
+        field.value_type = std::move(value.value());
+        field.number = static_cast<std::uint32_t>(number.value());
+        message.fields.push_back(std::move(field));
+        return make_ok();
+    }
+
+    // Parses a `oneof name { member; member; }` block. Members share one field
+    // number each and are mutually exclusive at runtime.
+    Expected<void> parse_oneof(MessageSpec& message) {
+        if (message.oneofs.size() >= IDL_MAX_ONEOF_COUNT_PER_MESSAGE) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        const Expected<void> consumed = advance();
+        if (!consumed) {
+            return consumed.error();
+        }
+        Expected<std::string> name = read_identifier();
+        if (!name) {
+            return name.error();
+        }
+        const Expected<void> opened = expect(detail::TokenType::LBRACE);
+        if (!opened) {
+            return opened.error();
+        }
+
+        OneofSpec oneof;
+        oneof.name = std::move(name.value());
+        while (!at(detail::TokenType::RBRACE)) {
+            if (at(detail::TokenType::END)) {
+                return ErrorCode::IDL_SYNTAX_ERROR;
+            }
+            if (oneof.members.size() >= IDL_MAX_ONEOF_MEMBER_COUNT) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            if (message.fields.size() >= IDL_MAX_FIELD_COUNT_PER_MESSAGE) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+
+            Expected<std::string> type = read_dotted_name();
+            if (!type) {
+                return type.error();
+            }
+            Expected<std::string> field_name = read_identifier();
+            if (!field_name) {
+                return field_name.error();
+            }
+            const Expected<void> equals = expect(detail::TokenType::EQUALS);
+            if (!equals) {
+                return equals.error();
+            }
+            Expected<std::int64_t> number = read_integer();
+            if (!number) {
+                return number.error();
+            }
+            if (number.value() <= 0 ||
+                static_cast<std::uint64_t>(number.value()) > MESSAGE_MAX_FIELD_NUMBER) {
+                return ErrorCode::IDL_INVALID_FIELD_NUMBER;
+            }
+            const Expected<void> terminated = expect(detail::TokenType::SEMICOLON);
+            if (!terminated) {
+                return terminated.error();
+            }
+
+            FieldSpec member;
+            member.type = std::move(type.value());
+            member.name = std::move(field_name.value());
+            member.number = static_cast<std::uint32_t>(number.value());
+            member.oneof_name = oneof.name;
+            oneof.members.push_back(member.number);
+            message.fields.push_back(std::move(member));
+        }
+
+        const Expected<void> closed = expect(detail::TokenType::RBRACE);
+        if (!closed) {
+            return closed.error();
+        }
+        message.oneofs.push_back(std::move(oneof));
+        return make_ok();
     }
 
     Expected<void> parse_enum() {
@@ -772,6 +938,30 @@ private:
             schema_.enums_[index].value_count = values.size();
         }
 
+        // Resolves a user written type name into a descriptor's type and links
+        // the message / enum descriptor when applicable.
+        auto resolve_type = [&](const std::string& type_name,
+                                FieldDescriptor& descriptor) -> Expected<void> {
+            FieldType builtin = FieldType::BOOL;
+            if (detail::builtin_field_type(type_name, builtin)) {
+                descriptor.type = builtin;
+                return make_ok();
+            }
+            const auto message_it = schema_.message_index_.find(type_name);
+            const auto enum_it = schema_.enum_index_.find(type_name);
+            if (message_it != schema_.message_index_.end()) {
+                descriptor.type = FieldType::MESSAGE;
+                descriptor.message_type = &schema_.messages_[message_it->second];
+                return make_ok();
+            }
+            if (enum_it != schema_.enum_index_.end()) {
+                descriptor.type = FieldType::ENUM;
+                descriptor.enum_type = &schema_.enums_[enum_it->second];
+                return make_ok();
+            }
+            return ErrorCode::IDL_UNKNOWN_TYPE;
+        };
+
         for (std::size_t index = 0; index < spec_.messages.size(); ++index) {
             const MessageSpec& message = spec_.messages[index];
             std::vector<FieldDescriptor>& block = schema_.field_blocks_[index];
@@ -785,21 +975,60 @@ private:
                 descriptor.number = field.number;
                 descriptor.label = field.label;
                 descriptor.packed = field.packed;
+                if (!field.oneof_name.empty()) {
+                    descriptor.oneof_name = schema_.intern(field.oneof_name);
+                }
 
-                FieldType builtin = FieldType::BOOL;
-                if (detail::builtin_field_type(field.type, builtin)) {
-                    descriptor.type = builtin;
+                if (field.is_map) {
+                    FieldType key_builtin = FieldType::BOOL;
+                    if (!detail::builtin_field_type(field.key_type, key_builtin) ||
+                        !is_map_key_type(key_builtin)) {
+                        return ErrorCode::IDL_INVALID_MAP_KEY_TYPE;
+                    }
+
+                    FieldDescriptor value_descriptor;
+                    const Expected<void> value_resolved =
+                        resolve_type(field.value_type, value_descriptor);
+                    if (!value_resolved) {
+                        return value_resolved.error();
+                    }
+
+                    std::vector<FieldDescriptor> entry_fields;
+                    FieldDescriptor key_field;
+                    key_field.name = schema_.intern("key");
+                    key_field.number = 1;
+                    key_field.type = key_builtin;
+                    key_field.label = FieldLabel::OPTIONAL;
+                    entry_fields.push_back(key_field);
+
+                    FieldDescriptor value_field;
+                    value_field.name = schema_.intern("value");
+                    value_field.number = 2;
+                    value_field.type = value_descriptor.type;
+                    value_field.message_type = value_descriptor.message_type;
+                    value_field.enum_type = value_descriptor.enum_type;
+                    value_field.label = FieldLabel::OPTIONAL;
+                    entry_fields.push_back(value_field);
+
+                    const std::string entry_name = message.name + "_" + field.name + "_entry";
+                    schema_.map_entry_field_blocks_.push_back(std::move(entry_fields));
+                    schema_.map_entries_.push_back(MessageDescriptor{});
+                    MessageDescriptor& entry = schema_.map_entries_.back();
+                    entry.name = schema_.intern(entry_name);
+                    entry.fields = schema_.map_entry_field_blocks_.back().data();
+                    entry.field_count = 2;
+
+                    descriptor.type = FieldType::MAP;
+                    descriptor.message_type = &entry;
+                    descriptor.key_type = key_builtin;
+                    descriptor.value_type = value_descriptor.type;
                 } else {
-                    const auto message_it = schema_.message_index_.find(field.type);
-                    const auto enum_it = schema_.enum_index_.find(field.type);
-                    if (message_it != schema_.message_index_.end()) {
-                        descriptor.type = FieldType::MESSAGE;
-                        descriptor.message_type = &schema_.messages_[message_it->second];
-                    } else if (enum_it != schema_.enum_index_.end()) {
-                        descriptor.type = FieldType::ENUM;
-                        descriptor.enum_type = &schema_.enums_[enum_it->second];
-                    } else {
-                        return ErrorCode::IDL_UNKNOWN_TYPE;
+                    const Expected<void> resolved = resolve_type(field.type, descriptor);
+                    if (!resolved) {
+                        return resolved.error();
+                    }
+                    if (!field.oneof_name.empty() && descriptor.type == FieldType::MAP) {
+                        return ErrorCode::IDL_INVALID_ONEOF_MEMBER;
                     }
                 }
 
@@ -807,14 +1036,42 @@ private:
                     !(descriptor.label == FieldLabel::REPEATED && is_packable(descriptor.type))) {
                     return ErrorCode::IDL_SYNTAX_ERROR;
                 }
+                if (!field.oneof_name.empty() && descriptor.label != FieldLabel::OPTIONAL) {
+                    return ErrorCode::IDL_INVALID_ONEOF_MEMBER;
+                }
                 if (!numbers.insert(descriptor.number).second ||
                     !names.insert(descriptor.name).second) {
                     return ErrorCode::IDL_DUPLICATE_FIELD;
                 }
                 block.push_back(descriptor);
             }
+
+            std::vector<OneofDescriptor> oneof_descriptors;
+            std::vector<std::uint32_t> member_block;
+            for (const OneofSpec& oneof : message.oneofs) {
+                OneofDescriptor descriptor;
+                descriptor.name = schema_.intern(oneof.name);
+                const std::size_t start = member_block.size();
+                for (const std::uint32_t member_number : oneof.members) {
+                    if (block.end() == std::find_if(block.begin(), block.end(),
+                                                    [member_number](const FieldDescriptor& f) {
+                                                        return f.number == member_number;
+                                                    })) {
+                        return ErrorCode::IDL_DUPLICATE_FIELD;
+                    }
+                    member_block.push_back(member_number);
+                }
+                descriptor.members = member_block.data() + start;
+                descriptor.member_count = oneof.members.size();
+                oneof_descriptors.push_back(descriptor);
+            }
+            schema_.oneof_descriptor_blocks_.push_back(std::move(oneof_descriptors));
+            schema_.oneof_member_blocks_.push_back(std::move(member_block));
+
             schema_.messages_[index].fields = block.data();
             schema_.messages_[index].field_count = block.size();
+            schema_.messages_[index].oneofs = schema_.oneof_descriptor_blocks_[index].data();
+            schema_.messages_[index].oneof_count = schema_.oneof_descriptor_blocks_[index].size();
         }
 
         for (std::size_t index = 0; index < spec_.services.size(); ++index) {

@@ -81,6 +81,10 @@ public:
             return ErrorCode::SOCKET_ERROR;
         }
         TINYRPC_LOG_DEBUG("reactor opened: epoll_fd=%d wake_fd=%d", epoll_.get(), wake_.get());
+        // The running flag is armed here rather than in run(): a stop() that
+        // lands before the thread enters run() must still win, otherwise the
+        // loop would re-arm itself and never exit.
+        running_.store(true, std::memory_order_release);
         return make_ok();
     }
 
@@ -130,7 +134,6 @@ public:
         if (!is_open()) {
             return ErrorCode::INVALID_ARGUMENT;
         }
-        running_.store(true, std::memory_order_release);
         epoll_event events[REACTOR_MAX_EVENT_COUNT];
         while (running_.load(std::memory_order_acquire)) {
             const int ready =

@@ -1,6 +1,7 @@
 #ifndef TINYRPC_HTTP_ADMIN_SERVER_HPP
 #define TINYRPC_HTTP_ADMIN_SERVER_HPP
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -58,6 +59,10 @@ public:
     Expected<void> start(std::string_view ip, std::uint16_t port) { return http_.start(ip, port); }
 
     void stop() { http_.stop(); }
+
+    // Stops serving and waits for in-flight responses; the reactor owner still
+    // calls stop() after its loop exits.
+    void drain(std::chrono::milliseconds grace) { http_.drain(grace); }
 
     std::uint16_t port() const noexcept { return http_.port(); }
 

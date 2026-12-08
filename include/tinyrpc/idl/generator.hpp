@@ -61,20 +61,41 @@ inline const char* cpp_scalar_type(FieldType type) noexcept {
             return "std::string";
         case FieldType::ENUM:
         case FieldType::MESSAGE:
+        case FieldType::MAP:
             break;
     }
     return "void";
 }
 
-inline std::string cpp_value_type(const FieldDescriptor& field) {
-    std::string inner;
-    if (field.type == FieldType::ENUM) {
-        inner = field.enum_type != nullptr ? std::string(field.enum_type->name) : "std::int32_t";
-    } else if (field.type == FieldType::MESSAGE) {
-        inner = field.message_type != nullptr ? std::string(field.message_type->name) : "void";
-    } else {
-        inner = cpp_scalar_type(field.type);
+inline std::string cpp_inner_type(FieldType type, const EnumDescriptor* enum_type,
+                                  const MessageDescriptor* message_type) {
+    if (type == FieldType::ENUM) {
+        return enum_type != nullptr ? std::string(enum_type->name) : "std::int32_t";
     }
+    if (type == FieldType::MESSAGE) {
+        return message_type != nullptr ? std::string(message_type->name) : "void";
+    }
+    return cpp_scalar_type(type);
+}
+
+inline std::string cpp_map_value_type(const FieldDescriptor& field) {
+    const MessageDescriptor* entry = field.message_type;
+    std::string value_inner = "std::int32_t";
+    if (entry != nullptr) {
+        const FieldDescriptor* value_desc = entry->find_field(2);
+        if (value_desc != nullptr) {
+            value_inner =
+                cpp_inner_type(value_desc->type, value_desc->enum_type, value_desc->message_type);
+        }
+    }
+    return std::string("std::map<") + cpp_scalar_type(field.key_type) + ", " + value_inner + ">";
+}
+
+inline std::string cpp_value_type(const FieldDescriptor& field) {
+    if (field.type == FieldType::MAP) {
+        return cpp_map_value_type(field);
+    }
+    const std::string inner = cpp_inner_type(field.type, field.enum_type, field.message_type);
     switch (field.label) {
         case FieldLabel::OPTIONAL:
             return "std::optional<" + inner + ">";
@@ -111,6 +132,7 @@ inline const char* field_setter(FieldType type) noexcept {
         case FieldType::BYTES:
             return "set_bytes";
         case FieldType::MESSAGE:
+        case FieldType::MAP:
             break;
     }
     return "set_int64";
@@ -141,6 +163,7 @@ inline std::string setter_argument(FieldType type, std::string_view expression) 
         case FieldType::DOUBLE:
             return "static_cast<double>(" + source + ")";
         case FieldType::MESSAGE:
+        case FieldType::MAP:
             break;
     }
     return source;
@@ -179,9 +202,40 @@ inline std::string reader_expression(FieldType type, std::string_view source) {
             return value + ".as_string()";
         case FieldType::ENUM:
         case FieldType::MESSAGE:
+        case FieldType::MAP:
             break;
     }
     return value + ".as_int64()";
+}
+
+// Field numbers of the other members of this field's oneof group, if any.
+inline std::vector<std::uint32_t> oneof_siblings(const MessageDescriptor& message,
+                                                 const FieldDescriptor& field) {
+    std::vector<std::uint32_t> result;
+    if (field.oneof_name.empty()) {
+        return result;
+    }
+    const OneofDescriptor* oneof = message.find_oneof(field.oneof_name);
+    if (oneof == nullptr) {
+        return result;
+    }
+    for (std::size_t index = 0; index < oneof->member_count; ++index) {
+        if (oneof->members[index] != field.number) {
+            result.push_back(oneof->members[index]);
+        }
+    }
+    return result;
+}
+
+// Reads a scalar / enum field from a FieldValue expression, applying the enum
+// cast when needed.
+inline std::string typed_reader(const FieldDescriptor& desc, std::string_view source) {
+    if (desc.type == FieldType::ENUM) {
+        return "static_cast<" +
+               std::string(desc.enum_type != nullptr ? desc.enum_type->name : "std::int32_t") +
+               ">(" + std::string(source) + ".as_int64())";
+    }
+    return reader_expression(desc.type, source);
 }
 
 // Emits messages in dependency order so a struct can hold nested messages by
@@ -207,10 +261,19 @@ inline Expected<void> order_messages(const Schema& schema,
         mark = 1;
         for (std::size_t index = 0; index < message->field_count; ++index) {
             const FieldDescriptor& field = message->fields[index];
-            if (field.type != FieldType::MESSAGE || field.message_type == nullptr) {
+            const MessageDescriptor* nested = nullptr;
+            if (field.type == FieldType::MESSAGE) {
+                nested = field.message_type;
+            } else if (field.type == FieldType::MAP && field.message_type != nullptr) {
+                const FieldDescriptor* value_desc = field.message_type->find_field(2);
+                if (value_desc != nullptr && value_desc->type == FieldType::MESSAGE) {
+                    nested = value_desc->message_type;
+                }
+            }
+            if (nested == nullptr) {
                 continue;
             }
-            const auto it = by_name.find(field.message_type->name);
+            const auto it = by_name.find(nested->name);
             if (it == by_name.end()) {
                 return ErrorCode::IDL_UNKNOWN_TYPE;
             }
@@ -283,6 +346,39 @@ inline void emit_to_message(std::string& out, const MessageDescriptor& message) 
         const std::string number = std::to_string(field.number);
         const std::string member = "value." + std::string(field.name);
 
+        if (field.type == FieldType::MAP) {
+            const MessageDescriptor* entry = field.message_type;
+            const FieldDescriptor* key_desc = entry != nullptr ? entry->find_field(1) : nullptr;
+            const FieldDescriptor* value_desc = entry != nullptr ? entry->find_field(2) : nullptr;
+            out += "    for (const auto& map_entry : " + member + ") {\n";
+            out += "        const tinyrpc::idl::MessageDescriptor* entry_desc = " + name +
+                   "::descriptor(schema)->find_field(" + number + ")->message_type;\n";
+            out += "        tinyrpc::idl::DynamicMessage entry(entry_desc);\n";
+            if (key_desc != nullptr) {
+                out += "        entry.mutable_field(1)->" +
+                       std::string(field_setter(key_desc->type)) + "(" +
+                       setter_argument(key_desc->type, "map_entry.first") + ");\n";
+            }
+            if (value_desc != nullptr) {
+                if (value_desc->type == FieldType::MESSAGE) {
+                    out +=
+                        "        tinyrpc::idl::DynamicMessage& entry_nested = "
+                        "entry.mutable_field(2)->mutable_message(" +
+                        std::string(value_desc->message_type->name) + "::descriptor(schema));\n";
+                    out += "        to_message(map_entry.second, entry_nested, schema);\n";
+                } else {
+                    out += "        entry.mutable_field(2)->" +
+                           std::string(field_setter(value_desc->type)) + "(" +
+                           setter_argument(value_desc->type, "map_entry.second") + ");\n";
+                }
+            }
+            out += "        out.mutable_field(" + number +
+                   ")->add_element().set_message(std::make_unique<tinyrpc::idl::DynamicMessage>("
+                   "std::move(entry)));\n";
+            out += "    }\n";
+            continue;
+        }
+
         if (field.type == FieldType::MESSAGE) {
             const std::string nested(field.message_type->name);
             switch (field.label) {
@@ -313,12 +409,17 @@ inline void emit_to_message(std::string& out, const MessageDescriptor& message) 
                 out += "    out.mutable_field(" + number + ")->" + setter + "(" +
                        setter_argument(field.type, member) + ");\n";
                 break;
-            case FieldLabel::OPTIONAL:
+            case FieldLabel::OPTIONAL: {
+                const std::vector<std::uint32_t> siblings = oneof_siblings(message, field);
                 out += "    if (" + member + ".has_value()) {\n";
+                for (const std::uint32_t sibling : siblings) {
+                    out += "        out.mutable_field(" + std::to_string(sibling) + ")->clear();\n";
+                }
                 out += "        out.mutable_field(" + number + ")->" + setter + "(" +
                        setter_argument(field.type, "*" + member) + ");\n";
                 append_line(out, "    }");
                 break;
+            }
             case FieldLabel::REPEATED:
                 out += "    for (const auto& element : " + member + ") {\n";
                 out += "        out.mutable_field(" + number + ")->add_element()." + setter + "(" +
@@ -350,6 +451,54 @@ inline void emit_from_message(std::string& out, const MessageDescriptor& message
         append_line(out, "    {");
         append_line(
             out, "        const tinyrpc::idl::FieldValue* field = in.find_field(" + number + ");");
+
+        if (field.type == FieldType::MAP) {
+            const MessageDescriptor* entry = field.message_type;
+            const FieldDescriptor* key_desc = entry != nullptr ? entry->find_field(1) : nullptr;
+            const FieldDescriptor* value_desc = entry != nullptr ? entry->find_field(2) : nullptr;
+            out += "        if (field != nullptr) {\n";
+            out += "            " + member + ".clear();\n";
+            out +=
+                "            for (std::size_t index = 0; index < field->element_count(); ++index) "
+                "{\n";
+            out +=
+                "                const tinyrpc::idl::FieldValue& entry = field->element(index);\n";
+            out += "                if (entry.message() == nullptr) {\n";
+            out += "                    return tinyrpc::ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;\n";
+            out += "                }\n";
+            out +=
+                "                const tinyrpc::idl::FieldValue* entry_key = "
+                "entry.message()->find_field(1);\n";
+            out +=
+                "                const tinyrpc::idl::FieldValue* entry_value = "
+                "entry.message()->find_field(2);\n";
+            out += "                if (entry_key == nullptr || entry_value == nullptr) {\n";
+            out += "                    return tinyrpc::ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;\n";
+            out += "                }\n";
+            if (key_desc != nullptr) {
+                const std::string key_expr = typed_reader(*key_desc, "(*entry_key)");
+                if (value_desc != nullptr && value_desc->type == FieldType::MESSAGE) {
+                    const std::string nested_type = std::string(value_desc->message_type->name);
+                    out += "                " + nested_type + " entry_nested;\n";
+                    out +=
+                        "                const tinyrpc::Expected<void> converted = "
+                        "from_message(*entry_value->message(), entry_nested, schema);\n";
+                    out += "                if (!converted) {\n";
+                    out += "                    return converted.error();\n";
+                    out += "                }\n";
+                    out += "                " + member + "[" + key_expr +
+                           "] = std::move(entry_nested);\n";
+                } else if (value_desc != nullptr) {
+                    const std::string value_expr = typed_reader(*value_desc, "(*entry_value)");
+                    out +=
+                        "                " + member + "[" + key_expr + "] = " + value_expr + ";\n";
+                }
+            }
+            out += "            }\n";
+            out += "        }\n";
+            append_line(out, "    }");
+            continue;
+        }
 
         if (field.type == FieldType::MESSAGE) {
             switch (field.label) {
@@ -530,6 +679,7 @@ inline Expected<std::string> generate_header(const Schema& schema,
     out.push_back('\n');
     detail::append_line(out, "#include <cstddef>");
     detail::append_line(out, "#include <cstdint>");
+    detail::append_line(out, "#include <map>");
     detail::append_line(out, "#include <optional>");
     detail::append_line(out, "#include <string>");
     detail::append_line(out, "#include <string_view>");

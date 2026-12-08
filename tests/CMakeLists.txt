@@ -28,7 +28,12 @@ add_executable(tinyrpc_tests
     rpc_server_test.cpp
     connection_pool_test.cpp
     multi_reactor_test.cpp
-    http_test.cpp)
+    http_test.cpp
+    idl_map_oneof_test.cpp
+    http_client_test.cpp
+    http_keepalive_test.cpp
+    examples_config_test.cpp
+    graceful_shutdown_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -74,4 +79,41 @@ if(TARGET idlc)
         PRIVATE GTest::gtest_main Threads::Threads)
 
     gtest_discover_tests(tinyrpc_idlc_generated_tests DISCOVERY_TIMEOUT 30)
+
+    # End to end check for map / oneof support: idlc turns tests/data/map_oneof.idl
+    # into typed headers, and the test below compiles and exercises them.
+    set(TINYRPC_FEATURES_IDL "${CMAKE_CURRENT_SOURCE_DIR}/data/map_oneof.idl")
+    set(TINYRPC_FEATURES_HEADER "${TINYRPC_GENERATED_DIR}/map_oneof.idl.hpp")
+    set(TINYRPC_FEATURES_CLIENT_HEADER "${TINYRPC_GENERATED_DIR}/map_oneof.idl.client.hpp")
+    set(TINYRPC_FEATURES_SERVER_HEADER "${TINYRPC_GENERATED_DIR}/map_oneof.idl.server.hpp")
+
+    add_custom_command(
+        OUTPUT "${TINYRPC_FEATURES_HEADER}" "${TINYRPC_FEATURES_CLIENT_HEADER}"
+               "${TINYRPC_FEATURES_SERVER_HEADER}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${TINYRPC_GENERATED_DIR}"
+        COMMAND $<TARGET_FILE:idlc>
+                --input "${TINYRPC_FEATURES_IDL}"
+                --output "${TINYRPC_FEATURES_HEADER}"
+                --client-output "${TINYRPC_FEATURES_CLIENT_HEADER}"
+                --server-output "${TINYRPC_FEATURES_SERVER_HEADER}"
+                --namespace demo::features
+                --guard TINYRPC_GENERATED_MAP_ONEOF_IDL_HPP_
+        DEPENDS idlc "${TINYRPC_FEATURES_IDL}"
+        COMMENT "Generating typed, client and server headers from map_oneof.idl"
+        VERBATIM)
+
+    add_executable(tinyrpc_idlc_features_generated_tests
+        idl_map_oneof_generated_test.cpp
+        "${TINYRPC_FEATURES_HEADER}"
+        "${TINYRPC_FEATURES_CLIENT_HEADER}"
+        "${TINYRPC_FEATURES_SERVER_HEADER}")
+    tinyrpc_apply_build_options(tinyrpc_idlc_features_generated_tests)
+    target_include_directories(tinyrpc_idlc_features_generated_tests
+        PRIVATE "${TINYRPC_GENERATED_DIR}")
+    target_compile_definitions(tinyrpc_idlc_features_generated_tests
+        PRIVATE TINYRPC_TEST_FEATURES_IDL_PATH="${TINYRPC_FEATURES_IDL}")
+    target_link_libraries(tinyrpc_idlc_features_generated_tests
+        PRIVATE GTest::gtest_main Threads::Threads)
+
+    gtest_discover_tests(tinyrpc_idlc_features_generated_tests DISCOVERY_TIMEOUT 30)
 endif()

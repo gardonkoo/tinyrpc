@@ -96,6 +96,87 @@ Expected<void> validate_required_internal(const DynamicMessage& message, std::si
 Expected<void> decode_message_internal(BufferView input, DynamicMessage& message,
                                        std::size_t depth);
 
+// Compares two map key values according to the key scalar type.
+inline bool map_key_equal(const FieldValue& left, const FieldValue& right,
+                          FieldType key_type) noexcept {
+    switch (key_type) {
+        case FieldType::BOOL:
+            return left.as_bool() == right.as_bool();
+        case FieldType::INT32:
+        case FieldType::INT64:
+        case FieldType::SINT32:
+        case FieldType::SINT64:
+        case FieldType::SFIXED32:
+        case FieldType::SFIXED64:
+        case FieldType::ENUM:
+            return left.as_int64() == right.as_int64();
+        case FieldType::UINT32:
+        case FieldType::UINT64:
+        case FieldType::FIXED32:
+        case FieldType::FIXED64:
+            return left.as_uint64() == right.as_uint64();
+        case FieldType::STRING:
+            return left.as_string() == right.as_string();
+        default:
+            return false;
+    }
+}
+
+inline const FieldValue* entry_key(const DynamicMessage& entry) noexcept {
+    if (entry.descriptor() == nullptr) {
+        return nullptr;
+    }
+    return entry.find_field(1);
+}
+
+// Inserts a decoded map entry, overwriting the existing entry that shares the
+// same key. Wire duplicates therefore resolve to last-wins, matching the
+// protobuf map semantic.
+inline Expected<void> upsert_map_entry(FieldValue& map_value, const FieldDescriptor& field,
+                                       std::unique_ptr<DynamicMessage> entry) {
+    const FieldValue* incoming_key = entry_key(*entry);
+    if (incoming_key == nullptr) {
+        return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+    }
+    for (std::size_t index = 0; index < map_value.element_count(); ++index) {
+        const DynamicMessage* existing = map_value.element(index).message();
+        if (existing == nullptr) {
+            return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+        }
+        const FieldValue* existing_key = entry_key(*existing);
+        if (existing_key != nullptr &&
+            map_key_equal(*existing_key, *incoming_key, field.key_type)) {
+            map_value.element(index).set_message(std::move(entry));
+            return make_ok();
+        }
+    }
+    if (map_value.element_count() >= MESSAGE_MAX_MAP_ENTRIES) {
+        return ErrorCode::LIMIT_EXCEEDED;
+    }
+    map_value.add_element().set_message(std::move(entry));
+    return make_ok();
+}
+
+// Clears every member of the active member's oneof group except the active
+// member itself, so the serialized form carries a single oneof value.
+inline void clear_oneof_siblings(const MessageDescriptor& descriptor, DynamicMessage& message,
+                                 const FieldDescriptor& active) {
+    const OneofDescriptor* oneof = descriptor.find_oneof(active.oneof_name);
+    if (oneof == nullptr) {
+        return;
+    }
+    for (std::size_t index = 0; index < oneof->member_count; ++index) {
+        const std::uint32_t member_number = oneof->members[index];
+        if (member_number == active.number) {
+            continue;
+        }
+        FieldValue* sibling = message.mutable_field(member_number);
+        if (sibling != nullptr) {
+            sibling->clear();
+        }
+    }
+}
+
 // Appends the raw value of one field occurrence, without its tag.
 inline Expected<void> append_scalar(const FieldDescriptor& field, const FieldValue& value,
                                     Buffer& output, std::size_t depth) {
@@ -190,7 +271,8 @@ inline Expected<void> append_scalar(const FieldDescriptor& field, const FieldVal
             return make_ok();
         }
 
-        case FieldType::MESSAGE: {
+        case FieldType::MESSAGE:
+        case FieldType::MAP: {
             const DynamicMessage* nested = value.message();
             if (nested == nullptr) {
                 return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
@@ -222,6 +304,31 @@ inline Expected<void> encode_message_internal(const DynamicMessage& message, Buf
         const FieldValue& value = message.field_at(index);
         if (field.number == 0 || field.number > MESSAGE_MAX_FIELD_NUMBER) {
             return ErrorCode::INVALID_ARGUMENT;
+        }
+
+        if (field.type == FieldType::MAP) {
+            const std::size_t count = value.element_count();
+            if (count == 0) {
+                continue;
+            }
+            if (count > MESSAGE_MAX_MAP_ENTRIES) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            for (std::size_t element = 0; element < count; ++element) {
+                const DynamicMessage* entry = value.element(element).message();
+                if (entry == nullptr) {
+                    return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+                }
+                Buffer encoded_entry;
+                const Expected<void> encoded_entry_result =
+                    encode_message_internal(*entry, encoded_entry, depth + 1);
+                if (!encoded_entry_result) {
+                    return encoded_entry_result.error();
+                }
+                append_tag(field.number, WireType::LENGTH_DELIMITED, output);
+                codec::append_length_prefixed(encoded_entry.view(), output);
+            }
+            continue;
         }
 
         if (field.label == FieldLabel::REPEATED) {
@@ -286,6 +393,22 @@ inline Expected<void> validate_required_internal(const DynamicMessage& message, 
 
         if (field.label == FieldLabel::REQUIRED && !present) {
             return ErrorCode::MESSAGE_MISSING_REQUIRED_FIELD;
+        }
+        if (field.type == FieldType::MAP) {
+            if (field.message_type == nullptr) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            for (std::size_t element = 0; element < value.element_count(); ++element) {
+                const DynamicMessage* entry = value.element(element).message();
+                if (entry == nullptr) {
+                    return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+                }
+                const Expected<void> validated = validate_required_internal(*entry, depth + 1);
+                if (!validated) {
+                    return validated.error();
+                }
+            }
+            continue;
         }
         if (field.type == FieldType::MESSAGE) {
             if (field.message_type == nullptr) {
@@ -530,7 +653,8 @@ inline Expected<void> read_value(const FieldDescriptor& field, BufferView& input
             return make_ok();
         }
 
-        case FieldType::MESSAGE: {
+        case FieldType::MESSAGE:
+        case FieldType::MAP: {
             if (depth + 1 > MESSAGE_MAX_NESTING_DEPTH) {
                 return ErrorCode::LIMIT_EXCEEDED;
             }
@@ -617,6 +741,33 @@ inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& 
             return ErrorCode::MESSAGE_INVALID_TAG;
         }
 
+        if (field->type == FieldType::MAP) {
+            if (depth + 1 > MESSAGE_MAX_NESTING_DEPTH) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            if (field->message_type == nullptr) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            BufferView encoded;
+            const Expected<std::size_t> consumed =
+                codec::decode_length_prefixed(remaining, RPC_FRAME_MAX_PAYLOAD_SIZE, encoded);
+            if (!consumed) {
+                return consumed.error();
+            }
+            remaining = remaining.drop(consumed.value());
+
+            auto nested = std::make_unique<DynamicMessage>(field->message_type);
+            const Expected<void> decoded = decode_message_internal(encoded, *nested, depth + 1);
+            if (!decoded) {
+                return decoded.error();
+            }
+            const Expected<void> upsert = upsert_map_entry(*target, *field, std::move(nested));
+            if (!upsert) {
+                return upsert.error();
+            }
+            continue;
+        }
+
         if (field->label == FieldLabel::REPEATED && is_packable(field->type) &&
             wire == WireType::LENGTH_DELIMITED) {
             BufferView packed;
@@ -662,6 +813,9 @@ inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& 
         const Expected<void> read = read_value(*field, remaining, value, depth);
         if (!read) {
             return read.error();
+        }
+        if (!field->oneof_name.empty()) {
+            clear_oneof_siblings(*descriptor, message, *field);
         }
         *target = std::move(value);
     }

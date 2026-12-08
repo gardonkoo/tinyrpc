@@ -1,0 +1,263 @@
+# Wire codec specification
+
+This document specifies the RPC frame format, varint / ZigZag encoding, the
+per-message upper bounds and the validation checkpoints implemented in
+`include/tinyrpc/codec/` and `include/tinyrpc/constants.hpp`. Numbers are
+taken from those headers; unmatched values are rejected with the listed
+`ErrorCode`.
+
+## 1. Frame header
+
+Every frame starts with a fixed 20-byte header. All multi-byte integers are
+serialized **little-endian**.
+
+| Offset | Length | Field | Type / byte order | Meaning |
+| --- | --- | --- | --- | --- |
+| 0 | 2 | `magic` | `u16`, LE | Must be `RPC_FRAME_MAGIC = 0x5452` (ASCII `'T'`, `'R'`). |
+| 2 | 1 | `version` | `u8` | Must be `RPC_FRAME_VERSION = 1`. |
+| 3 | 1 | `type` | `u8` | Message type discriminator, see 1.1. |
+| 4 | 1 | `flags` | `u8` | Frame flags; only bit `0x01` (`END_STREAM`) is defined, reserved bits `0xFE` must be zero. |
+| 5 | 1 | `status` | `u8` | Application status carried by response frames, see 1.2. |
+| 6 | 2 | `reserved` | `u16`, LE | Must be zero. |
+| 8 | 8 | `request_id` | `u64`, LE | Client-generated correlation id; echoed back on the response frame. |
+| 16 | 4 | `frame_size` | `u32`, LE | Total frame size in bytes, **including** this 20-byte header. |
+
+### 1.1 Message types (`type`)
+
+| Value | Name | Description |
+| --- | --- | --- |
+| 1 | `UNARY_REQUEST` | One request frame. |
+| 2 | `UNARY_RESPONSE` | One response frame. |
+| 3 | `STREAM_START` | Reserved: server streaming start. |
+| 4 | `STREAM_MESSAGE` | Reserved: streamed message. |
+| 5 | `STREAM_END` | Reserved: stream end. |
+| 6 | `STREAM_CANCEL` | Reserved: stream cancel. |
+| 7 | `PING` | Reserved: ping/keepalive probe. |
+
+The base revision produces and consumes only `UNARY_REQUEST` and
+`UNARY_RESPONSE`. Stream types and `PING` are recognized but rejected with
+`UNSUPPORTED_FRAME_TYPE`, so a v1 peer never misinterprets a future message.
+
+### 1.2 Wire status (`status`)
+
+| Value | Name |
+| --- | --- |
+| 0 | `OK` |
+| 1 | `INVALID_REQUEST` |
+| 2 | `SERVICE_NOT_FOUND` |
+| 3 | `METHOD_NOT_FOUND` |
+| 4 | `DEADLINE_EXCEEDED` |
+| 5 | `OVERLOADED` |
+| 6 | `INTERNAL_ERROR` |
+| 7 | `NOT_SUPPORTED` |
+| 8 | `CANCELLED` |
+
+### 1.3 Frame body
+
+After the header, a unary frame body is:
+
+1. Varint-encoded `service_name_length`, then `service_name_length` raw
+   bytes.
+2. Varint-encoded `method_name_length`, then `method_name_length` raw
+   bytes.
+3. Remaining bytes are the opaque payload.
+
+## 2. Varint encoding
+
+Unsigned integers are encoded as LEB128 varints (`codec/varint.hpp`):
+
+- Each byte carries 7 payload bits in bits 0..6. Bit 7 is the continuation
+  bit: `1` means more varint bytes follow, `0` marks the last byte.
+- The least significant group of 7 bits comes first.
+- A varint is at most `VARINT_MAX_ENCODED_BYTES = 10` bytes, enough for a
+  64-bit value.
+- The 10th byte may only use its lowest bit; any other payload bit means the
+  value overflows 64 bits.
+
+### 2.1 Examples
+
+| Value | Encoding (hex) | Notes |
+| --- | --- | --- |
+| 0 | `00` | Single byte, continuation bit clear. |
+| 1 | `01` | |
+| 127 | `7F` | Largest one-byte varint. |
+| 128 | `80 01` | Low 7 bits `0x00` with continuation; next byte `0x01`. |
+| 300 | `AC 02` | 300 = `0b100101100`: low 7 bits `0x2C` → `0xAC`, next `0x02`. |
+| 16384 | `80 80 01` | |
+
+### 2.2 Decode failure modes
+
+| Condition | Error code |
+| --- | --- |
+| Input ends before the terminator byte is seen (`TRUNCATED`) | `TRUNCATED` |
+| More than 10 continuation bytes | `MALFORMED_VARINT` |
+| 10th byte carries payload bits outside a 64-bit value | `VALUE_OVERFLOW` |
+
+## 3. ZigZag encoding
+
+Signed integers travel as ZigZag plus varint (`codec/zigzag.hpp`). ZigZag
+maps small-magnitude signed values (positive or negative) onto small
+unsigned values:
+
+```
+0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, 2 -> 4, ...
+```
+
+Encode (32-bit): `encoded = (n << 1) ^ (n >> 31)`.
+Decode: `magnitude = encoded >> 1`; odd `encoded` gives `-magnitude - 1`,
+even gives `magnitude`. The 64-bit variants follow the same rule on 64-bit
+words.
+
+### 3.1 Examples
+
+| Signed value | ZigZag unsigned | Varint bytes |
+| --- | --- | --- |
+| 0 | 0 | `00` |
+| -1 | 1 | `01` |
+| 1 | 2 | `02` |
+| -2 | 3 | `03` |
+| 2 | 4 | `04` |
+| -12345 | 24689 | `F1 C0 01` |
+
+`sint32` decoding additionally rejects a raw value above `0xFFFFFFFF` with
+`VALUE_OVERFLOW`.
+
+## 4. Length-prefixed byte strings
+
+A byte string is a varint length followed by that many raw bytes
+(`decode_length_prefixed` / `append_length_prefixed`):
+
+- The length is decoded before any allocation.
+- A length above the caller-supplied `max_length` is rejected with
+  `LIMIT_EXCEEDED` before the bytes are touched.
+- Declared length greater than the remaining input is `TRUNCATED`.
+
+### 4.1 Map fields
+
+A `map<K, V>` field travels as a repeated synthetic entry message, matching
+the protobuf map layout:
+
+- Each entry is itself a length-delimited message carried under the map
+  field's field number. Inside the entry, the key is field `1` and the value
+  is field `2`, both `optional`.
+- An empty map serializes to nothing. On decode, entries that share a key
+  are deduplicated: the later entry on the wire overwrites the earlier one
+  (last-wins).
+- Key types are the scalar integral types and `string`; messages, enums,
+  `bytes`, `float` and `double` are rejected by the parser with
+  `IDL_INVALID_MAP_KEY_TYPE`.
+
+### 4.2 Oneof groups
+
+A `oneof` groups fields that are mutually exclusive:
+
+- Every member keeps its own field number, and only the active member is
+  serialized. Setting one member clears the rest of the group.
+- On decode, when a second member of the same oneof appears, the previously
+  active member is cleared and the new member wins (last-wins on the wire).
+- A oneof member cannot be `repeated` or `required`, and a map cannot be a
+  oneof member.
+
+## 5. Size limits
+
+### 5.1 Frame and connection limits
+
+| Limit | Value | Constant |
+| --- | --- | --- |
+| Frame header size | 20 bytes | `RPC_FRAME_HEADER_SIZE` |
+| Maximum total frame size | 8 MiB | `RPC_FRAME_MAX_TOTAL_SIZE` |
+| Maximum payload size | 8 MiB − 20 bytes | `RPC_FRAME_MAX_PAYLOAD_SIZE` |
+| Maximum service name length | 128 bytes | `RPC_MAX_SERVICE_NAME_LENGTH` |
+| Maximum method name length | 128 bytes | `RPC_MAX_METHOD_NAME_LENGTH` |
+| Maximum varint length | 10 bytes | `VARINT_MAX_ENCODED_BYTES` |
+
+### 5.2 Message serialization limits (IDL message codec)
+
+| Limit | Value | Constant |
+| --- | --- | --- |
+| Maximum field number | `(1 << 29) - 1` | `MESSAGE_MAX_FIELD_NUMBER` |
+| Maximum nesting depth | 16 | `MESSAGE_MAX_NESTING_DEPTH` |
+| Maximum repeated elements | 65536 | `MESSAGE_MAX_REPEATED_ELEMENTS` |
+| Maximum map entries | 65536 | `MESSAGE_MAX_MAP_ENTRIES` |
+| Maximum string/bytes length | 1 MiB | `MESSAGE_MAX_STRING_BYTES` |
+
+### 5.3 IDL source limits
+
+| Limit | Value | Constant |
+| --- | --- | --- |
+| Source size | 1 MiB | `IDL_MAX_SOURCE_SIZE` |
+| Identifier length | 128 bytes | `IDL_MAX_IDENTIFIER_LENGTH` |
+| Messages per source | 256 | `IDL_MAX_MESSAGE_COUNT` |
+| Fields per message | 256 | `IDL_MAX_FIELD_COUNT_PER_MESSAGE` |
+| Enums per source | 128 | `IDL_MAX_ENUM_COUNT` |
+| Enum values per enum | 256 | `IDL_MAX_ENUM_VALUE_COUNT` |
+| Services per source | 64 | `IDL_MAX_SERVICE_COUNT` |
+| Methods per service | 128 | `IDL_MAX_METHOD_COUNT_PER_SERVICE` |
+| Oneof blocks per message | 16 | `IDL_MAX_ONEOF_COUNT_PER_MESSAGE` |
+| Members per oneof | 64 | `IDL_MAX_ONEOF_MEMBER_COUNT` |
+
+## 6. Header validation checkpoints
+
+`decode_frame_header(BufferView)` parses and validates only the 20-byte
+header; the full frame does not need to be buffered yet.
+
+| # | Check | Failure error code |
+| --- | --- | --- |
+| 1 | Fewer than 20 bytes available | `TRUNCATED` |
+| 2 | `magic` != `0x5452` | `MALFORMED_FRAME` |
+| 3 | `version` != 1 | `UNSUPPORTED_VERSION` |
+| 4 | `type` outside 1..7 | `MALFORMED_FRAME` |
+| 5 | Reserved flag bits `0xFE` set | `MALFORMED_FRAME` |
+| 6 | `status` > 8 (`CANCELLED`) | `MALFORMED_FRAME` |
+| 7 | `reserved` (offset 6) nonzero | `MALFORMED_FRAME` |
+| 8 | `frame_size` < 20 | `MALFORMED_FRAME` |
+| 9 | `frame_size` > 8 MiB | `LIMIT_EXCEEDED` |
+
+## 7. Full-frame validation checkpoints
+
+`decode_frame(BufferView)` decodes one complete unary frame after the header
+passes section 6.
+
+| # | Check | Failure error code |
+| --- | --- | --- |
+| 1 | Stream message type (`STREAM_START` / `STREAM_MESSAGE` / `STREAM_END` / `STREAM_CANCEL`) | `UNSUPPORTED_FRAME_TYPE` |
+| 2 | `PING` type | `UNSUPPORTED_FRAME_TYPE` |
+| 3 | `END_STREAM` flag set | `UNSUPPORTED_FRAME_TYPE` |
+| 4 | `frame_size` > bytes available in the input | `TRUNCATED` |
+| 5 | Service name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
+| 6 | Method name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
+| 7 | Length prefix larger than remaining body | `TRUNCATED` |
+| 8 | `UNARY_REQUEST` with empty service or method name | `MALFORMED_FRAME` |
+| 9 | Body larger than `RPC_FRAME_MAX_PAYLOAD_SIZE` | `LIMIT_EXCEEDED` |
+
+## 8. Encoding preconditions
+
+`encode_frame(...)` validates before any byte is written, so a rejected
+encode leaves the output buffer untouched.
+
+| # | Precondition | Failure error code |
+| --- | --- | --- |
+| 1 | Stream type or `PING` | `UNSUPPORTED_FRAME_TYPE` |
+| 2 | Reserved flag bits set | `INVALID_ARGUMENT` |
+| 3 | Unknown `status` value | `INVALID_ARGUMENT` |
+| 4 | Service or method name longer than 128 bytes | `LIMIT_EXCEEDED` |
+| 5 | `UNARY_REQUEST` with empty service or method name | `INVALID_ARGUMENT` |
+| 6 | Computed total frame size > 8 MiB | `LIMIT_EXCEEDED` |
+
+On success the header's `frame_size` is filled in with the computed total
+before serialization.
+
+## 9. Illegal-input handling summary
+
+- Truncated input at any level (header, varint, length-prefixed string,
+  body) reports `TRUNCATED`; the read path keeps the incomplete tail and
+  waits for more bytes.
+- A structurally impossible header (bad magic, version, type, status,
+  reserved field, reserved flag, undersized frame) reports `MALFORMED_FRAME`
+  and the connection is closed rather than desynchronized.
+- A declared size above the configured cap reports `LIMIT_EXCEEDED`; the
+  peer is rejected and the connection closed.
+- A future stream or ping frame reports `UNSUPPORTED_FRAME_TYPE`; the base
+  revision never interprets it as a unary call.
+- A malformed varint or overflowing integer reports `MALFORMED_VARINT` or
+  `VALUE_OVERFLOW` respectively.

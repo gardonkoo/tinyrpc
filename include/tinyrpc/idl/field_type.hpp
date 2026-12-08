@@ -27,6 +27,9 @@ enum class FieldType : std::uint8_t {
     BYTES,
     ENUM,
     MESSAGE,
+    // Map field: encoded as repeated synthetic entry messages. The entry has
+    // key = 1 and value = 2; the key/value scalar types live in the descriptor.
+    MAP,
 };
 
 // Proto-style presence labels.
@@ -63,6 +66,35 @@ constexpr bool is_packable(FieldType type) noexcept {
         case FieldType::STRING:
         case FieldType::BYTES:
         case FieldType::MESSAGE:
+        case FieldType::MAP:
+            return false;
+    }
+    return false;
+}
+
+// Scalar types allowed as map keys. Messages, enums, bytes, floating point and
+// nested maps are rejected, mirroring the protobuf map key restriction.
+constexpr bool is_map_key_type(FieldType type) noexcept {
+    switch (type) {
+        case FieldType::BOOL:
+        case FieldType::INT32:
+        case FieldType::INT64:
+        case FieldType::UINT32:
+        case FieldType::UINT64:
+        case FieldType::SINT32:
+        case FieldType::SINT64:
+        case FieldType::FIXED32:
+        case FieldType::FIXED64:
+        case FieldType::SFIXED32:
+        case FieldType::SFIXED64:
+        case FieldType::STRING:
+            return true;
+        case FieldType::BYTES:
+        case FieldType::FLOAT:
+        case FieldType::DOUBLE:
+        case FieldType::ENUM:
+        case FieldType::MESSAGE:
+        case FieldType::MAP:
             return false;
     }
     return false;
@@ -90,6 +122,7 @@ constexpr WireType wire_type_of(FieldType type) noexcept {
         case FieldType::STRING:
         case FieldType::BYTES:
         case FieldType::MESSAGE:
+        case FieldType::MAP:
             return WireType::LENGTH_DELIMITED;
     }
     return WireType::VARINT;
