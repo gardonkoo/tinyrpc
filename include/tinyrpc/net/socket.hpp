@@ -123,6 +123,10 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
     if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error != 0) {
         return ErrorCode::SOCKET_ERROR;
     }
+    // Request/response traffic is small and latency bound; Nagle would hold a
+    // request back until the previous one is acknowledged.
+    int nodelay = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     return guard;
 }
 

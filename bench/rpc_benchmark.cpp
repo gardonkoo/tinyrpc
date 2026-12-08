@@ -1,5 +1,6 @@
 #include <benchmark/benchmark.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -92,12 +93,21 @@ Buffer make_payload(std::size_t size) {
     return payload;
 }
 
-void report_payload(benchmark::State& state, std::size_t payload_size) {
+void report_payload(benchmark::State& state, std::size_t payload_size,
+                    std::chrono::steady_clock::time_point started) {
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    const double calls = static_cast<double>(state.iterations());
+    const double qps = seconds > 0.0 ? calls / seconds : 0.0;
     state.SetBytesProcessed(static_cast<std::int64_t>(state.iterations()) *
                             static_cast<std::int64_t>(payload_size) * 2);
     state.counters["payload_bytes"] = static_cast<double>(payload_size);
-    // Real time QPS, independent of the per payload byte accounting above.
-    state.counters["qps"] = benchmark::Counter(1.0, benchmark::Counter::kIsIterationInvariantRate);
+    // Measured over the loop itself instead of relying on counter flags, so the
+    // number is directly calls / wall clock seconds.
+    state.counters["qps"] = qps;
+    if (state.threads() == 1) {
+        state.counters["us_per_call"] = qps > 0.0 ? 1.0e6 / qps : 0.0;
+    }
 }
 
 // One synchronous unary round trip per iteration: request -> frame -> reactor
@@ -118,6 +128,7 @@ void bm_unary_echo(benchmark::State& state) {
         return;
     }
 
+    const auto started = std::chrono::steady_clock::now();
     for (auto _ : state) {
         const auto reply = channel.call("Echo", "Echo", payload.view());
         if (!reply.has_value()) {
@@ -127,7 +138,7 @@ void bm_unary_echo(benchmark::State& state) {
         benchmark::DoNotOptimize(reply.value().size());
     }
     state.SetLabel(std::to_string(payload_size) + "B payload");
-    report_payload(state, payload_size);
+    report_payload(state, payload_size, started);
 }
 BENCHMARK(bm_unary_echo)
     ->Arg(16)
@@ -160,6 +171,7 @@ void bm_unary_echo_pooled(benchmark::State& state) {
         }
     }
 
+    const auto started = std::chrono::steady_clock::now();
     for (auto _ : state) {
         auto lease = pool.acquire();
         if (!lease.has_value()) {
@@ -174,7 +186,7 @@ void bm_unary_echo_pooled(benchmark::State& state) {
         benchmark::DoNotOptimize(reply.value().size());
     }
     state.SetLabel(std::to_string(payload_size) + "B payload, pool=8");
-    report_payload(state, payload_size);
+    report_payload(state, payload_size, started);
 }
 BENCHMARK(bm_unary_echo_pooled)->Arg(256)->Arg(4096)->Arg(65536)->ArgName("payload_bytes");
 
@@ -199,6 +211,7 @@ void bm_unary_echo_concurrent(benchmark::State& state) {
         return;
     }
 
+    const auto started = std::chrono::steady_clock::now();
     for (auto _ : state) {
         const auto reply = channel->call("Echo", "Echo", payload.view());
         if (!reply.has_value()) {
@@ -208,8 +221,8 @@ void bm_unary_echo_concurrent(benchmark::State& state) {
         benchmark::DoNotOptimize(reply.value().size());
     }
     state.SetLabel(std::to_string(BENCHMARK_CONCURRENT_PAYLOAD_SIZE) + "B payload, " +
-                   std::to_string(state.threads()) + " threads");
-    report_payload(state, BENCHMARK_CONCURRENT_PAYLOAD_SIZE);
+                   std::to_string(state.threads()) + " threads, qps is the sum over threads");
+    report_payload(state, BENCHMARK_CONCURRENT_PAYLOAD_SIZE, started);
 }
 BENCHMARK(bm_unary_echo_concurrent)->ThreadRange(1, 8);
 

@@ -108,11 +108,34 @@ The RPC benchmark covers three axes:
 | `bm_unary_echo_pooled` | pool acquire/release overhead | 256 B, 4 KiB, 64 KiB |
 | `bm_unary_echo_concurrent` | connection count | 1, 2, 4, 8 threads, 256 B payload |
 
-`qps` is the real time rate counter (`kIsIterationInvariantRate`, aggregated
-across threads), `bytes_per_second` counts request plus response payload.
-Numbers are loopback results on the build machine, collected as a baseline
-rather than a hard target; every iteration includes two syscall wakeups
-(client read, server read), so absolute QPS depends on the box.
+`qps` is measured as calls divided by the wall clock time of the loop itself
+(the concurrent case sums the per-thread rates), `us_per_call` is its reciprocal
+for single threaded cases, and `bytes_per_second` counts request plus response
+payload. Numbers are loopback results on the build machine, collected as a
+baseline rather than a hard target; every iteration includes two syscall
+wakeups (client read, server read), so absolute QPS depends on the box.
+
+Both sides set `TCP_NODELAY`, so a synchronous call costs exactly one loopback
+round trip. On a WSL2 host a bare blocking `socket` / `read` / `write` echo loop
+already measures about 140-160 us per round trip (6-7k QPS), which is the
+ceiling a synchronous unary call can reach there; the framework lands at 4-6k
+QPS for 16 B to 256 B payloads and drops with payload size as copies dominate.
+
+Measured on the build VM (8 vCPU WSL2, 0.3 s per case):
+
+```
+bm_unary_echo/16             qps=5.39k   us_per_call=186
+bm_unary_echo/256            qps=4.65k   us_per_call=215
+bm_unary_echo/4096           qps=3.75k   us_per_call=267
+bm_unary_echo/65536          qps=3.08k   us_per_call=325
+bm_unary_echo/524288         qps=672     us_per_call=1487
+bm_unary_echo/1048576        qps=356     us_per_call=2810
+bm_unary_echo_pooled/256     qps=4.00k   us_per_call=250
+bm_unary_echo_concurrent/1   qps=6.13k
+bm_unary_echo_concurrent/2   qps=7.96k
+bm_unary_echo_concurrent/4   qps=11.6k
+bm_unary_echo_concurrent/8   qps=12.6k   (aggregate; one reactor thread)
+```
 
 ## IDL compiler
 
