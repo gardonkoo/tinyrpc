@@ -70,6 +70,9 @@ enum class ErrorCode : std::uint16_t {
     IDL_INVALID_FIELD_NUMBER = 143,
     IDL_DUPLICATE_FIELD = 144,
     IDL_CYCLIC_MESSAGE = 145,
+
+    // Async logger errors.
+    LOG_SINK_OPEN_FAILED = 160,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -164,6 +167,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "IDL_DUPLICATE_FIELD";
         case ErrorCode::IDL_CYCLIC_MESSAGE:
             return "IDL_CYCLIC_MESSAGE";
+        case ErrorCode::LOG_SINK_OPEN_FAILED:
+            return "LOG_SINK_OPEN_FAILED";
     }
     return "UNKNOWN_ERROR";
 }

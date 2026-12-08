@@ -14,6 +14,7 @@ include/tinyrpc/        public headers (the whole core library)
   util/                 RAII helpers and buffers
   codec/                endian, zigzag, varint, frame codec
   idl/                  field types, descriptors, schema, parser, code generator
+  log/                  asynchronous logger (lock-free queue, batch writes)
 tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
@@ -109,6 +110,21 @@ Messages are emitted in dependency order so nested messages are stored by
 value. Cyclic message graphs are rejected with `IDL_CYCLIC_MESSAGE`; model
 recursive data with `repeated` or a hand written descriptor instead.
 
+## Logging
+
+```cpp
+#include "tinyrpc/log/logger.hpp"
+
+tinyrpc::log::logger().set_level(tinyrpc::log::Level::DEBUG);
+TINYRPC_LOG_INFO("listening on port %d", 9000);
+TINYRPC_LOG_ERROR("backend %s failed", node.c_str());
+```
+
+Records are formatted on the caller thread and written by one background thread.
+The global logger starts on first use; `TINYRPC_LOG_DISABLE` removes the calls at
+compile time. Call `tinyrpc::log::logger().flush()` before aborting or when a test
+must observe the sink immediately.
+
 ## Implemented so far
 
 - Build system with all project options (tests, benchmark, fuzz, idlc,
@@ -128,17 +144,24 @@ recursive data with `repeated` or a hand written descriptor instead.
   `//` and `/* */` comments, `[packed = true]` field options, two phase
   descriptor construction with duplicate, unknown type and field number
   validation; failures surface as `IDL_*` error codes and clear the schema.
+- Async logger (`include/tinyrpc/log/logger.hpp`): bounded multi-producer
+  lock-free queue with per-slot sequence numbers, one writer thread draining
+  batches, producer-side formatting (`YYYY-MM-DD HH:MM:SS.mmm [LEVEL] tid=...
+  file:line message`), atomic hot-swappable level, file sink with size based
+  rotation or stderr, blocking back pressure when the queue is full, `flush()`
+  barrier, and a synchronous fallback outside the running window.
+  `TINYRPC_LOG_DISABLE` compiles every macro to a no-op.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, resolves message nesting in
   dependency order, and generates `to_message` / `from_message` / `encode` /
   `decode` helpers over the dynamic message API.
-- Unit tests (59 cases) including an end to end idlc test that generates a header
+- Unit tests (69 cases) including an end to end idlc test that generates a header
   from `tests/data/echo.idl` at build time and round trips it, plus codec
   benchmarks and four fuzz entry points (varint, frame, message, IDL parser).
 
-Next: `map` and `oneof` field support, INI/JSON parsers, async logger, thread
-pool and memory pool, epoll reactor, connection pool, load balancer, HTTP admin
-service, and wiring message codecs into the RPC call path.
+Next: `map` and `oneof` field support, INI/JSON parsers, thread pool and memory
+pool, epoll reactor, connection pool, load balancer, HTTP admin service, and
+wiring message codecs into the RPC call path.
 
 ## License
 
@@ -146,3 +169,10 @@ MIT, see [LICENSE](LICENSE). Third-party components used by the optional test,
 benchmark and fuzz targets, together with the trademark note for wire format
 compatibility, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 Nothing outside `include/` and `tools/` is required to build or use the library.
+
+Every source file in this repository is original work. Copying or adapting
+third-party source is prohibited: reference material is limited to public
+protocol specifications, standards and algorithm descriptions, and any
+contribution must be able to explain where its code came from. Dependencies must
+stay under permissive licenses (MIT / BSD / Apache-2.0 / ISC), remain build-time
+only, and be recorded in `THIRD_PARTY_NOTICES.md`.

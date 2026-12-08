@@ -25,6 +25,8 @@ endif()
 
 include(${PROJECT_SOURCE_DIR}/cmake/Dependencies.cmake)
 
+find_package(Threads REQUIRED)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -46,6 +48,10 @@ target_include_directories(tinyrpc
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
 target_compile_features(tinyrpc INTERFACE cxx_std_17)
+
+# The async logger owns a background thread, so consumers need the thread
+# library on every platform where it is a separate link target.
+target_link_libraries(tinyrpc INTERFACE Threads::Threads)
 
 if(TINYRPC_LOG_DISABLE)
     target_compile_definitions(tinyrpc INTERFACE TINYRPC_LOG_DISABLE=1)
