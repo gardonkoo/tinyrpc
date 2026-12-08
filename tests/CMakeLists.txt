@@ -24,7 +24,8 @@ add_executable(tinyrpc_tests
     json_test.cpp
     load_balancer_test.cpp
     circuit_breaker_test.cpp
-    rate_limiter_test.cpp)
+    rate_limiter_test.cpp
+    rpc_server_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

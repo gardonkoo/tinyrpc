@@ -19,6 +19,7 @@ include/tinyrpc/        public headers (the whole core library)
   concurrency/          thread pool (bounded queue, soft growth, idle reclaim)
   memory/               fixed block memory pool (lock-free free list)
   governance/           backend nodes, health isolation, load balancers
+  rpc/                  unary RPC server and synchronous client channel
   net/                  reactor, sockets, connections (Linux)
   timer/                hashed timing wheel for timeouts and heartbeats
 tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
@@ -254,6 +255,52 @@ idle-closed connections. An idle deadline is lazy: a connection that was active
 when its deadline fired is simply rescheduled for the remaining time. Lifecycle
 events (listening endpoint, rejected peers, idle evictions) are written through
 the async logger.
+
+## RPC server and client channel
+
+```cpp
+#include "tinyrpc/rpc/rpc_server.hpp"
+#include "tinyrpc/rpc/rpc_channel.hpp"
+
+tinyrpc::EpollReactor reactor;
+reactor.open();
+tinyrpc::rpc::RpcServer server(reactor);
+server.register_service("Echo", [](std::string_view method, tinyrpc::BufferView request) {
+    tinyrpc::Buffer reply;
+    reply.append(request);
+    return reply;                               // Expected<Buffer>
+});
+server.start("127.0.0.1", 9000);
+// reactor.run() on its own thread
+
+tinyrpc::rpc::RpcChannel channel("127.0.0.1", 9000, 3000);
+tinyrpc::Buffer payload;
+payload.append(std::string_view("ping"));
+auto reply = channel.call("Echo", "Echo", payload.view());
+```
+
+`RpcServer` sits on top of `ConnectionManager`: it routes `UNARY_REQUEST`
+frames by service name, decodes the method from the registered handler, maps
+handler errors onto `RpcStatus` values and answers with the same request id.
+Non unary frames close the connection, empty or duplicate service names are
+rejected, and the service table is capped by `SERVER_MAX_SERVICE_COUNT`. It also
+exposes request, failure and connection counters for metrics.
+
+`RpcChannel` is the synchronous client half: it lazily connects with the
+configured timeout, writes one framed request, reads until a complete
+`UNARY_RESPONSE` with the matching request id arrives, maps the response status
+back to an `ErrorCode` and returns the payload. Timeouts, malformed frames and
+peer closes drop the connection so the next call reconnects. Both ends are
+single threaded; run the reactor on its own thread when a caller also uses a
+channel in the same process.
+
+Generated stubs plug straight in: pass
+`[&channel](service, method, request) { return channel.call(service, method, request); }`
+to the generated `<Service>Client`, and register a `<Service>Dispatcher` with
+`server.register_service(std::string(Service::service_name()), ...)`. The
+generated test in `tests/idl_generated_compile_test.cpp` exercises exactly that
+path over a loopback socket.
+
 ## Configuration
 
 ```cpp
@@ -445,18 +492,24 @@ safe.
   `decode` helpers over the dynamic message API, and splits services into a
   client stub header (`<Service>Client` over an injected call callback) and a
   server header (`<Service>` interface plus `<Service>Dispatcher`).
-- Unit tests (153 cases) including an end to end idlc test that generates message,
+- Unary RPC (`include/tinyrpc/rpc/rpc_server.hpp`,
+  `rpc_channel.hpp`): service registry with duplicate and limit checks, frame
+  dispatch with `RpcStatus` mapping and request id echo, request / failure /
+  connection counters, plus a synchronous client channel with connect, request
+  and response deadlines, status translation and reconnect on failure.
+- Unit tests (165 cases) including an end to end idlc test that generates message,
   client and server headers from `tests/data/echo.idl` at build time, round trips
   a typed request through the generated client, dispatcher and service, a
   loopback echo round trip through the reactor, framed request/response round
-  trips through the connection manager, INI parsing against `examples/server.ini`,
+  trips through the connection manager, a typed client stub calling a typed
+  dispatcher over real frames, INI parsing against `examples/server.ini`,
   JSON parsing with limit and unicode coverage, load balancer health and
   weighting checks, circuit breaker state transitions, token bucket refill
   behavior, plus codec benchmarks and four fuzz entry points (varint, frame,
   message, IDL parser).
 
-Next: HTTP admin server, client side connection pool, metrics export, `map` and
-`oneof` field support, and wiring services into the RPC dispatch path.
+Next: HTTP admin server, client side connection pool, metrics export, and `map`
+and `oneof` field support.
 
 ## License
 

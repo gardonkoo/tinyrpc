@@ -7,12 +7,16 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include <gtest/gtest.h>
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
+#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/rpc/rpc_channel.hpp"
+#include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
 
 namespace {
@@ -162,6 +166,50 @@ TEST(IdlcGeneratedTest, DispatcherRejectsUnknownMethod) {
     const auto result = dispatcher.dispatch("Missing", empty.view());
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::METHOD_NOT_FOUND);
+}
+
+// Full stack: typed client stub -> frame channel -> reactor -> RpcServer ->
+// typed dispatcher -> user service implementation and back.
+TEST(IdlcGeneratedTest, TypedCallOverFramesEndToEnd) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    EchoServiceImpl service;
+    demo::echo::EchoServiceDispatcher dispatcher(service, schema);
+
+    tinyrpc::EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    tinyrpc::rpc::RpcServer server(reactor);
+    const auto registered = server.register_service(
+        std::string(demo::echo::EchoServiceDispatcher::service_name()),
+        [&dispatcher](std::string_view method, tinyrpc::BufferView request) {
+            return dispatcher.dispatch(method, request);
+        });
+    ASSERT_TRUE(registered.has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    tinyrpc::Expected<EchoResponse> response = ErrorCode::INTERNAL_ERROR;
+    {
+        tinyrpc::rpc::RpcChannel channel("127.0.0.1", server.port(), 2000);
+        demo::echo::EchoServiceClient client(
+            [&channel](std::string_view service_name, std::string_view method,
+                       tinyrpc::BufferView request) {
+                return channel.call(service_name, method, request);
+            },
+            schema);
+        EchoRequest request;
+        request.text = "ping";
+        response = client.Echo(request);
+    }
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response.value().text, "pong:ping");
+    EXPECT_EQ(server.request_count(), 1U);
 }
 
 }  // namespace
