@@ -47,9 +47,12 @@ inline Expected<sockaddr_in> make_ipv4_address(std::string_view ip, std::uint16_
 }
 
 // Creates a listening socket bound to ip:port. Port 0 asks the kernel for a
-// free port; read it back with bound_port().
+// free port; read it back with bound_port(). With `reuse_port` several
+// listeners may bind the same port on the same host, which is how a reactor
+// pool spreads accepts across threads.
 inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t port,
-                                             std::uint32_t backlog = SERVER_LISTEN_BACKLOG) {
+                                             std::uint32_t backlog = SERVER_LISTEN_BACKLOG,
+                                             bool reuse_port = false) {
     const auto address = make_ipv4_address(ip, port);
     if (!address.has_value()) {
         return address.error();
@@ -64,6 +67,11 @@ inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t 
     int reuse = 1;
     if (::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
         return ErrorCode::SOCKET_ERROR;
+    }
+    if (reuse_port) {
+        if (::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse)) < 0) {
+            return ErrorCode::SOCKET_ERROR;
+        }
     }
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) < 0) {
         return ErrorCode::SOCKET_ERROR;
@@ -123,6 +131,10 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
     if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error != 0) {
         return ErrorCode::SOCKET_ERROR;
     }
+    // Request/response traffic is small and latency bound; Nagle would hold a
+    // request back until the previous one is acknowledged.
+    int nodelay = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     return guard;
 }
 

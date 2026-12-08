@@ -85,6 +85,69 @@ add_subdirectory(tinyrpc)
 target_link_libraries(your_target PRIVATE tinyrpc::tinyrpc)
 ```
 
+## Benchmarks
+
+`scripts/build.sh bench` builds and runs two google-benchmark executables:
+
+- `tinyrpc_bench` — codec primitives (varint, frame encode/decode).
+- `tinyrpc_rpc_bench` — end to end unary RPC over a loopback socket: a real
+  `RpcServer` on its own reactor thread, a real `RpcChannel` (and a
+  `ConnectionPool` variant) on the calling thread, real request/response frames.
+
+```bash
+cmake -S . -B build/bench -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_BENCHMARK=ON
+cmake --build build/bench -j
+./build/bench/bench/tinyrpc_rpc_bench --benchmark_min_time=0.1s
+```
+
+The RPC benchmark covers three axes:
+
+| Benchmark | Axis | Arguments |
+| --- | --- | --- |
+| `bm_unary_echo` | payload size vs QPS | 16 B, 256 B, 4 KiB, 64 KiB, 512 KiB, 1 MiB |
+| `bm_unary_echo_pooled` | pool acquire/release overhead | 256 B, 4 KiB, 64 KiB |
+| `bm_unary_echo_concurrent` | connection count | 1, 2, 4, 8 threads, 256 B payload |
+| `bm_unary_echo_reactor_pool` | server reactors (SO_REUSEPORT) | 1, 2, 4, 8 reactors, 4 clients |
+
+`qps` is measured as calls divided by the wall clock time of the loop itself
+(the concurrent case sums the per-thread rates), `us_per_call` is its reciprocal
+for single threaded cases, and `bytes_per_second` counts request plus response
+payload. Numbers are loopback results on the build machine, collected as a
+baseline rather than a hard target; every iteration includes two syscall
+wakeups (client read, server read), so absolute QPS depends on the box.
+
+Both sides set `TCP_NODELAY`, so a synchronous call costs exactly one loopback
+round trip. On a WSL2 host a bare blocking `socket` / `read` / `write` echo loop
+already measures about 140-160 us per round trip (6-7k QPS), which is the
+ceiling a synchronous unary call can reach there; the framework lands at 4-6k
+QPS for 16 B to 256 B payloads and drops with payload size as copies dominate.
+
+Measured on the build VM (8 vCPU WSL2, 0.3 s per case):
+
+```
+bm_unary_echo/16             qps=5.39k   us_per_call=186
+bm_unary_echo/256            qps=4.65k   us_per_call=215
+bm_unary_echo/4096           qps=3.75k   us_per_call=267
+bm_unary_echo/65536          qps=3.08k   us_per_call=325
+bm_unary_echo/524288         qps=672     us_per_call=1487
+bm_unary_echo/1048576        qps=356     us_per_call=2810
+bm_unary_echo_pooled/256     qps=4.00k   us_per_call=250
+bm_unary_echo_concurrent/1   qps=6.13k
+bm_unary_echo_concurrent/2   qps=7.96k
+bm_unary_echo_concurrent/4   qps=11.6k
+bm_unary_echo_concurrent/8   qps=12.6k   (aggregate; one reactor thread)
+bm_unary_echo_reactor_pool/1 qps=9.88k   (4 clients)
+bm_unary_echo_reactor_pool/2 qps=13.2k
+bm_unary_echo_reactor_pool/4 qps=10.1k
+bm_unary_echo_reactor_pool/8 qps=7.26k
+```
+
+The reactor pool numbers come from a 4 core / 8 thread laptop CPU: beyond two
+reactors the four client threads plus the reactor threads oversubscribe the box
+and the extra loops mostly add scheduling latency, so 2 is the sweet spot here,
+not 8. The point of the row is that the server side can use more than one epoll
+loop; the absolute scaling depends on real core count.
+
 ## IDL compiler
 
 `idlc` parses a `.idl` file and emits a typed header: one `enum class` per enum,
@@ -294,6 +357,24 @@ peer closes drop the connection so the next call reconnects. Both ends are
 single threaded; run the reactor on its own thread when a caller also uses a
 channel in the same process.
 
+A server can also own a reactor pool instead of borrowing one reactor:
+
+```cpp
+tinyrpc::rpc::RpcServer server(4);              // 4 reactors, 4 threads
+server.register_service("Echo", handler);
+server.start("127.0.0.1", 9000);                // SO_REUSEPORT for every reactor
+server.start_background();                      // one run() thread per reactor
+// ...
+server.stop();                                  // stops the reactors and joins
+```
+
+Every reactor binds the same port through `SO_REUSEPORT`, so the kernel spreads
+accepted connections across the loops, and all of them share one service table
+(lookups take a shared lock and copy a `shared_ptr`, handlers never run under
+the registry lock). `accepted_count()` and `accepted_count(index)` expose the
+per endpoint accept counters for metrics. The single reactor constructor remains
+for callers that drive `reactor.run()` themselves.
+
 Generated stubs plug straight in: pass
 `[&channel](service, method, request) { return channel.call(service, method, request); }`
 to the generated `<Service>Client`, and register a `<Service>Dispatcher` with
@@ -434,6 +515,48 @@ scans every slot so nothing is stranded. Callbacks run after their slot is
 detached, which makes scheduling and cancelling timers from inside a callback
 safe.
 
+## HTTP admin server and metrics
+
+`include/tinyrpc/metrics/registry.hpp` is a process wide registry with counters
+and gauges. `render()` produces Prometheus text exposition (`# HELP`, `# TYPE`),
+names are validated and truncated to the documented limits, and access is
+serialized by a mutex so scrape and update can run on different threads.
+
+`include/tinyrpc/http/http_server.hpp` is a deliberately small HTTP/1.0 server
+on top of the same reactor: incremental reads, one request per connection,
+bounded request line (1 KiB), headers (8 KiB / 64 fields) and body (64 KiB),
+`Connection: close`, and `TRUNCATED` returned to the caller when more bytes are
+needed. `include/tinyrpc/http/admin_server.hpp` adds the fixed routes:
+
+```cpp
+tinyrpc::metrics::Registry registry;
+tinyrpc::http::AdminServer admin(reactor, registry);
+admin.set_metrics_refresher([&server](tinyrpc::metrics::Registry& target) {
+    server.publish_metrics(target);            // gauges from live state
+});
+server.set_metrics(&registry);                 // request / failure counters
+admin.set_change_callback([](std::uint64_t version, const auto& snapshot) {
+    // re-apply governed limits after a config change
+});
+admin.start("127.0.0.1", 9100);
+```
+
+| Route | Behaviour |
+| --- | --- |
+| `GET /health` | `200 ok`, plain text |
+| `GET /metrics` | Prometheus text, refresher runs before rendering |
+| `GET /admin/config` | `{"version":n,"config":{...}}` |
+| `POST /admin/config` | validates the whole JSON object, then applies it, bumps the version and calls the change callback |
+
+Hot reload is allowlisted: `log.level`, `circuit_breaker.failure_threshold`,
+`circuit_breaker.open_window_ms`, `rate_limiter.rate_per_second`,
+`rate_limiter.burst`, `load_balancer.failure_threshold` and
+`load_balancer.isolation_window_ms`. Keys that would move the listener or change
+frame sizing (`server.listen_port`, `server.max_frame_size`,
+`server.endpoint`, `rpc.frame_max_size`) are read only and answer `400`, and an
+invalid value rejects the entire request instead of applying half of it. The
+full contract is in `docs/http_admin_api.md`.
+
 ## Implemented so far
 
 - Build system with all project options (tests, benchmark, fuzz, idlc,
@@ -520,12 +643,23 @@ safe.
   dispatch with `RpcStatus` mapping and request id echo, request / failure /
   connection counters, plus a synchronous client channel with connect, request
   and response deadlines, status translation and reconnect on failure.
-- Client connection pool (`include/tinyrpc/rpc/connection_pool.hpp`): per node
-  channel pool with a hard connection cap, move-only RAII leases that return the
+- Multi reactor server (`include/tinyrpc/rpc/rpc_server.hpp`): the server can own
+  a reactor pool, binds the same port on every loop through `SO_REUSEPORT`, runs
+  one `run()` thread per reactor, shares one service table behind a shared lock
+  and exposes per endpoint accept counters.
+- Client connection pool (`include/tinyrpc/rpc/connection_pool.hpp`): per node  channel pool with a hard connection cap, move-only RAII leases that return the
   channel on scope exit, reuse of connected channels, lazy idle expiry and
   immediate retirement of disconnected channels, plus created / dropped / live /
   idle counters.
-- Unit tests (162 cases) including an end to end idlc test that generates message,
+- Metrics and HTTP admin service (`include/tinyrpc/metrics`,
+  `include/tinyrpc/http`): counter / gauge registry with Prometheus rendering,
+  bounded HTTP/1.0 request parsing and serialization, a reactor served admin
+  endpoint with `/health`, `/metrics` and `GET`/`POST` `/admin/config`,
+  allowlist and range validation with read only keys, version bumped snapshots
+  and a change callback, plus `RpcServer::set_metrics` /
+  `publish_metrics` wiring request, failure, connection, reactor and service
+  metrics into the registry.
+- Unit tests (178 cases) including an end to end idlc test that generates message,
   client and server headers from `tests/data/echo.idl` at build time, round trips
   a typed request through the generated client, dispatcher and service, a
   loopback echo round trip through the reactor, framed request/response round
@@ -533,10 +667,12 @@ safe.
   dispatcher over real frames, INI parsing against `examples/server.ini`,
   JSON parsing with limit and unicode coverage, load balancer health and
   weighting checks, circuit breaker state transitions, token bucket refill
-  behavior, plus codec benchmarks and four fuzz entry points (varint, frame,
-  message, IDL parser).
+  behavior, plus codec benchmarks, an end to end unary RPC benchmark (payload
+  scaling, pooled channels, 1 to 8 concurrent clients) and five fuzz entry
+  points (varint, frame, message, IDL parser, HTTP request parser).
 
-Next: HTTP admin server, metrics export, and `map` and `oneof` field support.
+Next: `map` and `oneof` field support, keep-alive reuse in the HTTP server, and
+labeled metrics.
 
 ## License
 

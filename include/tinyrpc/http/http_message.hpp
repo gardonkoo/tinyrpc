@@ -1,0 +1,261 @@
+#ifndef TINYRPC_HTTP_HTTP_MESSAGE_HPP
+#define TINYRPC_HTTP_HTTP_MESSAGE_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+
+namespace tinyrpc::http {
+
+enum class HttpMethod { GET, POST };
+
+struct HttpRequest {
+    HttpMethod method = HttpMethod::GET;
+    std::string target;
+    std::string path;
+    std::string query;
+    int minor_version = 0;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string body;
+    // Bytes consumed by this request, including the blank line and body.
+    std::size_t encoded_size = 0;
+
+    const std::string* header(std::string_view name) const {
+        for (const auto& entry : headers) {
+            if (equals_ignore_case(entry.first, name)) {
+                return &entry.second;
+            }
+        }
+        return nullptr;
+    }
+
+    bool keep_alive() const {
+        const std::string* connection = header("connection");
+        if (connection != nullptr) {
+            if (equals_ignore_case(*connection, "close")) {
+                return false;
+            }
+            if (equals_ignore_case(*connection, "keep-alive")) {
+                return true;
+            }
+        }
+        return minor_version >= 1;
+    }
+
+    static bool equals_ignore_case(std::string_view left, std::string_view right) {
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (std::size_t index = 0; index < left.size(); ++index) {
+            const auto a = static_cast<unsigned char>(left[index]);
+            const auto b = static_cast<unsigned char>(right[index]);
+            const auto lower_a = (a >= 'A' && a <= 'Z') ? static_cast<unsigned char>(a + 32) : a;
+            const auto lower_b = (b >= 'A' && b <= 'Z') ? static_cast<unsigned char>(b + 32) : b;
+            if (lower_a != lower_b) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+struct HttpResponse {
+    int status = 200;
+    std::string content_type = "text/plain; charset=utf-8";
+    std::string body;
+    std::vector<std::pair<std::string, std::string>> headers;
+
+    std::string serialize(bool keep_alive) const {
+        std::string output;
+        output.reserve(128 + body.size());
+        output += "HTTP/1.0 ";
+        output += std::to_string(status);
+        output += ' ';
+        output += reason_phrase(status);
+        output += "\r\nContent-Type: ";
+        output += content_type;
+        output += "\r\nContent-Length: ";
+        output += std::to_string(body.size());
+        output += "\r\nServer: tinyrpc\r\nConnection: ";
+        output += keep_alive ? "keep-alive" : "close";
+        output += "\r\n";
+        for (const auto& header : headers) {
+            output += header.first;
+            output += ": ";
+            output += header.second;
+            output += "\r\n";
+        }
+        output += "\r\n";
+        output += body;
+        return output;
+    }
+
+    static std::string_view reason_phrase(int status) noexcept {
+        switch (status) {
+            case 200:
+                return "OK";
+            case 204:
+                return "No Content";
+            case 400:
+                return "Bad Request";
+            case 404:
+                return "Not Found";
+            case 405:
+                return "Method Not Allowed";
+            case 413:
+                return "Payload Too Large";
+            case 431:
+                return "Request Header Fields Too Large";
+            case 500:
+                return "Internal Server Error";
+            case 503:
+                return "Service Unavailable";
+            default:
+                return "Unknown";
+        }
+    }
+};
+
+inline std::string_view trim(std::string_view text) {
+    std::size_t begin = 0;
+    while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t')) {
+        ++begin;
+    }
+    std::size_t end = text.size();
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t')) {
+        --end;
+    }
+    return text.substr(begin, end - begin);
+}
+
+// Parses one complete HTTP/1.x request. Returns TRUNCATED when the buffer holds
+// only a prefix (caller should read more), and a specific HTTP_* error for a
+// malformed or oversized request, which the server turns into a 4xx response.
+inline Expected<HttpRequest> parse_http_request(BufferView input) {
+    const std::string_view text = input.as_string_view();
+
+    const std::size_t header_end = text.find("\r\n\r\n");
+    if (header_end == std::string_view::npos) {
+        if (text.size() > HTTP_MAX_HEADER_SIZE) {
+            return ErrorCode::HTTP_HEADER_TOO_LARGE;
+        }
+        return ErrorCode::TRUNCATED;
+    }
+    if (header_end + 4 > HTTP_MAX_HEADER_SIZE) {
+        return ErrorCode::HTTP_HEADER_TOO_LARGE;
+    }
+
+    const std::string_view head = text.substr(0, header_end);
+    const std::size_t line_end = head.find("\r\n");
+    const std::string_view request_line = head.substr(0, line_end);
+    if (request_line.size() > HTTP_MAX_REQUEST_LINE_LENGTH) {
+        return ErrorCode::HTTP_MALFORMED_REQUEST;
+    }
+
+    const std::size_t first_space = request_line.find(' ');
+    if (first_space == std::string_view::npos) {
+        return ErrorCode::HTTP_MALFORMED_REQUEST;
+    }
+    const std::size_t second_space = request_line.find(' ', first_space + 1);
+    if (second_space == std::string_view::npos) {
+        return ErrorCode::HTTP_MALFORMED_REQUEST;
+    }
+
+    HttpRequest request;
+    const std::string_view method = request_line.substr(0, first_space);
+    if (method == "GET") {
+        request.method = HttpMethod::GET;
+    } else if (method == "POST") {
+        request.method = HttpMethod::POST;
+    } else {
+        return ErrorCode::HTTP_METHOD_NOT_ALLOWED;
+    }
+
+    request.target.assign(request_line.substr(first_space + 1, second_space - first_space - 1));
+    if (request.target.empty() || request.target[0] != '/') {
+        return ErrorCode::HTTP_MALFORMED_REQUEST;
+    }
+    const std::size_t query_start = request.target.find('?');
+    if (query_start == std::string::npos) {
+        request.path = request.target;
+    } else {
+        request.path = request.target.substr(0, query_start);
+        request.query = request.target.substr(query_start + 1);
+    }
+
+    const std::string_view version = request_line.substr(second_space + 1);
+    if (version.size() != 8 || version.substr(0, 5) != "HTTP/" || version[6] != '.') {
+        return ErrorCode::HTTP_MALFORMED_REQUEST;
+    }
+    if (version[5] != '1' || (version[7] != '0' && version[7] != '1')) {
+        return ErrorCode::HTTP_MALFORMED_REQUEST;
+    }
+    request.minor_version = version[7] == '1' ? 1 : 0;
+
+    std::size_t content_length = 0;
+    bool has_content_length = false;
+    std::size_t offset = line_end == std::string_view::npos ? head.size() : line_end + 2;
+    while (offset < head.size()) {
+        const std::size_t next = head.find("\r\n", offset);
+        const std::string_view line = head.substr(
+            offset, next == std::string_view::npos ? head.size() - offset : next - offset);
+        offset = next == std::string_view::npos ? head.size() : next + 2;
+        if (line.empty()) {
+            continue;
+        }
+        if (request.headers.size() >= HTTP_MAX_HEADER_COUNT) {
+            return ErrorCode::HTTP_TOO_MANY_HEADERS;
+        }
+        const std::size_t colon = line.find(':');
+        if (colon == std::string_view::npos) {
+            return ErrorCode::HTTP_MALFORMED_REQUEST;
+        }
+        const std::string_view name = trim(line.substr(0, colon));
+        const std::string_view value = trim(line.substr(colon + 1));
+        if (name.empty()) {
+            return ErrorCode::HTTP_MALFORMED_REQUEST;
+        }
+        if (HttpRequest::equals_ignore_case(name, "transfer-encoding")) {
+            // v1 only understands Content-Length bodies.
+            return ErrorCode::HTTP_MALFORMED_REQUEST;
+        }
+        if (HttpRequest::equals_ignore_case(name, "content-length")) {
+            if (has_content_length || value.empty()) {
+                return ErrorCode::HTTP_MALFORMED_REQUEST;
+            }
+            std::size_t parsed = 0;
+            for (const char character : value) {
+                if (character < '0' || character > '9') {
+                    return ErrorCode::HTTP_MALFORMED_REQUEST;
+                }
+                parsed = parsed * 10 + static_cast<std::size_t>(character - '0');
+                if (parsed > HTTP_MAX_BODY_SIZE) {
+                    return ErrorCode::HTTP_BODY_TOO_LARGE;
+                }
+            }
+            content_length = parsed;
+            has_content_length = true;
+        }
+        request.headers.emplace_back(std::string(name), std::string(value));
+    }
+
+    const std::size_t body_start = header_end + 4;
+    if (body_start + content_length > text.size()) {
+        return ErrorCode::TRUNCATED;
+    }
+    request.body.assign(text.substr(body_start, content_length));
+    request.encoded_size = body_start + content_length;
+    return request;
+}
+
+}  // namespace tinyrpc::http
+
+#endif  // TINYRPC_HTTP_HTTP_MESSAGE_HPP

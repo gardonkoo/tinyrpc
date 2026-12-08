@@ -124,6 +124,8 @@ public:
         std::uint32_t idle_timeout_ms = SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS * 1000U;
         std::uint32_t idle_sweep_interval_ms = CONNECTION_IDLE_SWEEP_INTERVAL_MS;
         std::uint32_t tick_ms = TIMER_WHEEL_TICK_MS;
+        // Lets several managers bind the same port, one per reactor thread.
+        bool reuse_port = false;
     };
 
     ConnectionManager(EpollReactor& reactor, Connection::FrameHandler handler)
@@ -143,7 +145,7 @@ public:
         if (acceptor_) {
             return make_ok();
         }
-        auto listener = create_tcp_listener(ip, port);
+        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG, options_.reuse_port);
         if (!listener.has_value()) {
             TINYRPC_LOG_ERROR("failed to create listener on %s:%u", std::string(ip).c_str(), port);
             return listener.error();

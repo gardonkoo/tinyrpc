@@ -53,4 +53,5 @@ fi
 
 if [ "${MODE}" = "bench" ]; then
     "${BUILD_DIR}/bench/tinyrpc_bench" --benchmark_min_time=0.1s
+    "${BUILD_DIR}/bench/tinyrpc_rpc_bench" --benchmark_min_time=0.1s
 fi

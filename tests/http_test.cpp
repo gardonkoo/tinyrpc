@@ -1,0 +1,236 @@
+#include "tinyrpc/http/admin_server.hpp"
+#include "tinyrpc/http/http_message.hpp"
+#include "tinyrpc/http/http_server.hpp"
+
+#include <poll.h>
+#include <sys/socket.h>
+
+#include <cerrno>
+#include <string>
+#include <string_view>
+#include <thread>
+
+#include <gtest/gtest.h>
+
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/util/buffer.hpp"
+
+namespace {
+
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
+using tinyrpc::EpollReactor;
+using tinyrpc::ErrorCode;
+using tinyrpc::Expected;
+using tinyrpc::http::AdminServer;
+using tinyrpc::http::HttpMethod;
+using tinyrpc::http::HttpRequest;
+using tinyrpc::http::HttpResponse;
+using tinyrpc::http::parse_http_request;
+using tinyrpc::metrics::Registry;
+
+TEST(HttpMessageTest, ParsesGetWithQuery) {
+    const std::string raw = "GET /metrics?window=5 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const auto parsed = parse_http_request(BufferView{std::string_view(raw)});
+    ASSERT_TRUE(parsed.has_value()) << std::string(tinyrpc::to_string(parsed.error()));
+    EXPECT_EQ(parsed->method, HttpMethod::GET);
+    EXPECT_EQ(parsed->path, "/metrics");
+    EXPECT_EQ(parsed->query, "window=5");
+    EXPECT_EQ(parsed->minor_version, 1);
+    EXPECT_EQ(parsed->encoded_size, raw.size());
+    EXPECT_TRUE(parsed->keep_alive());
+}
+
+TEST(HttpMessageTest, ParsesPostBody) {
+    const std::string raw = "POST /admin/config HTTP/1.0\r\nContent-Length: 7\r\n\r\n{\"a\":1}";
+    const auto parsed = parse_http_request(BufferView{std::string_view(raw)});
+    ASSERT_TRUE(parsed.has_value()) << std::string(tinyrpc::to_string(parsed.error()));
+    EXPECT_EQ(parsed->method, HttpMethod::POST);
+    EXPECT_EQ(parsed->body, "{\"a\":1}");
+    EXPECT_FALSE(parsed->keep_alive());
+}
+
+TEST(HttpMessageTest, ReportsTruncatedPrefixes) {
+    const auto headers_only = parse_http_request(BufferView("GET / HTTP/1."));
+    ASSERT_FALSE(headers_only.has_value());
+    EXPECT_EQ(headers_only.error(), ErrorCode::TRUNCATED);
+
+    const std::string body_missing = "POST /admin/config HTTP/1.1\r\nContent-Length: 10\r\n\r\n{}";
+    const auto parsed = parse_http_request(BufferView{std::string_view(body_missing)});
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), ErrorCode::TRUNCATED);
+}
+
+TEST(HttpMessageTest, RejectsUnsupportedShapes) {
+    const std::string put = "PUT /x HTTP/1.1\r\n\r\n";
+    EXPECT_EQ(parse_http_request(BufferView{std::string_view(put)}).error(),
+              ErrorCode::HTTP_METHOD_NOT_ALLOWED);
+
+    const std::string chunked = "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    EXPECT_EQ(parse_http_request(BufferView{std::string_view(chunked)}).error(),
+              ErrorCode::HTTP_MALFORMED_REQUEST);
+
+    const std::string bad_header = "GET / HTTP/1.1\r\nNoColon\r\n\r\n";
+    EXPECT_EQ(parse_http_request(BufferView{std::string_view(bad_header)}).error(),
+              ErrorCode::HTTP_MALFORMED_REQUEST);
+
+    const std::string too_large_body = "POST /x HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n";
+    EXPECT_EQ(parse_http_request(BufferView{std::string_view(too_large_body)}).error(),
+              ErrorCode::HTTP_BODY_TOO_LARGE);
+}
+
+TEST(HttpMessageTest, SerializesResponses) {
+    HttpResponse response;
+    response.status = 404;
+    response.body = "nope";
+    const std::string wire = response.serialize(false);
+    EXPECT_NE(wire.find("HTTP/1.0 404 Not Found\r\n"), std::string::npos);
+    EXPECT_NE(wire.find("Content-Length: 4\r\n"), std::string::npos);
+    EXPECT_NE(wire.find("Connection: close\r\n"), std::string::npos);
+    EXPECT_EQ(wire.substr(wire.size() - 4), "nope");
+}
+
+TEST(MetricsRegistryTest, RendersPrometheusFamilies) {
+    Registry registry;
+    ASSERT_TRUE(registry.add_counter("tinyrpc_requests_total", "requests served", 3).has_value());
+    ASSERT_TRUE(registry.set_gauge("tinyrpc_live_connections", "live peers", 2.0).has_value());
+    EXPECT_EQ(registry.counter("tinyrpc_requests_total"), 3U);
+
+    const std::string text = registry.render();
+    EXPECT_NE(text.find("# TYPE tinyrpc_requests_total counter"), std::string::npos);
+    EXPECT_NE(text.find("tinyrpc_requests_total 3"), std::string::npos);
+    EXPECT_NE(text.find("# TYPE tinyrpc_live_connections gauge"), std::string::npos);
+
+    EXPECT_FALSE(registry.add_counter("bad name", "x").has_value());
+}
+
+class AdminServerTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        ASSERT_TRUE(admin_.start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        admin_.stop();
+    }
+
+    std::string exchange(std::string_view request) const {
+        auto socket = tinyrpc::connect_tcp("127.0.0.1", admin_.port(), 1000);
+        if (!socket.has_value()) {
+            return std::string();
+        }
+        std::size_t offset = 0;
+        while (offset < request.size()) {
+            const ssize_t sent = ::send(socket->get(), request.data() + offset,
+                                        request.size() - offset, MSG_NOSIGNAL);
+            if (sent <= 0) {
+                return std::string();
+            }
+            offset += static_cast<std::size_t>(sent);
+        }
+        std::string response;
+        char chunk[1024];
+        for (;;) {
+            const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+            if (received > 0) {
+                response.append(chunk, static_cast<std::size_t>(received));
+                continue;
+            }
+            if (received == 0) {
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                pollfd pending{};
+                pending.fd = socket->get();
+                pending.events = POLLIN;
+                if (::poll(&pending, 1, 1000) <= 0) {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        return response;
+    }
+
+    EpollReactor reactor_;
+    Registry registry_;
+    AdminServer admin_{reactor_, registry_};
+    std::thread loop_;
+};
+
+TEST_F(AdminServerTest, ServesHealthAndMetrics) {
+    const std::string health = exchange("GET /health HTTP/1.0\r\n\r\n");
+    EXPECT_NE(health.find("HTTP/1.0 200 OK"), std::string::npos);
+    EXPECT_NE(health.find("\r\n\r\nok"), std::string::npos);
+
+    ASSERT_TRUE(registry_.add_counter("tinyrpc_admin_test_total", "admin test", 1).has_value());
+    const std::string metrics = exchange("GET /metrics HTTP/1.0\r\n\r\n");
+    EXPECT_NE(metrics.find("tinyrpc_admin_test_total 1"), std::string::npos);
+}
+
+TEST_F(AdminServerTest, RefreshesLiveGaugesOnScrape) {
+    admin_.set_metrics_refresher([](tinyrpc::metrics::Registry& registry) {
+        (void)registry.set_gauge("tinyrpc_server_active_connections", "Live server connections",
+                                 3.0);
+    });
+    const std::string metrics = exchange("GET /metrics HTTP/1.0\r\n\r\n");
+    EXPECT_NE(metrics.find("tinyrpc_server_active_connections 3"), std::string::npos);
+}
+
+TEST_F(AdminServerTest, AppliesAllowlistedConfigAndBumpsVersion) {
+    std::uint64_t observed_version = 0;
+    admin_.set_change_callback(
+        [&observed_version](std::uint64_t version, const std::map<std::string, std::string>&) {
+            observed_version = version;
+        });
+
+    const std::string body = "{\"log.level\":\"debug\",\"rate_limiter.burst\":32}";
+    const std::string response =
+        exchange("POST /admin/config HTTP/1.0\r\nContent-Length: " + std::to_string(body.size()) +
+                 "\r\n\r\n" + body);
+    EXPECT_NE(response.find("HTTP/1.0 200 OK"), std::string::npos);
+    EXPECT_NE(response.find("\"version\":1"), std::string::npos);
+    EXPECT_EQ(admin_.version(), 1U);
+    EXPECT_EQ(observed_version, 1U);
+    EXPECT_EQ(admin_.value("log.level"), "\"debug\"");
+
+    const std::string config = exchange("GET /admin/config HTTP/1.0\r\n\r\n");
+    EXPECT_NE(config.find("\"version\":1"), std::string::npos);
+    EXPECT_NE(config.find("\"log.level\":\"debug\""), std::string::npos);
+}
+
+TEST_F(AdminServerTest, RejectsReadOnlyAndInvalidConfig) {
+    const std::string read_only = "{\"server.listen_port\":9000}";
+    const std::string rejected = exchange(
+        "POST /admin/config HTTP/1.0\r\nContent-Length: " + std::to_string(read_only.size()) +
+        "\r\n\r\n" + read_only);
+    EXPECT_NE(rejected.find("HTTP/1.0 400 Bad Request"), std::string::npos);
+    EXPECT_NE(rejected.find("read only key"), std::string::npos);
+    EXPECT_EQ(admin_.version(), 0U);
+
+    const std::string unknown = "{\"log.level\":\"verbose\"}";
+    const std::string invalid = exchange("POST /admin/config HTTP/1.0\r\nContent-Length: " +
+                                         std::to_string(unknown.size()) + "\r\n\r\n" + unknown);
+    EXPECT_NE(invalid.find("HTTP/1.0 400 Bad Request"), std::string::npos);
+    EXPECT_EQ(admin_.version(), 0U);
+}
+
+TEST_F(AdminServerTest, ReturnsNotFoundForUnknownRoutes) {
+    const std::string response = exchange("GET /nope HTTP/1.0\r\n\r\n");
+    EXPECT_NE(response.find("HTTP/1.0 404 Not Found"), std::string::npos);
+}
+
+}  // namespace

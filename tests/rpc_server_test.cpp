@@ -64,6 +64,28 @@ TEST_F(RpcServerTest, CallsEchoOverFrames) {
     EXPECT_TRUE(channel.connected());
 }
 
+TEST_F(RpcServerTest, PublishesCountersToMetricsRegistry) {
+    tinyrpc::metrics::Registry registry;
+    server_.set_metrics(&registry);
+    RpcChannel channel("127.0.0.1", server_.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+    const auto response = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(response.has_value());
+    const auto missing = channel.call("Echo", "Missing", request.view());
+    ASSERT_FALSE(missing.has_value());
+    (void)channel.call("Missing", "Echo", request.view());
+
+    const std::string rendered = registry.render();
+    EXPECT_NE(rendered.find("tinyrpc_rpc_requests_total 3"), std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_failures_total 2"), std::string::npos);
+
+    server_.publish_metrics(registry);
+    const std::string gauges = registry.render();
+    EXPECT_NE(gauges.find("tinyrpc_server_reactors 1"), std::string::npos);
+    EXPECT_NE(gauges.find("tinyrpc_server_services 1"), std::string::npos);
+}
+
 TEST_F(RpcServerTest, ReportsUnknownMethod) {
     RpcChannel channel("127.0.0.1", server_.port(), 2000);
     const Buffer request;
