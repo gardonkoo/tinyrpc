@@ -35,6 +35,8 @@ its feature is enabled. Downloads pin an upstream tag and a SHA256 checksum.
 
 Notes:
 
+- Licenses of the components below are listed in
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - googletest and google-benchmark are downloaded through CMake `FetchContent`.
   If `github.com` is blocked, configure with `-DTINYRPC_DEPS_USE_MIRROR=ON` to
   take googletest from the gitcode mirror instead.
@@ -137,3 +139,10 @@ recursive data with `repeated` or a hand written descriptor instead.
 Next: `map` and `oneof` field support, INI/JSON parsers, async logger, thread
 pool and memory pool, epoll reactor, connection pool, load balancer, HTTP admin
 service, and wiring message codecs into the RPC call path.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Third-party components used by the optional test,
+benchmark and fuzz targets, together with the trademark note for wire format
+compatibility, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Nothing outside `include/` and `tools/` is required to build or use the library.
