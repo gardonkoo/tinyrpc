@@ -49,6 +49,7 @@ public:
 
     std::size_t element_count() const noexcept { return elements_.size(); }
     const FieldValue& element(std::size_t index) const noexcept { return elements_[index]; }
+    FieldValue& element(std::size_t index) noexcept { return elements_[index]; }
     FieldValue& add_element();
     void add_element(FieldValue element);
 

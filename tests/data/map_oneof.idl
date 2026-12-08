@@ -1,0 +1,21 @@
+package demo.features;
+
+// Nested message used as a map value and as a oneof member.
+message EntryMeta {
+    optional string label = 1;
+}
+
+message FeatureRecord {
+    map<string, int32> string_counts = 1;
+    map<int32, string> names_by_id = 2;
+    map<string, EntryMeta> metas = 3;
+    oneof payload {
+        int32 id = 4;
+        string name = 5;
+        EntryMeta meta = 6;
+    }
+}
+
+service FeatureService {
+    rpc Store(FeatureRecord) returns (FeatureRecord);
+}

@@ -71,6 +71,8 @@ enum class ErrorCode : std::uint16_t {
     IDL_INVALID_FIELD_NUMBER = 143,
     IDL_DUPLICATE_FIELD = 144,
     IDL_CYCLIC_MESSAGE = 145,
+    IDL_INVALID_MAP_KEY_TYPE = 146,
+    IDL_INVALID_ONEOF_MEMBER = 147,
 
     // Async logger errors.
     LOG_SINK_OPEN_FAILED = 160,
@@ -204,6 +206,10 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "HTTP_METHOD_NOT_ALLOWED";
         case ErrorCode::HTTP_TOO_MANY_HEADERS:
             return "HTTP_TOO_MANY_HEADERS";
+        case ErrorCode::IDL_INVALID_MAP_KEY_TYPE:
+            return "IDL_INVALID_MAP_KEY_TYPE";
+        case ErrorCode::IDL_INVALID_ONEOF_MEMBER:
+            return "IDL_INVALID_ONEOF_MEMBER";
     }
     return "UNKNOWN_ERROR";
 }

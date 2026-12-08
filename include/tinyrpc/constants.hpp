@@ -124,6 +124,7 @@ inline constexpr std::size_t METRICS_MAX_HELP_LENGTH = 256;
 inline constexpr std::uint32_t MESSAGE_MAX_FIELD_NUMBER = (1U << 29U) - 1U;
 inline constexpr std::size_t MESSAGE_MAX_NESTING_DEPTH = 16;
 inline constexpr std::size_t MESSAGE_MAX_REPEATED_ELEMENTS = 65536;
+inline constexpr std::size_t MESSAGE_MAX_MAP_ENTRIES = 65536;
 inline constexpr std::size_t MESSAGE_MAX_STRING_BYTES = 1U << 20;
 
 // ---------------------------------------------------------------------------
@@ -137,6 +138,8 @@ inline constexpr std::size_t IDL_MAX_ENUM_COUNT = 128;
 inline constexpr std::size_t IDL_MAX_ENUM_VALUE_COUNT = 256;
 inline constexpr std::size_t IDL_MAX_SERVICE_COUNT = 64;
 inline constexpr std::size_t IDL_MAX_METHOD_COUNT_PER_SERVICE = 128;
+inline constexpr std::size_t IDL_MAX_ONEOF_COUNT_PER_MESSAGE = 16;
+inline constexpr std::size_t IDL_MAX_ONEOF_MEMBER_COUNT = 64;
 
 }  // namespace tinyrpc
 

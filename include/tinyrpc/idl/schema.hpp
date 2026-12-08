@@ -80,10 +80,16 @@ private:
     std::deque<std::string> names_;
     std::deque<MessageDescriptor> messages_;
     std::deque<std::vector<FieldDescriptor>> field_blocks_;
+    // Synthetic entry messages created for map fields (key = 1, value = 2).
+    std::deque<MessageDescriptor> map_entries_;
+    std::deque<std::vector<FieldDescriptor>> map_entry_field_blocks_;
     std::deque<EnumDescriptor> enums_;
     std::deque<std::vector<EnumValueDescriptor>> enum_value_blocks_;
     std::deque<ServiceDescriptor> services_;
     std::deque<std::vector<MethodDescriptor>> method_blocks_;
+    // Per-message oneof groups, indexed in parallel with messages_.
+    std::deque<std::vector<OneofDescriptor>> oneof_descriptor_blocks_;
+    std::deque<std::vector<std::uint32_t>> oneof_member_blocks_;
     std::unordered_map<std::string_view, std::size_t> message_index_;
     std::unordered_map<std::string_view, std::size_t> enum_index_;
     std::unordered_map<std::string_view, std::size_t> service_index_;
@@ -94,10 +100,14 @@ inline void Schema::clear() {
     names_.clear();
     messages_.clear();
     field_blocks_.clear();
+    map_entries_.clear();
+    map_entry_field_blocks_.clear();
     enums_.clear();
     enum_value_blocks_.clear();
     services_.clear();
     method_blocks_.clear();
+    oneof_descriptor_blocks_.clear();
+    oneof_member_blocks_.clear();
     message_index_.clear();
     enum_index_.clear();
     service_index_.clear();

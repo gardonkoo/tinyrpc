@@ -22,10 +22,26 @@ struct FieldDescriptor {
     // Packed encoding for repeated numeric fields. The decoder always accepts
     // both packed and unpacked input regardless of this flag.
     bool packed = false;
-    // Nested message descriptor, required when type is MESSAGE.
+    // Nested message descriptor, required when type is MESSAGE; for MAP this
+    // points at the synthetic entry message (key = 1, value = 2).
     const MessageDescriptor* message_type = nullptr;
     // Enum descriptor, required when type is ENUM.
     const EnumDescriptor* enum_type = nullptr;
+    // Map key / value scalar types, valid when type is MAP.
+    FieldType key_type = FieldType::INT32;
+    FieldType value_type = FieldType::INT32;
+    // Empty unless this field is a member of a oneof. Members of the same oneof
+    // are mutually exclusive: only the active member is serialized, and decode
+    // clears the rest when a new member appears on the wire.
+    std::string_view oneof_name = {};
+};
+
+// Static description of one oneof group: the shared name and the field numbers
+// of its members, in IDL declaration order.
+struct OneofDescriptor {
+    std::string_view name;
+    const std::uint32_t* members = nullptr;
+    std::size_t member_count = 0;
 };
 
 // Static description of a message.
@@ -33,11 +49,22 @@ struct MessageDescriptor {
     std::string_view name;
     const FieldDescriptor* fields = nullptr;
     std::size_t field_count = 0;
+    const OneofDescriptor* oneofs = nullptr;
+    std::size_t oneof_count = 0;
 
     const FieldDescriptor* find_field(std::uint32_t number) const noexcept {
         for (std::size_t index = 0; index < field_count; ++index) {
             if (fields[index].number == number) {
                 return &fields[index];
+            }
+        }
+        return nullptr;
+    }
+
+    const OneofDescriptor* find_oneof(std::string_view name) const noexcept {
+        for (std::size_t index = 0; index < oneof_count; ++index) {
+            if (oneofs[index].name == name) {
+                return &oneofs[index];
             }
         }
         return nullptr;
