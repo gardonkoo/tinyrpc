@@ -85,6 +85,35 @@ add_subdirectory(tinyrpc)
 target_link_libraries(your_target PRIVATE tinyrpc::tinyrpc)
 ```
 
+## Benchmarks
+
+`scripts/build.sh bench` builds and runs two google-benchmark executables:
+
+- `tinyrpc_bench` — codec primitives (varint, frame encode/decode).
+- `tinyrpc_rpc_bench` — end to end unary RPC over a loopback socket: a real
+  `RpcServer` on its own reactor thread, a real `RpcChannel` (and a
+  `ConnectionPool` variant) on the calling thread, real request/response frames.
+
+```bash
+cmake -S . -B build/bench -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_BENCHMARK=ON
+cmake --build build/bench -j
+./build/bench/bench/tinyrpc_rpc_bench --benchmark_min_time=0.1s
+```
+
+The RPC benchmark covers three axes:
+
+| Benchmark | Axis | Arguments |
+| --- | --- | --- |
+| `bm_unary_echo` | payload size vs QPS | 16 B, 256 B, 4 KiB, 64 KiB, 512 KiB, 1 MiB |
+| `bm_unary_echo_pooled` | pool acquire/release overhead | 256 B, 4 KiB, 64 KiB |
+| `bm_unary_echo_concurrent` | connection count | 1, 2, 4, 8 threads, 256 B payload |
+
+`qps` is the real time rate counter (`kIsIterationInvariantRate`, aggregated
+across threads), `bytes_per_second` counts request plus response payload.
+Numbers are loopback results on the build machine, collected as a baseline
+rather than a hard target; every iteration includes two syscall wakeups
+(client read, server read), so absolute QPS depends on the box.
+
 ## IDL compiler
 
 `idlc` parses a `.idl` file and emits a typed header: one `enum class` per enum,
@@ -520,8 +549,7 @@ safe.
   dispatch with `RpcStatus` mapping and request id echo, request / failure /
   connection counters, plus a synchronous client channel with connect, request
   and response deadlines, status translation and reconnect on failure.
-- Client connection pool (`include/tinyrpc/rpc/connection_pool.hpp`): per node
-  channel pool with a hard connection cap, move-only RAII leases that return the
+- Client connection pool (`include/tinyrpc/rpc/connection_pool.hpp`): per node  channel pool with a hard connection cap, move-only RAII leases that return the
   channel on scope exit, reuse of connected channels, lazy idle expiry and
   immediate retirement of disconnected channels, plus created / dropped / live /
   idle counters.
@@ -533,8 +561,9 @@ safe.
   dispatcher over real frames, INI parsing against `examples/server.ini`,
   JSON parsing with limit and unicode coverage, load balancer health and
   weighting checks, circuit breaker state transitions, token bucket refill
-  behavior, plus codec benchmarks and four fuzz entry points (varint, frame,
-  message, IDL parser).
+  behavior, plus codec benchmarks, an end to end unary RPC benchmark (payload
+  scaling, pooled channels, 1 to 8 concurrent clients) and four fuzz entry
+  points (varint, frame, message, IDL parser).
 
 Next: HTTP admin server, metrics export, and `map` and `oneof` field support.
 
