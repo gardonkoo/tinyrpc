@@ -18,7 +18,8 @@ add_executable(tinyrpc_tests
     thread_pool_test.cpp
     memory_pool_test.cpp
     reactor_test.cpp
-    connection_test.cpp)
+    connection_test.cpp
+    timer_wheel_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_link_libraries(tinyrpc_tests PRIVATE GTest::gtest_main Threads::Threads)

@@ -18,6 +18,7 @@ include/tinyrpc/        public headers (the whole core library)
   concurrency/          thread pool (bounded queue, soft growth, idle reclaim)
   memory/               fixed block memory pool (lock-free free list)
   net/                  reactor, sockets, connections (Linux)
+  timer/                hashed timing wheel for timeouts and heartbeats
 tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
@@ -231,6 +232,23 @@ timerfd. It enforces `max_connections` (extra peers are accepted and immediately
 closed), reaps closed and idle connections, and exposes atomic counters for
 accepted, rejected and idle-closed connections. Lifecycle events (listening
 endpoint, rejected peers, idle evictions) are written through the async logger.
+## Timers
+
+```cpp
+#include "tinyrpc/timer/timer_wheel.hpp"
+
+tinyrpc::TimerWheel wheel;                      // 512 slots x 100 ms
+const std::uint64_t id = wheel.schedule(3000, [] { /* deadline hit */ });
+wheel.cancel(id);                               // no-op once fired
+wheel.advance(now_ms);                          // from one reactor tick
+```
+
+The wheel is driven by an explicit monotonic millisecond clock, so tests and the
+reactor share the same code path. Delays longer than one round (`slots * tick`)
+survive in their slot and fire on a later round, and a clock jump of a full round
+scans every slot so nothing is stranded. Callbacks run after their slot is
+detached, which makes scheduling and cancelling timers from inside a callback
+safe.
 
 ## Implemented so far
 
@@ -281,19 +299,23 @@ endpoint, rejected peers, idle evictions) are written through the async logger.
   read and write buffers, inline writes with `EPOLLOUT` fallback, protocol errors
   closing the stream, connection cap, periodic idle eviction, and atomic
   accepted / rejected / idle-closed counters. Lifecycle events are logged.
+- Timing wheel (`include/tinyrpc/timer/timer_wheel.hpp`): hashed wheel with an
+  explicit millisecond clock, carry-over for delays spanning multiple rounds,
+  full-round scan on large clock jumps, cancellation, callback driven
+  rescheduling, and scheduled / fired / cancelled counters.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, resolves message nesting in
   dependency order, and generates `to_message` / `from_message` / `encode` /
   `decode` helpers over the dynamic message API.
-- Unit tests (94 cases) including an end to end idlc test that generates a header
+- Unit tests (101 cases) including an end to end idlc test that generates a header
   from `tests/data/echo.idl` at build time and round trips it, a loopback echo
-  round trip through the reactor, and framed request/response round trips through
-  the connection manager, plus codec benchmarks and four fuzz entry points
-  (varint, frame, message, IDL parser).
+  round trip through the reactor, framed request/response round trips through the
+  connection manager, plus codec benchmarks and four fuzz entry points (varint,
+  frame, message, IDL parser).
 
-Next: `map` and `oneof` field support, INI/JSON parsers, timer wheel, client side
-connection pool, load balancer, HTTP admin service, and wiring services into the
-RPC dispatch path.
+Next: `map` and `oneof` field support, INI/JSON parsers, client side connection
+pool and load balancer, HTTP admin service, and wiring services into the RPC
+dispatch path.
 
 ## License
 
