@@ -73,6 +73,9 @@ enum class ErrorCode : std::uint16_t {
 
     // Async logger errors.
     LOG_SINK_OPEN_FAILED = 160,
+
+    // Thread pool errors.
+    THREAD_POOL_NOT_RUNNING = 170,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -169,6 +172,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "IDL_CYCLIC_MESSAGE";
         case ErrorCode::LOG_SINK_OPEN_FAILED:
             return "LOG_SINK_OPEN_FAILED";
+        case ErrorCode::THREAD_POOL_NOT_RUNNING:
+            return "THREAD_POOL_NOT_RUNNING";
     }
     return "UNKNOWN_ERROR";
 }
