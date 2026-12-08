@@ -80,6 +80,10 @@ public:
             }
         } else {
             for (std::uint64_t step = 0; step < steps; ++step) {
+                // Scan the slot that is being left behind as well as the one the
+                // clock is entering: a deadline in the middle of the elapsed
+                // span lives in the former and must not wait a full round.
+                fired += scan_slot(slot_of((last_tick_ + step) * tick_ms_));
                 fired += scan_slot(slot_of((last_tick_ + step + 1) * tick_ms_));
             }
         }
@@ -95,6 +99,14 @@ public:
     }
 
     std::size_t size() const noexcept { return active_.size(); }
+
+    // Drops every pending timer without running callbacks.
+    void clear() noexcept {
+        for (auto& slot : slots_) {
+            slot.clear();
+        }
+        active_.clear();
+    }
 
     std::uint64_t scheduled_count() const noexcept { return scheduled_; }
 

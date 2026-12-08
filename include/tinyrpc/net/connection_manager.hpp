@@ -23,6 +23,7 @@
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/timer/timer_wheel.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc {
@@ -54,7 +55,7 @@ private:
     std::function<bool()> on_accept_;
 };
 
-// Periodic timerfd used for idle sweeps until the timer wheel takes over.
+// Periodic timerfd that clocks the timing wheel; one tick per advance.
 class PeriodicTimer : public EventHandler {
 public:
     PeriodicTimer(EpollReactor& reactor, std::uint32_t interval_ms, std::function<void()> on_tick)
@@ -110,9 +111,11 @@ private:
 // Owns every accepted server side connection of one endpoint.
 //
 // The manager accepts on its listener, builds a Connection per peer, enforces
-// the connection cap, and reaps closed or idle connections from a periodic
-// timerfd tick. Like the reactor it is single threaded: start(), stop() and
-// purge_idle() must run on the reactor thread, while the counter accessors are
+// the connection cap, and drives all time based work from a TimerWheel: every
+// connection gets its own idle deadline and closed connections are reaped on a
+// periodic wheel timer. One low frequency timerfd only ticks the wheel; there
+// is no per tick table scan. Like the reactor it is single threaded: start()
+// and stop() must run on the reactor thread, while the counter accessors are
 // safe to read from anywhere.
 class ConnectionManager {
 public:
@@ -120,6 +123,7 @@ public:
         std::size_t max_connections = SERVER_MAX_CONNECTION_COUNT;
         std::uint32_t idle_timeout_ms = SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS * 1000U;
         std::uint32_t idle_sweep_interval_ms = CONNECTION_IDLE_SWEEP_INTERVAL_MS;
+        std::uint32_t tick_ms = TIMER_WHEEL_TICK_MS;
     };
 
     ConnectionManager(EpollReactor& reactor, Connection::FrameHandler handler)
@@ -161,10 +165,10 @@ public:
         acceptor_ = std::move(acceptor);
         port_ = bound.value();
 
-        auto timer = std::make_unique<detail::PeriodicTimer>(
-            reactor_, options_.idle_sweep_interval_ms, [this] { purge_idle(); });
+        auto timer = std::make_unique<detail::PeriodicTimer>(reactor_, options_.tick_ms,
+                                                             [this] { wheel_.advance(now_ms()); });
         if (!timer->valid()) {
-            TINYRPC_LOG_ERROR("failed to create the idle sweep timer");
+            TINYRPC_LOG_ERROR("failed to create the timer wheel clock");
             acceptor_.reset();
             port_ = 0;
             return ErrorCode::SOCKET_ERROR;
@@ -177,50 +181,32 @@ public:
             port_ = 0;
             return timer_added.error();
         }
-        timer_ = std::move(timer);
+        clock_ = std::move(timer);
+        started_ = true;
+        wheel_ms_base_ =
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::steady_clock::now().time_since_epoch())
+                                           .count());
+        schedule_reap();
 
-        TINYRPC_LOG_INFO("listening on %s:%u (max_connections=%zu, idle_timeout_ms=%u)",
+        TINYRPC_LOG_INFO("listening on %s:%u (max_connections=%zu, idle_timeout_ms=%u, tick_ms=%u)",
                          std::string(ip).c_str(), port_, options_.max_connections,
-                         options_.idle_timeout_ms);
+                         options_.idle_timeout_ms, options_.tick_ms);
         return make_ok();
     }
 
-    // Closes every connection, the listener and the timer. Reactor thread only.
+    // Closes every connection, the listener and the clock. Reactor thread only.
     void stop() {
-        timer_.reset();
+        started_ = false;
+        clock_.reset();
         acceptor_.reset();
+        wheel_.clear();
         if (!connections_.empty()) {
             TINYRPC_LOG_INFO("closing %zu live connections", connections_.size());
         }
         connections_.clear();
         live_.store(0, std::memory_order_relaxed);
         port_ = 0;
-    }
-
-    // Reactor thread only: erases closed connections and idle ones.
-    std::size_t purge_idle() {
-        const auto now = std::chrono::steady_clock::now();
-        std::size_t removed = 0;
-        for (auto iterator = connections_.begin(); iterator != connections_.end();) {
-            Connection& connection = *iterator->second;
-            const bool closed = connection.closed();
-            const bool expired = !closed && options_.idle_timeout_ms > 0 &&
-                                 (now - connection.last_active()) >=
-                                     std::chrono::milliseconds(options_.idle_timeout_ms);
-            if (!closed && !expired) {
-                ++iterator;
-                continue;
-            }
-            if (expired) {
-                idle_closed_.fetch_add(1, std::memory_order_relaxed);
-                TINYRPC_LOG_INFO("connection id=%llu idle timeout after %u ms", connection.id(),
-                                 options_.idle_timeout_ms);
-            }
-            iterator = connections_.erase(iterator);
-            live_.fetch_sub(1, std::memory_order_relaxed);
-            ++removed;
-        }
-        return removed;
     }
 
     std::uint16_t port() const noexcept { return port_; }
@@ -249,7 +235,88 @@ private:
         if (options.idle_sweep_interval_ms == 0) {
             options.idle_sweep_interval_ms = CONNECTION_IDLE_SWEEP_INTERVAL_MS;
         }
+        if (options.tick_ms == 0) {
+            options.tick_ms = TIMER_WHEEL_TICK_MS;
+        }
         return options;
+    }
+
+    std::uint64_t now_ms() const noexcept {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+        return static_cast<std::uint64_t>(now) - wheel_ms_base_;
+    }
+
+    void schedule_idle(std::uint64_t id) {
+        if (options_.idle_timeout_ms == 0) {
+            return;
+        }
+        wheel_.schedule(options_.idle_timeout_ms, [this, id] { on_idle_deadline(id); });
+    }
+
+    // Runs when a connection's idle deadline elapses. The deadline is lazy: an
+    // active connection is simply rescheduled for the remaining time.
+    void on_idle_deadline(std::uint64_t id) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end()) {
+            return;
+        }
+        Connection& connection = *iterator->second;
+        if (connection.closed()) {
+            erase_connection(iterator);
+            return;
+        }
+        const auto idle = std::chrono::steady_clock::now() - connection.last_active();
+        if (idle >= std::chrono::milliseconds(options_.idle_timeout_ms)) {
+            idle_closed_.fetch_add(1, std::memory_order_relaxed);
+            TINYRPC_LOG_INFO("connection id=%llu idle timeout after %u ms", id,
+                             options_.idle_timeout_ms);
+            erase_connection(iterator);
+            return;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(idle).count();
+        auto remaining = static_cast<std::int64_t>(options_.idle_timeout_ms) - elapsed;
+        if (remaining < 1) {
+            remaining = 1;
+        }
+        wheel_.schedule(static_cast<std::uint32_t>(remaining),
+                        [this, id] { on_idle_deadline(id); });
+    }
+
+    void schedule_reap() {
+        if (!started_) {
+            return;
+        }
+        wheel_.schedule(options_.idle_sweep_interval_ms, [this] { reap_closed(); });
+    }
+
+    // Erases peers that closed themselves; their idle timers become no-ops.
+    void reap_closed() {
+        if (!started_) {
+            return;
+        }
+        std::size_t removed = 0;
+        for (auto iterator = connections_.begin(); iterator != connections_.end();) {
+            if (!iterator->second->closed()) {
+                ++iterator;
+                continue;
+            }
+            iterator = erase_connection(iterator);
+            ++removed;
+        }
+        if (removed > 0) {
+            TINYRPC_LOG_DEBUG("reaped %zu closed connections, live=%zu", removed,
+                              connections_.size());
+        }
+        schedule_reap();
+    }
+
+    std::unordered_map<std::uint64_t, std::unique_ptr<Connection>>::iterator erase_connection(
+        std::unordered_map<std::uint64_t, std::unique_ptr<Connection>>::iterator iterator) {
+        auto next = connections_.erase(iterator);
+        live_.fetch_sub(1, std::memory_order_relaxed);
+        return next;
     }
 
     bool accept_pending() {
@@ -287,6 +354,7 @@ private:
             connections_.emplace(id, std::move(connection));
             live_.fetch_add(1, std::memory_order_relaxed);
             accepted_.fetch_add(1, std::memory_order_relaxed);
+            schedule_idle(id);
             TINYRPC_LOG_DEBUG("accepted connection id=%llu, live=%zu", id, connections_.size());
         }
     }
@@ -295,9 +363,12 @@ private:
     Connection::FrameHandler handler_;
     Options options_;
     std::unique_ptr<detail::AcceptHandler> acceptor_;
-    std::unique_ptr<detail::PeriodicTimer> timer_;
+    std::unique_ptr<detail::PeriodicTimer> clock_;
+    TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};
     std::unordered_map<std::uint64_t, std::unique_ptr<Connection>> connections_;
     std::uint64_t next_id_ = 1;
+    std::uint64_t wheel_ms_base_ = 0;
+    bool started_ = false;
     std::uint16_t port_ = 0;
     std::atomic<std::size_t> live_{0};
     std::atomic<std::uint64_t> accepted_{0};
