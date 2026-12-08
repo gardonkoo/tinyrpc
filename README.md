@@ -710,6 +710,36 @@ client.set_header("Authorization", "Bearer token");  // overrides defaults
 - TLS, keep-alive connection reuse, hostname / DNS resolution (the host must
   be an IPv4 literal) and streaming bodies: one request per connection.
 
+## Graceful shutdown
+
+`RpcServer::shutdown(grace)` marks the server as draining, waits up to `grace`
+for requests that are already inside a handler to finish and write their
+response, then stops the reactor pool and joins its threads. Requests arriving
+while draining are answered with `OVERLOADED` instead of being dropped. The call
+is idempotent.
+
+```cpp
+server.start("0.0.0.0", 9000);
+server.start_background();
+// ... serve ...
+server.shutdown(std::chrono::seconds(5));
+```
+
+`HttpServer::drain(grace)` and `AdminServer::drain(grace)` do the same for the
+admin plane: stop taking new work, wait for responses that are already being
+written and answer late requests with `503`. The HTTP server never owns its
+reactor, so the owner still calls `stop()` after its event loop exits.
+
+Two caveats worth knowing:
+
+- A synchronous handler that outlives the grace window is logged
+  (`graceful shutdown timed out with N request(s) in flight`) and still delays
+  the join, because it runs on the reactor thread and cannot be interrupted.
+- The reactor now arms its running flag in `open()`, so a `stop()` that races the
+  `run()` thread's start can no longer be lost. That race used to leave a
+  reactor parked in `epoll_wait()` forever, which is what made test runs
+  intermittently hang.
+
 ## Implemented so far
 
 - Build system with all project options (tests, benchmark, fuzz, idlc,
@@ -829,7 +859,7 @@ client.set_header("Authorization", "Bearer token");  // overrides defaults
   connection is capped at `HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION`
   requests, and `Options::keep_alive_enabled = false` restores the legacy
   one-shot mode.
-- Unit tests (210 cases in `tinyrpc_tests`, 7 in the echo idlc generated
+- Unit tests (214 cases in `tinyrpc_tests`, 7 in the echo idlc generated
   target, 2 in the map/oneof features generated target) including end to end
   idlc tests that generate message,
   client and server headers from `tests/data/echo.idl` and
@@ -844,7 +874,7 @@ client.set_header("Authorization", "Bearer token");  // overrides defaults
   scaling, pooled channels, 1 to 8 concurrent clients) and five fuzz entry
   points (varint, frame, message, IDL parser, HTTP request parser).
 
-Next: labeled metrics.
+Next: labeled metrics, and chunked responses for the HTTP client.
 
 ## License
 

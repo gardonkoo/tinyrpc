@@ -32,7 +32,8 @@ add_executable(tinyrpc_tests
     idl_map_oneof_test.cpp
     http_client_test.cpp
     http_keepalive_test.cpp
-    examples_config_test.cpp)
+    examples_config_test.cpp
+    graceful_shutdown_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

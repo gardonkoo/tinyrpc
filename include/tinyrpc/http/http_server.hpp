@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -174,6 +175,38 @@ public:
         port_ = 0;
     }
 
+    // Stops serving new requests and waits up to `grace` for responses that are
+    // already being written. Requests that arrive while draining get a 503.
+    // The listener and sockets stay open until the reactor owner calls stop(),
+    // because HttpServer never owns its reactor. Idempotent.
+    void drain(std::chrono::milliseconds grace) {
+        if (shutdown_started_.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        draining_.store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + grace;
+        while (active_requests_.load(std::memory_order_acquire) > 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const std::uint32_t remaining = active_requests_.load(std::memory_order_acquire);
+        if (remaining > 0) {
+            TINYRPC_LOG_WARN("http drain timed out with %u response(s) pending", remaining);
+        } else {
+            TINYRPC_LOG_INFO("http server drained on port %u", port_);
+        }
+    }
+
+    bool draining() const noexcept { return draining_.load(std::memory_order_acquire); }
+
+    std::uint32_t active_requests() const noexcept {
+        return active_requests_.load(std::memory_order_acquire);
+    }
+
+    void note_request_finished() noexcept {
+        active_requests_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
     std::uint16_t port() const noexcept { return port_; }
 
     std::uint64_t request_count() const noexcept {
@@ -272,6 +305,7 @@ private:
             if (out_offset_ < outgoing_.size()) {
                 return true;
             }
+            complete_response();
             if (!wants_keep_alive_) {
                 finish();
                 return false;
@@ -306,6 +340,7 @@ private:
                     server_.options_.keep_alive_enabled && request.keep_alive() &&
                     requests_on_connection_ < server_.options_.max_requests_per_connection;
                 HttpResponse response = server_.dispatch(request);
+                pending_response_ = true;
                 outgoing_ = response.serialize(keep_alive);
                 out_offset_ = 0;
                 wants_keep_alive_ = keep_alive;
@@ -318,6 +353,7 @@ private:
                     reactor_modify_write();
                     return true;
                 }
+                complete_response();
                 if (!keep_alive) {
                     finish();
                     return false;
@@ -377,12 +413,23 @@ private:
         }
 
         void finish() noexcept {
+            complete_response();
             if (timer_id_ != 0) {
                 server_.wheel_.cancel(timer_id_);
                 timer_id_ = 0;
             }
             fd_.reset();
             closed_ = true;
+        }
+
+        // Marks the response of the current request as written, so a draining
+        // server knows when it can close the connection.
+        void complete_response() noexcept {
+            if (!pending_response_) {
+                return;
+            }
+            pending_response_ = false;
+            server_.note_request_finished();
         }
 
         HttpServer& server_;
@@ -395,6 +442,7 @@ private:
         std::uint64_t timer_id_ = 0;
         bool wants_keep_alive_ = false;
         bool closed_ = false;
+        bool pending_response_ = false;
     };
 
     static std::string key(HttpMethod method, std::string_view path) {
@@ -403,7 +451,13 @@ private:
         return key;
     }
 
-    HttpResponse dispatch(const HttpRequest& request) const {
+    HttpResponse dispatch(const HttpRequest& request) {
+        if (draining_.load(std::memory_order_acquire)) {
+            HttpResponse response;
+            response.status = 503;
+            response.body = "Server is shutting down";
+            return response;
+        }
         const auto iterator = routes_.find(key(request.method, request.path));
         if (iterator == routes_.end()) {
             HttpResponse response;
@@ -411,6 +465,7 @@ private:
             response.body = "Not Found";
             return response;
         }
+        active_requests_.fetch_add(1, std::memory_order_acq_rel);
         return iterator->second(request);
     }
 
@@ -507,6 +562,9 @@ private:
     std::unordered_map<std::string, Handler> routes_;
     Options options_;
     std::atomic<std::uint64_t> requests_{0};
+    std::atomic<bool> draining_{false};
+    std::atomic<bool> shutdown_started_{false};
+    std::atomic<std::uint32_t> active_requests_{0};
     std::atomic<std::uint64_t> errors_{0};
 };
 
