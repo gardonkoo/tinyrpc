@@ -28,3 +28,7 @@ message EchoResponse {
     required string text = 1;
     optional Meta meta = 2;
 }
+
+service EchoService {
+    rpc Echo(EchoRequest) returns (EchoResponse);
+}

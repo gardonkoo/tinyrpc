@@ -90,12 +90,26 @@ target_link_libraries(your_target PRIVATE tinyrpc::tinyrpc)
 one struct per message, plus `descriptor()`, `to_message()`, `from_message()`
 and `encode()` / `decode()` helpers driven by the descriptors.
 
+Service definitions can additionally be split into a client stub header and a
+server interface header, so the two sides only compile their own half:
+
 ```bash
 build/release/tools/idlc/idlc \
     --input echo.idl \
     --output echo.idl.hpp \
+    --client-output echo.idl.client.hpp \
+    --server-output echo.idl.server.hpp \
     --namespace demo::echo
 ```
+
+`--output` holds the message types; the service headers include it (by default
+the base name of `--output`, or an explicit `--include`). The client header
+declares `<Service>Client` with one typed method per `rpc`, taking a
+`Call(service, method, request) -> Expected<Buffer>` callback so the transport
+stays outside the generated code. The server header declares the abstract
+`<Service>` interface plus `<Service>Dispatcher`, which decodes the request,
+calls the implementation, encodes the response, and returns
+`METHOD_NOT_FOUND` for unknown methods.
 
 At runtime the generated code needs the schema built from the same IDL:
 
@@ -427,15 +441,19 @@ safe.
   burst capacity, supports fractional costs and counts rejections.
 - `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, resolves message nesting in
-  dependency order, and generates `to_message` / `from_message` / `encode` /
-  `decode` helpers over the dynamic message API.
-- Unit tests (150 cases) including an end to end idlc test that generates a header
-  from `tests/data/echo.idl` at build time and round trips it, a loopback echo
-  round trip through the reactor, framed request/response round trips through the
-  connection manager, INI parsing against `examples/server.ini`, JSON parsing
-  with limit and unicode coverage, load balancer health and weighting checks,
-  circuit breaker state transitions, token bucket refill behavior, plus codec
-  benchmarks and four fuzz entry points (varint, frame, message, IDL parser).
+  dependency order, generates `to_message` / `from_message` / `encode` /
+  `decode` helpers over the dynamic message API, and splits services into a
+  client stub header (`<Service>Client` over an injected call callback) and a
+  server header (`<Service>` interface plus `<Service>Dispatcher`).
+- Unit tests (153 cases) including an end to end idlc test that generates message,
+  client and server headers from `tests/data/echo.idl` at build time, round trips
+  a typed request through the generated client, dispatcher and service, a
+  loopback echo round trip through the reactor, framed request/response round
+  trips through the connection manager, INI parsing against `examples/server.ini`,
+  JSON parsing with limit and unicode coverage, load balancer health and
+  weighting checks, circuit breaker state transitions, token bucket refill
+  behavior, plus codec benchmarks and four fuzz entry points (varint, frame,
+  message, IDL parser).
 
 Next: HTTP admin server, client side connection pool, metrics export, `map` and
 `oneof` field support, and wiring services into the RPC dispatch path.

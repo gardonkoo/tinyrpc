@@ -39,22 +39,29 @@ if(TARGET idlc)
     set(TINYRPC_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
     set(TINYRPC_ECHO_IDL "${CMAKE_CURRENT_SOURCE_DIR}/data/echo.idl")
     set(TINYRPC_ECHO_HEADER "${TINYRPC_GENERATED_DIR}/echo.idl.hpp")
+    set(TINYRPC_ECHO_CLIENT_HEADER "${TINYRPC_GENERATED_DIR}/echo.idl.client.hpp")
+    set(TINYRPC_ECHO_SERVER_HEADER "${TINYRPC_GENERATED_DIR}/echo.idl.server.hpp")
 
     add_custom_command(
-        OUTPUT "${TINYRPC_ECHO_HEADER}"
+        OUTPUT "${TINYRPC_ECHO_HEADER}" "${TINYRPC_ECHO_CLIENT_HEADER}"
+               "${TINYRPC_ECHO_SERVER_HEADER}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${TINYRPC_GENERATED_DIR}"
         COMMAND $<TARGET_FILE:idlc>
                 --input "${TINYRPC_ECHO_IDL}"
                 --output "${TINYRPC_ECHO_HEADER}"
+                --client-output "${TINYRPC_ECHO_CLIENT_HEADER}"
+                --server-output "${TINYRPC_ECHO_SERVER_HEADER}"
                 --namespace demo::echo
                 --guard TINYRPC_GENERATED_ECHO_IDL_HPP_
         DEPENDS idlc "${TINYRPC_ECHO_IDL}"
-        COMMENT "Generating typed header from echo.idl"
+        COMMENT "Generating typed, client and server headers from echo.idl"
         VERBATIM)
 
     add_executable(tinyrpc_idlc_generated_tests
         idl_generated_compile_test.cpp
-        "${TINYRPC_ECHO_HEADER}")
+        "${TINYRPC_ECHO_HEADER}"
+        "${TINYRPC_ECHO_CLIENT_HEADER}"
+        "${TINYRPC_ECHO_SERVER_HEADER}")
     tinyrpc_apply_build_options(tinyrpc_idlc_generated_tests)
     target_include_directories(tinyrpc_idlc_generated_tests PRIVATE "${TINYRPC_GENERATED_DIR}")
     target_compile_definitions(tinyrpc_idlc_generated_tests
