@@ -301,6 +301,29 @@ to the generated `<Service>Client`, and register a `<Service>Dispatcher` with
 generated test in `tests/idl_generated_compile_test.cpp` exercises exactly that
 path over a loopback socket.
 
+## Client connection pool
+
+```cpp
+#include "tinyrpc/rpc/connection_pool.hpp"
+
+tinyrpc::rpc::ConnectionPool pool("127.0.0.1", 9000);   // one pool per node
+auto lease = pool.acquire();                            // Expected<ConnectionLease>
+if (!lease) {
+    // RESOURCE_EXHAUSTED: every channel for this node is checked out
+}
+auto reply = lease->call("Echo", "Echo", request.view());
+// the channel returns to the pool when the lease goes out of scope
+```
+
+Each `BackendNode` owns one pool. Channels are created on demand up to
+`max_connections`, parked when the lease dies, and reused while they are still
+connected and inside `idle_timeout_ms`; expired or disconnected channels are
+closed instead of being parked, so a broken peer never comes back from the idle
+queue. Leases are move-only RAII handles, channel creation happens outside the
+pool lock, and idle expiry is checked lazily on acquire with an injected
+millisecond clock. `live_count()`, `idle_count()`, `created_count()` and
+`dropped_count()` are exposed for metrics.
+
 ## Configuration
 
 ```cpp
@@ -497,7 +520,12 @@ safe.
   dispatch with `RpcStatus` mapping and request id echo, request / failure /
   connection counters, plus a synchronous client channel with connect, request
   and response deadlines, status translation and reconnect on failure.
-- Unit tests (165 cases) including an end to end idlc test that generates message,
+- Client connection pool (`include/tinyrpc/rpc/connection_pool.hpp`): per node
+  channel pool with a hard connection cap, move-only RAII leases that return the
+  channel on scope exit, reuse of connected channels, lazy idle expiry and
+  immediate retirement of disconnected channels, plus created / dropped / live /
+  idle counters.
+- Unit tests (162 cases) including an end to end idlc test that generates message,
   client and server headers from `tests/data/echo.idl` at build time, round trips
   a typed request through the generated client, dispatcher and service, a
   loopback echo round trip through the reactor, framed request/response round
@@ -508,8 +536,7 @@ safe.
   behavior, plus codec benchmarks and four fuzz entry points (varint, frame,
   message, IDL parser).
 
-Next: HTTP admin server, client side connection pool, metrics export, and `map`
-and `oneof` field support.
+Next: HTTP admin server, metrics export, and `map` and `oneof` field support.
 
 ## License
 

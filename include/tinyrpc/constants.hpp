@@ -59,6 +59,7 @@ inline constexpr std::uint32_t CLIENT_HEALTH_CHECK_INTERVAL_MS = 2000;
 inline constexpr std::uint32_t CLIENT_ISOLATION_WINDOW_MS = 5000;
 inline constexpr std::uint32_t CLIENT_FAILURE_THRESHOLD = 3;
 inline constexpr std::uint32_t CLIENT_MAX_REQUEST_ID = 0x7FFFFFFFU;
+inline constexpr std::uint32_t CLIENT_CONNECTION_IDLE_TIMEOUT_MS = 30000;
 
 // ---------------------------------------------------------------------------
 // Pool limits
