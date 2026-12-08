@@ -116,6 +116,7 @@ inline constexpr std::uint32_t TIMER_WHEEL_TICK_MS = 100;
 inline constexpr std::size_t METRICS_MAX_LABEL_COUNT = 16;
 inline constexpr std::size_t METRICS_MAX_METRIC_COUNT = 1024;
 inline constexpr std::size_t METRICS_MAX_NAME_LENGTH = 128;
+inline constexpr std::size_t METRICS_MAX_HELP_LENGTH = 256;
 
 // ---------------------------------------------------------------------------
 // Message serialization limits

@@ -1,0 +1,94 @@
+# HTTP admin API
+
+The admin server is a small HTTP/1.0 endpoint served by its own reactor. It is
+meant for local health probes, Prometheus scraping and runtime tuning of the
+non-critical knobs. It is not a general purpose web server: one request per
+connection, `GET`/`POST` only, 8 KiB of headers and 64 KiB of body.
+
+Enable it next to an `RpcServer`:
+
+```cpp
+tinyrpc::metrics::Registry registry;
+tinyrpc::http::AdminServer admin(reactor, registry);
+admin.set_metrics_refresher([&server](tinyrpc::metrics::Registry& target) {
+    server.publish_metrics(target);
+});
+server.set_metrics(&registry);
+admin.start("127.0.0.1", 9100);
+```
+
+## Routes
+
+### `GET /health`
+
+Returns `200` with the body `ok` and `text/plain`. Useful for liveness probes.
+
+### `GET /metrics`
+
+Renders the registry in Prometheus text exposition format
+(`text/plain; version=0.0.4`). The `set_metrics_refresher` callback runs before
+rendering, so gauges derived from live server state (active connections,
+reactor count, service count) are recomputed on every scrape.
+
+Counters exported by `RpcServer::set_metrics`:
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `tinyrpc_rpc_requests_total` | counter | Unary request frames received |
+| `tinyrpc_rpc_failures_total` | counter | Frames answered with a non-OK status |
+
+Gauges exported by `RpcServer::publish_metrics`:
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `tinyrpc_server_active_connections` | gauge | Live connections across all reactors |
+| `tinyrpc_server_reactors` | gauge | Reactor threads in the pool |
+| `tinyrpc_server_services` | gauge | Registered services |
+
+### `GET /admin/config`
+
+Returns the current snapshot and its version:
+
+```json
+{"version":3,"config":{"log.level":"\"info\"","rate_limiter.burst":"16"}}
+```
+
+### `POST /admin/config`
+
+Body must be a JSON object. Every key is validated first; if any key is unknown,
+read only or out of range the whole request is rejected and nothing is applied.
+On success the snapshot is replaced, the version is bumped and the change
+callback receives `(version, snapshot)`.
+
+```bash
+curl -s -X POST http://127.0.0.1:9100/admin/config \
+  -d '{"log.level":"debug","rate_limiter.rate_per_second":500}'
+```
+
+Allowed keys and ranges:
+
+| Key | Values |
+| --- | --- |
+| `log.level` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `off` |
+| `circuit_breaker.failure_threshold` | 1..1000 |
+| `circuit_breaker.open_window_ms` | 1..600000 |
+| `rate_limiter.rate_per_second` | 1..1000000 |
+| `rate_limiter.burst` | 1..1000000 |
+| `load_balancer.failure_threshold` | 1..1000 |
+| `load_balancer.isolation_window_ms` | 1..600000 |
+
+Read only keys (they need a restart): `server.listen_port`,
+`server.max_frame_size`, `server.endpoint`, `rpc.frame_max_size`.
+
+## Status codes
+
+| Code | When |
+| --- | --- |
+| 200 | Request served |
+| 400 | Malformed request, invalid JSON, unknown key or out of range |
+| 404 | No route for the path |
+| 405 | Method other than `GET`/`POST` |
+| 413 | Body above 64 KiB |
+| 431 | Header block above 8 KiB or more than 64 headers |
+
+Error bodies are plain text, so `curl -i` is enough to see the reason.

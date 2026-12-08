@@ -83,6 +83,13 @@ enum class ErrorCode : std::uint16_t {
 
     // Network and reactor errors.
     SOCKET_ERROR = 200,
+
+    // HTTP admin interface errors.
+    HTTP_MALFORMED_REQUEST = 210,
+    HTTP_HEADER_TOO_LARGE = 211,
+    HTTP_BODY_TOO_LARGE = 212,
+    HTTP_METHOD_NOT_ALLOWED = 213,
+    HTTP_TOO_MANY_HEADERS = 214,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -187,6 +194,16 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "MEMORY_POOL_INVALID_BLOCK";
         case ErrorCode::SOCKET_ERROR:
             return "SOCKET_ERROR";
+        case ErrorCode::HTTP_MALFORMED_REQUEST:
+            return "HTTP_MALFORMED_REQUEST";
+        case ErrorCode::HTTP_HEADER_TOO_LARGE:
+            return "HTTP_HEADER_TOO_LARGE";
+        case ErrorCode::HTTP_BODY_TOO_LARGE:
+            return "HTTP_BODY_TOO_LARGE";
+        case ErrorCode::HTTP_METHOD_NOT_ALLOWED:
+            return "HTTP_METHOD_NOT_ALLOWED";
+        case ErrorCode::HTTP_TOO_MANY_HEADERS:
+            return "HTTP_TOO_MANY_HEADERS";
     }
     return "UNKNOWN_ERROR";
 }

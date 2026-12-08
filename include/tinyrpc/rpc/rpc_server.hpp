@@ -19,6 +19,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
@@ -199,6 +200,27 @@ public:
         return failures_.load(std::memory_order_relaxed);
     }
 
+    // Optional Prometheus counters. Passing nullptr detaches the registry; the
+    // internal atomics keep working either way.
+    void set_metrics(metrics::Registry* registry) noexcept {
+        metrics_.store(registry, std::memory_order_release);
+    }
+
+    // Publishes gauges that are cheap to read at scrape time. Called by the
+    // HTTP admin server from its /metrics handler.
+    void publish_metrics(metrics::Registry& registry) const {
+        std::uint64_t live = 0;
+        for (const Endpoint& endpoint : endpoints_) {
+            live += endpoint.manager->connection_count();
+        }
+        (void)registry.set_gauge("tinyrpc_server_active_connections", "Live server connections",
+                                 static_cast<double>(live));
+        (void)registry.set_gauge("tinyrpc_server_reactors", "Reactor threads in the pool",
+                                 static_cast<double>(endpoints_.size()));
+        (void)registry.set_gauge("tinyrpc_server_services", "Registered services",
+                                 static_cast<double>(service_count()));
+    }
+
     // Only meaningful in the external reactor mode; the first endpoint manager.
     ConnectionManager* connections() noexcept {
         return endpoints_.empty() ? nullptr : endpoints_.front().manager.get();
@@ -222,6 +244,22 @@ public:
     }
 
 private:
+    void note_request() noexcept {
+        requests_.fetch_add(1, std::memory_order_relaxed);
+        if (metrics::Registry* registry = metrics_.load(std::memory_order_acquire)) {
+            (void)registry->add_counter("tinyrpc_rpc_requests_total",
+                                        "Unary RPC requests received");
+        }
+    }
+
+    void note_failure() noexcept {
+        failures_.fetch_add(1, std::memory_order_relaxed);
+        if (metrics::Registry* registry = metrics_.load(std::memory_order_acquire)) {
+            (void)registry->add_counter("tinyrpc_rpc_failures_total",
+                                        "Unary RPC requests that failed");
+        }
+    }
+
     struct Endpoint {
         std::unique_ptr<EpollReactor> owned;
         EpollReactor* reactor = nullptr;
@@ -266,11 +304,11 @@ private:
     bool handle_frame(Connection& connection, const codec::Frame& frame) {
         if (frame.header.type != codec::MessageType::UNARY_REQUEST) {
             TINYRPC_LOG_WARN("connection id=%llu sent a non unary request frame", connection.id());
-            failures_.fetch_add(1, std::memory_order_relaxed);
+            note_failure();
             return false;
         }
 
-        requests_.fetch_add(1, std::memory_order_relaxed);
+        note_request();
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
 
@@ -279,14 +317,14 @@ private:
         const std::shared_ptr<Handler> handler = find_handler(service_name);
         if (handler == nullptr) {
             status = codec::RpcStatus::SERVICE_NOT_FOUND;
-            failures_.fetch_add(1, std::memory_order_relaxed);
+            note_failure();
             TINYRPC_LOG_WARN("request id=%llu references unknown service %s",
                              frame.header.request_id, service_name.c_str());
         } else {
             Expected<Buffer> handled = (*handler)(method_name, frame.payload);
             if (!handled) {
                 status = status_for(handled.error());
-                failures_.fetch_add(1, std::memory_order_relaxed);
+                note_failure();
                 TINYRPC_LOG_WARN("request id=%llu %s.%s failed: %s", frame.header.request_id,
                                  service_name.c_str(), method_name.c_str(),
                                  std::string(tinyrpc::to_string(handled.error())).c_str());
@@ -324,6 +362,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<Handler>> handlers_;
     std::atomic<std::uint64_t> requests_{0};
     std::atomic<std::uint64_t> failures_{0};
+    std::atomic<metrics::Registry*> metrics_{nullptr};
 };
 
 }  // namespace tinyrpc::rpc

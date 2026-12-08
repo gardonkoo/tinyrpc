@@ -515,6 +515,48 @@ scans every slot so nothing is stranded. Callbacks run after their slot is
 detached, which makes scheduling and cancelling timers from inside a callback
 safe.
 
+## HTTP admin server and metrics
+
+`include/tinyrpc/metrics/registry.hpp` is a process wide registry with counters
+and gauges. `render()` produces Prometheus text exposition (`# HELP`, `# TYPE`),
+names are validated and truncated to the documented limits, and access is
+serialized by a mutex so scrape and update can run on different threads.
+
+`include/tinyrpc/http/http_server.hpp` is a deliberately small HTTP/1.0 server
+on top of the same reactor: incremental reads, one request per connection,
+bounded request line (1 KiB), headers (8 KiB / 64 fields) and body (64 KiB),
+`Connection: close`, and `TRUNCATED` returned to the caller when more bytes are
+needed. `include/tinyrpc/http/admin_server.hpp` adds the fixed routes:
+
+```cpp
+tinyrpc::metrics::Registry registry;
+tinyrpc::http::AdminServer admin(reactor, registry);
+admin.set_metrics_refresher([&server](tinyrpc::metrics::Registry& target) {
+    server.publish_metrics(target);            // gauges from live state
+});
+server.set_metrics(&registry);                 // request / failure counters
+admin.set_change_callback([](std::uint64_t version, const auto& snapshot) {
+    // re-apply governed limits after a config change
+});
+admin.start("127.0.0.1", 9100);
+```
+
+| Route | Behaviour |
+| --- | --- |
+| `GET /health` | `200 ok`, plain text |
+| `GET /metrics` | Prometheus text, refresher runs before rendering |
+| `GET /admin/config` | `{"version":n,"config":{...}}` |
+| `POST /admin/config` | validates the whole JSON object, then applies it, bumps the version and calls the change callback |
+
+Hot reload is allowlisted: `log.level`, `circuit_breaker.failure_threshold`,
+`circuit_breaker.open_window_ms`, `rate_limiter.rate_per_second`,
+`rate_limiter.burst`, `load_balancer.failure_threshold` and
+`load_balancer.isolation_window_ms`. Keys that would move the listener or change
+frame sizing (`server.listen_port`, `server.max_frame_size`,
+`server.endpoint`, `rpc.frame_max_size`) are read only and answer `400`, and an
+invalid value rejects the entire request instead of applying half of it. The
+full contract is in `docs/http_admin_api.md`.
+
 ## Implemented so far
 
 - Build system with all project options (tests, benchmark, fuzz, idlc,
@@ -609,7 +651,15 @@ safe.
   channel on scope exit, reuse of connected channels, lazy idle expiry and
   immediate retirement of disconnected channels, plus created / dropped / live /
   idle counters.
-- Unit tests (166 cases) including an end to end idlc test that generates message,
+- Metrics and HTTP admin service (`include/tinyrpc/metrics`,
+  `include/tinyrpc/http`): counter / gauge registry with Prometheus rendering,
+  bounded HTTP/1.0 request parsing and serialization, a reactor served admin
+  endpoint with `/health`, `/metrics` and `GET`/`POST` `/admin/config`,
+  allowlist and range validation with read only keys, version bumped snapshots
+  and a change callback, plus `RpcServer::set_metrics` /
+  `publish_metrics` wiring request, failure, connection, reactor and service
+  metrics into the registry.
+- Unit tests (178 cases) including an end to end idlc test that generates message,
   client and server headers from `tests/data/echo.idl` at build time, round trips
   a typed request through the generated client, dispatcher and service, a
   loopback echo round trip through the reactor, framed request/response round
@@ -618,10 +668,11 @@ safe.
   JSON parsing with limit and unicode coverage, load balancer health and
   weighting checks, circuit breaker state transitions, token bucket refill
   behavior, plus codec benchmarks, an end to end unary RPC benchmark (payload
-  scaling, pooled channels, 1 to 8 concurrent clients) and four fuzz entry
-  points (varint, frame, message, IDL parser).
+  scaling, pooled channels, 1 to 8 concurrent clients) and five fuzz entry
+  points (varint, frame, message, IDL parser, HTTP request parser).
 
-Next: HTTP admin server, metrics export, and `map` and `oneof` field support.
+Next: `map` and `oneof` field support, keep-alive reuse in the HTTP server, and
+labeled metrics.
 
 ## License
 
