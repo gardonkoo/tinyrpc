@@ -142,16 +142,10 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
     return header;
 }
 
-// Decodes and validates one complete unary frame.
-//
-// Streaming frames are recognized but rejected with UNSUPPORTED_FRAME_TYPE so a
-// v1 server never misinterprets a future peer and never crashes.
-inline Expected<Frame> decode_frame(BufferView input) noexcept {
-    const Expected<FrameHeader> parsed_header = decode_frame_header(input);
-    if (!parsed_header) {
-        return parsed_header.error();
-    }
-    const FrameHeader& header = parsed_header.value();
+// Decodes and validates one complete unary frame given an already parsed
+// header. The read path parses the header once to learn the frame size and
+// then decodes the body without re-parsing it.
+inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input) noexcept {
     if (is_stream_message_type(header.type)) {
         return ErrorCode::UNSUPPORTED_FRAME_TYPE;
     }
@@ -199,6 +193,18 @@ inline Expected<Frame> decode_frame(BufferView input) noexcept {
     frame.method_name = method_name;
     frame.payload = body;
     return frame;
+}
+
+// Decodes and validates one complete unary frame.
+//
+// Streaming frames are recognized but rejected with UNSUPPORTED_FRAME_TYPE so a
+// v1 server never misinterprets a future peer and never crashes.
+inline Expected<Frame> decode_frame(BufferView input) noexcept {
+    const Expected<FrameHeader> parsed_header = decode_frame_header(input);
+    if (!parsed_header) {
+        return parsed_header.error();
+    }
+    return decode_frame(parsed_header.value(), input);
 }
 
 // Encodes a complete unary frame into output.

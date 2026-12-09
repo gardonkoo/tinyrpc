@@ -8,7 +8,6 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -92,7 +91,7 @@ private:
 // before its response carries `Connection: close`. Incomplete bytes stay in the
 // connection buffer until the remainder arrives; nothing is dropped or parsed
 // twice. Disable reuse with `Options::keep_alive_enabled = false` to restore
-// the legacy one-request-per-connection behaviour.
+// the legacy one-request-per-connection behavior.
 class HttpServer {
 public:
     struct Options {
@@ -131,8 +130,8 @@ public:
         if (!bound.has_value()) {
             return bound.error();
         }
-        acceptor_ = std::make_unique<Acceptor>(reactor_, std::move(*listener),
-                                               [this] { return accept_pending(); });
+        acceptor_ =
+            std::make_unique<Acceptor>(std::move(*listener), [this] { return accept_pending(); });
         const auto added =
             reactor_.add(acceptor_->fd(), acceptor_.get(), EpollReactor::READ_EVENTS | EPOLLET);
         if (!added.has_value()) {
@@ -232,8 +231,8 @@ private:
 
     class Acceptor : public EventHandler {
     public:
-        Acceptor(EpollReactor& reactor, FdGuard fd, std::function<bool()> on_accept)
-            : reactor_(reactor), fd_(std::move(fd)), on_accept_(std::move(on_accept)) {}
+        Acceptor(FdGuard fd, std::function<bool()> on_accept)
+            : fd_(std::move(fd)), on_accept_(std::move(on_accept)) {}
 
         bool handle_read() override { return on_accept_(); }
         bool handle_write() override { return true; }
@@ -241,7 +240,6 @@ private:
         int fd() const override { return fd_.get(); }
 
     private:
-        EpollReactor& reactor_;
         FdGuard fd_;
         std::function<bool()> on_accept_;
     };
@@ -496,9 +494,12 @@ private:
         }
         TINYRPC_LOG_INFO("http connection id=%llu idle timeout after %u ms",
                          static_cast<unsigned long long>(id), options_.keep_alive_idle_timeout_ms);
-        (void)reactor_.remove(connection.fd());
-        connection.close();
+        // Drop the map entry before closing the socket: a peer that observes
+        // EOF must not still see the connection in connection_count().
+        auto owned = std::move(iterator->second);
         connections_.erase(iterator);
+        (void)reactor_.remove(owned->fd());
+        owned->close();
     }
 
     bool accept_pending() {

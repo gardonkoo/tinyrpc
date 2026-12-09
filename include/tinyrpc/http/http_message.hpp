@@ -29,9 +29,9 @@ struct HttpRequest {
     std::size_t encoded_size = 0;
 
     const std::string* header(std::string_view name) const {
-        for (const auto& entry : headers) {
-            if (equals_ignore_case(entry.first, name)) {
-                return &entry.second;
+        for (const auto& [fst, snd] : headers) {
+            if (equals_ignore_case(fst, name)) {
+                return &snd;
             }
         }
         return nullptr;

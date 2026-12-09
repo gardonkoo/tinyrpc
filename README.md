@@ -728,7 +728,9 @@ server.shutdown(std::chrono::seconds(5));
 `HttpServer::drain(grace)` and `AdminServer::drain(grace)` do the same for the
 admin plane: stop taking new work, wait for responses that are already being
 written and answer late requests with `503`. The HTTP server never owns its
-reactor, so the owner still calls `stop()` after its event loop exits.
+reactor: `stop()` unregisters descriptors and frees connections, so it must run
+on the reactor thread or after the event loop exits, never while the loop is
+still dispatching the same connections.
 
 Two caveats worth knowing:
 

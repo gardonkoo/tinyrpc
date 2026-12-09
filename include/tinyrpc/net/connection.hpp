@@ -7,7 +7,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <functional>
 #include <string>
 #include <utility>
@@ -77,7 +76,20 @@ public:
             closed_ = true;
             return false;
         }
-        return decode_frames();
+        // Decode every complete frame first, then flush once. A handler that
+        // answers each frame would otherwise pay one send() syscall per
+        // response; batching turns a whole read burst into a single flush.
+        ++batch_depth_;
+        const bool keep = decode_frames();
+        --batch_depth_;
+        if (keep && batch_depth_ == 0) {
+            if (const auto flushed = flush_writes(); !flushed.has_value()) {
+                TINYRPC_LOG_WARN("connection id=%llu send failed: errno=%d", id_, errno);
+                closed_ = true;
+                return false;
+            }
+        }
+        return keep;
     }
 
     bool handle_write() override {
@@ -128,6 +140,11 @@ public:
             return ErrorCode::RESOURCE_EXHAUSTED;
         }
         ++frames_sent_;
+        // While a read burst is being decoded, only queue the response; the
+        // caller flushes once after the last frame.
+        if (batch_depth_ != 0) {
+            return make_ok();
+        }
         return flush_writes();
     }
 
@@ -141,6 +158,9 @@ public:
         if (write_.size() > CONNECTION_MAX_WRITE_BACKLOG_SIZE) {
             write_.resize(start);
             return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        if (batch_depth_ != 0) {
+            return make_ok();
         }
         return flush_writes();
     }
@@ -179,7 +199,7 @@ private:
                 return true;
             }
 
-            const auto frame = codec::decode_frame(in_.view());
+            const auto frame = codec::decode_frame(*header, in_.view());
             if (!frame.has_value()) {
                 TINYRPC_LOG_WARN("connection id=%llu sent a malformed frame: %s", id_,
                                  std::string(tinyrpc::to_string(frame.error())).c_str());
@@ -237,6 +257,9 @@ private:
     Buffer write_;
     bool write_interest_ = false;
     bool closed_ = false;
+    // Non-zero while handle_read() is decoding a burst; send_frame() then
+    // queues instead of flushing so the burst costs one send, not N.
+    std::uint32_t batch_depth_ = 0;
     std::chrono::steady_clock::time_point last_active_;
     std::uint64_t frames_received_ = 0;
     std::uint64_t frames_sent_ = 0;

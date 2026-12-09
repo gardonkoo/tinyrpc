@@ -1,7 +1,6 @@
 #ifndef TINYRPC_CODEC_ENDIAN_HPP
 #define TINYRPC_CODEC_ENDIAN_HPP
 
-#include <cstddef>
 #include <cstdint>
 
 namespace tinyrpc::codec {

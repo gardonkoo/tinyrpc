@@ -44,7 +44,9 @@ inline constexpr std::uint32_t SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS = 120;
 // ---------------------------------------------------------------------------
 inline constexpr std::size_t REACTOR_MAX_EVENT_COUNT = 256;
 inline constexpr std::uint32_t REACTOR_POLL_TIMEOUT_MS = 100;
-inline constexpr std::size_t CONNECTION_READ_BUFFER_SIZE = 8U * 1024U;
+// Large enough that a pipelined client's burst is drained in a few recv()
+// calls instead of dozens of 8 KiB reads.
+inline constexpr std::size_t CONNECTION_READ_BUFFER_SIZE = 64U * 1024U;
 inline constexpr std::size_t CONNECTION_MAX_WRITE_BACKLOG_SIZE = 8U * 1024U * 1024U;
 inline constexpr std::uint32_t CONNECTION_IDLE_SWEEP_INTERVAL_MS = 1000;
 

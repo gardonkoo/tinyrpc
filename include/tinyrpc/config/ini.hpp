@@ -4,12 +4,10 @@
 #include <cctype>
 #include <charconv>
 #include <cstddef>
-#include <cstdint>
 #include <fstream>
 #include <map>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -125,11 +123,11 @@ public:
         std::int64_t value = 0;
         const char* first = raw.data();
         const char* last = raw.data() + raw.size();
-        const auto parsed = std::from_chars(first, last, value, 10);
-        if (parsed.ec == std::errc::result_out_of_range) {
+        const auto [ptr, ec] = std::from_chars(first, last, value, 10);
+        if (ec == std::errc::result_out_of_range) {
             return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
         }
-        if (parsed.ec != std::errc() || parsed.ptr != last) {
+        if (ec != std::errc() || ptr != last) {
             return ErrorCode::CONFIG_PARSE_ERROR;
         }
         return value;
@@ -155,8 +153,8 @@ public:
     std::vector<std::string> section_names() const {
         std::vector<std::string> names;
         names.reserve(sections_.size());
-        for (const auto& entry : sections_) {
-            names.push_back(entry.first);
+        for (const auto& [fst, snd] : sections_) {
+            names.push_back(fst);
         }
         return names;
     }
