@@ -1,6 +1,6 @@
+#include "tinyrpc/idl/field_type.hpp"
 #include "tinyrpc/idl/parser.hpp"
 
-#include <cstdint>
 #include <string>
 #include <string_view>
 

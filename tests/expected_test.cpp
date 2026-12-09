@@ -5,8 +5,6 @@
 
 #include <gtest/gtest.h>
 
-#include "tinyrpc/error_code.hpp"
-
 namespace {
 
 using tinyrpc::ErrorCode;

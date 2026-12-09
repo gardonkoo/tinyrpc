@@ -2,8 +2,8 @@
 #include "echo.idl.hpp"
 #include "echo.idl.server.hpp"
 
-#include <cstdint>
 #include <fstream>
+#include <ios>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -12,12 +12,14 @@
 #include <gtest/gtest.h>
 
 #include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
 

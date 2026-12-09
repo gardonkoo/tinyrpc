@@ -11,6 +11,7 @@
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
 

@@ -6,10 +6,12 @@
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
 
 #include <sys/socket.h>
 
-#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -17,6 +19,7 @@
 #include <utility>
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 namespace {
 

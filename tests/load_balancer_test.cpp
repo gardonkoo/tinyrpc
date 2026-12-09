@@ -1,11 +1,13 @@
 #include "tinyrpc/governance/load_balancer.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
 
 #include <gtest/gtest.h>
 
+#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 
 namespace {

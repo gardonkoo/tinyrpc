@@ -3,11 +3,8 @@
 // docs/config_spec.md.
 #include "tinyrpc/config/ini.hpp"
 
-#include <cstddef>
-#include <string>
-#include <string_view>
-
 #include <gtest/gtest.h>
+#include <string>
 
 #include "tinyrpc/error_code.hpp"
 
