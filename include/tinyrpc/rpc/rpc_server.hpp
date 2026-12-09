@@ -4,7 +4,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -12,7 +11,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,9 +20,11 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/accept_dispatcher.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -38,9 +38,10 @@ namespace tinyrpc::rpc {
 //  - external reactor: the caller owns one EpollReactor, calls start() and then
 //    runs reactor.run() on its own thread (used by the unit tests);
 //  - own reactor pool: construct with a reactor count, call start() and then
-//    start_background(), which binds the same port on every reactor through
-//    SO_REUSEPORT and runs one reactor thread per endpoint. stop() shuts the
-//    pool down and joins the threads.
+//    start_background(). One listener accepts on the first reactor and hands
+//    each new connection to the next reactor in round-robin order, so the load
+//    stays even without relying on the SO_REUSEPORT hash. stop() shuts the pool
+//    down and joins the threads.
 //
 // The service table is shared by every reactor: lookups take a shared lock and
 // copy a shared_ptr, so a handler never runs under the registry lock and
@@ -59,7 +60,7 @@ public:
         endpoint.reactor = &reactor;
         endpoint.counters = std::make_unique<EndpointCounters>();
         EndpointCounters* counters = endpoint.counters.get();
-        endpoint.manager = std::make_unique<ConnectionManager>(
+        endpoint.manager = std::make_shared<ConnectionManager>(
             reactor,
             [this, counters](Connection& connection, const codec::Frame& frame) {
                 return handle_frame(connection, frame, *counters);
@@ -68,17 +69,14 @@ public:
         endpoints_.push_back(std::move(endpoint));
     }
 
-    // reactor_count listeners share one port through SO_REUSEPORT, one reactor
-    // thread each. Kept below SERVER_MAX_ENDPOINT_COUNT.
+    // One reactor thread per endpoint; a single listener dispatches accepted
+    // connections round-robin across them. Kept below SERVER_MAX_ENDPOINT_COUNT.
     explicit RpcServer(std::size_t reactor_count,
                        ConnectionManager::Options options = ConnectionManager::Options{})
         : options_(options), owns_reactors_(true) {
         if (reactor_count == 0 || reactor_count > SERVER_MAX_ENDPOINT_COUNT) {
             failed_ = true;
             return;
-        }
-        if (reactor_count > 1) {
-            options_.reuse_port = true;
         }
         endpoints_.reserve(reactor_count);
         for (std::size_t index = 0; index < reactor_count; ++index) {
@@ -93,7 +91,7 @@ public:
             endpoint.owned = std::move(reactor);
             endpoint.counters = std::make_unique<EndpointCounters>();
             EndpointCounters* counters = endpoint.counters.get();
-            endpoint.manager = std::make_unique<ConnectionManager>(
+            endpoint.manager = std::make_shared<ConnectionManager>(
                 *endpoint.reactor,
                 [this, counters](Connection& connection, const codec::Frame& frame) {
                     return handle_frame(connection, frame, *counters);
@@ -145,22 +143,57 @@ public:
         if (failed_ || endpoints_.empty()) {
             return ErrorCode::SOCKET_ERROR;
         }
-        std::uint16_t bound = port;
-        for (std::size_t index = 0; index < endpoints_.size(); ++index) {
-            Endpoint& endpoint = endpoints_[index];
-            // A multi reactor pool must share one port, so the first bind picks
-            // the ephemeral port and the rest reuse it through SO_REUSEPORT.
-            const Expected<void> started = endpoint.manager->start(ip, bound);
+        if (endpoints_.size() == 1) {
+            const Expected<void> started = endpoints_[0].manager->start(ip, port);
             if (!started) {
-                TINYRPC_LOG_ERROR("reactor %zu failed to start on %s:%u", index,
-                                  std::string(ip).c_str(), bound);
+                TINYRPC_LOG_ERROR("reactor 0 failed to start on %s:%u", std::string(ip).c_str(),
+                                  port);
                 return started.error();
             }
-            if (bound == 0) {
-                bound = endpoint.manager->port();
-            }
+            port_ = endpoints_[0].manager->port();
+            TINYRPC_LOG_INFO("rpc server ready: 1 reactor(s), %zu service(s), port %u",
+                             service_count(), port_);
+            return make_ok();
         }
-        port_ = bound;
+
+        // One listener owned by the server, dispatched round-robin to the
+        // reactors. A single listener avoids the SO_REUSEPORT hash, which on
+        // loopback can pile several connections onto one reactor.
+        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG, false);
+        if (!listener.has_value()) {
+            TINYRPC_LOG_ERROR("failed to create the shared listener on %s:%u",
+                              std::string(ip).c_str(), port);
+            return listener.error();
+        }
+        const Expected<std::uint16_t> bound = bound_port(listener->get());
+        if (!bound.has_value()) {
+            return bound.error();
+        }
+        port_ = bound.value();
+        std::size_t started_endpoints = 0;
+        for (std::size_t index = 0; index < endpoints_.size(); ++index) {
+            const Expected<void> started = endpoints_[index].manager->start_shared(port_);
+            if (!started) {
+                TINYRPC_LOG_ERROR("reactor %zu failed to start on port %u", index, port_);
+                // Leave the pool in the state it had before start(): timers of
+                // the reactors that did start are torn down, the port is
+                // cleared, and the caller can retry or destroy the server.
+                rollback_start(started_endpoints);
+                return started.error();
+            }
+            ++started_endpoints;
+        }
+
+        accept_dispatcher_ = net::AcceptDispatcher(endpoints_.size());
+        acceptor_ = std::make_unique<tinyrpc::detail::AcceptHandler>(
+            *endpoints_[0].reactor, std::move(*listener), [this] { return accept_round_robin(); });
+        const Expected<void> added = endpoints_[0].reactor->add(
+            acceptor_->fd(), acceptor_.get(), EpollReactor::READ_EVENTS | EPOLLET);
+        if (!added.has_value()) {
+            acceptor_.reset();
+            rollback_start(started_endpoints);
+            return added.error();
+        }
         TINYRPC_LOG_INFO("rpc server ready: %zu reactor(s), %zu service(s), port %u",
                          endpoints_.size(), service_count(), port_);
         return make_ok();
@@ -182,6 +215,7 @@ public:
 
     void stop() {
         if (!owns_reactors_) {
+            acceptor_.reset();
             for (Endpoint& endpoint : endpoints_) {
                 endpoint.manager->stop();
             }
@@ -198,6 +232,9 @@ public:
             }
         }
         threads_.clear();
+        // The reactor threads are gone, so it is safe to unregister and close
+        // the shared listener from here.
+        acceptor_.reset();
         for (Endpoint& endpoint : endpoints_) {
             endpoint.manager->stop();
         }
@@ -289,7 +326,7 @@ public:
     }
 
     // Per endpoint accepted connections, exposed so tests and metrics can see
-    // that SO_REUSEPORT actually spreads peers across the pool.
+    // that the round-robin dispatcher spreads peers across the pool.
     std::uint64_t accepted_count(std::size_t index) const noexcept {
         if (index >= endpoints_.size()) {
             return 0;
@@ -353,7 +390,7 @@ private:
         std::unique_ptr<EpollReactor> owned;
         EpollReactor* reactor = nullptr;
         std::unique_ptr<EndpointCounters> counters;
-        std::unique_ptr<ConnectionManager> manager;
+        std::shared_ptr<ConnectionManager> manager;
     };
 
     static codec::RpcStatus status_for(ErrorCode error) noexcept {
@@ -394,6 +431,57 @@ private:
             }
         }
         return nullptr;
+    }
+
+    // Undoes start_shared() for the reactors that came up before a failure, so
+    // a failed start() leaves no idle timer and no half published port behind.
+    void rollback_start(std::size_t started_endpoints) noexcept {
+        port_ = 0;
+        for (std::size_t index = 0; index < started_endpoints; ++index) {
+            endpoints_[index].manager->stop();
+        }
+    }
+
+    // Runs on the first reactor: accepts every pending peer and hands it to the
+    // next reactor in turn, so connection load is even regardless of the
+    // kernel's SO_REUSEPORT hash.
+    bool accept_round_robin() {
+        for (;;) {
+            auto accepted = accept_connection(acceptor_->fd());
+            if (!accepted.has_value()) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return true;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                TINYRPC_LOG_WARN("accept failed: errno=%d", errno);
+                return true;
+            }
+            const std::size_t target = accept_dispatcher_.next();
+            if (target == 0) {
+                const Expected<void> adopted = endpoints_[0].manager->adopt(std::move(*accepted));
+                if (!adopted.has_value()) {
+                    TINYRPC_LOG_WARN("round robin dispatch rejected a connection on reactor 0: %s",
+                                     std::string(tinyrpc::to_string(adopted.error())).c_str());
+                }
+                continue;
+            }
+            // The posted task may never run if the reactor stops first, and it
+            // runs on another thread, so both the fd and the manager are held
+            // through shared ownership rather than a bare pointer.
+            std::shared_ptr<ConnectionManager> manager = endpoints_[target].manager;
+            auto socket = std::make_shared<FdGuard>(accepted->release());
+            endpoints_[target].reactor->post([manager, socket] {
+                const Expected<void> adopted = manager->adopt(std::move(*socket));
+                if (!adopted.has_value()) {
+                    // A peer that is dropped here has already completed the
+                    // handshake, so the rejection has to be visible.
+                    TINYRPC_LOG_WARN("round robin dispatch rejected a connection: %s",
+                                     std::string(tinyrpc::to_string(adopted.error())).c_str());
+                }
+            });
+        }
     }
 
     bool handle_frame(Connection& connection, const codec::Frame& frame,
@@ -472,6 +560,9 @@ private:
     bool owns_reactors_ = false;
     bool failed_ = false;
     std::uint16_t port_ = 0;
+    // Shared listener of the reactor pool, registered on the first reactor.
+    std::unique_ptr<tinyrpc::detail::AcceptHandler> acceptor_;
+    net::AcceptDispatcher accept_dispatcher_{1};
     std::vector<Endpoint> endpoints_;
     std::vector<std::thread> threads_;
 

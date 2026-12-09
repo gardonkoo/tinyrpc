@@ -44,7 +44,8 @@ constexpr std::uint32_t BENCHMARK_CALL_TIMEOUT_MS = 5000;
 class EchoServer {
 public:
     // reactors == 1 keeps an external reactor (classic layout); reactors > 1
-    // uses the RpcServer reactor pool with SO_REUSEPORT.
+    // uses the RpcServer reactor pool, which accepts on one listener and
+    // dispatches round-robin.
     explicit EchoServer(std::size_t reactors = 1) {
         if (reactors <= 1) {
             reactor_ = std::make_unique<EpollReactor>();
@@ -267,7 +268,7 @@ void bm_unary_echo_concurrent(benchmark::State& state) {
 BENCHMARK(bm_unary_echo_concurrent)->ThreadRange(1, 8);
 
 // Reactor pool scaling: the same 8 client threads hit a server that owns N
-// reactors (SO_REUSEPORT, one accept loop each), so the aggregate QPS shows how
+// reactors (one listener, round-robin dispatch), so the aggregate QPS shows how
 // far the server side scales past a single epoll thread.
 void bm_unary_echo_reactor_pool(benchmark::State& state) {
     const std::size_t reactors = static_cast<std::size_t>(state.range(0));
@@ -389,7 +390,7 @@ bool read_responses(int fd, std::size_t count) {
 void bm_unary_echo_pipelined(benchmark::State& state) {
     const std::size_t depth = static_cast<std::size_t>(state.range(0));
     // range(1) == 0 selects the single external reactor; a positive value
-    // selects an SO_REUSEPORT reactor pool of that size.
+    // selects a reactor pool of that size.
     const std::size_t reactors = static_cast<std::size_t>(state.range(1));
     EchoServer& server = reactors > 0 ? pooled_echo_server(reactors) : echo_server();
     if (!server.started()) {
@@ -463,8 +464,8 @@ BENCHMARK(bm_unary_echo_pipelined)
     ->Threads(1)
     ->ArgName("depth");
 
-// Aggregate throughput: four pipelined clients spread over an SO_REUSEPORT
-// reactor pool. This is the shape a 10M-class result has to take.
+// Aggregate throughput: four pipelined clients spread over a reactor pool.
+// This is the shape a 10M-class result has to take.
 BENCHMARK(bm_unary_echo_pipelined)
     ->ArgsProduct({{128, 512}, {1, 2, 4, 8}})
     ->Threads(4)

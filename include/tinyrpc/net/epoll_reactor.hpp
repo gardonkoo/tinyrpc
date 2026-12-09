@@ -8,6 +8,10 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <utility>
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -156,6 +160,21 @@ public:
         return make_ok();
     }
 
+    // Thread-safe: queues a task to run on the reactor thread and wakes the
+    // loop. Used to hand an accepted socket to a reactor that does not own the
+    // listener.
+    void post(std::function<void()> task) {
+        {
+            std::lock_guard<std::mutex> lock(tasks_mutex_);
+            tasks_.push_back(std::move(task));
+        }
+        if (wake_.valid()) {
+            const std::uint64_t one = 1;
+            const ssize_t written = ::write(wake_.get(), &one, sizeof(one));
+            (void)written;
+        }
+    }
+
     // Thread-safe: flips the running flag and wakes epoll_wait().
     void stop() {
         running_.store(false, std::memory_order_release);
@@ -178,6 +197,14 @@ private:
     void drain_wakeup() {
         std::uint64_t value = 0;
         while (::read(wake_.get(), &value, sizeof(value)) > 0) {
+        }
+        std::deque<std::function<void()>> pending;
+        {
+            std::lock_guard<std::mutex> lock(tasks_mutex_);
+            pending.swap(tasks_);
+        }
+        for (std::function<void()>& task : pending) {
+            task();
         }
     }
 
@@ -210,6 +237,8 @@ private:
     FdGuard wake_;
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> dispatched_{0};
+    std::mutex tasks_mutex_;
+    std::deque<std::function<void()>> tasks_;
 };
 
 }  // namespace tinyrpc

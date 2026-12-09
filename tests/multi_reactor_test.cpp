@@ -115,7 +115,7 @@ TEST(MultiReactorServerTest, SpreadsConnectionsAcrossReactors) {
         }
     }
     EXPECT_EQ(server.accepted_count(), static_cast<std::uint64_t>(connections));
-    EXPECT_GE(used_reactors, 2U) << "SO_REUSEPORT should spread peers over the pool";
+    EXPECT_GE(used_reactors, 2U) << "the dispatcher should spread peers over the pool";
 }
 
 TEST(MultiReactorServerTest, SharesOneServiceTableAcrossReactors) {

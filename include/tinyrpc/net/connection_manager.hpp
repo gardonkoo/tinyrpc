@@ -8,7 +8,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -167,33 +166,61 @@ public:
         acceptor_ = std::move(acceptor);
         port_ = bound.value();
 
-        auto timer = std::make_unique<detail::PeriodicTimer>(reactor_, options_.tick_ms,
-                                                             [this] { wheel_.advance(now_ms()); });
-        if (!timer->valid()) {
-            TINYRPC_LOG_ERROR("failed to create the timer wheel clock");
+        if (const Expected<void> clock = start_clock(); !clock.has_value()) {
             acceptor_.reset();
             port_ = 0;
-            return ErrorCode::SOCKET_ERROR;
+            return clock.error();
         }
-        const auto timer_added =
-            reactor_.add(timer->fd(), timer.get(), EpollReactor::READ_EVENTS | EPOLLET);
-        if (!timer_added.has_value()) {
-            acceptor_.reset();
-            timer.reset();
-            port_ = 0;
-            return timer_added.error();
-        }
-        clock_ = std::move(timer);
-        started_ = true;
-        wheel_ms_base_ =
-            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           std::chrono::steady_clock::now().time_since_epoch())
-                                           .count());
-        schedule_reap();
 
         TINYRPC_LOG_INFO("listening on %s:%u (max_connections=%zu, idle_timeout_ms=%u, tick_ms=%u)",
                          std::string(ip).c_str(), port_, options_.max_connections,
                          options_.idle_timeout_ms, options_.tick_ms);
+        return make_ok();
+    }
+
+    // Starts the idle timer without owning a listener. Used when one shared
+    // listener is dispatched across several reactors.
+    Expected<void> start_shared(std::uint16_t port) {
+        if (started_) {
+            return make_ok();
+        }
+        port_ = port;
+        const Expected<void> clock = start_clock();
+        if (!clock.has_value()) {
+            port_ = 0;
+            return clock.error();
+        }
+        return make_ok();
+    }
+
+    // Adopts an already accepted socket. Must run on this manager's reactor
+    // thread; the shared listener dispatcher posts it there.
+    Expected<void> adopt(FdGuard socket) {
+        if (!started_ || !socket.valid()) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        if (connections_.size() >= options_.max_connections) {
+            rejected_.fetch_add(1, std::memory_order_relaxed);
+            TINYRPC_LOG_WARN("rejecting connection: limit %zu reached", options_.max_connections);
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+
+        const std::uint64_t id = next_id_;
+        auto connection = std::make_unique<Connection>(reactor_, std::move(socket), id, handler_);
+        const auto added =
+            reactor_.add(connection->fd(), connection.get(), EpollReactor::READ_EVENTS | EPOLLET);
+        if (!added.has_value()) {
+            rejected_.fetch_add(1, std::memory_order_relaxed);
+            TINYRPC_LOG_ERROR("failed to register connection id=%llu: %s", id,
+                              std::string(tinyrpc::to_string(added.error())).c_str());
+            return added.error();
+        }
+        ++next_id_;
+        connections_.emplace(id, std::move(connection));
+        live_.fetch_add(1, std::memory_order_relaxed);
+        accepted_.fetch_add(1, std::memory_order_relaxed);
+        schedule_idle(id);
+        TINYRPC_LOG_DEBUG("accepted connection id=%llu, live=%zu", id, connections_.size());
         return make_ok();
     }
 
@@ -248,6 +275,28 @@ private:
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();
         return static_cast<std::uint64_t>(now) - wheel_ms_base_;
+    }
+
+    Expected<void> start_clock() {
+        auto timer = std::make_unique<detail::PeriodicTimer>(reactor_, options_.tick_ms,
+                                                             [this] { wheel_.advance(now_ms()); });
+        if (!timer->valid()) {
+            TINYRPC_LOG_ERROR("failed to create the timer wheel clock");
+            return ErrorCode::SOCKET_ERROR;
+        }
+        const auto timer_added =
+            reactor_.add(timer->fd(), timer.get(), EpollReactor::READ_EVENTS | EPOLLET);
+        if (!timer_added.has_value()) {
+            return timer_added.error();
+        }
+        clock_ = std::move(timer);
+        started_ = true;
+        wheel_ms_base_ =
+            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           std::chrono::steady_clock::now().time_since_epoch())
+                                           .count());
+        schedule_reap();
+        return make_ok();
     }
 
     void schedule_idle(std::uint64_t id) {
@@ -334,30 +383,7 @@ private:
                 TINYRPC_LOG_WARN("accept failed: errno=%d", errno);
                 return true;
             }
-            if (connections_.size() >= options_.max_connections) {
-                rejected_.fetch_add(1, std::memory_order_relaxed);
-                TINYRPC_LOG_WARN("rejecting connection: limit %zu reached",
-                                 options_.max_connections);
-                continue;
-            }
-
-            const std::uint64_t id = next_id_;
-            auto connection =
-                std::make_unique<Connection>(reactor_, std::move(*accepted), id, handler_);
-            const auto added = reactor_.add(connection->fd(), connection.get(),
-                                            EpollReactor::READ_EVENTS | EPOLLET);
-            if (!added.has_value()) {
-                rejected_.fetch_add(1, std::memory_order_relaxed);
-                TINYRPC_LOG_ERROR("failed to register connection id=%llu: %s", id,
-                                  std::string(tinyrpc::to_string(added.error())).c_str());
-                continue;
-            }
-            ++next_id_;
-            connections_.emplace(id, std::move(connection));
-            live_.fetch_add(1, std::memory_order_relaxed);
-            accepted_.fetch_add(1, std::memory_order_relaxed);
-            schedule_idle(id);
-            TINYRPC_LOG_DEBUG("accepted connection id=%llu, live=%zu", id, connections_.size());
+            (void)adopt(std::move(*accepted));
         }
     }
 

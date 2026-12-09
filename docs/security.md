@@ -257,9 +257,10 @@ they are not mistaken for existing protection:
 8. **No sandboxing of decoded payloads.** Decoded messages and buffers are
    ordinary in-process memory; there is no isolate, seccomp policy or
    resource cgroup around untrusted peers.
-9. **Reactor spreading relies on the kernel.** `SO_REUSEPORT` distributes
-   accepted connections by kernel scheduling; the framework does not
-   enforce a fair per-reactor balance.
+9. **Reactor spreading is round-robin, not work stealing.** Connections are
+   handed to reactors in accept order, so a reactor slowed by a long handler
+   still queues behind its own peers; established connections are never
+   rebalanced.
 10. **No audit trail for admin changes.** The config version increments and
     the change callback fires, but there is no persistent audit log of who
     changed which key.
