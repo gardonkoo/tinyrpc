@@ -51,6 +51,7 @@ its feature is enabled. Downloads pin an upstream tag and a SHA256 checksum.
 | googletest | v1.14.0 | unit tests | `TINYRPC_BUILD_TESTS` | github.com/google/googletest |
 | google-benchmark | v1.9.0 | benchmarks | `TINYRPC_BUILD_BENCHMARK` | github.com/google/benchmark |
 | libFuzzer | clang runtime | fuzz targets | `TINYRPC_BUILD_FUZZ` | compiler-rt shipped with clang |
+| include-what-you-use | 0.21 (Ubuntu 24.04 package) | unused-include gate | `TINYRPC_ENABLE_IWYU` | Ubuntu archive, fetched by [scripts/fetch_iwyu.sh](scripts/fetch_iwyu.sh) |
 
 Notes:
 
@@ -59,6 +60,14 @@ Notes:
 - googletest and google-benchmark are downloaded through CMake `FetchContent`.
   If `github.com` is blocked, configure with `-DTINYRPC_DEPS_USE_MIRROR=ON` to
   take googletest from the gitcode mirror instead.
+- include-what-you-use is not required to build the library. When the gate is
+  enabled and the tool is not installed, `scripts/fetch_iwyu.sh` downloads
+  three pinned Ubuntu packages (`iwyu`, `libclang-cpp17t64`, `libllvm17t64`),
+  checks each SHA256 and unpacks them under `<build>/_deps/iwyu`. Nothing is
+  written outside the build tree and no root is needed. **A download or
+  checksum failure aborts the configure step**, so an enabled gate can never
+  quietly turn into a no-op. Pass `-DTINYRPC_IWYU_FETCH=OFF` to require a
+  system install instead.
 - libFuzzer is a compiler runtime, not a fetched package: clang links it via
   `-fsanitize=fuzzer`. On Ubuntu install it with `sudo apt install
   libfuzzer-18-dev` (or any `libfuzzer-<clang major>-dev`). Without the runtime,
@@ -78,7 +87,38 @@ scripts/build.sh tsan
 # Benchmarks and fuzz targets
 scripts/build.sh bench
 scripts/build.sh fuzz
+
+# Header hygiene: unused includes fail the compile
+scripts/build.sh iwyu
 ```
+
+`iwyu` configures the build with `-DTINYRPC_ENABLE_IWYU=ON`, which puts
+[include-what-you-use](https://github.com/include-what-you-use/include-what-you-use)
+in front of the compiler for every target of this project (fetched dependencies
+are not analysed). The launcher in
+[scripts/iwyu_check.sh](scripts/iwyu_check.sh) runs IWYU over the same flags,
+prints its report, and **fails the compile** when the source includes a header
+it never uses; link steps and suggestions to *add* a header pass through, since
+the compiler already enforces that a symbol must be reachable. Only source files
+are judged: a header's includes are checked through the sources that use them.
+The pass roughly doubles compile time, which is why it is off by default.
+
+The tool is treated as a build dependency rather than a manual install. CMake
+looks for `include-what-you-use` on `PATH`; when it is absent,
+[scripts/fetch_iwyu.sh](scripts/fetch_iwyu.sh) downloads the pinned packages,
+verifies their SHA256 sums and unpacks them into `<build>/_deps/iwyu`, and the
+build uses that copy. Configure fails if the download, the checksum or the
+unpacking fails, and also when no clang resource directory with `stddef.h` is
+available (IWYU parses with clang; install `clang` or set
+`TINYRPC_IWYU_RESOURCE_DIR`). To use a system install instead:
+
+```bash
+sudo apt install iwyu            # 0.21 on Ubuntu 24.04, clang 17
+cmake -S . -B build/iwyu -DTINYRPC_ENABLE_IWYU=ON -DTINYRPC_IWYU_FETCH=OFF
+```
+
+`IWYU_BIN` overrides the binary the launcher picks up, which is handy when the
+tool lives in a private prefix.
 
 Straight CMake usage:
 
