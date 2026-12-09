@@ -344,7 +344,6 @@ bool send_all(int fd, const std::uint8_t* data, std::size_t size) {
 // read buffer is exactly the path the server batching optimization targets.
 bool read_responses(int fd, std::size_t count) {
     Buffer incoming;
-    std::uint8_t chunk[64 * 1024];
     std::size_t received = 0;
     while (received < count) {
         const auto decoded = tinyrpc::codec::decode_frame(incoming.view());
@@ -356,9 +355,10 @@ bool read_responses(int fd, std::size_t count) {
         if (decoded.error() != ErrorCode::TRUNCATED) {
             return false;
         }
-        const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+        const tinyrpc::MutableBufferView room = incoming.writable_chunk(64 * 1024);
+        const ssize_t n = ::recv(fd, room.data(), room.size(), 0);
         if (n > 0) {
-            incoming.append(chunk, static_cast<std::size_t>(n));
+            incoming.commit(static_cast<std::size_t>(n));
             continue;
         }
         if (n == 0) {

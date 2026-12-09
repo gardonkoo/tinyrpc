@@ -9,6 +9,7 @@ add_executable(tinyrpc_tests
     expected_test.cpp
     fd_guard_test.cpp
     buffer_view_test.cpp
+    buffer_test.cpp
     varint_test.cpp
     frame_test.cpp
     idl_codec_test.cpp

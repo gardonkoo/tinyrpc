@@ -48,11 +48,17 @@ public:
     Connection& operator=(const Connection&) = delete;
 
     bool handle_read() override {
-        std::uint8_t chunk[CONNECTION_READ_BUFFER_SIZE];
         for (;;) {
-            const ssize_t received = ::recv(socket_.get(), chunk, sizeof(chunk), 0);
+            // Read straight into the buffer tail: recv() fills the storage the
+            // decoder will read from, so the bytes cross the kernel boundary
+            // once instead of kernel -> stack chunk -> buffer. The buffer
+            // decides how much room to hand out, so a peer that sends one
+            // small request costs one small chunk rather than a full
+            // CONNECTION_READ_BUFFER_SIZE allocation.
+            const MutableBufferView room = in_.writable_chunk(CONNECTION_READ_BUFFER_SIZE);
+            const ssize_t received = ::recv(socket_.get(), room.data(), room.size(), 0);
             if (received > 0) {
-                in_.append(chunk, static_cast<std::size_t>(received));
+                in_.commit(static_cast<std::size_t>(received));
                 last_active_ = std::chrono::steady_clock::now();
                 if (in_.size() > RPC_FRAME_MAX_TOTAL_SIZE * 2) {
                     TINYRPC_LOG_WARN("connection id=%llu exceeded the read buffer bound", id_);
@@ -199,16 +205,16 @@ private:
                 return true;
             }
 
-            const auto frame = codec::decode_frame(*header, in_.view());
-            if (!frame.has_value()) {
+            const Expected<codec::Frame> frame = codec::decode_frame(*header, in_.view());
+            if (!frame) {
                 TINYRPC_LOG_WARN("connection id=%llu sent a malformed frame: %s", id_,
                                  std::string(tinyrpc::to_string(frame.error())).c_str());
                 closed_ = true;
                 return false;
             }
 
-            const bool keep = handler_ ? handler_(*this, *frame) : true;
-            in_.consume(frame->header.frame_size);
+            const bool keep = handler_ ? handler_(*this, frame.value()) : true;
+            in_.consume(frame.value().header.frame_size);
             ++frames_received_;
             if (!keep) {
                 closed_ = true;

@@ -44,11 +44,21 @@ inline constexpr std::uint32_t SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS = 120;
 // ---------------------------------------------------------------------------
 inline constexpr std::size_t REACTOR_MAX_EVENT_COUNT = 256;
 inline constexpr std::uint32_t REACTOR_POLL_TIMEOUT_MS = 100;
-// Large enough that a pipelined client's burst is drained in a few recv()
-// calls instead of dozens of 8 KiB reads.
+// Largest single read a connection asks for. The buffer grows towards this
+// size instead of allocating it up front, so a peer that sends one small
+// request does not cost a full 64 KiB allocation.
 inline constexpr std::size_t CONNECTION_READ_BUFFER_SIZE = 64U * 1024U;
 inline constexpr std::size_t CONNECTION_MAX_WRITE_BACKLOG_SIZE = 8U * 1024U * 1024U;
 inline constexpr std::uint32_t CONNECTION_IDLE_SWEEP_INTERVAL_MS = 1000;
+
+// ---------------------------------------------------------------------------
+// Buffer growth
+// ---------------------------------------------------------------------------
+// Smallest storage a buffer allocates for an append of known size.
+inline constexpr std::size_t BUFFER_MIN_CAPACITY = 64U;
+// Smallest first chunk handed out by Buffer::writable(); the storage doubles
+// from there up to whatever the caller asked for.
+inline constexpr std::size_t BUFFER_STREAM_MIN_CHUNK = 4U * 1024U;
 
 // ---------------------------------------------------------------------------
 // Client side limits

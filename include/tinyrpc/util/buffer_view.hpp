@@ -81,6 +81,44 @@ private:
     std::size_t size_;
 };
 
+// Non-owning view over writable bytes; the mutable counterpart of BufferView.
+//
+// Buffer hands one out from writable() so callers fill memory without touching
+// a raw pointer that the buffer also owns. The view is invalidated by the next
+// mutation of the buffer that grows or compacts it.
+class MutableBufferView {
+public:
+    constexpr MutableBufferView() noexcept : data_(nullptr), size_(0) {}
+
+    constexpr MutableBufferView(std::uint8_t* data, std::size_t size) noexcept
+        : data_(data), size_(size) {}
+
+    constexpr std::uint8_t* data() const noexcept { return data_; }
+
+    constexpr std::size_t size() const noexcept { return size_; }
+
+    constexpr bool empty() const noexcept { return size_ == 0; }
+
+    std::uint8_t& operator[](std::size_t index) const noexcept { return data_[index]; }
+
+    MutableBufferView first(std::size_t count) const noexcept {
+        return MutableBufferView(data_, count < size_ ? count : size_);
+    }
+
+    MutableBufferView drop(std::size_t count) const noexcept {
+        if (count >= size_) {
+            return MutableBufferView();
+        }
+        return MutableBufferView(data_ + count, size_ - count);
+    }
+
+    BufferView as_buffer_view() const noexcept { return BufferView(data_, size_); }
+
+private:
+    std::uint8_t* data_;
+    std::size_t size_;
+};
+
 }  // namespace tinyrpc
 
 #endif  // TINYRPC_UTIL_BUFFER_VIEW_HPP
