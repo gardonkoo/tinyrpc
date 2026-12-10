@@ -120,10 +120,14 @@ downward: a layer may use the layers below it, but never the ones above.
   up by id there: the socket, the endpoint counters and the metrics registry are
   only ever touched from that one thread. A peer that disconnected while the
   handler ran yields `NOT_FOUND` and the reply is dropped.
-- Queueing and handler time are one observation for async requests: the value
-  recorded in `tinyrpc_rpc_endpoint_handler_seconds` and
-  `tinyrpc_rpc_handler_seconds` spans dispatch to completion. Splitting the two
-  needs a dedicated queueing histogram.
+- Queueing and handler time are two observations for async requests. The worker
+  stamps the moment it picks the task up, so
+  `tinyrpc_rpc_queue_seconds{endpoint}` covers dispatch to that stamp and
+  `tinyrpc_rpc_endpoint_handler_seconds` / `tinyrpc_rpc_handler_seconds` cover
+  the stamp to the completion. A pool that is too small therefore shows up as
+  queueing growth instead of inflated handler latency. The stamp is an atomic
+  shared between the task and the completion, because a handler may answer from
+  a thread of its own.
 - Each connection has an in-flight window of
   `SERVER_MAX_INFLIGHT_PER_CONNECTION` async requests (see 5.2). Dispatch fills
   a slot, the answering completion releases it; when the window is full the
