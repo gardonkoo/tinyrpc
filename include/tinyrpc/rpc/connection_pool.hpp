@@ -1,13 +1,14 @@
 #ifndef TINYRPC_RPC_CONNECTION_POOL_HPP
 #define TINYRPC_RPC_CONNECTION_POOL_HPP
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <utility>
 
 #include "tinyrpc/constants.hpp"
@@ -27,6 +28,48 @@ struct ConnectionPoolOptions {
     std::uint32_t request_timeout_ms = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
     // A channel idle for longer than this is closed instead of reused.
     std::uint32_t idle_timeout_ms = CLIENT_CONNECTION_IDLE_TIMEOUT_MS;
+};
+
+// Process wide ceiling on pooled channels, shared by any number of pools.
+//
+// A per node cap only bounds one backend; a client that fans out to many nodes
+// can still exhaust its file descriptor budget. Hand the same budget to every
+// pool a client creates and the summed live channel count stays inside
+// `max_connections`. Accounting is lock free and all or nothing, so a pool never
+// holds a reservation it did not pay for.
+class ConnectionBudget {
+public:
+    explicit ConnectionBudget(std::size_t max_connections = CLIENT_DEFAULT_CONNECTION_BUDGET)
+        : max_(max_connections == 0 ? 1 : max_connections) {}
+
+    ConnectionBudget(const ConnectionBudget&) = delete;
+    ConnectionBudget& operator=(const ConnectionBudget&) = delete;
+
+    std::size_t max_connections() const noexcept { return max_; }
+
+    std::size_t live_count() const noexcept { return live_.load(std::memory_order_relaxed); }
+
+    // Reserves `count` slots at once; either all of them are reserved or none.
+    bool try_acquire(std::size_t count = 1) noexcept {
+        if (count == 0) {
+            return true;
+        }
+        std::size_t current = live_.load(std::memory_order_relaxed);
+        while (current + count <= max_) {
+            if (live_.compare_exchange_weak(current, current + count, std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void release(std::size_t count = 1) noexcept {
+        live_.fetch_sub(count, std::memory_order_relaxed);
+    }
+
+private:
+    std::size_t max_;
+    std::atomic<std::size_t> live_{0};
 };
 
 class ConnectionPool;
@@ -98,6 +141,15 @@ public:
     ConnectionPool(const ConnectionPool&) = delete;
     ConnectionPool& operator=(const ConnectionPool&) = delete;
 
+    // Channels still parked here are charged to the budget until the pool dies,
+    // so the owner's accounting stays exact even without a single acquire().
+    ~ConnectionPool() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (budget_ != nullptr && live_ != 0) {
+            budget_->release(live_);
+        }
+    }
+
     // Acquires a channel for immediate use. `now_ms` is the pool's millisecond
     // clock, injected so idle expiry is testable.
     Expected<ConnectionLease> acquire(std::uint64_t now_ms) {
@@ -109,7 +161,13 @@ public:
                 idle_.pop_front();
                 if (now_ms > entry.idle_since_ms &&
                     now_ms - entry.idle_since_ms > options_.idle_timeout_ms) {
+                    // Expiry retires a parked channel without counting it as a
+                    // drop: dropped_count_ tracks channels that died, not ones
+                    // that aged out.
                     --live_;
+                    if (budget_ != nullptr) {
+                        budget_->release();
+                    }
                     TINYRPC_LOG_DEBUG("dropping idle connection to %s:%u", host_.c_str(), port_);
                     continue;
                 }
@@ -120,6 +178,11 @@ public:
                 if (live_ >= options_.max_connections) {
                     TINYRPC_LOG_WARN("connection pool for %s:%u is exhausted (%zu/%zu)",
                                      host_.c_str(), port_, live_, options_.max_connections);
+                    return ErrorCode::RESOURCE_EXHAUSTED;
+                }
+                if (budget_ != nullptr && !budget_->try_acquire()) {
+                    TINYRPC_LOG_WARN("process wide connection budget exhausted at %zu channel(s)",
+                                     budget_->max_connections());
                     return ErrorCode::RESOURCE_EXHAUSTED;
                 }
                 ++live_;
@@ -160,6 +223,27 @@ public:
 
     const ConnectionPoolOptions& options() const noexcept { return options_; }
 
+    // Attaches a process wide ceiling, or detaches with a null pointer. Channels
+    // this pool already holds are handed over to the new budget, and given back
+    // when a different budget takes over, so the two never disagree. Returns
+    // false when the new budget cannot cover them; nothing changes in that case.
+    bool set_budget(std::shared_ptr<ConnectionBudget> budget) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (budget == budget_) {
+            return true;
+        }
+        if (budget != nullptr && !budget->try_acquire(live_)) {
+            TINYRPC_LOG_WARN("connection budget cannot cover %zu live channel(s) to %s:%u", live_,
+                             host_.c_str(), port_);
+            return false;
+        }
+        if (budget_ != nullptr) {
+            budget_->release(live_);
+        }
+        budget_ = std::move(budget);
+        return true;
+    }
+
     static std::uint64_t now_ms() noexcept {
         return static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
@@ -184,6 +268,16 @@ private:
         return options;
     }
 
+    // Drops one live channel and returns its slot to the budget. The caller
+    // holds mutex_.
+    void drop_locked() noexcept {
+        --live_;
+        ++dropped_;
+        if (budget_ != nullptr) {
+            budget_->release();
+        }
+    }
+
     void release(std::unique_ptr<RpcChannel> channel, std::uint64_t now_ms) noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -191,8 +285,7 @@ private:
                 idle_.push_back(IdleEntry{std::move(channel), now_ms});
                 return;
             }
-            --live_;
-            ++dropped_;
+            drop_locked();
         }
     }
 
@@ -205,6 +298,7 @@ private:
     std::size_t live_ = 0;
     std::uint64_t created_ = 0;
     std::uint64_t dropped_ = 0;
+    std::shared_ptr<ConnectionBudget> budget_;
 };
 
 inline void ConnectionLease::reset() noexcept {
