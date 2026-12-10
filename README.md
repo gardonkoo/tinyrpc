@@ -541,6 +541,21 @@ through the same reply-once gate, so the caller stops waiting and the connection
 window slot comes back. Async handlers read the trace ids through
 `RequestContext::metadata()`.
 
+The ids are not decorative: every request scoped log line ends with
+` trace=<32 hex> span=<16 hex>` when the peer sent them, so one `grep` follows a
+request through a log. A handler that calls another service forwards the context
+and keeps the trace:
+
+```cpp
+server.register_async_service("Relay", [&upstream](RpcServer::RequestContext ctx, Buffer req) {
+    upstream.set_trace_context(tinyrpc::codec::child_metadata(ctx.metadata(), 0x31));
+    ctx.reply(upstream.call("Backend", "Query", req.view()));
+});
+```
+
+`child_metadata()` keeps the trace id and replaces the span id, which is what
+makes the second hop a child of the first instead of a new trace.
+
 A PING never enters the request path: it allocates no worker task, takes no
 in-flight slot, is not counted in `tinyrpc_rpc_requests_total` and does not
 appear in the latency histograms. `RpcChannel::negotiated_version()` returns the
