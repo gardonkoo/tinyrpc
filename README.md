@@ -534,9 +534,12 @@ channel.set_trace_context(trace_id, /*span_id=*/0x99);
 The block is a few TLVs in front of the routing names, so a frame without one is
 byte for byte the version 1 shape, and a version 1 server never sees the flag:
 the channel only sets it once the negotiated version reaches 2. On the server the
-metadata is what lets a request that is already past its deadline be answered
-`DEADLINE_EXCEEDED` without being dispatched; async handlers read the rest
-through `RequestContext::metadata()`.
+metadata drives deadline enforcement: a request already past its deadline is
+answered `DEADLINE_EXCEEDED` without being dispatched, and an async handler that
+is still running when the deadline passes is cut off by a timer that answers
+through the same reply-once gate, so the caller stops waiting and the connection
+window slot comes back. Async handlers read the trace ids through
+`RequestContext::metadata()`.
 
 A PING never enters the request path: it allocates no worker task, takes no
 in-flight slot, is not counted in `tinyrpc_rpc_requests_total` and does not

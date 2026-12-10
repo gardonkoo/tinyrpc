@@ -151,6 +151,15 @@ downward: a layer may use the layers below it, but never the ones above.
   full round scans every slot so no deadline is stranded.
 - Callbacks may schedule or cancel timers: each slot is detached before its
   entries run, which makes re-entrant scheduling safe.
+- Two users share that wheel today: idle connection deadlines, and the per-request
+  deadline of an async handler (`ConnectionManager::schedule_timer` /
+  `cancel_timer`). The request timer is armed when the frame is dispatched and
+  cancelled when the request answers, so a normal completion leaves nothing on the
+  wheel; resolution is one tick, which is why a client deadline is enforced to
+  within about 100 ms rather than exactly.
+- Because callbacks run on the reactor thread, a synchronously blocking handler
+  also delays deadline expiry for every connection on that reactor. That is
+  inherent to a single-threaded event loop: blocking work belongs on the pool.
 
 ### 2.5 Logger
 
@@ -318,12 +327,16 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   it, so a handler can act on them without the service schema knowing about
   them. A deadline is absolute unix epoch milliseconds, so a request that queued
   on the way is recognized as stale instead of getting a fresh budget.
-- Deadline handling is split in two on purpose. A request whose deadline has
-  already passed when the frame is read is answered `DEADLINE_EXCEEDED` without
-  being dispatched: the caller stopped waiting, so running the handler would only
-  take a slot from a live call. A deadline that expires *while* a handler runs
-  needs a timer keyed on the connection's in-flight request, and belongs to the
-  timer change; until then a slow handler is bounded by the caller's own timeout.
+- Deadline handling has two halves and both are now in place. A request whose
+  deadline has already passed when the frame is read is answered
+  `DEADLINE_EXCEEDED` without being dispatched: the caller stopped waiting, so
+  running the handler would only take a slot from a live call. A request that
+  expires *while* its async handler runs is answered by a wheel timer armed at
+  dispatch, through the same reply-once gate as the handler — so a slow handler is
+  cut off, its window slot returns, and the answer it eventually produces is
+  dropped instead of being written twice. A synchronous handler cannot be
+  interrupted: it owns the reactor thread, so it also owns the timer that would
+  have to fire.
 - The trace ids are carried and exposed (`RequestContext::metadata()` on the
   async path) but not yet written into the log lines or propagated to callees.
   Both are follow-ups; the wire format is the part that has to be right first.
