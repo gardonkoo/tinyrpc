@@ -509,6 +509,12 @@ thread. `shutdown()` drains in-flight async requests just like synchronous ones;
 `stop()` does not. Latency observations for async services cover queueing plus
 the handler.
 
+One connection can have `SERVER_MAX_INFLIGHT_PER_CONNECTION` (64) requests
+inside the pool at a time. At the cap the server stops reading from that
+connection, so the peer is pushed back by TCP instead of queueing unbounded work
+for one socket, and each answer releases one slot. Requests are never dropped
+because of the window; synchronous handlers do not take slots at all.
+
 Generated stubs plug straight in: pass
 `[&channel](service, method, request) { return channel.call(service, method, request); }`
 to the generated `<Service>Client`, and register a `<Service>Dispatcher` with
