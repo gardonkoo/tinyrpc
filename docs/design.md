@@ -340,12 +340,17 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   before writing a request. A rejected or malformed answer closes the socket and
   surfaces as `UNSUPPORTED_VERSION`, so a version mismatch costs one round trip
   and never looks like a failed call.
-- The server keeps no per-connection negotiated state: it answers each PING from
-  its own range, and every frame it accepts already has to match the framing
-  version it understands. It therefore accepts a metadata block from any peer
-  that sends one, and the client side is what keeps a version 1 server from
-  seeing the flag at all. Enforcement of the negotiated number belongs to the
-  change that first needs it, and would be one field on `Connection`.
+- The server keeps the negotiated version per connection, on `Connection`: the
+  answer to a PING is the only place it is written, and every later request frame
+  on that socket is checked against it. A peer that promised version 1 and then
+  sends the metadata block contradicts its own offer, so that frame is answered
+  `INVALID_REQUEST` — and only that frame: the stream is still parseable, and the
+  shape the peer did promise keeps being served. A connection that never sent a
+  PING has declared nothing, so it is served either way; requiring a PING first
+  would break every raw client that speaks one version only. PING stays
+  unnegotiated on purpose: it is the frame that establishes the version, so it
+  cannot be subject to it. The client needs no new state, it already refuses to
+  put the block on the wire below version 2.
 - The metadata block is where request scoped context lives, because the payload
   is the caller's: `deadline_unix_ms`, `trace_id` and `span_id` travel outside
   it, so a handler can act on them without the service schema knowing about
@@ -366,8 +371,38 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   (`codec::trace_log_fields`), and an async handler hands its context downstream
   by passing `codec::child_metadata(context.metadata(), new_span_id)` to
   `RpcChannel::set_trace_context` — same trace, new span, no schema involvement.
-  What is still missing is a sampler and an exporter: the ids link log lines
-  today, they are not yet turned into spans a backend can collect.
+
+### 4.5 Sampling and export
+
+- An attached exporter is the switch. With none set, a request produces no span,
+  reads no extra clock and does no id work: the ids keep being logged and
+  forwarded exactly as before. This is deliberate — a framework that cannot be
+  turned off costs every deployment for a feature most of them do not run.
+- A request becomes a `trace::Span` before routing, so a refused request still
+  produces one: `SERVICE_NOT_FOUND` and `DEADLINE_EXCEEDED` spans are half the
+  reason to collect them. Sync and async requests share the path; an async one
+  keeps its span in the request state and exports at completion, which the
+  reply-once gate guarantees happens exactly once — the deadline timer and the
+  handler cannot both produce a record.
+- Sampling is a function of the trace id alone (`trace::Sampler`), never of
+  arrival order or of a per process counter: every hop sees the same id, so a
+  deterministic sampler makes a whole trace sampled or dropped without a sampling
+  flag on the wire. `RatioSampler` hashes the 16 bytes into
+  `TRACE_SAMPLE_BUCKET_COUNT` buckets and keeps a configurable share of them, so
+  the rate is a property of the deployment rather than of the request. An empty
+  sampler means keep everything.
+- A request that arrives without ids gets minted ones, written back into the
+  metadata the handler sees. Without that, a caller that never set a context
+  could be traced on the server but not across it: the handler's downstream call
+  would start a new trace from nothing. The ids are minted whether or not the
+  sampler keeps the span, because the next hop's verdict is derived from them.
+- `trace::Exporter::export_span` runs on the reactor thread that finished the
+  request, after the answer is queued, so a sink that blocks would stall every
+  connection on that reactor. The interface says so and `LineExporter` is the
+  only implementation here: one text line per span, threaded through the pipeline
+  and written through a mutex because reactors share the stream. Batching, a
+  network sink or an OTLP encoder belong behind this interface, on the
+  exporter's own thread.
 
 ## 5. Backpressure and upper bounds
 
