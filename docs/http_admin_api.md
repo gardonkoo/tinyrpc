@@ -32,10 +32,33 @@ reactor count, service count) are recomputed on every scrape.
 
 Counters exported by `RpcServer::set_metrics`:
 
-| Metric | Type | Meaning |
-| --- | --- | --- |
-| `tinyrpc_rpc_requests_total` | counter | Unary request frames received |
-| `tinyrpc_rpc_failures_total` | counter | Frames answered with a non-OK status |
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `tinyrpc_rpc_requests_total` | counter | none | Unary request frames received |
+| `tinyrpc_rpc_failures_total` | counter | none | Frames answered with a non-OK status |
+| `tinyrpc_rpc_method_requests_total` | counter | `service`, `method` | Requests per registered service and method |
+| `tinyrpc_rpc_status_total` | counter | `status` | Responses by final `RpcStatus` (`ok`, `method_not_found`, `overloaded`, ...) |
+
+Histogram exported by `RpcServer::set_metrics`:
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `tinyrpc_rpc_handler_seconds` | histogram | `service`, `method` | Handler latency in seconds (excludes framing and socket work) |
+
+The histogram uses the registry's default bounds (`kDefaultHistogramBounds`, one
+microsecond to five seconds) and emits cumulative `_bucket{le="..."}`, `_sum` and
+`_count` series. P99 can be derived from the bucket counts; there is no
+per-request tag, so cardinality stays bounded by the number of registered methods
+and statuses.
+
+Two limits keep a peer from choosing how much of the registry it occupies:
+
+- a request for an unregistered service is counted only by
+  `tinyrpc_rpc_status_total{status="service_not_found"}`; the service name never
+  becomes a label value;
+- per (service, method) series are capped per reactor at
+  `SERVER_MAX_METHOD_METRIC_COUNT`, after which further method names only count
+  towards the status counter.
 
 Gauges exported by `RpcServer::publish_metrics`:
 

@@ -26,9 +26,9 @@ downward: a layer may use the layers below it, but never the ones above.
 | Log | `log/logger.hpp` | Asynchronous logger: caller-side formatting, one background writer thread | Base, `mpsc_queue` |
 | Net | `net/socket.hpp`, `net/epoll_reactor.hpp`, `net/connection.hpp`, `net/connection_manager.hpp` | Non-blocking socket helpers, epoll reactor, framed connection, connection lifecycle manager | Base, Codec, Timer, Log |
 | HTTP | `http/http_message.hpp`, `http/http_server.hpp`, `http/admin_server.hpp`, `http/http_client.hpp` | Bounded HTTP/1.x request/response parsing, admin routes and dynamic config, plus a synchronous one-shot HTTP client | Net, Config, Metrics |
-| RPC | `rpc/rpc_channel.hpp`, `rpc/connection_pool.hpp`, `rpc/rpc_server.hpp` | Synchronous client channel, per-node channel pool, unary RPC server | Codec, Net, Log, Metrics |
+| RPC | `rpc/rpc_channel.hpp`, `rpc/connection_pool.hpp`, `rpc/rpc_client.hpp`, `rpc/rpc_server.hpp` | Synchronous client channel, per-node channel pool with optional global budget, client facade composing the governance layer, unary RPC server | Codec, Net, Governance, Log, Metrics |
 | IDL | `idl/field_type.hpp`, `idl/descriptor.hpp`, `idl/schema.hpp`, `idl/dynamic_message.hpp`, `idl/parser.hpp`, `idl/binary_codec.hpp`, `idl/generator.hpp` | Schema model, descriptor-driven message codec, IDL parser and code generator | Codec, Base |
-| Metrics | `metrics/registry.hpp` | Counter/gauge registry with Prometheus rendering | Base |
+| Metrics | `metrics/registry.hpp` | Counter/gauge/histogram registry with labels and Prometheus rendering | Base |
 
 ### 1.2 Dependency rules
 

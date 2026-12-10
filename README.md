@@ -83,6 +83,9 @@ scripts/build.sh
 # Sanitizer builds
 scripts/build.sh asan
 scripts/build.sh tsan
+# Kernels that randomise the address space aggressively break the TSAN runtime
+# ("unexpected memory mapping"); build and run under:
+#   setarch $(uname -m) -R scripts/build.sh tsan
 
 # Benchmarks and fuzz targets
 scripts/build.sh bench
@@ -502,6 +505,57 @@ pool lock, and idle expiry is checked lazily on acquire with an injected
 millisecond clock. `live_count()`, `idle_count()`, `created_count()` and
 `dropped_count()` are exposed for metrics.
 
+A `ConnectionBudget` adds an optional process wide ceiling shared by several
+pools, so a client that fans out to many nodes cannot exhaust the file descriptor
+budget even when every per-node cap is respected. Pools share the budget by
+ownership, and every path that retires a channel hands its slot back:
+
+```cpp
+auto budget = std::make_shared<tinyrpc::rpc::ConnectionBudget>(256);
+pool_a.set_budget(budget);
+pool_b.set_budget(budget);                  // summed live channels stay <= 256
+```
+
+Channels a pool already holds are charged to the budget when it is attached, and
+released when the pool dies, so `live_count()` never drifts from reality.
+`set_budget()` returns false instead of overcommitting when the budget is too
+small for what is already open.
+
+## Client facade
+
+`include/tinyrpc/rpc/rpc_client.hpp` composes the governance headers into one
+call path, so callers do not have to re-derive the ordering or the failure
+feedback loops:
+
+```cpp
+#include "tinyrpc/rpc/rpc_client.hpp"
+
+tinyrpc::rpc::RpcClientOptions options;
+options.rate_per_second = 5000.0;           // 0 disables the limiter
+options.burst_capacity = 10000.0;
+options.budget = budget;                    // optional process wide ceiling
+tinyrpc::rpc::RpcClient client(options);
+client.add_node("node-a", "10.0.0.1", 9000, 2);
+client.add_node("node-b", "10.0.0.2", 9000, 1);
+
+auto reply = client.call("Echo", "Echo", request.view());
+```
+
+Each call walks rate limiter -> load balancer -> per-node pool -> circuit breaker
+-> `RpcChannel::call`, and the real outcome feeds back into the balancer and the
+breaker. It fails fast with `OVERLOADED` when the bucket is dry, `CIRCUIT_OPEN`
+when the breaker is open, or `NO_AVAILABLE_BACKEND` when every node is isolated.
+The breaker is consulted after a lease is taken so that a half-open probe always
+lands on a real attempt instead of being consumed by a call that fails early.
+
+Only backend-side failures (socket, connection closed, timeout, IO error,
+deadline exceeded, `OVERLOADED`, `RESOURCE_EXHAUSTED`, `INTERNAL_ERROR`) isolate
+a node or move the breaker; a rejected request or a missing method does not,
+because it says nothing about node health. A node with no local capacity is shed
+from the balancer but does not move the shared breaker. `balancer()`,
+`breaker()`, `limiter()` and `set_balancer()` expose the underlying objects for
+tuning and for wiring the admin config callback.
+
 ## Configuration
 
 ```cpp
@@ -614,10 +668,47 @@ safe.
 
 ## HTTP admin server and metrics
 
-`include/tinyrpc/metrics/registry.hpp` is a process wide registry with counters
-and gauges. `render()` produces Prometheus text exposition (`# HELP`, `# TYPE`),
-names are validated and truncated to the documented limits, and access is
-serialized by a mutex so scrape and update can run on different threads.
+`include/tinyrpc/metrics/registry.hpp` is a process wide registry with
+counters, gauges and histograms. `render()` produces Prometheus text exposition
+(`# HELP`, `# TYPE`), names and label names are validated and truncated to the
+documented limits, and access is serialized by a mutex so scrape and update can
+run on different threads.
+
+Every metric can carry labels, and histograms emit cumulative `_bucket`, `_sum`
+and `_count` series:
+
+```cpp
+registry.add_counter("tinyrpc_rpc_method_requests_total", "requests by method",
+                     {{"service", "EchoSvc"}, {"method", "Echo"}});
+registry.observe_histogram("tinyrpc_rpc_handler_seconds", "handler latency",
+                           {{"service", "EchoSvc"}, {"method", "Echo"}}, 0.0032);
+```
+
+Label values are escaped in the exposition text, label sets are sorted so the
+same logical series always maps to one entry, and the default histogram bounds
+(`kDefaultHistogramBounds`) span one microsecond to five seconds. `RpcServer`
+exports `tinyrpc_rpc_method_requests_total`, `tinyrpc_rpc_status_total` and the
+`tinyrpc_rpc_handler_seconds` latency histogram automatically once
+`set_metrics()` is called.
+
+The string based helpers are for call sites that touch a metric once. A path
+that records on every request resolves the series first and keeps the handle,
+because updating one is lock free and allocates nothing:
+
+```cpp
+// Resolved once per service method, then used on every call.
+tinyrpc::metrics::Registry::Series* series =
+    registry.series("tinyrpc_rpc_method_requests_total", "requests by method",
+                    tinyrpc::metrics::Registry::Type::Counter,
+                    {{"service", "EchoSvc"}, {"method", "Echo"}})
+        .value();
+series->add();
+```
+
+`RpcServer` does exactly that: one handle table per reactor, resolved on the
+first request a method sees, so the request path only performs atomic updates.
+Series are counted against `METRICS_MAX_METRIC_COUNT`, and `size()` reports
+series rather than families.
 
 `include/tinyrpc/http/http_server.hpp` is a deliberately small HTTP/1.x server
 on top of the same reactor: incremental reads, bounded request line (1 KiB),
@@ -905,7 +996,7 @@ Two caveats worth knowing:
   connection is capped at `HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION`
   requests, and `Options::keep_alive_enabled = false` restores the legacy
   one-shot mode.
-- Unit tests (214 cases in `tinyrpc_tests`, 7 in the echo idlc generated
+- Unit tests (246 cases in `tinyrpc_tests`, 7 in the echo idlc generated
   target, 2 in the map/oneof features generated target) including end to end
   idlc tests that generate message,
   client and server headers from `tests/data/echo.idl` and
@@ -920,7 +1011,7 @@ Two caveats worth knowing:
   scaling, pooled channels, 1 to 8 concurrent clients) and five fuzz entry
   points (varint, frame, message, IDL parser, HTTP request parser).
 
-Next: labeled metrics, and chunked responses for the HTTP client.
+Next: chunked responses for the HTTP client.
 
 ## License
 

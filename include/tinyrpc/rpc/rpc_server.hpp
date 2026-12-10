@@ -303,7 +303,9 @@ public:
     }
 
     // Optional Prometheus counters. Passing nullptr detaches the registry; the
-    // internal atomics keep working either way.
+    // internal atomics keep working either way. The registry must outlive the
+    // server, or be detached before it is destroyed: each reactor caches the
+    // series handles it resolved and hands them back when the pointer changes.
     void set_metrics(metrics::Registry* registry) noexcept {
         metrics_.store(registry, std::memory_order_release);
     }
