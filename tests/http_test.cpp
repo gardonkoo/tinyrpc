@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -162,6 +163,50 @@ TEST(MetricsRegistryTest, HistogramBucketsSumAndCount) {
     EXPECT_FALSE(registry.add_counter("tinyrpc_handler_seconds", "x").has_value());
 }
 
+// Sends a raw request to an admin port and returns whatever the peer wrote back
+// before closing. Shared by the plain and the authenticated admin fixtures.
+std::string http_exchange(std::uint16_t port, std::string_view request) {
+    auto socket = tinyrpc::connect_tcp("127.0.0.1", port, 1000);
+    if (!socket.has_value()) {
+        return std::string();
+    }
+    std::size_t offset = 0;
+    while (offset < request.size()) {
+        const ssize_t sent =
+            ::send(socket->get(), request.data() + offset, request.size() - offset, MSG_NOSIGNAL);
+        if (sent <= 0) {
+            return std::string();
+        }
+        offset += static_cast<std::size_t>(sent);
+    }
+    std::string response;
+    char chunk[1024];
+    for (;;) {
+        const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+        if (received > 0) {
+            response.append(chunk, static_cast<std::size_t>(received));
+            continue;
+        }
+        if (received == 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            pollfd pending{};
+            pending.fd = socket->get();
+            pending.events = POLLIN;
+            if (::poll(&pending, 1, 1000) <= 0) {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    return response;
+}
+
 class AdminServerTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -179,45 +224,7 @@ protected:
     }
 
     std::string exchange(std::string_view request) const {
-        auto socket = tinyrpc::connect_tcp("127.0.0.1", admin_.port(), 1000);
-        if (!socket.has_value()) {
-            return std::string();
-        }
-        std::size_t offset = 0;
-        while (offset < request.size()) {
-            const ssize_t sent = ::send(socket->get(), request.data() + offset,
-                                        request.size() - offset, MSG_NOSIGNAL);
-            if (sent <= 0) {
-                return std::string();
-            }
-            offset += static_cast<std::size_t>(sent);
-        }
-        std::string response;
-        char chunk[1024];
-        for (;;) {
-            const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
-            if (received > 0) {
-                response.append(chunk, static_cast<std::size_t>(received));
-                continue;
-            }
-            if (received == 0) {
-                break;
-            }
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                pollfd pending{};
-                pending.fd = socket->get();
-                pending.events = POLLIN;
-                if (::poll(&pending, 1, 1000) <= 0) {
-                    break;
-                }
-                continue;
-            }
-            break;
-        }
-        return response;
+        return http_exchange(admin_.port(), request);
     }
 
     EpollReactor reactor_;
@@ -286,6 +293,120 @@ TEST_F(AdminServerTest, RejectsReadOnlyAndInvalidConfig) {
 TEST_F(AdminServerTest, ReturnsNotFoundForUnknownRoutes) {
     const std::string response = exchange("GET /nope HTTP/1.0\r\n\r\n");
     EXPECT_NE(response.find("HTTP/1.0 404 Not Found"), std::string::npos);
+}
+
+// A plane that is reachable beyond the loopback interface must not answer a
+// scrape or a config write without the bearer token.
+class AdminServerAuthTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        tinyrpc::http::AdminServerOptions options;
+        options.auth_token = "dGhpcy1pcy1hLXRva2Vu";
+        admin_ = std::make_unique<AdminServer>(reactor_, registry_, options);
+        ASSERT_TRUE(admin_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        admin_->stop();
+    }
+
+    std::string exchange(std::string_view request) const {
+        return http_exchange(admin_->port(), request);
+    }
+
+    EpollReactor reactor_;
+    Registry registry_;
+    std::unique_ptr<AdminServer> admin_;
+    std::thread loop_;
+};
+
+TEST_F(AdminServerAuthTest, RejectsScrapesWithoutTheToken) {
+    ASSERT_TRUE(registry_.add_counter("tinyrpc_admin_secret_total", "admin test", 7).has_value());
+
+    const std::string missing = exchange("GET /metrics HTTP/1.0\r\n\r\n");
+    EXPECT_NE(missing.find("HTTP/1.0 401 Unauthorized"), std::string::npos);
+    EXPECT_NE(missing.find("WWW-Authenticate: Bearer"), std::string::npos);
+    EXPECT_EQ(missing.find("tinyrpc_admin_secret_total"), std::string::npos);
+
+    const std::string wrong =
+        exchange("GET /metrics HTTP/1.0\r\nAuthorization: Bearer nope\r\n\r\n");
+    EXPECT_NE(wrong.find("HTTP/1.0 401 Unauthorized"), std::string::npos);
+
+    // The scheme is case insensitive, the token is not.
+    const std::string accepted =
+        exchange("GET /metrics HTTP/1.0\r\nAuthorization: bearer dGhpcy1pcy1hLXRva2Vu\r\n\r\n");
+    EXPECT_NE(accepted.find("HTTP/1.0 200 OK"), std::string::npos);
+    EXPECT_NE(accepted.find("tinyrpc_admin_secret_total 7"), std::string::npos);
+}
+
+TEST_F(AdminServerAuthTest, KeepsHealthOpenForProbes) {
+    const std::string health = exchange("GET /health HTTP/1.0\r\n\r\n");
+    EXPECT_NE(health.find("HTTP/1.0 200 OK"), std::string::npos);
+    EXPECT_NE(health.find("\r\n\r\nok"), std::string::npos);
+}
+
+TEST_F(AdminServerAuthTest, RejectsConfigWritesWithoutTheToken) {
+    const std::string body = "{\"log.level\":\"debug\"}";
+    const std::string denied =
+        exchange("POST /admin/config HTTP/1.0\r\nContent-Length: " + std::to_string(body.size()) +
+                 "\r\n\r\n" + body);
+    EXPECT_NE(denied.find("HTTP/1.0 401 Unauthorized"), std::string::npos);
+    EXPECT_EQ(admin_->version(), 0U);
+
+    const std::string read_only = exchange("GET /admin/config HTTP/1.0\r\n\r\n");
+    EXPECT_NE(read_only.find("HTTP/1.0 401 Unauthorized"), std::string::npos);
+}
+
+TEST_F(AdminServerAuthTest, ProtectsHealthWhenConfigured) {
+    EpollReactor reactor;
+    Registry registry;
+    ASSERT_TRUE(reactor.open().has_value());
+    tinyrpc::http::AdminServerOptions options;
+    options.auth_token = "dGhpcy1pcy1hLXRva2Vu";
+    options.protect_health = true;
+    AdminServer admin(reactor, registry, options);
+    ASSERT_TRUE(admin.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    const std::string response = http_exchange(admin.port(), "GET /health HTTP/1.0\r\n\r\n");
+    const std::string accepted = http_exchange(
+        admin.port(), "GET /health HTTP/1.0\r\nAuthorization: Bearer dGhpcy1pcy1hLXRva2Vu\r\n\r\n");
+
+    reactor.stop();
+    loop.join();
+    admin.stop();
+    EXPECT_NE(response.find("HTTP/1.0 401 Unauthorized"), std::string::npos);
+    EXPECT_NE(accepted.find("HTTP/1.0 200 OK"), std::string::npos);
+}
+
+// Binding beyond the loopback interface is an explicit decision, and it is only
+// allowed once a token is configured.
+TEST(AdminServerPolicyTest, RefusesToBindARemoteAddressByDefault) {
+    EpollReactor reactor;
+    Registry registry;
+    ASSERT_TRUE(reactor.open().has_value());
+    AdminServer admin(reactor, registry);
+    const tinyrpc::Expected<void> started = admin.start("0.0.0.0", 0);
+    ASSERT_FALSE(started.has_value());
+    EXPECT_EQ(started.error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(AdminServerPolicyTest, RefusesARemoteAddressWithoutAToken) {
+    EpollReactor reactor;
+    Registry registry;
+    ASSERT_TRUE(reactor.open().has_value());
+    tinyrpc::http::AdminServerOptions options;
+    options.allow_remote = true;
+    AdminServer admin(reactor, registry, options);
+    const tinyrpc::Expected<void> started = admin.start("0.0.0.0", 0);
+    ASSERT_FALSE(started.has_value());
+    EXPECT_EQ(started.error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
 }
 
 }  // namespace

@@ -106,6 +106,8 @@ struct HttpResponse {
                 return "No Content";
             case 400:
                 return "Bad Request";
+            case 401:
+                return "Unauthorized";
             case 404:
                 return "Not Found";
             case 405:
