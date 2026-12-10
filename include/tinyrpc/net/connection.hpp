@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -17,6 +18,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -35,12 +37,18 @@ public:
     // Returns false to close the connection after the frame is handled.
     using FrameHandler = std::function<bool(Connection&, const codec::Frame&)>;
 
-    Connection(EpollReactor& reactor, FdGuard socket, std::uint64_t id, FrameHandler handler)
+    Connection(EpollReactor& reactor, std::unique_ptr<Transport> transport, std::uint64_t id,
+               FrameHandler handler)
         : reactor_(reactor),
-          socket_(std::move(socket)),
+          transport_(std::move(transport)),
           id_(id),
           handler_(std::move(handler)),
           last_active_(std::chrono::steady_clock::now()) {}
+
+    // Convenience for callers that have no transport of their own: plain TCP.
+    Connection(EpollReactor& reactor, FdGuard socket, std::uint64_t id, FrameHandler handler)
+        : Connection(reactor, std::make_unique<PlainTransport>(std::move(socket)), id,
+                     std::move(handler)) {}
 
     ~Connection() override { close(); }
 
@@ -62,7 +70,7 @@ public:
             // small request costs one small chunk rather than a full
             // CONNECTION_READ_BUFFER_SIZE allocation.
             const MutableBufferView room = in_.writable_chunk(CONNECTION_READ_BUFFER_SIZE);
-            const ssize_t received = ::recv(socket_.get(), room.data(), room.size(), 0);
+            const std::ptrdiff_t received = transport_->read(room);
             if (received > 0) {
                 in_.commit(static_cast<std::size_t>(received));
                 last_active_ = std::chrono::steady_clock::now();
@@ -125,14 +133,16 @@ public:
         TINYRPC_LOG_WARN("connection id=%llu reported epoll error", id_);
         // Epoll keeps reporting the failed descriptor until it is unregistered.
         closed_ = true;
-        (void)reactor_.remove(socket_.get());
+        (void)reactor_.remove(transport_->fd());
     }
 
-    int fd() const override { return socket_.get(); }
+    int fd() const override { return transport_->fd(); }
 
     std::uint64_t id() const noexcept { return id_; }
 
-    bool closed() const noexcept { return closed_ || !socket_.valid(); }
+    bool closed() const noexcept {
+        return closed_ || transport_ == nullptr || transport_->fd() < 0;
+    }
 
     std::chrono::steady_clock::time_point last_active() const noexcept { return last_active_; }
 
@@ -215,13 +225,17 @@ public:
         return flush_writes();
     }
 
-    // Idempotent close; unregisters the descriptor before releasing it.
+    // Idempotent close; unregisters the descriptor before releasing it. The
+    // transport owns the descriptor, so dropping it closes the socket.
     void close() noexcept {
-        closed_ = true;
-        if (socket_.valid()) {
-            (void)reactor_.remove(socket_.get());
-            socket_.reset();
+        if (closed_) {
+            return;
         }
+        closed_ = true;
+        if (transport_ != nullptr && transport_->fd() >= 0) {
+            (void)reactor_.remove(transport_->fd());
+        }
+        transport_.reset();
         in_.clear();
         write_.clear();
     }
@@ -279,7 +293,7 @@ private:
 
     Expected<void> flush_writes() {
         while (!write_.empty()) {
-            const ssize_t sent = ::send(socket_.get(), write_.data(), write_.size(), MSG_NOSIGNAL);
+            const std::ptrdiff_t sent = transport_->write(write_.view());
             if (sent > 0) {
                 write_.consume(static_cast<std::size_t>(sent));
                 continue;
@@ -287,10 +301,17 @@ private:
             if (sent < 0 && errno == EINTR) {
                 continue;
             }
-            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            // A transport reports "cannot take more right now" as 0. Plain TCP
+            // reaches it through a full socket buffer, a record layer through a
+            // half written record, so both wait for the same writability event.
+            if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
                 return set_write_interest(true);
             }
             return ErrorCode::SOCKET_ERROR;
+        }
+        // The backlog is empty, but a buffering transport may still owe bytes.
+        if (transport_->pending_output() != 0) {
+            return set_write_interest(true);
         }
         return set_write_interest(false);
     }
@@ -339,11 +360,11 @@ private:
         if (write_interest_) {
             events |= EpollReactor::WRITE_EVENTS;
         }
-        return reactor_.modify(socket_.get(), events);
+        return reactor_.modify(transport_->fd(), events);
     }
 
     EpollReactor& reactor_;
-    FdGuard socket_;
+    std::unique_ptr<Transport> transport_;
     std::uint64_t id_ = 0;
     FrameHandler handler_;
     Buffer in_;

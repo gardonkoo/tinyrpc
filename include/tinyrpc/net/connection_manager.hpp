@@ -22,6 +22,7 @@
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/timer/timer_wheel.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
@@ -123,6 +124,12 @@ public:
         std::uint32_t idle_timeout_ms = SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS * 1000U;
         std::uint32_t idle_sweep_interval_ms = CONNECTION_IDLE_SWEEP_INTERVAL_MS;
         std::uint32_t tick_ms = TIMER_WHEEL_TICK_MS;
+
+        // Builds the byte stream for an accepted socket. Empty means plain TCP;
+        // this is the seam an encrypted transport plugs into, so framing, the read
+        // buffer, the write backlog and the reactor stay exactly as they are. The
+        // factory owns the descriptor it is handed.
+        std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory{};
         // Lets several managers bind the same port, one per reactor thread.
         bool reuse_port = false;
     };
@@ -193,6 +200,16 @@ public:
         return make_ok();
     }
 
+    // The byte stream for a freshly accepted socket: whatever the factory builds,
+    // or plain TCP. Kept separate so adopt() reads as one decision and the TLS
+    // change has a single place to hook.
+    std::unique_ptr<Transport> make_transport(FdGuard socket) {
+        if (!options_.transport_factory) {
+            return std::make_unique<PlainTransport>(std::move(socket));
+        }
+        return options_.transport_factory(std::move(socket));
+    }
+
     // Adopts an already accepted socket. Must run on this manager's reactor
     // thread; the shared listener dispatcher posts it there.
     Expected<void> adopt(FdGuard socket) {
@@ -206,7 +223,14 @@ public:
         }
 
         const std::uint64_t id = next_id_;
-        auto connection = std::make_unique<Connection>(reactor_, std::move(socket), id, handler_);
+        std::unique_ptr<Transport> transport = make_transport(std::move(socket));
+        if (transport == nullptr || transport->fd() < 0) {
+            rejected_.fetch_add(1, std::memory_order_relaxed);
+            TINYRPC_LOG_ERROR("rejecting connection: the transport factory returned no stream");
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        auto connection =
+            std::make_unique<Connection>(reactor_, std::move(transport), id, handler_);
         const auto added =
             reactor_.add(connection->fd(), connection.get(), EpollReactor::READ_EVENTS | EPOLLET);
         if (!added.has_value()) {
