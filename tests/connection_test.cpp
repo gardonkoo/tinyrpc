@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -18,6 +19,7 @@
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -171,6 +173,51 @@ TEST(ConnectionTest, EchoesFramesBack) {
     EXPECT_TRUE(wait_for([&server] { return server.manager.accepted_count() == 1; },
                          std::chrono::seconds(2)));
     EXPECT_EQ(server.manager.rejected_count(), 0U);
+}
+
+// The transport factory is the seam an encrypted stream will plug into, so the
+// plain path has to go through it too: one factory call per accepted peer, and the
+// bytes still echo correctly through the transport it returned.
+TEST(ConnectionTest, UsesTheConfiguredTransportFactory) {
+    std::atomic<int> built{0};
+    tinyrpc::ConnectionManager::Options options{16, 5000, 50};
+    options.transport_factory = [&built](tinyrpc::FdGuard socket) {
+        built.fetch_add(1);
+        return std::make_unique<tinyrpc::PlainTransport>(std::move(socket));
+    };
+    ServerHarness server(options);
+    ASSERT_TRUE(server.reactor.open().has_value());
+    ASSERT_TRUE(server.manager.start("127.0.0.1", 0).has_value());
+    server.run();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(client.has_value());
+    tinyrpc::Buffer request = encode_request(9, "through-the-transport");
+    ASSERT_TRUE(send_all(client->get(), request.view()));
+
+    ReceivedFrame reply;
+    ASSERT_TRUE(receive_frame(client->get(), reply));
+    EXPECT_EQ(reply.payload, "through-the-transport");
+    EXPECT_EQ(built.load(), 1);
+}
+
+// A factory that cannot build a stream rejects the peer instead of handing the
+// connection a dead descriptor.
+TEST(ConnectionTest, RejectsAPeerWhenTheFactoryReturnsNothing) {
+    tinyrpc::ConnectionManager::Options options{16, 5000, 50};
+    options.transport_factory = [](tinyrpc::FdGuard) {
+        return std::unique_ptr<tinyrpc::Transport>();
+    };
+    ServerHarness server(options);
+    ASSERT_TRUE(server.reactor.open().has_value());
+    ASSERT_TRUE(server.manager.start("127.0.0.1", 0).has_value());
+    server.run();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(client.has_value());
+    EXPECT_TRUE(wait_for([&server] { return server.manager.rejected_count() == 1; },
+                         std::chrono::seconds(2)));
+    EXPECT_EQ(server.manager.accepted_count(), 0U);
 }
 
 TEST(ConnectionTest, ClosesOnMalformedFrame) {
