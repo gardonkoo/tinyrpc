@@ -48,6 +48,12 @@ public:
     Connection& operator=(const Connection&) = delete;
 
     bool handle_read() override {
+        if (!request_window_open()) {
+            // The window is still full: leave the bytes in the kernel instead of
+            // reading work we would only have to queue. finish_request() re-arms
+            // the interest, and EPOLLRDHUP keeps a departing peer visible.
+            return true;
+        }
         for (;;) {
             // Read straight into the buffer tail: recv() fills the storage the
             // decoder will read from, so the bytes cross the kernel boundary
@@ -85,6 +91,13 @@ public:
         // Decode every complete frame first, then flush once. A handler that
         // answers each frame would otherwise pay one send() syscall per
         // response; batching turns a whole read burst into a single flush.
+        return pump_frames();
+    }
+
+    // Decodes the frames already buffered and flushes once. Public because a
+    // reply that frees an in-flight slot has to trigger it: the bytes it drains
+    // were read while the window was full, so no epoll edge is coming.
+    bool pump_frames() {
         ++batch_depth_;
         const bool keep = decode_frames();
         --batch_depth_;
@@ -126,6 +139,37 @@ public:
     std::uint64_t frames_received() const noexcept { return frames_received_; }
 
     std::uint64_t frames_sent() const noexcept { return frames_sent_; }
+
+    // Requests handed to an async handler and not answered yet. The window is
+    // per connection so one peer cannot queue unbounded work: when it is full,
+    // reading stops and the rest of the burst stays in the read buffer until an
+    // answer frees a slot.
+    std::size_t outstanding_requests() const noexcept { return outstanding_requests_; }
+
+    bool request_window_open() const noexcept {
+        return outstanding_requests_ < SERVER_MAX_INFLIGHT_PER_CONNECTION;
+    }
+
+    // Reactor thread, called by the dispatcher right after a frame is handed off.
+    void note_request_started() noexcept { ++outstanding_requests_; }
+
+    // Reactor thread, called when an answer closed a slot. Returns true when
+    // reading was re-armed, in which case the caller must pump the frames that
+    // were already decoded into the read buffer: no epoll edge reports those.
+    bool finish_request() noexcept {
+        if (outstanding_requests_ == 0) {
+            return false;
+        }
+        --outstanding_requests_;
+        if (!read_interest_) {
+            if (!set_read_interest(true).has_value()) {
+                closed_ = true;
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
 
     // Queues one frame and flushes as much as the socket accepts.
     Expected<void> send_frame(const codec::FrameHeader& header, BufferView service_name,
@@ -220,6 +264,16 @@ private:
                 closed_ = true;
                 return false;
             }
+            // The in-flight window is full: stop here and stop watching the
+            // socket, so the peer is pushed back by TCP instead of filling our
+            // queue. finish_request() re-arms reading and drains the rest.
+            if (!request_window_open()) {
+                if (!set_read_interest(false).has_value()) {
+                    closed_ = true;
+                    return false;
+                }
+                return true;
+            }
         }
     }
 
@@ -245,14 +299,47 @@ private:
         if (enable == write_interest_) {
             return make_ok();
         }
-        const std::uint32_t events =
-            (enable ? EpollReactor::ALL_EVENTS : EpollReactor::READ_EVENTS) | EPOLLET;
-        const auto result = reactor_.modify(socket_.get(), events);
-        if (!result.has_value()) {
-            return result.error();
-        }
+        const bool previous = write_interest_;
         write_interest_ = enable;
+        const Expected<void> updated = update_interest();
+        if (!updated.has_value()) {
+            write_interest_ = previous;
+            return updated.error();
+        }
         return make_ok();
+    }
+
+    Expected<void> set_read_interest(bool enable) {
+        if (enable == read_interest_) {
+            return make_ok();
+        }
+        const bool previous = read_interest_;
+        read_interest_ = enable;
+        const Expected<void> updated = update_interest();
+        if (!updated.has_value()) {
+            read_interest_ = previous;
+            return updated.error();
+        }
+        return make_ok();
+    }
+
+    // Recomputes the epoll mask from both interests. Edge triggered, like the
+    // registration: re-arming with EPOLL_CTL_MOD also re-arms edge detection, so
+    // data that arrived while reading was suspended is reported again.
+    Expected<void> update_interest() {
+        std::uint32_t events = EPOLLET;
+        if (read_interest_) {
+            events |= EpollReactor::READ_EVENTS;
+        } else {
+            // Suspended, but a peer that goes away must still be noticed:
+            // EPOLLHUP alone would keep an aborted connection until the idle
+            // timeout reaps it.
+            events |= EPOLLRDHUP;
+        }
+        if (write_interest_) {
+            events |= EpollReactor::WRITE_EVENTS;
+        }
+        return reactor_.modify(socket_.get(), events);
     }
 
     EpollReactor& reactor_;
@@ -262,7 +349,9 @@ private:
     Buffer in_;
     Buffer write_;
     bool write_interest_ = false;
+    bool read_interest_ = true;
     bool closed_ = false;
+    std::size_t outstanding_requests_ = 0;
     // Non-zero while handle_read() is decoding a burst; send_frame() then
     // queues instead of flushing so the burst costs one send, not N.
     std::uint32_t batch_depth_ = 0;

@@ -41,6 +41,12 @@ inline constexpr std::size_t SERVER_MAX_METHOD_COUNT_PER_SERVICE = 256;
 inline constexpr std::size_t SERVER_MAX_METHOD_METRIC_COUNT = 256;
 inline constexpr std::uint32_t SERVER_LISTEN_BACKLOG = 1024;
 inline constexpr std::uint32_t SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS = 120;
+// Requests one connection may have inside an async handler at the same time.
+// The window bounds the work, and the payload copies, a single peer can queue;
+// at the limit the connection stops reading so the peer is pushed back by TCP
+// instead of being rejected or queued without bound. Synchronous handlers never
+// occupy a slot.
+inline constexpr std::size_t SERVER_MAX_INFLIGHT_PER_CONNECTION = 64;
 
 // ---------------------------------------------------------------------------
 // Reactor and connection limits

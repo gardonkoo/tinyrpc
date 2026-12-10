@@ -262,6 +262,10 @@ public:
     // the same way adopt() is used by the round robin acceptor. A missing
     // connection is reported rather than skipped, because only the caller can
     // tell an expected disconnect from a lost reply.
+    //
+    // The answer also closes one in-flight slot, which reopens reading when the
+    // window was full. The frames that arrived meanwhile are already in the read
+    // buffer, and no epoll edge reports those, so this pumps them here.
     Expected<void> send_response(std::uint64_t id, const codec::FrameHeader& header,
                                  BufferView service_name, BufferView method_name,
                                  BufferView payload) {
@@ -269,7 +273,13 @@ public:
         if (iterator == connections_.end()) {
             return ErrorCode::NOT_FOUND;
         }
-        return iterator->second->send_frame(header, service_name, method_name, payload);
+        Connection& connection = *iterator->second;
+        const Expected<void> sent =
+            connection.send_frame(header, service_name, method_name, payload);
+        if (connection.finish_request() && !connection.closed()) {
+            (void)connection.pump_frames();
+        }
+        return sent;
     }
 
 private:
