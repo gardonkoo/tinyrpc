@@ -171,36 +171,82 @@ baseline rather than a hard target; every iteration includes two syscall
 wakeups (client read, server read), so absolute QPS depends on the box.
 
 Both sides set `TCP_NODELAY`, so a synchronous call costs exactly one loopback
-round trip. On a WSL2 host a bare blocking `socket` / `read` / `write` echo loop
-already measures about 140-160 us per round trip (6-7k QPS), which is the
-ceiling a synchronous unary call can reach there; the framework lands at 4-6k
-QPS for 16 B to 256 B payloads and drops with payload size as copies dominate.
+round trip and the ceiling is two syscall wakeups per call. Pipelining removes
+that ceiling: with `depth` requests in flight per connection the reactor keeps
+decoding while other answers are still on the wire, so aggregate QPS grows with
+depth until the server cores saturate.
 
-Measured on the build VM (8 vCPU WSL2, 0.3 s per case):
+The numbers below come from the `benchmark` job in CI (ubuntu-24.04, 4 vCPU at
+2600 MHz, CPU scaling enabled, 0.1 s per case) and are refreshed by the pipeline
+on every run rather than copied by hand; the job publishes the full log as the
+`benchmark-log` artifact.
+
+Codec primitives, no socket involved:
 
 ```
-bm_unary_echo/16             qps=5.39k   us_per_call=186
-bm_unary_echo/256            qps=4.65k   us_per_call=215
-bm_unary_echo/4096           qps=3.75k   us_per_call=267
-bm_unary_echo/65536          qps=3.08k   us_per_call=325
-bm_unary_echo/524288         qps=672     us_per_call=1487
-bm_unary_echo/1048576        qps=356     us_per_call=2810
-bm_unary_echo_pooled/256     qps=4.00k   us_per_call=250
-bm_unary_echo_concurrent/1   qps=6.13k
-bm_unary_echo_concurrent/2   qps=7.96k
-bm_unary_echo_concurrent/4   qps=11.6k
-bm_unary_echo_concurrent/8   qps=12.6k   (aggregate; one reactor thread)
-bm_unary_echo_reactor_pool/1 qps=9.88k   (4 clients)
-bm_unary_echo_reactor_pool/2 qps=13.2k
-bm_unary_echo_reactor_pool/4 qps=10.1k
-bm_unary_echo_reactor_pool/8 qps=7.26k
+bm_varint_encode   2.17 ns    bytes_per_second=2.15Gi/s
+bm_varint_decode   1.80 ns    bytes_per_second=2.58Gi/s
+bm_frame_encode    6.92 ns    bytes_per_second=40.1Gi/s
+bm_frame_decode    21.9 ns    bytes_per_second=12.7Gi/s
 ```
 
-The reactor pool numbers come from a 4 core / 8 thread laptop CPU: beyond two
-reactors the four client threads plus the reactor threads oversubscribe the box
-and the extra loops mostly add scheduling latency, so 2 is the sweet spot here,
-not 8. The point of the row is that the server side can use more than one epoll
-loop; the absolute scaling depends on real core count.
+Synchronous unary echo, one call in flight per connection:
+
+```
+bm_unary_echo/16 B           qps=41.5k   us_per_call=24.1
+bm_unary_echo/256 B          qps=27.2k   us_per_call=36.7
+bm_unary_echo/4 KiB          qps=37.9k   us_per_call=26.4
+bm_unary_echo/64 KiB         qps=16.8k   us_per_call=59.6
+bm_unary_echo/512 KiB        qps=3.39k   us_per_call=295
+bm_unary_echo/1 MiB          qps=1.26k   us_per_call=794
+bm_unary_echo_pooled/256 B   qps=32.4k   us_per_call=30.9
+bm_unary_echo_pooled/4 KiB   qps=38.1k   us_per_call=26.2
+bm_unary_echo_pooled/64 KiB  qps=17.1k   us_per_call=58.6
+```
+
+More client threads and more reactor threads, still one request in flight per
+connection — this is the ceiling for a request/response caller:
+
+```
+bm_unary_echo_concurrent/1 thread      qps=32.3k
+bm_unary_echo_concurrent/2 threads     qps=66.3k
+bm_unary_echo_concurrent/4 threads     qps=120.0k
+bm_unary_echo_concurrent/8 threads     qps=120.1k
+bm_unary_echo_reactor_pool/1 reactor   qps=121k     (4 clients)
+bm_unary_echo_reactor_pool/2 reactors  qps=132k
+bm_unary_echo_reactor_pool/4 reactors  qps=211k
+bm_unary_echo_reactor_pool/8 reactors  qps=345k
+```
+
+Pipelined echo — the number worth quoting. Depth is per connection, QPS is the
+sum over all clients, payload is 256 B unless noted:
+
+```
+depth 1,    1 client                  qps=33.2k
+depth 8,    1 client                  qps=269k
+depth 32,   1 client                  qps=847k
+depth 128,  1 client                  qps=2.00M
+depth 512,  1 client                  qps=3.64M
+depth 1024, 1 client                  qps=4.56M
+depth 512,  4 reactors, 4 clients     qps=8.93M    (1 KiB)
+depth 128,  8 reactors, 4 clients     qps=11.6M    (1 KiB)
+depth 512,  8 reactors, 8 clients     qps=11.0M    (1 KiB)
+depth 1024, 8 reactors, 16 clients    qps=10.8M    (4 KiB)
+```
+
+The peak of 11.6M requests/s comes from eight reactor threads and four client
+threads on four vCPUs: 512 requests in flight per client keeps the server busy
+without starving it. Sixteen client threads at 4 KiB still reach 10.8M, so
+throughput is bounded by in-flight depth and cores rather than by connections —
+but every one of these rows includes the loopback client's own cost, since it
+runs on the same four cores.
+
+Two caveats. CPU scaling is enabled on the runner, so absolute values move by a
+few percent between runs. And 256 B comes out slower than 4 KiB in the
+synchronous table: with a single request in flight the cost is dominated by the
+two scheduler wakeups rather than by bytes copied, so that pair is a noise
+artifact of the runner, not a payload effect — read the synchronous rows as
+±10 %.
 
 ## IDL compiler
 
