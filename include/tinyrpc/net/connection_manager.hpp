@@ -129,7 +129,7 @@ public:
         // this is the seam an encrypted transport plugs into, so framing, the read
         // buffer, the write backlog and the reactor stay exactly as they are. The
         // factory owns the descriptor it is handed.
-        std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory;
+        std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory{};
         // Lets several managers bind the same port, one per reactor thread.
         bool reuse_port = false;
     };
@@ -200,8 +200,6 @@ public:
         return make_ok();
     }
 
-    // Adopts an already accepted socket. Must run on this manager's reactor
-    // thread; the shared listener dispatcher posts it there.
     // The byte stream for a freshly accepted socket: whatever the factory builds,
     // or plain TCP. Kept separate so adopt() reads as one decision and the TLS
     // change has a single place to hook.
@@ -212,6 +210,8 @@ public:
         return options_.transport_factory(std::move(socket));
     }
 
+    // Adopts an already accepted socket. Must run on this manager's reactor
+    // thread; the shared listener dispatcher posts it there.
     Expected<void> adopt(FdGuard socket) {
         if (!started_ || !socket.valid()) {
             return ErrorCode::INVALID_ARGUMENT;
