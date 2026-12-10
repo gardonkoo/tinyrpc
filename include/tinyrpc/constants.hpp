@@ -173,6 +173,12 @@ inline constexpr std::uint32_t TIMER_WHEEL_TICK_MS = 100;
 // unbounded delay would only pin a wheel slot.
 inline constexpr std::uint64_t RPC_MAX_DEADLINE_TIMER_MS = 3'600'000;
 
+// Granularity of the trace sampler: a trace id hashes into one of this many
+// buckets and a ratio sampler keeps the first share of them. Ten thousand buckets
+// resolves a one in ten thousand rate, which is finer than any deployment tunes by
+// hand, and keeps the decision to one modulo on a 64 bit hash.
+inline constexpr std::uint32_t TRACE_SAMPLE_BUCKET_COUNT = 10'000;
+
 inline constexpr std::size_t METRICS_MAX_LABEL_COUNT = 16;
 // One series is roughly a hundred bytes, so the cap is a memory bound rather
 // than a performance one. The server's worst case, with every metric family
