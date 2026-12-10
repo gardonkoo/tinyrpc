@@ -403,6 +403,17 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   and written through a mutex because reactors share the stream. Batching, a
   network sink or an OTLP encoder belong behind this interface, on the
   exporter's own thread.
+- The client records its half. `RpcChannel::set_trace_pipeline` attaches a sampler
+  and an exporter to the channel, `call()` wraps the whole call — connection,
+  negotiation, send, wait — in one span, and the export happens on the calling
+  thread, not on a reactor, so a sink here may block. A failed call is a span too:
+  the outcome is mapped through the same `codec::to_rpc_status` the server uses, so
+  both sides of one hop cannot disagree about what happened.
+- A traced channel mints the ids when the caller set no context, and sends them, so
+  the server span lands under the same trace without every call site inventing one.
+  An untraced channel mints nothing and puts nothing new on the wire. Both sides
+  record one hop under one span id and are told apart by `SpanKind` (`client` /
+  `server`): the ids say where the call was, not that there are two nested spans.
 
 ## 5. Backpressure and upper bounds
 
