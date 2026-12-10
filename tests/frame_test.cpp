@@ -18,6 +18,7 @@ namespace {
 using tinyrpc::Buffer;
 using tinyrpc::BufferView;
 using tinyrpc::ErrorCode;
+using tinyrpc::codec::child_metadata;
 using tinyrpc::codec::decode_frame;
 using tinyrpc::codec::decode_frame_header;
 using tinyrpc::codec::decode_metadata;
@@ -29,6 +30,7 @@ using tinyrpc::codec::FrameHeader;
 using tinyrpc::codec::FrameMetadata;
 using tinyrpc::codec::MessageType;
 using tinyrpc::codec::RpcStatus;
+using tinyrpc::codec::trace_log_fields;
 using tinyrpc::codec::TraceId;
 
 FrameHeader make_header(MessageType type, std::uint64_t request_id,
@@ -435,6 +437,38 @@ TEST(FrameTest, RejectsPingWithMetadata) {
                                       BufferView(), BufferView(payload, sizeof(payload)), buffer);
     ASSERT_FALSE(encoded.has_value());
     EXPECT_EQ(encoded.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+// The log suffix is only built when a trace or span is present, and its shape is
+// what an operator greps for, so it is pinned here rather than left to a log line.
+TEST(FrameTest, FormatsTraceFieldsForLogs) {
+    EXPECT_TRUE(tinyrpc::codec::trace_log_fields(FrameMetadata{}).empty());
+
+    FrameMetadata metadata;
+    TraceId trace{};
+    trace.fill(0xAB);
+    metadata.trace_id = trace;
+    metadata.span_id = 0x1F;
+    EXPECT_EQ(tinyrpc::codec::trace_log_fields(metadata),
+              " trace=abababababababababababababababab span=000000000000001f");
+}
+
+// A downstream hop keeps the trace id and takes a new span; the deadline is not
+// inherited, because the child call has a budget of its own.
+TEST(FrameTest, ChildMetadataKeepsTheTraceAndReplacesTheSpan) {
+    FrameMetadata parent;
+    TraceId trace{};
+    trace.fill(0x5C);
+    parent.trace_id = trace;
+    parent.span_id = 7;
+    parent.deadline_unix_ms = 123;
+
+    const FrameMetadata child = tinyrpc::codec::child_metadata(parent, 9);
+    ASSERT_TRUE(child.trace_id.has_value());
+    EXPECT_EQ(*child.trace_id, trace);
+    ASSERT_TRUE(child.span_id.has_value());
+    EXPECT_EQ(*child.span_id, 9U);
+    EXPECT_FALSE(child.deadline_unix_ms.has_value());
 }
 
 }  // namespace

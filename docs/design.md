@@ -337,9 +337,13 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   dropped instead of being written twice. A synchronous handler cannot be
   interrupted: it owns the reactor thread, so it also owns the timer that would
   have to fire.
-- The trace ids are carried and exposed (`RequestContext::metadata()` on the
-  async path) but not yet written into the log lines or propagated to callees.
-  Both are follow-ups; the wire format is the part that has to be right first.
+- The trace ids are carried, logged and forwarded. Every request scoped log line
+  ends with ` trace=<32 hex> span=<16 hex>` when the peer sent either
+  (`codec::trace_log_fields`), and an async handler hands its context downstream
+  by passing `codec::child_metadata(context.metadata(), new_span_id)` to
+  `RpcChannel::set_trace_context` — same trace, new span, no schema involvement.
+  What is still missing is a sampler and an exporter: the ids link log lines
+  today, they are not yet turned into spans a backend can collect.
 
 ## 5. Backpressure and upper bounds
 

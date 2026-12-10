@@ -945,8 +945,9 @@ private:
         const codec::RpcStatus deadline_verdict = expired_deadline(frame.metadata);
         if (deadline_verdict != codec::RpcStatus::OK) {
             note_failure(counters);
-            TINYRPC_LOG_DEBUG("request id=%llu arrived after its deadline (status=%u)",
-                              frame.header.request_id, static_cast<unsigned>(deadline_verdict));
+            TINYRPC_LOG_DEBUG("request id=%llu arrived after its deadline (status=%u)%s",
+                              frame.header.request_id, static_cast<unsigned>(deadline_verdict),
+                              codec::trace_log_fields(frame.metadata).c_str());
             return send_reply(connection, endpoint, frame, deadline_verdict, Buffer{}, false, 0.0);
         }
 
@@ -954,9 +955,9 @@ private:
         const std::string_view method_name = frame.method_name.as_string_view();
         const ServiceEntry* entry = find_entry(service_name);
         if (entry == nullptr) {
-            TINYRPC_LOG_WARN("request id=%llu references unknown service %.*s",
+            TINYRPC_LOG_WARN("request id=%llu references unknown service %.*s%s",
                              frame.header.request_id, static_cast<int>(service_name.size()),
-                             service_name.data());
+                             service_name.data(), codec::trace_log_fields(frame.metadata).c_str());
             note_failure(counters);
             return send_reply(connection, endpoint, frame, codec::RpcStatus::SERVICE_NOT_FOUND,
                               Buffer{}, false, 0.0);
@@ -990,16 +991,18 @@ private:
         if (!handled) {
             status = status_for(handled.error());
             note_failure(counters);
-            TINYRPC_LOG_WARN("request id=%llu %.*s.%.*s failed: %s", frame.header.request_id,
+            TINYRPC_LOG_WARN("request id=%llu %.*s.%.*s failed: %s%s", frame.header.request_id,
                              static_cast<int>(service_name.size()), service_name.data(),
                              static_cast<int>(method_name.size()), method_name.data(),
-                             std::string(tinyrpc::to_string(handled.error())).c_str());
+                             std::string(tinyrpc::to_string(handled.error())).c_str(),
+                             codec::trace_log_fields(frame.metadata).c_str());
         } else {
             response = std::move(handled.value());
-            TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served (%zu bytes)",
+            TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served (%zu bytes)%s",
                               frame.header.request_id, static_cast<int>(service_name.size()),
                               service_name.data(), static_cast<int>(method_name.size()),
-                              method_name.data(), response.size());
+                              method_name.data(), response.size(),
+                              codec::trace_log_fields(frame.metadata).c_str());
         }
 
         return send_reply(connection, endpoint, frame, status, std::move(response), true,
@@ -1023,6 +1026,10 @@ private:
 
         const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
         const auto dispatched = Clock::now();
+        // Built once here, because the completion runs on a thread that no longer
+        // has the frame: the trace ids travel with the request, so the log line
+        // written after the handler returns can still name the trace.
+        std::string trace_fields = codec::trace_log_fields(frame.metadata);
         // Written by the worker when it picks the task up and read by the
         // completion: an atomic, because a handler is free to answer from yet
         // another thread. Shared rather than stored in the state, so the
@@ -1042,10 +1049,10 @@ private:
                            manager = std::weak_ptr<ConnectionManager>(endpoint.manager),
                            reactor = endpoint.reactor, connection_id,
                            request_id = state->request_id, service = state->service,
-                           method = state->method, dispatched, timed, queue_micros,
-                           deadline_timer](Expected<Buffer>&& result) {
+                           method = state->method, dispatched, timed, queue_micros, deadline_timer,
+                           trace_fields](Expected<Buffer>&& result) {
             reactor->post([this, counters, manager, connection_id, request_id, service, method,
-                           dispatched, timed, queue_micros, deadline_timer,
+                           dispatched, timed, queue_micros, deadline_timer, trace_fields,
                            result = std::move(result)]() mutable {
                 // The request is answering, so its deadline no longer applies.
                 if (*deadline_timer != 0) {
@@ -1057,7 +1064,7 @@ private:
                 }
                 complete_async(counters, manager, connection_id, request_id, service, method,
                                std::move(result), dispatched, timed,
-                               queue_micros->load(std::memory_order_relaxed));
+                               queue_micros->load(std::memory_order_relaxed), trace_fields);
             });
         };
 
@@ -1090,8 +1097,9 @@ private:
                 (*handler)(RequestContext(state), std::move(request));
             });
         if (!queued) {
-            TINYRPC_LOG_WARN("worker pool rejected request id=%llu: %s", frame.header.request_id,
-                             std::string(tinyrpc::to_string(queued.error())).c_str());
+            TINYRPC_LOG_WARN("worker pool rejected request id=%llu: %s%s", frame.header.request_id,
+                             std::string(tinyrpc::to_string(queued.error())).c_str(),
+                             trace_fields.c_str());
             return false;
         }
         return true;
@@ -1100,20 +1108,21 @@ private:
     // Reactor thread: writes the answer of an async request and closes its
     // inflight window. `dispatched` is when the frame was queued and
     // `queue_micros` when a worker picked it up, so the two histograms split the
-    // wait for a worker from the time the handler itself took.
+    // wait for a worker from the time the handler itself took. `trace_fields` is
+    // the request's trace context, formatted at dispatch.
     void complete_async(EndpointCounters* counters, const std::weak_ptr<ConnectionManager>& manager,
                         std::uint64_t connection_id, std::uint64_t request_id,
                         const std::string& service, const std::string& method,
                         Expected<Buffer> result, Clock::time_point dispatched, bool timed,
-                        std::uint64_t queue_micros) {
+                        std::uint64_t queue_micros, const std::string& trace_fields) {
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
         if (!result) {
             status = status_for(result.error());
             note_failure(*counters);
-            TINYRPC_LOG_WARN("request id=%llu %s.%s failed: %s", request_id, service.c_str(),
-                             method.c_str(),
-                             std::string(tinyrpc::to_string(result.error())).c_str());
+            TINYRPC_LOG_WARN(
+                "request id=%llu %s.%s failed: %s%s", request_id, service.c_str(), method.c_str(),
+                std::string(tinyrpc::to_string(result.error())).c_str(), trace_fields.c_str());
         } else {
             response = std::move(result.value());
         }
@@ -1137,8 +1146,9 @@ private:
                 connection_id, header, BufferView(service.data(), service.size()),
                 BufferView(method.data(), method.size()), response.view());
             if (!sent && sent.error() != ErrorCode::NOT_FOUND) {
-                TINYRPC_LOG_WARN("reply to request id=%llu failed: %s", request_id,
-                                 std::string(tinyrpc::to_string(sent.error())).c_str());
+                TINYRPC_LOG_WARN("reply to request id=%llu failed: %s%s", request_id,
+                                 std::string(tinyrpc::to_string(sent.error())).c_str(),
+                                 trace_fields.c_str());
             }
         }
         // Method level metrics stay on for async services as well, so traffic per
