@@ -210,4 +210,96 @@ TEST(FrameTest, RejectsReservedFlagsOnEncode) {
     EXPECT_EQ(result.error(), ErrorCode::INVALID_ARGUMENT);
 }
 
+TEST(FrameTest, RoundTripsVersionRange) {
+    const tinyrpc::codec::ProtocolVersionRange range{1, 3};
+    std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_version_range(range, payload);
+
+    const auto decoded = tinyrpc::codec::decode_version_range(BufferView(payload, sizeof(payload)));
+    ASSERT_TRUE(decoded.has_value()) << std::string(tinyrpc::to_string(decoded.error()));
+    EXPECT_EQ(decoded->min, 1U);
+    EXPECT_EQ(decoded->max, 3U);
+
+    // The wire form is little endian: 01 00 03 00.
+    EXPECT_EQ(payload[0], 1U);
+    EXPECT_EQ(payload[1], 0U);
+    EXPECT_EQ(payload[2], 3U);
+    EXPECT_EQ(payload[3], 0U);
+}
+
+TEST(FrameTest, RejectsMalformedVersionRange) {
+    const std::uint8_t short_payload[2] = {1, 0};
+    const auto too_short = tinyrpc::codec::decode_version_range(BufferView(short_payload, 2));
+    ASSERT_FALSE(too_short.has_value());
+    EXPECT_EQ(too_short.error(), ErrorCode::MALFORMED_FRAME);
+
+    // Zero is not a version, and an inverted range describes nothing.
+    std::uint8_t zero_min[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_version_range({0, 1}, zero_min);
+    const auto zero = tinyrpc::codec::decode_version_range(BufferView(zero_min, sizeof(zero_min)));
+    ASSERT_FALSE(zero.has_value());
+    EXPECT_EQ(zero.error(), ErrorCode::MALFORMED_FRAME);
+
+    std::uint8_t inverted[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_version_range({3, 2}, inverted);
+    const auto upside_down =
+        tinyrpc::codec::decode_version_range(BufferView(inverted, sizeof(inverted)));
+    ASSERT_FALSE(upside_down.has_value());
+    EXPECT_EQ(upside_down.error(), ErrorCode::MALFORMED_FRAME);
+}
+
+TEST(FrameTest, NegotiatesTheTopOfTheOverlap) {
+    using tinyrpc::codec::negotiated_version;
+    using tinyrpc::codec::ProtocolVersionRange;
+    using tinyrpc::codec::ranges_overlap;
+
+    EXPECT_TRUE(ranges_overlap(ProtocolVersionRange{1, 3}, ProtocolVersionRange{2, 4}));
+    EXPECT_TRUE(ranges_overlap(ProtocolVersionRange{1, 1}, ProtocolVersionRange{1, 2}));
+    EXPECT_FALSE(ranges_overlap(ProtocolVersionRange{2, 3}, ProtocolVersionRange{1, 1}));
+
+    EXPECT_EQ(negotiated_version(ProtocolVersionRange{1, 3}, ProtocolVersionRange{2, 4}), 3U);
+    EXPECT_EQ(negotiated_version(ProtocolVersionRange{1, 1}, ProtocolVersionRange{1, 2}), 1U);
+}
+
+TEST(FrameTest, RoundTripsPingFrame) {
+    std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_version_range({1, 1}, payload);
+
+    Buffer buffer;
+    const auto encoded = encode_frame(make_header(MessageType::PING, 9), BufferView(), BufferView(),
+                                      BufferView(payload, sizeof(payload)), buffer);
+    ASSERT_TRUE(encoded.has_value()) << std::string(tinyrpc::to_string(encoded.error()));
+
+    const auto decoded = decode_frame(buffer.view());
+    ASSERT_TRUE(decoded.has_value()) << std::string(tinyrpc::to_string(decoded.error()));
+    EXPECT_EQ(decoded->header.type, MessageType::PING);
+    EXPECT_EQ(decoded->header.request_id, 9U);
+    EXPECT_TRUE(decoded->service_name.empty());
+    EXPECT_TRUE(decoded->method_name.empty());
+    EXPECT_EQ(decoded->payload.size(), tinyrpc::RPC_PING_PAYLOAD_SIZE);
+}
+
+TEST(FrameTest, RejectsPingWithRoutingOrWrongPayload) {
+    std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_version_range({1, 1}, payload);
+
+    Buffer buffer;
+    const auto with_service =
+        encode_frame(make_header(MessageType::PING, 1), BufferView("svc"), BufferView(),
+                     BufferView(payload, sizeof(payload)), buffer);
+    ASSERT_FALSE(with_service.has_value());
+    EXPECT_EQ(with_service.error(), ErrorCode::INVALID_ARGUMENT);
+
+    const auto with_method =
+        encode_frame(make_header(MessageType::PING, 1), BufferView(), BufferView("method"),
+                     BufferView(payload, sizeof(payload)), buffer);
+    ASSERT_FALSE(with_method.has_value());
+    EXPECT_EQ(with_method.error(), ErrorCode::INVALID_ARGUMENT);
+
+    const auto short_payload = encode_frame(make_header(MessageType::PING, 1), BufferView(),
+                                            BufferView(), BufferView(payload, 3), buffer);
+    ASSERT_FALSE(short_payload.has_value());
+    EXPECT_EQ(short_payload.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
 }  // namespace
