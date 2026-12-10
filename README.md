@@ -686,10 +686,27 @@ registry.observe_histogram("tinyrpc_rpc_handler_seconds", "handler latency",
 
 Label values are escaped in the exposition text, label sets are sorted so the
 same logical series always maps to one entry, and the default histogram bounds
-(`kDefaultHistogramBounds`) span one microsecond to five seconds. `RpcServer`
-exports `tinyrpc_rpc_method_requests_total`, `tinyrpc_rpc_status_total` and the
-`tinyrpc_rpc_handler_seconds` latency histogram automatically once
-`set_metrics()` is called.
+(`kDefaultHistogramBounds`) span one microsecond to five seconds.
+
+`RpcServer` exports these families once `set_metrics()` is called, and every one
+of them that can be sliced by listener carries the bound address as an `endpoint`
+label:
+
+| Family | Labels | Meaning |
+| --- | --- | --- |
+| `tinyrpc_rpc_requests_total` | `endpoint` | requests received |
+| `tinyrpc_rpc_failures_total` | `endpoint` | requests that produced an error |
+| `tinyrpc_rpc_status_total` | `endpoint`, `status` | responses by outcome |
+| `tinyrpc_rpc_endpoint_handler_seconds` | `endpoint` | handler latency histogram per listener |
+| `tinyrpc_rpc_method_requests_total` | `service`, `method` | requests by method |
+| `tinyrpc_rpc_handler_seconds` | `service`, `method` | handler latency histogram by method |
+
+The per method families deliberately omit `endpoint`: multiplying them by the
+number of listeners would put `endpoints * methods` series in the registry, which
+is why the latency slice per listener is its own histogram instead. The endpoint
+label is `host:port` of the listener the reactor serves, assigned when `start()`
+binds it; a restart on a different port re-resolves the series rather than
+recording into the old address.
 
 The string based helpers are for call sites that touch a metric once. A path
 that records on every request resolves the series first and keeps the handle,
@@ -707,8 +724,9 @@ series->add();
 
 `RpcServer` does exactly that: one handle table per reactor, resolved on the
 first request a method sees, so the request path only performs atomic updates.
-Series are counted against `METRICS_MAX_METRIC_COUNT`, and `size()` reports
-series rather than families.
+Series are counted against `METRICS_MAX_METRIC_COUNT` (4096, sized for the worst
+case of a fully labeled server plus room for application metrics), and `size()`
+reports series rather than families.
 
 `include/tinyrpc/http/http_server.hpp` is a deliberately small HTTP/1.x server
 on top of the same reactor: incremental reads, bounded request line (1 KiB),
@@ -736,6 +754,20 @@ admin.start("127.0.0.1", 9100);
 | `GET /metrics` | Prometheus text, refresher runs before rendering |
 | `GET /admin/config` | `{"version":n,"config":{...}}` |
 | `POST /admin/config` | validates the whole JSON object, then applies it, bumps the version and calls the change callback |
+
+The plane mutates live traffic settings, so it is closed by default: `start()`
+refuses an address outside the loopback interface unless `allow_remote` is set,
+and refuses any such address without an `auth_token`. With a token configured,
+`/metrics` and `/admin/*` require `Authorization: Bearer <token>` and answer
+`401` with `WWW-Authenticate: Bearer` otherwise; `/health` stays open so a
+liveness probe needs no secret (set `protect_health` to change that).
+
+```cpp
+tinyrpc::http::AdminServerOptions admin_options;
+admin_options.auth_token = read_admin_token();   // required off loopback
+admin_options.allow_remote = true;               // bind beyond 127.0.0.1
+tinyrpc::http::AdminServer admin(reactor, registry, admin_options);
+```
 
 Hot reload is allowlisted: `log.level`, `circuit_breaker.failure_threshold`,
 `circuit_breaker.open_window_ms`, `rate_limiter.rate_per_second`,
@@ -977,13 +1009,14 @@ Two caveats worth knowing:
   immediate retirement of disconnected channels, plus created / dropped / live /
   idle counters.
 - Metrics and HTTP admin service (`include/tinyrpc/metrics`,
-  `include/tinyrpc/http`): counter / gauge registry with Prometheus rendering,
-  bounded HTTP/1.x request parsing and serialization, a reactor served admin
-  endpoint with `/health`, `/metrics` and `GET`/`POST` `/admin/config`,
-  allowlist and range validation with read only keys, version bumped snapshots
-  and a change callback, plus `RpcServer::set_metrics` /
-  `publish_metrics` wiring request, failure, connection, reactor and service
-  metrics into the registry.
+  `include/tinyrpc/http`): counter / gauge / histogram registry with labels and
+  Prometheus rendering, bounded HTTP/1.x request parsing and serialization, a
+  reactor served admin endpoint with `/health`, `/metrics` and `GET`/`POST`
+  `/admin/config`, allowlist and range validation with read only keys, version
+  bumped snapshots and a change callback, a bearer token guard plus a
+  loopback-only default for the admin plane, and `RpcServer::set_metrics` /
+  `publish_metrics` wiring request, failure, status, latency, connection,
+  reactor and service metrics into the registry, labeled by listening endpoint.
 - Synchronous HTTP client (`include/tinyrpc/http/http_client.hpp`): blocking
   one-request-one-connection client with separate connect / write / read
   deadlines, `GET` and `POST` with automatic `Content-Length`, response

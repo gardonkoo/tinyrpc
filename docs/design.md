@@ -148,7 +148,12 @@ The HTTP layer has two sides:
   (`keep_alive_idle_timeout_ms`) fires or
   `max_requests_per_connection` is reached; the closing response carries
   `Connection: close`. `Options::keep_alive_enabled = false` restores the
-  legacy one-request-per-connection mode.
+  legacy one-request-per-connection mode. `AdminServer` sits on top of it and
+  owns the exposure policy: it refuses to bind outside the loopback interface
+  unless `allow_remote` and an `auth_token` are both configured, and guards
+  `/metrics` and `/admin/*` with `Authorization: Bearer` (constant time compare,
+  `401` with `WWW-Authenticate` otherwise). `/health` stays public because its
+  answer is a constant; `protect_health` puts it behind the token too.
 - **`HttpClient`** (`http/http_client.hpp`) is the client half. It is a
   synchronous, blocking call: one request owns one dialed connection, the
   socket is kept non-blocking and every wait (connect, write, read) is bounded
