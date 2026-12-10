@@ -76,6 +76,11 @@ public:
 
         std::uint64_t request_id() const noexcept { return state_->request_id; }
 
+        // Deadline, trace id and span id the caller attached, if any. Empty for a
+        // peer that negotiated version 1, so a handler must treat every field as
+        // optional.
+        const codec::FrameMetadata& metadata() const noexcept { return state_->metadata; }
+
         // Queues the response. Empty `response` replies with the status that the
         // error maps to; a context destroyed without a reply leaves the caller
         // waiting until its own deadline, so a handler must always answer.
@@ -94,6 +99,7 @@ public:
             std::string service;
             std::string method;
             std::uint64_t request_id = 0;
+            codec::FrameMetadata metadata;
             std::atomic<bool> replied{false};
         };
 
@@ -931,6 +937,19 @@ private:
                                 std::memory_order_relaxed);
         note_request(counters);
 
+        // A request whose deadline has already passed is answered instead of
+        // dispatched: the caller stopped waiting before the frame arrived, so
+        // running the handler would only take a slot from a live call. Deadlines
+        // that expire while a request is already running need a timer and are a
+        // later change.
+        const codec::RpcStatus deadline_verdict = expired_deadline(frame.metadata);
+        if (deadline_verdict != codec::RpcStatus::OK) {
+            note_failure(counters);
+            TINYRPC_LOG_DEBUG("request id=%llu arrived after its deadline (status=%u)",
+                              frame.header.request_id, static_cast<unsigned>(deadline_verdict));
+            return send_reply(connection, endpoint, frame, deadline_verdict, Buffer{}, false, 0.0);
+        }
+
         const std::string_view service_name = frame.service_name.as_string_view();
         const std::string_view method_name = frame.method_name.as_string_view();
         const ServiceEntry* entry = find_entry(service_name);
@@ -998,6 +1017,9 @@ private:
         state->service = std::string(frame.service_name.as_string_view());
         state->method = std::string(frame.method_name.as_string_view());
         state->request_id = frame.header.request_id;
+        // Copied, not referenced: the frame's views point into the connection's
+        // read buffer, and so does the metadata block it was parsed from.
+        state->metadata = frame.metadata;
 
         const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
         const auto dispatched = Clock::now();
@@ -1102,6 +1124,22 @@ private:
     // Tail shared by every reply path that already incremented inflight.
     // The counter is decremented after the frame is handed to the socket, so a
     // graceful shutdown that observes inflight == 0 can assume the answer left.
+    // OK when the frame carries no deadline, or when that deadline is still in
+    // the future. The comparison is against the wall clock because the deadline
+    // is an absolute unix epoch value: a peer whose clock runs ahead gets its
+    // requests answered with DEADLINE_EXCEEDED, which is the honest reading of a
+    // deadline it already considers over.
+    static codec::RpcStatus expired_deadline(const codec::FrameMetadata& metadata) noexcept {
+        if (!metadata.deadline_unix_ms.has_value()) {
+            return codec::RpcStatus::OK;
+        }
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        const auto now_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+        return now_ms >= *metadata.deadline_unix_ms ? codec::RpcStatus::DEADLINE_EXCEEDED
+                                                    : codec::RpcStatus::OK;
+    }
+
     bool send_reply(Connection& connection, Endpoint& endpoint, const codec::Frame& frame,
                     codec::RpcStatus status, Buffer response, bool routed, double handler_seconds) {
         codec::FrameHeader header;

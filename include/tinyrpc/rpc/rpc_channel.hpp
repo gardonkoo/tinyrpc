@@ -69,9 +69,15 @@ public:
         header.type = codec::MessageType::UNARY_REQUEST;
         header.request_id = request_id;
 
+        // The deadline and the trace context travel in the metadata block, which
+        // only goes out when the peer speaks version 2: a version 1 server would
+        // reject the flag, so the channel downgrades to the bare payload instead
+        // of failing the call.
+        const codec::FrameMetadata metadata = call_metadata(*negotiated, budget);
+
         Buffer encoded;
-        const Expected<void> framed =
-            codec::encode_frame(header, BufferView(service), BufferView(method), request, encoded);
+        const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
+                                                          BufferView(method), request, encoded);
         if (!framed) {
             return framed.error();
         }
@@ -106,6 +112,20 @@ public:
         negotiated_version_.reset();
     }
 
+    // Trace context attached to every request this channel sends. The ids travel
+    // in the metadata block rather than in the payload, so a server can log a
+    // request without the service schema knowing about them. A peer that only
+    // speaks version 1 never sees them, and the call still succeeds.
+    void set_trace_context(codec::TraceId trace_id, std::uint64_t span_id) noexcept {
+        trace_id_ = trace_id;
+        span_id_ = span_id;
+    }
+
+    void clear_trace_context() noexcept {
+        trace_id_.reset();
+        span_id_.reset();
+    }
+
     bool connected() const noexcept { return socket_.valid(); }
 
     // Version agreed on the current connection; empty before the first
@@ -117,6 +137,23 @@ public:
     std::uint16_t port() const noexcept { return port_; }
 
 private:
+    // Metadata for one request. The deadline is the absolute end of this call's
+    // budget, so a request that sat in a queue on the way is recognized as stale
+    // instead of getting a fresh full timeout on arrival.
+    codec::FrameMetadata call_metadata(std::uint16_t negotiated, std::uint32_t budget) const {
+        codec::FrameMetadata metadata;
+        if (negotiated < RPC_PROTOCOL_VERSION_METADATA) {
+            return metadata;
+        }
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        const auto now_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+        metadata.deadline_unix_ms = now_ms + budget;
+        metadata.trace_id = trace_id_;
+        metadata.span_id = span_id_;
+        return metadata;
+    }
+
     // One frame read off the socket: the status the peer answered with and the
     // payload, already copied out of the receive buffer.
     struct Incoming {
@@ -333,6 +370,8 @@ private:
     Buffer incoming_;
     std::uint64_t next_request_id_ = 1;
     std::optional<std::uint16_t> negotiated_version_;
+    std::optional<codec::TraceId> trace_id_;
+    std::optional<std::uint64_t> span_id_;
 };
 
 }  // namespace tinyrpc::rpc

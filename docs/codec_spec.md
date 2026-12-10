@@ -16,7 +16,7 @@ serialized **little-endian**.
 | 0 | 2 | `magic` | `u16`, LE | Must be `RPC_FRAME_MAGIC = 0x5452` (ASCII `'T'`, `'R'`). |
 | 2 | 1 | `version` | `u8` | Must be `RPC_FRAME_VERSION = 1`. |
 | 3 | 1 | `type` | `u8` | Message type discriminator, see 1.1. |
-| 4 | 1 | `flags` | `u8` | Frame flags; only bit `0x01` (`END_STREAM`) is defined, reserved bits `0xFE` must be zero. |
+| 4 | 1 | `flags` | `u8` | Frame flags: bit `0x01` (`END_STREAM`), bit `0x02` (`HAS_METADATA`, see 1.5). Reserved bits `0xFC` must be zero. |
 | 5 | 1 | `status` | `u8` | Application status carried by response frames, see 1.2. |
 | 6 | 2 | `reserved` | `u16`, LE | Must be zero. |
 | 8 | 8 | `request_id` | `u64`, LE | Client-generated correlation id; echoed back on the response frame. |
@@ -56,11 +56,15 @@ so a v1 peer never misinterprets a future message.
 
 After the header, a unary frame body is:
 
-1. Varint-encoded `service_name_length`, then `service_name_length` raw
+1. **Optional metadata block**, present only when `flags` has bit `0x02`
+   (`HAS_METADATA`): a varint-encoded `metadata_size`, then that many bytes of
+   TLV entries (see 1.5). Absent, the body starts at step 2 and the frame is
+   byte for byte the version 1 shape.
+2. Varint-encoded `service_name_length`, then `service_name_length` raw
    bytes.
-2. Varint-encoded `method_name_length`, then `method_name_length` raw
+3. Varint-encoded `method_name_length`, then `method_name_length` raw
    bytes.
-3. Remaining bytes are the opaque payload.
+4. Remaining bytes are the opaque payload.
 
 ### 1.4 PING payload
 
@@ -76,7 +80,41 @@ revision can turn optional payload features on by raising the range instead of
 changing the header.
 
 A `PING` is a control frame: it takes no in-flight slot, allocates no worker
-task and is not counted as a request.
+task and is not counted as a request. It carries no metadata block: the flag is
+refused on a `PING` at both ends, because a `PING` is answered before anything is
+dispatched and the block would have no reader.
+
+### 1.5 Metadata block
+
+The block is a sequence of entries, each `tag u8`, `length u8`, then `length`
+bytes of value. Multi byte values are little endian. An entry may appear at most
+once; a reader skips a tag it does not know, which is what lets a later version
+add one without a flag day.
+
+| Tag | Name | Length | Value |
+| --- | --- | --- | --- |
+| 1 | `DEADLINE_UNIX_MS` | 8 | Absolute deadline, `u64` milliseconds since the unix epoch. |
+| 2 | `TRACE_ID` | 16 | Binary trace id, same width as a W3C `traceparent` trace id. |
+| 3 | `SPAN_ID` | 8 | Span id, `u64`. |
+
+The block is capped at `RPC_METADATA_MAX_SIZE` (256 bytes), which holds the
+three entries above with room for a dozen future tags.
+
+A deadline is absolute rather than a relative timeout on purpose: a request that
+waited in a queue still carries the instant its caller gives up, so the server
+can tell a stale request from a live one instead of granting it a fresh budget on
+arrival.
+
+Metadata is a **version 2** feature (`RPC_PROTOCOL_VERSION_METADATA`). Both sides
+still speak version 1, so:
+
+- the client only sets the flag once the negotiated version reaches 2, and sends
+  the plain version 1 frame otherwise — an old server keeps working;
+- a version 1 server sees bit `0x02` as reserved and rejects the frame with
+  `MALFORMED_FRAME`, which is a loud failure rather than a silently dropped
+  deadline;
+- the server accepts the block from any peer that sends it, because it keeps no
+  per-connection version state (see `design.md` 4.4).
 
 ## 2. Varint encoding
 

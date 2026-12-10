@@ -522,6 +522,22 @@ they share. The framing byte stays `1` while the header layout is unchanged: a
 later revision turns optional payload features on by raising the negotiated
 range, not by changing the header.
 
+Version 2 adds the metadata block, which carries the context of one request
+outside the payload: an absolute deadline, a trace id and a span id.
+
+```cpp
+tinyrpc::codec::TraceId trace_id{};  // 16 bytes, W3C traceparent width
+channel.set_trace_context(trace_id, /*span_id=*/0x99);
+// Every call now also sends deadline = now + its own timeout budget.
+```
+
+The block is a few TLVs in front of the routing names, so a frame without one is
+byte for byte the version 1 shape, and a version 1 server never sees the flag:
+the channel only sets it once the negotiated version reaches 2. On the server the
+metadata is what lets a request that is already past its deadline be answered
+`DEADLINE_EXCEEDED` without being dispatched; async handlers read the rest
+through `RequestContext::metadata()`.
+
 A PING never enters the request path: it allocates no worker task, takes no
 in-flight slot, is not counted in `tinyrpc_rpc_requests_total` and does not
 appear in the latency histograms. `RpcChannel::negotiated_version()` returns the
