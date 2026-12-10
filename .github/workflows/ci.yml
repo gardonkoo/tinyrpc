@@ -121,10 +121,17 @@ jobs:
           {
             echo "## Benchmark"
             echo
-            echo "| Benchmark | Time | CPU | Iterations |"
-            echo "| --- | --- | --- | --- |"
-            grep -E '^BM_' bench.log |
-              awk '{printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4}'
+            echo "| Benchmark | Time | CPU | Iterations | Counters |"
+            echo "| --- | --- | --- | --- | --- |"
+            # google-benchmark prints lower case names; matching ^BM_ silently
+            # produced an empty table, so match what is actually on the wire.
+            grep -E '^bm_' bench.log |
+              awk '{
+                counters = "";
+                for (i = 7; i <= NF; i++) counters = counters (i > 7 ? " " : "") $i;
+                printf "| %s | %s %s | %s %s | %s | %s |\n",
+                       $1, $2, $3, $4, $5, $6, counters;
+              }'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the full benchmark log
