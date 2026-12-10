@@ -443,17 +443,45 @@ auto reply = channel.call("Echo", "Echo", payload.view());
 `RpcServer` sits on top of `ConnectionManager`: it routes `UNARY_REQUEST`
 frames by service name, decodes the method from the registered handler, maps
 handler errors onto `RpcStatus` values and answers with the same request id.
-Non unary frames close the connection, empty or duplicate service names are
+Frames it cannot route close the connection, empty or duplicate service names are
 rejected, and the service table is capped by `SERVER_MAX_SERVICE_COUNT`. It also
 exposes request, failure and connection counters for metrics.
 
 `RpcChannel` is the synchronous client half: it lazily connects with the
-configured timeout, writes one framed request, reads until a complete
-`UNARY_RESPONSE` with the matching request id arrives, maps the response status
-back to an `ErrorCode` and returns the payload. Timeouts, malformed frames and
-peer closes drop the connection so the next call reconnects. Both ends are
-single threaded; run the reactor on its own thread when a caller also uses a
-channel in the same process.
+configured timeout, negotiates the protocol version (see below), writes one
+framed request, reads until a complete `UNARY_RESPONSE` with the matching request
+id arrives, maps the response status back to an `ErrorCode` and returns the
+payload. Timeouts, malformed frames and peer closes drop the connection so the
+next call reconnects. Both ends are single threaded; run the reactor on its own
+thread when a caller also uses a channel in the same process.
+
+### Version negotiation
+
+A `PING` frame carries a protocol version range and nothing else, so a peer can
+settle on a version before the first request instead of failing halfway through
+a session. Both directions use the same four byte payload, `{min u16, max u16}`
+little endian:
+
+- the client offers `RPC_PROTOCOL_VERSION_MIN..RPC_PROTOCOL_VERSION_MAX` and
+  reads the server's range from the answer;
+- the server answers `OK` with its own range when the ranges overlap, and
+  `NOT_SUPPORTED` when they do not — the payload still carries its range, so
+  the caller can report what the server speaks;
+- a PING with a wrong sized payload or with a service or method name is answered
+  `INVALID_REQUEST`.
+
+Both sides derive the version they will use as the top of the overlap, so a
+client and a server that each speak several versions agree on the newest one
+they share. The framing byte stays `1` while the header layout is unchanged: a
+later revision turns optional payload features on by raising the negotiated
+range, not by changing the header.
+
+A PING never enters the request path: it allocates no worker task, takes no
+in-flight slot, is not counted in `tinyrpc_rpc_requests_total` and does not
+appear in the latency histograms. `RpcChannel::negotiated_version()` returns the
+agreed number, empty until the first successful negotiation and after `close()`.
+The channel negotiates once per connection, and a rejection surfaces as
+`UNSUPPORTED_VERSION` from `call()` without a request ever being written.
 
 A server can also own a reactor pool instead of borrowing one reactor:
 
