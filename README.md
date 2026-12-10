@@ -738,6 +738,7 @@ label:
 | `tinyrpc_rpc_failures_total` | `endpoint` | requests that produced an error |
 | `tinyrpc_rpc_status_total` | `endpoint`, `status` | responses by outcome |
 | `tinyrpc_rpc_endpoint_handler_seconds` | `endpoint` | handler latency histogram per listener |
+| `tinyrpc_rpc_queue_seconds` | `endpoint` | async wait for a worker thread |
 | `tinyrpc_rpc_method_requests_total` | `service`, `method` | requests by method |
 | `tinyrpc_rpc_handler_seconds` | `service`, `method` | handler latency histogram by method |
 
@@ -747,6 +748,13 @@ is why the latency slice per listener is its own histogram instead. The endpoint
 label is `host:port` of the listener the reactor serves, assigned when `start()`
 binds it; a restart on a different port re-resolves the series rather than
 recording into the old address.
+
+`tinyrpc_rpc_queue_seconds` covers the async handler path only: it times the gap
+between a frame being handed to the worker pool and a worker picking it up, while
+`tinyrpc_rpc_endpoint_handler_seconds` for that path starts when the worker
+picked it up and ends when the reply is written. A pool that is too small shows
+up as a growing queue histogram, not as slow handlers; synchronous handlers have
+no queueing and are not sampled in it.
 
 The string based helpers are for call sites that touch a metric once. A path
 that records on every request resolves the series first and keeps the handle,

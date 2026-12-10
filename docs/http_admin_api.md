@@ -78,6 +78,7 @@ Histograms exported by `RpcServer::set_metrics`:
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `tinyrpc_rpc_endpoint_handler_seconds` | histogram | `endpoint` | Handler latency per listener |
+| `tinyrpc_rpc_queue_seconds` | histogram | `endpoint` | Time an async request waited for a worker thread |
 | `tinyrpc_rpc_handler_seconds` | histogram | `service`, `method` | Handler latency in seconds (excludes framing and socket work) |
 
 `endpoint` is the `host:port` the listener was bound to, so two servers in one
@@ -85,6 +86,11 @@ process, or one server and one separate admin-only deployment, do not collide in
 an aggregated scrape. The per method families do not carry it: `endpoints *
 methods` series is unbounded in practice, which is why the per listener latency
 slice is its own histogram instead.
+
+`tinyrpc_rpc_queue_seconds` has a sample only for async requests: it times the
+wait between the frame being submitted to the worker pool and a worker picking it
+up. Handler latency on that path starts at the same moment, so the two
+histograms add up to the full time a caller waited for the reply.
 
 The histograms use the registry's default bounds (`kDefaultHistogramBounds`, one
 microsecond to five seconds) and emit cumulative `_bucket{le="..."}`, `_sum` and

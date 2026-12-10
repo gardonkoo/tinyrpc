@@ -142,8 +142,8 @@ inline constexpr std::size_t METRICS_MAX_LABEL_COUNT = 16;
 // One series is roughly a hundred bytes, so the cap is a memory bound rather
 // than a performance one. The server's worst case, with every metric family
 // labeled by listening endpoint, is
-//   SERVER_MAX_ENDPOINT_COUNT * (4 + statuses) + SERVER_MAX_METHOD_METRIC_COUNT * 2
-// = 64 * 13 + 512 = 1344 series for the RPC server alone, so the budget leaves
+//   SERVER_MAX_ENDPOINT_COUNT * (5 + statuses) + SERVER_MAX_METHOD_METRIC_COUNT * 2
+// = 64 * 14 + 512 = 1408 series for the RPC server alone, so the budget leaves
 // room for a client's series and the application's own metrics next to it.
 inline constexpr std::size_t METRICS_MAX_METRIC_COUNT = 4096;
 inline constexpr std::size_t METRICS_MAX_NAME_LENGTH = 128;
