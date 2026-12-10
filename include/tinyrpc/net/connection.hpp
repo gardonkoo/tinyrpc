@@ -150,6 +150,15 @@ public:
 
     std::uint64_t frames_sent() const noexcept { return frames_sent_; }
 
+    // Protocol version this peer settled on with a PING, 0 before one arrives. It
+    // is a per connection fact because the negotiation frame is answered before any
+    // request, and every later frame on this socket has to fit what was agreed. A
+    // later PING replaces the value: a peer that renegotiates is taken at its word.
+    std::uint16_t negotiated_version() const noexcept { return negotiated_version_; }
+
+    // Reactor thread, set by the PING answer.
+    void set_negotiated_version(std::uint16_t version) noexcept { negotiated_version_ = version; }
+
     // Requests handed to an async handler and not answered yet. The window is
     // per connection so one peer cannot queue unbounded work: when it is full,
     // reading stops and the rest of the burst stays in the read buffer until an
@@ -379,6 +388,7 @@ private:
     std::chrono::steady_clock::time_point last_active_;
     std::uint64_t frames_received_ = 0;
     std::uint64_t frames_sent_ = 0;
+    std::uint16_t negotiated_version_ = 0;
 };
 
 }  // namespace tinyrpc

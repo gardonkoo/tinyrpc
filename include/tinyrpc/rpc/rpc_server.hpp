@@ -27,6 +27,9 @@
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/trace/exporter.hpp"
+#include "tinyrpc/trace/sampler.hpp"
+#include "tinyrpc/trace/span.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -127,6 +130,16 @@ public:
         // with OVERLOADED instead of growing the thread count behind the
         // operator's back.
         ThreadPool::Options workers;
+
+        // Span pipeline. An exporter is what switches tracing on: with none set, the
+        // request path does no id work and reads no clock beyond what it already did,
+        // and the trace ids in the metadata are only logged and forwarded.
+        std::shared_ptr<trace::Exporter> exporter;
+
+        // Verdict per request, taken from the trace id so every hop of one trace
+        // agrees. Empty keeps everything, which is the sensible default while a
+        // deployment brings tracing up before deciding on a rate.
+        std::shared_ptr<trace::Sampler> sampler;
     };
 
     explicit RpcServer(EpollReactor& reactor,
@@ -874,7 +887,9 @@ private:
     // this build's own range, which is what lets a peer that shares no version
     // report what is supported instead of guessing at a closed socket.
     //
-    // The connection stays open on a rejected offer: the answer has to leave the
+    // An accepted offer is also remembered on the connection: the version is the
+    // top of the overlap, and every later frame on this socket is checked against
+    // it. The connection stays open on a rejected offer: the answer has to leave the
     // socket first, and the peer is the one that decides to hang up.
     bool handle_ping(Connection& connection, const codec::Frame& frame) {
         constexpr codec::ProtocolVersionRange local{RPC_PROTOCOL_VERSION_MIN,
@@ -905,6 +920,9 @@ private:
                              std::string(tinyrpc::to_string(sent.error())).c_str());
             return false;
         }
+        if (status == codec::RpcStatus::OK) {
+            connection.set_negotiated_version(codec::negotiated_version(*offer, local));
+        }
         return true;
     }
 
@@ -919,6 +937,22 @@ private:
             return false;
         }
 
+        // The span of this request, inactive when no exporter is attached. Started
+        // before routing so a request that is refused still produces one: a span
+        // that says SERVICE_NOT_FOUND or DEADLINE_EXCEEDED is half the reason to
+        // collect them.
+        const trace::Span span = begin_span(frame.metadata);
+
+        // The peer's metadata plus the ids this request runs under, so every log line
+        // of the request names the same trace as the exported span. Without an
+        // exporter the span is inactive and the frame's metadata stands as it
+        // arrived, which is the untraced behavior of every earlier version.
+        codec::FrameMetadata metadata = frame.metadata;
+        if (span.active()) {
+            metadata.trace_id = span.trace_id();
+            metadata.span_id = span.span_id();
+        }
+
         if (draining_.load(std::memory_order_acquire)) {
             codec::FrameHeader overloaded;
             overloaded.type = codec::MessageType::UNARY_RESPONSE;
@@ -928,6 +962,8 @@ private:
             (void)connection.send_frame(overloaded, frame.service_name, frame.method_name,
                                         empty.view());
             note_failure(counters);
+            export_span(span, frame.service_name.as_string_view(),
+                        frame.method_name.as_string_view(), codec::RpcStatus::OVERLOADED);
             return true;
         }
 
@@ -937,18 +973,34 @@ private:
                                 std::memory_order_relaxed);
         note_request(counters);
 
+        // A peer that negotiated below the metadata version has declared it will not
+        // send that block. A frame which carries one contradicts its own PING, so the
+        // frame is refused; the stream is still parseable, which is why the
+        // connection stays open for the shape it did promise to send.
+        const codec::RpcStatus shape_verdict = metadata_verdict(connection, frame);
+        if (shape_verdict != codec::RpcStatus::OK) {
+            note_failure(counters);
+            TINYRPC_LOG_WARN(
+                "request id=%llu carries metadata on a connection that negotiated %u%s",
+                frame.header.request_id, connection.negotiated_version(),
+                codec::trace_log_fields(metadata).c_str());
+            return send_reply(connection, endpoint, frame, shape_verdict, Buffer{}, false, 0.0,
+                              span);
+        }
+
         // A request whose deadline has already passed is answered instead of
         // dispatched: the caller stopped waiting before the frame arrived, so
         // running the handler would only take a slot from a live call. Deadlines
         // that expire while a request is already running need a timer and are a
         // later change.
-        const codec::RpcStatus deadline_verdict = expired_deadline(frame.metadata);
+        const codec::RpcStatus deadline_verdict = expired_deadline(metadata);
         if (deadline_verdict != codec::RpcStatus::OK) {
             note_failure(counters);
             TINYRPC_LOG_DEBUG("request id=%llu arrived after its deadline (status=%u)%s",
                               frame.header.request_id, static_cast<unsigned>(deadline_verdict),
-                              codec::trace_log_fields(frame.metadata).c_str());
-            return send_reply(connection, endpoint, frame, deadline_verdict, Buffer{}, false, 0.0);
+                              codec::trace_log_fields(metadata).c_str());
+            return send_reply(connection, endpoint, frame, deadline_verdict, Buffer{}, false, 0.0,
+                              span);
         }
 
         const std::string_view service_name = frame.service_name.as_string_view();
@@ -957,19 +1009,20 @@ private:
         if (entry == nullptr) {
             TINYRPC_LOG_WARN("request id=%llu references unknown service %.*s%s",
                              frame.header.request_id, static_cast<int>(service_name.size()),
-                             service_name.data(), codec::trace_log_fields(frame.metadata).c_str());
+                             service_name.data(), codec::trace_log_fields(metadata).c_str());
             note_failure(counters);
             return send_reply(connection, endpoint, frame, codec::RpcStatus::SERVICE_NOT_FOUND,
-                              Buffer{}, false, 0.0);
+                              Buffer{}, false, 0.0, span);
         }
 
         if (entry->async_handler != nullptr) {
-            if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame)) {
+            if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame, metadata,
+                                span)) {
                 // The queue is full. The request never reached a handler, so the
                 // caller is told so right away instead of waiting for the pool.
                 note_failure(counters);
                 return send_reply(connection, endpoint, frame, codec::RpcStatus::OVERLOADED,
-                                  Buffer{}, false, 0.0);
+                                  Buffer{}, false, 0.0, span);
             }
             // Fills one slot of the per connection window. The decode loop stops
             // reading once it is full; the answering completion reopens it.
@@ -995,18 +1048,18 @@ private:
                              static_cast<int>(service_name.size()), service_name.data(),
                              static_cast<int>(method_name.size()), method_name.data(),
                              std::string(tinyrpc::to_string(handled.error())).c_str(),
-                             codec::trace_log_fields(frame.metadata).c_str());
+                             codec::trace_log_fields(metadata).c_str());
         } else {
             response = std::move(handled.value());
             TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served (%zu bytes)%s",
                               frame.header.request_id, static_cast<int>(service_name.size()),
                               service_name.data(), static_cast<int>(method_name.size()),
                               method_name.data(), response.size(),
-                              codec::trace_log_fields(frame.metadata).c_str());
+                              codec::trace_log_fields(metadata).c_str());
         }
 
         return send_reply(connection, endpoint, frame, status, std::move(response), true,
-                          handler_seconds);
+                          handler_seconds, span);
     }
 
     // Hands one frame to the worker pool and returns whether it was accepted.
@@ -1015,14 +1068,17 @@ private:
     // owned by the task. Sharing those bytes instead of copying them needs a
     // refcounted read buffer and is left for a later change.
     bool dispatch_async(Endpoint& endpoint, const std::shared_ptr<AsyncHandler>& handler,
-                        std::uint64_t connection_id, const codec::Frame& frame) {
+                        std::uint64_t connection_id, const codec::Frame& frame,
+                        const codec::FrameMetadata& metadata, const trace::Span& span) {
         auto state = std::make_shared<RequestContext::State>();
         state->service = std::string(frame.service_name.as_string_view());
         state->method = std::string(frame.method_name.as_string_view());
         state->request_id = frame.header.request_id;
         // Copied, not referenced: the frame's views point into the connection's
-        // read buffer, and so does the metadata block it was parsed from.
-        state->metadata = frame.metadata;
+        // read buffer, and so does the metadata block it was parsed from. The ids in
+        // it are the ones the span was started with, minted ones included, so a
+        // handler that forwards this context continues the same trace.
+        state->metadata = metadata;
 
         const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
         const auto dispatched = Clock::now();
@@ -1050,9 +1106,9 @@ private:
                            reactor = endpoint.reactor, connection_id,
                            request_id = state->request_id, service = state->service,
                            method = state->method, dispatched, timed, queue_micros, deadline_timer,
-                           trace_fields](Expected<Buffer>&& result) {
+                           trace_fields, span](Expected<Buffer>&& result) {
             reactor->post([this, counters, manager, connection_id, request_id, service, method,
-                           dispatched, timed, queue_micros, deadline_timer, trace_fields,
+                           dispatched, timed, queue_micros, deadline_timer, trace_fields, span,
                            result = std::move(result)]() mutable {
                 // The request is answering, so its deadline no longer applies.
                 if (*deadline_timer != 0) {
@@ -1064,7 +1120,7 @@ private:
                 }
                 complete_async(counters, manager, connection_id, request_id, service, method,
                                std::move(result), dispatched, timed,
-                               queue_micros->load(std::memory_order_relaxed), trace_fields);
+                               queue_micros->load(std::memory_order_relaxed), trace_fields, span);
             });
         };
 
@@ -1114,7 +1170,8 @@ private:
                         std::uint64_t connection_id, std::uint64_t request_id,
                         const std::string& service, const std::string& method,
                         Expected<Buffer> result, Clock::time_point dispatched, bool timed,
-                        std::uint64_t queue_micros, const std::string& trace_fields) {
+                        std::uint64_t queue_micros, const std::string& trace_fields,
+                        const trace::Span& span) {
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
         if (!result) {
@@ -1161,6 +1218,11 @@ private:
         // zero also sees this request in the metrics.
         counters->inflight.store(counters->inflight.load(std::memory_order_relaxed) - 1,
                                  std::memory_order_relaxed);
+        // Exported once, because this completion runs once: the reply-once gate
+        // means the deadline timer and the handler cannot both land here, so a
+        // request that was cut off produces one DEADLINE_EXCEEDED span rather than
+        // one per participant.
+        export_span(span, service, method, status);
     }
 
     // Tail shared by every reply path that already incremented inflight.
@@ -1204,7 +1266,8 @@ private:
     }
 
     bool send_reply(Connection& connection, Endpoint& endpoint, const codec::Frame& frame,
-                    codec::RpcStatus status, Buffer response, bool routed, double handler_seconds) {
+                    codec::RpcStatus status, Buffer response, bool routed, double handler_seconds,
+                    const trace::Span& span) {
         codec::FrameHeader header;
         header.type = codec::MessageType::UNARY_RESPONSE;
         header.status = status;
@@ -1216,12 +1279,64 @@ private:
                                 std::memory_order_relaxed);
         note_rpc(counters, frame.service_name.as_string_view(), frame.method_name.as_string_view(),
                  routed, status, handler_seconds);
+        // After the accounting, so a test that waits for the request to leave also
+        // finds the span. A refused request exports one too: the status is the
+        // interesting part.
+        export_span(span, frame.service_name.as_string_view(), frame.method_name.as_string_view(),
+                    status);
         if (!sent) {
             TINYRPC_LOG_WARN("connection id=%llu response send failed: %s", connection.id(),
                              std::string(tinyrpc::to_string(sent.error())).c_str());
             return false;
         }
         return true;
+    }
+
+    // Starts the span of one request: the ids the peer sent, or fresh ones when it
+    // sent none, and then the sampler's verdict. Inactive when no exporter is
+    // attached, which is the whole of the switch: an inactive span costs one branch
+    // and no clock read.
+    trace::Span begin_span(const codec::FrameMetadata& metadata) {
+        if (options_.exporter == nullptr) {
+            return trace::Span{};
+        }
+        const codec::TraceId trace_id =
+            metadata.trace_id.has_value() ? *metadata.trace_id : trace::new_trace_id();
+        // A peer that sent a trace id but no span id gets one: the span is still one
+        // hop, and a hop with no id cannot be placed in the trace.
+        const std::uint64_t span_id =
+            metadata.span_id.has_value() ? *metadata.span_id : trace::new_span_id();
+        const bool sampled =
+            options_.sampler == nullptr ? true : options_.sampler->should_sample(trace_id);
+        return trace::Span(trace_id, span_id, sampled);
+    }
+
+    // Hands one finished span to the exporter, if the sampler kept it. Called on the
+    // reactor thread and never blocks beyond whatever the exporter does with the
+    // record, which is why an exporter is documented as non blocking.
+    void export_span(const trace::Span& span, std::string_view service, std::string_view method,
+                     codec::RpcStatus status) {
+        if (!span.sampled() || options_.exporter == nullptr) {
+            return;
+        }
+        options_.exporter->export_span(span.record(service, method, status));
+    }
+
+    // A connection remembers the version its PING settled, so a peer that promised
+    // version 1 is held to it: the metadata block is what version 2 added, and a
+    // frame carrying one contradicts the range that peer offered.
+    //
+    // A peer that never negotiated has no declared shape and is served either way.
+    // Requiring a PING first would break every raw client that speaks one version
+    // only, and the negotiation is an offer, not a fee.
+    static codec::RpcStatus metadata_verdict(const Connection& connection,
+                                             const codec::Frame& frame) noexcept {
+        const std::uint16_t negotiated = connection.negotiated_version();
+        if (negotiated == 0 || !codec::has_metadata_flag(frame.header)) {
+            return codec::RpcStatus::OK;
+        }
+        return negotiated >= RPC_PROTOCOL_VERSION_METADATA ? codec::RpcStatus::OK
+                                                           : codec::RpcStatus::INVALID_REQUEST;
     }
 
     // Keeps the pre-Options constructors source compatible: they carry
