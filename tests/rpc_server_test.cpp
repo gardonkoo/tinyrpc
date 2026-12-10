@@ -777,4 +777,52 @@ TEST(RpcServerDeadlineTest, AnswersOnceWhenTheHandlerWins) {
     server.stop();
 }
 
+// One trace across two hops: the client sets a trace id, the first server forwards
+// it while serving, and the second server reports what it received. The relay is an
+// async handler because that is the path that sees the incoming metadata.
+TEST(RpcServerMetadataTest, ForwardsTraceContextToADownstreamHop) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+
+    RpcServer downstream(1, options);
+    const auto report = [](RpcServer::RequestContext context, Buffer) {
+        Buffer response;
+        response.append(tinyrpc::codec::trace_log_fields(context.metadata()));
+        context.reply(std::move(response));
+    };
+    ASSERT_TRUE(downstream.register_async_service("Report", report).has_value());
+    ASSERT_TRUE(downstream.start("127.0.0.1", 0).has_value());
+    downstream.start_background();
+
+    RpcChannel forward("127.0.0.1", downstream.port(), 2000);
+    RpcServer first(1, options);
+    const auto relay = [&forward](RpcServer::RequestContext context, Buffer) {
+        // Same trace, new span: the hop is visible without breaking the trace.
+        forward.set_trace_context(tinyrpc::codec::child_metadata(context.metadata(), 0x31));
+        Buffer request;
+        context.reply(forward.call("Report", "Report", request.view()));
+    };
+    ASSERT_TRUE(first.register_async_service("Relay", relay).has_value());
+    ASSERT_TRUE(first.start("127.0.0.1", 0).has_value());
+    first.start_background();
+
+    RpcChannel client("127.0.0.1", first.port(), 3000);
+    tinyrpc::codec::TraceId trace_id{};
+    trace_id.fill(0x11);
+    client.set_trace_context(trace_id, 0x21);
+
+    Buffer request;
+    request.append(std::string_view("go"));
+    const auto response = client.call("Relay", "Relay", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    const std::string reported = response->to_string();
+    EXPECT_NE(reported.find("trace=11111111111111111111111111111111"), std::string::npos)
+        << reported;
+    // The second hop reports the span the first hop invented, not the client's.
+    EXPECT_NE(reported.find("span=0000000000000031"), std::string::npos) << reported;
+
+    first.stop();
+    downstream.stop();
+}
+
 }  // namespace
