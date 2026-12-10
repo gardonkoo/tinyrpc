@@ -3,9 +3,14 @@
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 
+#include <sys/socket.h>
+#include <sys/types.h>
+
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -14,12 +19,14 @@
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
 
 using tinyrpc::Buffer;
+using tinyrpc::BufferView;
 using tinyrpc::EpollReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
@@ -438,6 +445,147 @@ TEST(RpcServerAsyncRegistrationTest, RequiresWorkerThreads) {
     const auto empty_handler = server.register_async_service("Echo", RpcServer::AsyncHandler{});
     ASSERT_FALSE(empty_handler.has_value());
     EXPECT_EQ(empty_handler.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+// Reads one complete frame off a non blocking client socket, or gives up. A
+// socket with nothing pending reports a short read, so the loop retries until
+// the deadline instead of distinguishing errno values.
+bool read_frame(int fd, tinyrpc::codec::FrameHeader& header, std::string& payload) {
+    Buffer incoming;
+    std::uint8_t chunk[1024];
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto decoded = tinyrpc::codec::decode_frame(incoming.view());
+        if (decoded.has_value()) {
+            header = decoded->header;
+            payload = std::string(decoded->payload.as_string_view());
+            return true;
+        }
+        if (decoded.error() != ErrorCode::TRUNCATED) {
+            return false;
+        }
+        const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+        if (received > 0) {
+            incoming.append(chunk, static_cast<std::size_t>(received));
+            continue;
+        }
+        if (received == 0) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+Buffer encode_ping(std::uint64_t request_id, tinyrpc::codec::ProtocolVersionRange range) {
+    std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_version_range(range, payload);
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::PING;
+    header.request_id = request_id;
+    Buffer encoded;
+    const auto result = tinyrpc::codec::encode_frame(header, BufferView{}, BufferView{},
+                                                     BufferView(payload, sizeof(payload)), encoded);
+    (void)result;
+    return encoded;
+}
+
+// A PING is answered on the reactor thread before any routing happens, so a
+// client can learn the server's protocol range without touching the request
+// path or the request metrics.
+TEST(RpcServerPingTest, AnswersWithItsOwnRange) {
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(client.has_value());
+    const Buffer ping = encode_ping(7, {1, 1});
+    ASSERT_EQ(::send(client->get(), ping.data(), ping.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(ping.size()));
+
+    tinyrpc::codec::FrameHeader header;
+    std::string payload;
+    ASSERT_TRUE(read_frame(client->get(), header, payload));
+    EXPECT_EQ(header.type, tinyrpc::codec::MessageType::PING);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OK);
+    EXPECT_EQ(header.request_id, 7U);
+
+    const auto remote = tinyrpc::codec::decode_version_range(BufferView(payload));
+    ASSERT_TRUE(remote.has_value()) << std::string(tinyrpc::to_string(remote.error()));
+    EXPECT_EQ(remote->min, tinyrpc::RPC_PROTOCOL_VERSION_MIN);
+    EXPECT_EQ(remote->max, tinyrpc::RPC_PROTOCOL_VERSION_MAX);
+    // A PING is not a request: it must not move the request counters.
+    EXPECT_EQ(server.request_count(), 0U);
+
+    client->reset();
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+// A peer that speaks no common version still gets an answer, so it can report
+// what the server supports instead of guessing at a closed socket.
+TEST(RpcServerPingTest, RejectsAnIncompatibleRange) {
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(client.has_value());
+    const Buffer ping = encode_ping(11, {2, 3});
+    ASSERT_EQ(::send(client->get(), ping.data(), ping.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(ping.size()));
+
+    tinyrpc::codec::FrameHeader header;
+    std::string payload;
+    ASSERT_TRUE(read_frame(client->get(), header, payload));
+    EXPECT_EQ(header.type, tinyrpc::codec::MessageType::PING);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::NOT_SUPPORTED);
+    EXPECT_EQ(header.request_id, 11U);
+
+    const auto remote = tinyrpc::codec::decode_version_range(BufferView(payload));
+    ASSERT_TRUE(remote.has_value()) << std::string(tinyrpc::to_string(remote.error()));
+    EXPECT_EQ(remote->max, tinyrpc::RPC_PROTOCOL_VERSION_MAX);
+
+    client->reset();
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+// The channel negotiates once per connection, before the first request, and
+// exposes the result.
+TEST(RpcServerPingTest, ChannelNegotiatesOnTheFirstCall) {
+    RpcServer server(2);
+    const auto echo = [](std::string_view, BufferView request) -> Expected<Buffer> {
+        Buffer response;
+        response.append(request);
+        return response;
+    };
+    ASSERT_TRUE(server.register_service("Echo", echo).has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    EXPECT_FALSE(channel.negotiated_version().has_value());
+
+    Buffer request;
+    request.append(std::string_view("hello"));
+    const auto response = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response->to_string(), "hello");
+
+    ASSERT_TRUE(channel.negotiated_version().has_value());
+    EXPECT_EQ(*channel.negotiated_version(), tinyrpc::RPC_PROTOCOL_VERSION_MAX);
+    // The negotiation frame is not a request.
+    EXPECT_EQ(server.request_count(), 1U);
+
+    server.stop();
 }
 
 }  // namespace

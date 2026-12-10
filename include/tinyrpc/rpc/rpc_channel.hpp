@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -29,6 +30,10 @@ namespace tinyrpc::rpc {
 // response frame with the matching request id arrives. The socket is
 // non-blocking and every wait is bounded by the call deadline, so a dead peer
 // turns into CONNECTION_TIMEOUT instead of a hung thread.
+//
+// The first call on a connection negotiates the protocol version with a PING
+// frame, so a peer that speaks no common version fails with UNSUPPORTED_VERSION
+// before any request is written.
 class RpcChannel {
 public:
     using Clock = std::chrono::steady_clock;
@@ -54,6 +59,10 @@ public:
         if (!connected) {
             return connected.error();
         }
+        const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
+        if (!negotiated) {
+            return negotiated.error();
+        }
 
         const std::uint64_t request_id = next_request_id_++;
         codec::FrameHeader header;
@@ -72,31 +81,49 @@ public:
             return sent.error();
         }
 
-        Expected<Buffer> response = receive_response(request_id, deadline);
-        if (!response) {
+        Expected<Incoming> incoming =
+            receive_frame(codec::MessageType::UNARY_RESPONSE, request_id, deadline);
+        if (!incoming) {
             // A framing or timeout failure leaves the stream unusable.
-            if (response.error() == ErrorCode::CONNECTION_TIMEOUT ||
-                response.error() == ErrorCode::MALFORMED_FRAME ||
-                response.error() == ErrorCode::TRUNCATED ||
-                response.error() == ErrorCode::CONNECTION_CLOSED) {
+            if (incoming.error() == ErrorCode::CONNECTION_TIMEOUT ||
+                incoming.error() == ErrorCode::MALFORMED_FRAME ||
+                incoming.error() == ErrorCode::TRUNCATED ||
+                incoming.error() == ErrorCode::CONNECTION_CLOSED) {
                 close();
             }
+            return incoming.error();
         }
-        return response;
+        const Expected<void> status = check_status(incoming->status);
+        if (!status) {
+            return status.error();
+        }
+        return std::move(incoming->payload);
     }
 
     void close() noexcept {
         socket_.reset();
         incoming_.clear();
+        negotiated_version_.reset();
     }
 
     bool connected() const noexcept { return socket_.valid(); }
+
+    // Version agreed on the current connection; empty before the first
+    // successful negotiation and after close().
+    std::optional<std::uint16_t> negotiated_version() const noexcept { return negotiated_version_; }
 
     const std::string& host() const noexcept { return host_; }
 
     std::uint16_t port() const noexcept { return port_; }
 
 private:
+    // One frame read off the socket: the status the peer answered with and the
+    // payload, already copied out of the receive buffer.
+    struct Incoming {
+        codec::RpcStatus status = codec::RpcStatus::OK;
+        Buffer payload;
+    };
+
     static Expected<void> check_status(codec::RpcStatus status) {
         switch (status) {
             case codec::RpcStatus::OK:
@@ -195,13 +222,72 @@ private:
         return make_ok();
     }
 
-    Expected<Buffer> receive_response(std::uint64_t request_id, Clock::time_point deadline) {
+    // One PING per connection: the client offers the range it speaks and the
+    // server answers with its own. Both sides derive the version from the ranges,
+    // so the answer stays valid if either side later speaks several versions.
+    // Every failure here closes the socket: nothing can be sent before the
+    // version is known.
+    Expected<std::uint16_t> ensure_negotiated(Clock::time_point deadline) {
+        if (negotiated_version_.has_value()) {
+            return *negotiated_version_;
+        }
+        constexpr codec::ProtocolVersionRange local{RPC_PROTOCOL_VERSION_MIN,
+                                                    RPC_PROTOCOL_VERSION_MAX};
+        std::uint8_t offer[RPC_PING_PAYLOAD_SIZE];
+        codec::encode_version_range(local, offer);
+
+        const std::uint64_t request_id = next_request_id_++;
+        codec::FrameHeader header;
+        header.type = codec::MessageType::PING;
+        header.request_id = request_id;
+
+        Buffer encoded;
+        const Expected<void> framed = codec::encode_frame(
+            header, BufferView{}, BufferView{}, BufferView(offer, sizeof(offer)), encoded);
+        if (!framed) {
+            return framed.error();
+        }
+        const Expected<void> sent = send_all(encoded.view(), deadline);
+        if (!sent) {
+            close();
+            return sent.error();
+        }
+
+        Expected<Incoming> answer = receive_frame(codec::MessageType::PING, request_id, deadline);
+        if (!answer) {
+            close();
+            return answer.error();
+        }
+        if (answer->status != codec::RpcStatus::OK) {
+            TINYRPC_LOG_WARN("server %s:%u rejected protocol %u..%u (status=%u)", host_.c_str(),
+                             port_, local.min, local.max, static_cast<unsigned>(answer->status));
+            close();
+            return ErrorCode::UNSUPPORTED_VERSION;
+        }
+        const Expected<codec::ProtocolVersionRange> remote =
+            codec::decode_version_range(answer->payload.view());
+        if (!remote) {
+            close();
+            return remote.error();
+        }
+        if (!codec::ranges_overlap(*remote, local)) {
+            close();
+            return ErrorCode::UNSUPPORTED_VERSION;
+        }
+        negotiated_version_ = codec::negotiated_version(*remote, local);
+        TINYRPC_LOG_DEBUG("channel negotiated protocol version %u with %s:%u", *negotiated_version_,
+                          host_.c_str(), port_);
+        return *negotiated_version_;
+    }
+
+    Expected<Incoming> receive_frame(codec::MessageType expected, std::uint64_t request_id,
+                                     Clock::time_point deadline) {
         std::uint8_t chunk[4096];
         for (;;) {
             const auto decoded = codec::decode_frame(incoming_.view());
             if (decoded.has_value()) {
                 const codec::Frame& frame = decoded.value();
-                if (frame.header.type != codec::MessageType::UNARY_RESPONSE) {
+                if (frame.header.type != expected) {
                     return ErrorCode::MALFORMED_FRAME;
                 }
                 if (frame.header.request_id != request_id) {
@@ -209,16 +295,11 @@ private:
                                      frame.header.request_id, request_id);
                     return ErrorCode::MALFORMED_FRAME;
                 }
-                const Expected<void> status = check_status(frame.header.status);
-                Buffer payload;
-                if (status) {
-                    payload.append(frame.payload);
-                }
+                Incoming incoming;
+                incoming.status = frame.header.status;
+                incoming.payload.append(frame.payload);
                 incoming_.consume(frame.encoded.size());
-                if (!status) {
-                    return status.error();
-                }
-                return payload;
+                return incoming;
             }
             if (decoded.error() != ErrorCode::TRUNCATED) {
                 return decoded.error();
@@ -251,6 +332,7 @@ private:
     FdGuard socket_;
     Buffer incoming_;
     std::uint64_t next_request_id_ = 1;
+    std::optional<std::uint16_t> negotiated_version_;
 };
 
 }  // namespace tinyrpc::rpc

@@ -285,6 +285,32 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   stream or peer close leaves the channel unusable, so the connection is
   dropped and the next call reconnects.
 
+### 4.4 Version negotiation
+
+- `PING` is the control frame that settles the protocol version before the
+  first request. Its payload is exactly four bytes, `{min u16, max u16}` little
+  endian, and both directions use that shape: the client offers the range it
+  speaks, the server answers with its own.
+- The version in use is the top of the overlap, derived on both sides from the
+  two ranges, so neither has to trust a number the other picked. Disjoint ranges
+  are answered `NOT_SUPPORTED` with the server's range still in the payload, so
+  the caller can report what the server speaks.
+- The framing byte stays `1` while the header layout is unchanged. A later
+  revision turns optional payload features (metadata TLV, deadline, trace id) on
+  by raising `RPC_PROTOCOL_VERSION_MAX`, which keeps an old peer usable at the
+  version it knows instead of forking the header.
+- A `PING` never enters the request path: it allocates no worker task, takes no
+  in-flight slot, does not touch `inflight` and is not counted in
+  `tinyrpc_rpc_requests_total` or the latency histograms.
+- `RpcChannel` negotiates once per connection, immediately after connecting and
+  before writing a request. A rejected or malformed answer closes the socket and
+  surfaces as `UNSUPPORTED_VERSION`, so a version mismatch costs one round trip
+  and never looks like a failed call.
+- The server keeps no per-connection negotiated state yet: it answers each PING
+  from its own range, and every frame it accepts already has to match the framing
+  version it understands. Per-connection enforcement belongs to the change that
+  first gives the negotiated number something to gate.
+
 ## 5. Backpressure and upper bounds
 
 ### 5.1 Per-connection bounds

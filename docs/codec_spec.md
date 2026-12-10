@@ -32,11 +32,11 @@ serialized **little-endian**.
 | 4 | `STREAM_MESSAGE` | Reserved: streamed message. |
 | 5 | `STREAM_END` | Reserved: stream end. |
 | 6 | `STREAM_CANCEL` | Reserved: stream cancel. |
-| 7 | `PING` | Reserved: ping/keepalive probe. |
+| 7 | `PING` | Control frame: protocol version negotiation, see 1.4. |
 
-The base revision produces and consumes only `UNARY_REQUEST` and
-`UNARY_RESPONSE`. Stream types and `PING` are recognized but rejected with
-`UNSUPPORTED_FRAME_TYPE`, so a v1 peer never misinterprets a future message.
+The base revision produces and consumes `UNARY_REQUEST`, `UNARY_RESPONSE` and
+`PING`. Stream types are recognized but rejected with `UNSUPPORTED_FRAME_TYPE`,
+so a v1 peer never misinterprets a future message.
 
 ### 1.2 Wire status (`status`)
 
@@ -61,6 +61,22 @@ After the header, a unary frame body is:
 2. Varint-encoded `method_name_length`, then `method_name_length` raw
    bytes.
 3. Remaining bytes are the opaque payload.
+
+### 1.4 PING payload
+
+A `PING` carries no service name and no method name — both length prefixes are
+zero — and its payload is exactly four bytes, `{min u16, max u16}` little
+endian: the protocol version range the sender speaks. The answer uses the same
+shape for the responder's own range, so one codec serves both directions.
+
+`RPC_PROTOCOL_VERSION_MIN` and `RPC_PROTOCOL_VERSION_MAX` in `constants.hpp` are
+the range a build speaks; the version two peers use is the top of the overlap.
+The framing byte stays `1` while the header layout does not change, so a later
+revision can turn optional payload features on by raising the range instead of
+changing the header.
+
+A `PING` is a control frame: it takes no in-flight slot, allocates no worker
+task and is not counted as a request.
 
 ## 2. Varint encoding
 
@@ -215,19 +231,19 @@ header; the full frame does not need to be buffered yet.
 
 ## 7. Full-frame validation checkpoints
 
-`decode_frame(BufferView)` decodes one complete unary frame after the header
+`decode_frame(BufferView)` decodes one complete frame after the header
 passes section 6.
 
 | # | Check | Failure error code |
 | --- | --- | --- |
 | 1 | Stream message type (`STREAM_START` / `STREAM_MESSAGE` / `STREAM_END` / `STREAM_CANCEL`) | `UNSUPPORTED_FRAME_TYPE` |
-| 2 | `PING` type | `UNSUPPORTED_FRAME_TYPE` |
-| 3 | `END_STREAM` flag set | `UNSUPPORTED_FRAME_TYPE` |
-| 4 | `frame_size` > bytes available in the input | `TRUNCATED` |
-| 5 | Service name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
-| 6 | Method name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
-| 7 | Length prefix larger than remaining body | `TRUNCATED` |
-| 8 | `UNARY_REQUEST` with empty service or method name | `MALFORMED_FRAME` |
+| 2 | `END_STREAM` flag set | `UNSUPPORTED_FRAME_TYPE` |
+| 3 | `frame_size` > bytes available in the input | `TRUNCATED` |
+| 4 | Service name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
+| 5 | Method name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
+| 6 | Length prefix larger than remaining body | `TRUNCATED` |
+| 7 | `UNARY_REQUEST` with empty service or method name | `MALFORMED_FRAME` |
+| 8 | `PING` with a non-empty service or method name | `MALFORMED_FRAME` |
 | 9 | Body larger than `RPC_FRAME_MAX_PAYLOAD_SIZE` | `LIMIT_EXCEEDED` |
 
 ## 8. Encoding preconditions
@@ -237,12 +253,13 @@ encode leaves the output buffer untouched.
 
 | # | Precondition | Failure error code |
 | --- | --- | --- |
-| 1 | Stream type or `PING` | `UNSUPPORTED_FRAME_TYPE` |
+| 1 | Stream type | `UNSUPPORTED_FRAME_TYPE` |
 | 2 | Reserved flag bits set | `INVALID_ARGUMENT` |
 | 3 | Unknown `status` value | `INVALID_ARGUMENT` |
 | 4 | Service or method name longer than 128 bytes | `LIMIT_EXCEEDED` |
 | 5 | `UNARY_REQUEST` with empty service or method name | `INVALID_ARGUMENT` |
-| 6 | Computed total frame size > 8 MiB | `LIMIT_EXCEEDED` |
+| 6 | `PING` with a name or a payload that is not `RPC_PING_PAYLOAD_SIZE` bytes | `INVALID_ARGUMENT` |
+| 7 | Computed total frame size > 8 MiB | `LIMIT_EXCEEDED` |
 
 On success the header's `frame_size` is filled in with the computed total
 before serialization.
@@ -257,7 +274,7 @@ before serialization.
   and the connection is closed rather than desynchronized.
 - A declared size above the configured cap reports `LIMIT_EXCEEDED`; the
   peer is rejected and the connection closed.
-- A future stream or ping frame reports `UNSUPPORTED_FRAME_TYPE`; the base
-  revision never interprets it as a unary call.
+- A future stream frame reports `UNSUPPORTED_FRAME_TYPE`; the base revision
+  never interprets it as a unary call.
 - A malformed varint or overflowing integer reports `MALFORMED_VARINT` or
   `VALUE_OVERFLOW` respectively.
