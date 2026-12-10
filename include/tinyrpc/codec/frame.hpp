@@ -1,10 +1,12 @@
 #ifndef TINYRPC_CODEC_FRAME_HPP
 #define TINYRPC_CODEC_FRAME_HPP
 
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 
 #include "tinyrpc/codec/endian.hpp"
 #include "tinyrpc/codec/varint.hpp"
@@ -34,9 +36,141 @@ enum class MessageType : std::uint8_t {
 enum class FrameFlags : std::uint8_t {
     NONE = 0,
     END_STREAM = 0x01,
+    // The frame body starts with a metadata block: a varint size followed by TLV
+    // entries. Protocol version 2, negotiated per connection; a peer that only
+    // speaks version 1 rejects the flag as reserved, which is the intended
+    // failure mode (loud, not silent).
+    HAS_METADATA = 0x02,
 };
 
-inline constexpr std::uint8_t RPC_FRAME_RESERVED_FLAGS_MASK = 0xFE;
+inline constexpr std::uint8_t RPC_FRAME_RESERVED_FLAGS_MASK = 0xFC;
+
+// Tags of the metadata block. One entry is tag u8, length u8, value[length], with
+// multi byte values little endian. A reader skips tags it does not know, so a
+// later version can add one without a flag day; a known tag with an unexpected
+// length, or the same tag twice, is rejected because the value would be
+// ambiguous.
+enum class MetadataTag : std::uint8_t {
+    DEADLINE_UNIX_MS = 1,
+    TRACE_ID = 2,
+    SPAN_ID = 3,
+};
+
+// A trace id is a 16 byte binary id, the same width as a W3C traceparent trace
+// id. It travels raw rather than hex encoded so the block stays small.
+using TraceId = std::array<std::uint8_t, RPC_TRACE_ID_SIZE>;
+
+// Per request context that travels outside the payload, so a server can act on
+// it without knowing the schema of the service. Every field is optional: a peer
+// that negotiated version 1 sends none of them.
+struct FrameMetadata {
+    // Absolute wall clock deadline in milliseconds since the unix epoch, not a
+    // relative timeout: the value survives queueing and lets the receiver tell a
+    // request that is already stale from one that still has time left.
+    std::optional<std::uint64_t> deadline_unix_ms;
+    std::optional<TraceId> trace_id;
+    std::optional<std::uint64_t> span_id;
+
+    bool empty() const noexcept {
+        return !deadline_unix_ms.has_value() && !trace_id.has_value() && !span_id.has_value();
+    }
+};
+
+// tag + length, one byte each: the values here are fixed size, and the whole
+// block is capped by RPC_METADATA_MAX_SIZE.
+inline constexpr std::size_t RPC_METADATA_ENTRY_HEADER_SIZE = 2;
+inline constexpr std::size_t RPC_METADATA_DEADLINE_SIZE = 8;
+inline constexpr std::size_t RPC_METADATA_SPAN_SIZE = 8;
+
+inline constexpr std::size_t metadata_encoded_size(const FrameMetadata& metadata) noexcept {
+    std::size_t size = 0;
+    if (metadata.deadline_unix_ms.has_value()) {
+        size += RPC_METADATA_ENTRY_HEADER_SIZE + RPC_METADATA_DEADLINE_SIZE;
+    }
+    if (metadata.trace_id.has_value()) {
+        size += RPC_METADATA_ENTRY_HEADER_SIZE + RPC_TRACE_ID_SIZE;
+    }
+    if (metadata.span_id.has_value()) {
+        size += RPC_METADATA_ENTRY_HEADER_SIZE + RPC_METADATA_SPAN_SIZE;
+    }
+    return size;
+}
+
+// Writes the entries without the varint length prefix that precedes the block;
+// the caller sizes the destination with metadata_encoded_size(). Fields are
+// emitted in tag order so the same metadata always produces the same bytes.
+inline void encode_metadata(const FrameMetadata& metadata, std::uint8_t* output) noexcept {
+    std::uint8_t* cursor = output;
+    if (metadata.deadline_unix_ms.has_value()) {
+        *cursor++ = static_cast<std::uint8_t>(MetadataTag::DEADLINE_UNIX_MS);
+        *cursor++ = static_cast<std::uint8_t>(RPC_METADATA_DEADLINE_SIZE);
+        store_u64_le(cursor, *metadata.deadline_unix_ms);
+        cursor += RPC_METADATA_DEADLINE_SIZE;
+    }
+    if (metadata.trace_id.has_value()) {
+        *cursor++ = static_cast<std::uint8_t>(MetadataTag::TRACE_ID);
+        *cursor++ = static_cast<std::uint8_t>(RPC_TRACE_ID_SIZE);
+        std::memcpy(cursor, metadata.trace_id->data(), RPC_TRACE_ID_SIZE);
+        cursor += RPC_TRACE_ID_SIZE;
+    }
+    if (metadata.span_id.has_value()) {
+        *cursor++ = static_cast<std::uint8_t>(MetadataTag::SPAN_ID);
+        *cursor++ = static_cast<std::uint8_t>(RPC_METADATA_SPAN_SIZE);
+        store_u64_le(cursor, *metadata.span_id);
+        cursor += RPC_METADATA_SPAN_SIZE;
+    }
+}
+
+// Parses one metadata block. An empty block is valid and yields empty metadata:
+// that is what a peer sending only tags this build does not know looks like, and
+// dropping such a frame would break forward compatibility.
+inline Expected<FrameMetadata> decode_metadata(BufferView block) noexcept {
+    if (block.size() > RPC_METADATA_MAX_SIZE) {
+        return ErrorCode::LIMIT_EXCEEDED;
+    }
+    FrameMetadata metadata;
+    BufferView rest = block;
+    while (!rest.empty()) {
+        if (rest.size() < RPC_METADATA_ENTRY_HEADER_SIZE) {
+            return ErrorCode::MALFORMED_FRAME;
+        }
+        const std::uint8_t tag = rest.data()[0];
+        const std::size_t length = rest.data()[1];
+        rest = rest.drop(RPC_METADATA_ENTRY_HEADER_SIZE);
+        if (rest.size() < length) {
+            return ErrorCode::TRUNCATED;
+        }
+        const BufferView value = rest.first(length);
+        rest = rest.drop(length);
+        switch (static_cast<MetadataTag>(tag)) {
+            case MetadataTag::DEADLINE_UNIX_MS:
+                if (length != RPC_METADATA_DEADLINE_SIZE || metadata.deadline_unix_ms.has_value()) {
+                    return ErrorCode::MALFORMED_FRAME;
+                }
+                metadata.deadline_unix_ms = load_u64_le(value.data());
+                break;
+            case MetadataTag::TRACE_ID: {
+                if (length != RPC_TRACE_ID_SIZE || metadata.trace_id.has_value()) {
+                    return ErrorCode::MALFORMED_FRAME;
+                }
+                TraceId trace_id{};
+                std::memcpy(trace_id.data(), value.data(), RPC_TRACE_ID_SIZE);
+                metadata.trace_id = trace_id;
+                break;
+            }
+            case MetadataTag::SPAN_ID:
+                if (length != RPC_METADATA_SPAN_SIZE || metadata.span_id.has_value()) {
+                    return ErrorCode::MALFORMED_FRAME;
+                }
+                metadata.span_id = load_u64_le(value.data());
+                break;
+            default:
+                // Unknown tag: skip the value, that is what the TLV is for.
+                break;
+        }
+    }
+    return metadata;
+}
 
 // Application level status carried by response frames.
 enum class RpcStatus : std::uint8_t {
@@ -66,7 +200,14 @@ struct Frame {
     BufferView service_name;
     BufferView method_name;
     BufferView payload;
+    // Parsed metadata block; empty when the frame carries none, which is the
+    // version 1 shape and the common case.
+    FrameMetadata metadata;
 };
+
+inline constexpr bool has_metadata_flag(const FrameHeader& header) noexcept {
+    return (header.flags & static_cast<std::uint8_t>(FrameFlags::HAS_METADATA)) != 0U;
+}
 
 inline constexpr bool is_stream_message_type(MessageType type) noexcept {
     return type == MessageType::STREAM_START || type == MessageType::STREAM_MESSAGE ||
@@ -123,11 +264,24 @@ inline Expected<ProtocolVersionRange> decode_version_range(BufferView payload) n
     return range;
 }
 
+// Total size of a frame that carries a metadata block of `metadata_size` bytes.
+// A zero size means no block and no length prefix, so a frame without metadata
+// keeps the version 1 shape byte for byte.
+inline constexpr std::size_t frame_total_size(std::size_t metadata_size,
+                                              std::size_t service_name_size,
+                                              std::size_t method_name_size,
+                                              std::size_t payload_size) noexcept {
+    const std::size_t metadata_total =
+        metadata_size == 0 ? 0 : varint_encoded_size(metadata_size) + metadata_size;
+    return RPC_FRAME_HEADER_SIZE + metadata_total + varint_encoded_size(service_name_size) +
+           service_name_size + varint_encoded_size(method_name_size) + method_name_size +
+           payload_size;
+}
+
 inline constexpr std::size_t frame_total_size(std::size_t service_name_size,
                                               std::size_t method_name_size,
                                               std::size_t payload_size) noexcept {
-    return RPC_FRAME_HEADER_SIZE + varint_encoded_size(service_name_size) + service_name_size +
-           varint_encoded_size(method_name_size) + method_name_size + payload_size;
+    return frame_total_size(0, service_name_size, method_name_size, payload_size);
 }
 
 // Serializes header into output; the caller must provide
@@ -205,6 +359,24 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input)
     BufferView body =
         input.subview(RPC_FRAME_HEADER_SIZE, header.frame_size - RPC_FRAME_HEADER_SIZE);
 
+    // The metadata block, when present, comes before the routing names: it is
+    // self delimiting, so the cost of a frame without it is one flag test.
+    FrameMetadata metadata;
+    if (has_metadata_flag(header)) {
+        BufferView block;
+        const Expected<std::size_t> block_consumed =
+            decode_length_prefixed(body, RPC_METADATA_MAX_SIZE, block);
+        if (!block_consumed) {
+            return block_consumed.error();
+        }
+        const Expected<FrameMetadata> parsed = decode_metadata(block);
+        if (!parsed) {
+            return parsed.error();
+        }
+        metadata = parsed.value();
+        body = body.drop(block_consumed.value());
+    }
+
     BufferView service_name;
     const Expected<std::size_t> service_consumed =
         decode_length_prefixed(body, RPC_MAX_SERVICE_NAME_LENGTH, service_name);
@@ -226,8 +398,11 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input)
         return ErrorCode::MALFORMED_FRAME;
     }
     // A control frame carries no routing: its payload is the whole message, so a
-    // peer that fills in a name is not speaking this protocol.
-    if (header.type == MessageType::PING && (!service_name.empty() || !method_name.empty())) {
+    // peer that fills in a name is not speaking this protocol. It carries no
+    // metadata either: a PING is answered before anything is dispatched, so there
+    // would be nobody to read it.
+    if (header.type == MessageType::PING &&
+        (!service_name.empty() || !method_name.empty() || has_metadata_flag(header))) {
         return ErrorCode::MALFORMED_FRAME;
     }
     if (body.size() > RPC_FRAME_MAX_PAYLOAD_SIZE) {
@@ -240,6 +415,7 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input)
     frame.service_name = service_name;
     frame.method_name = method_name;
     frame.payload = body;
+    frame.metadata = metadata;
     return frame;
 }
 
@@ -276,8 +452,9 @@ inline Expected<Frame> decode_frame(BufferView input) noexcept {
 #pragma GCC diagnostic ignored "-Warray-bounds"
 #pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
-inline Expected<void> encode_frame(const FrameHeader& header, BufferView service_name,
-                                   BufferView method_name, BufferView payload, Buffer& output) {
+inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadata& metadata,
+                                   BufferView service_name, BufferView method_name,
+                                   BufferView payload, Buffer& output) {
     if (is_stream_message_type(header.type)) {
         return ErrorCode::UNSUPPORTED_FRAME_TYPE;
     }
@@ -295,18 +472,33 @@ inline Expected<void> encode_frame(const FrameHeader& header, BufferView service
         (service_name.empty() || method_name.empty())) {
         return ErrorCode::INVALID_ARGUMENT;
     }
-    if (header.type == MessageType::PING && (!service_name.empty() || !method_name.empty() ||
-                                             payload.size() != RPC_PING_PAYLOAD_SIZE)) {
+    // A PING is answered before any dispatch, so a metadata block on one would
+    // have no reader, and the negotiation stays a fixed shape frame.
+    if (header.type == MessageType::PING &&
+        (!service_name.empty() || !method_name.empty() || payload.size() != RPC_PING_PAYLOAD_SIZE ||
+         has_metadata_flag(header) || !metadata.empty())) {
         return ErrorCode::INVALID_ARGUMENT;
     }
 
+    const std::size_t metadata_size = metadata_encoded_size(metadata);
+    if (metadata_size > RPC_METADATA_MAX_SIZE) {
+        return ErrorCode::LIMIT_EXCEEDED;
+    }
+
     const std::size_t total =
-        frame_total_size(service_name.size(), method_name.size(), payload.size());
+        frame_total_size(metadata_size, service_name.size(), method_name.size(), payload.size());
     if (total > RPC_FRAME_MAX_TOTAL_SIZE) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
 
+    // The flag follows the payload of the block rather than the caller's word:
+    // metadata with the flag clear would be dropped by the peer, and an empty
+    // block behind a set flag would waste a varint on every frame.
+    const std::uint8_t metadata_flag = static_cast<std::uint8_t>(FrameFlags::HAS_METADATA);
     FrameHeader encoded_header = header;
+    encoded_header.flags = metadata_size == 0
+                               ? static_cast<std::uint8_t>(header.flags & ~metadata_flag)
+                               : static_cast<std::uint8_t>(header.flags | metadata_flag);
     encoded_header.frame_size = static_cast<std::uint32_t>(total);
 
     // Write the whole frame through one writable region, then publish it once:
@@ -317,6 +509,13 @@ inline Expected<void> encode_frame(const FrameHeader& header, BufferView service
     std::uint8_t* cursor = room.data();
     encode_frame_header(encoded_header, cursor);
     cursor += RPC_FRAME_HEADER_SIZE;
+
+    if (metadata_size != 0) {
+        const std::size_t metadata_prefix = varint_encoded_size(metadata_size);
+        cursor += encode_varint(metadata_size, cursor, metadata_prefix);
+        encode_metadata(metadata, cursor);
+        cursor += metadata_size;
+    }
 
     const std::size_t service_prefix = varint_encoded_size(service_name.size());
     cursor += encode_varint(service_name.size(), cursor, service_prefix);
@@ -339,6 +538,17 @@ inline Expected<void> encode_frame(const FrameHeader& header, BufferView service
 
     output.commit(total);
     return make_ok();
+}
+
+// Encodes a frame without a metadata block. Rejects the HAS_METADATA flag rather
+// than silently clearing it, so a caller that meant to send a deadline cannot
+// lose it: use the overload above.
+inline Expected<void> encode_frame(const FrameHeader& header, BufferView service_name,
+                                   BufferView method_name, BufferView payload, Buffer& output) {
+    if (has_metadata_flag(header)) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    return encode_frame(header, FrameMetadata{}, service_name, method_name, payload, output);
 }
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop

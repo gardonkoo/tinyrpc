@@ -18,6 +18,12 @@ namespace tinyrpc {
 //   offset 6  : reserved    u16   must be zero
 //   offset 8  : request_id  u64   client generated correlation id
 //   offset 16 : frame_size  u32   total frame size including this header
+//
+// Frame body layout, in this order:
+//   [metadata]  varint size + TLV block, present when flags has HAS_METADATA
+//   varint service_name_size + bytes
+//   varint method_name_size  + bytes
+//   payload     the rest of the frame
 // ---------------------------------------------------------------------------
 inline constexpr std::uint16_t RPC_FRAME_MAGIC = 0x5452;  // 'T' | ('R' << 8)
 inline constexpr std::uint8_t RPC_FRAME_VERSION = 1;
@@ -31,11 +37,25 @@ inline constexpr std::size_t RPC_FRAME_MAX_PAYLOAD_SIZE =
 inline constexpr std::size_t RPC_PING_PAYLOAD_SIZE = 4;
 // Protocol versions this build speaks, negotiated once per connection with a
 // PING frame. The framing byte above stays 1 while the header layout is
-// unchanged: a later revision keeps this header and turns optional features
-// (metadata TLV, deadline, trace id) on by raising this range, so a peer can
-// still talk to it at the version it knows.
+// unchanged: a new revision keeps this header and turns optional features on by
+// raising this range, so a peer can still talk to it at the version it knows.
+//
+// version 1: unary request/response plus PING.
+// version 2: adds the metadata block (HAS_METADATA flag), which carries the
+//            deadline, trace id and span id of one request. A peer that only
+//            speaks 1 never sees the flag, because the client only sets it once
+//            the overlap reaches 2.
 inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_MIN = 1;
-inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_MAX = 1;
+inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_METADATA = 2;
+inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_MAX = RPC_PROTOCOL_VERSION_METADATA;
+// Upper bound on the whole metadata block: three fixed size entries need 44
+// bytes, so this leaves room for a dozen future tags without letting a peer
+// reserve megabytes of header room for nothing.
+inline constexpr std::size_t RPC_METADATA_MAX_SIZE = 256;
+// A trace id is a 16 byte binary id (W3C traceparent compatible width), a span id
+// is 8 bytes carried as a u64. Both travel raw rather than hex encoded so the
+// metadata block stays small.
+inline constexpr std::size_t RPC_TRACE_ID_SIZE = 16;
 inline constexpr std::size_t RPC_MAX_SERVICE_NAME_LENGTH = 128;
 inline constexpr std::size_t RPC_MAX_METHOD_NAME_LENGTH = 128;
 inline constexpr std::size_t VARINT_MAX_ENCODED_BYTES = 10;
