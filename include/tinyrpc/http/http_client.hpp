@@ -3,7 +3,6 @@
 
 #include <poll.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <cerrno>
 #include <chrono>
@@ -104,9 +103,9 @@ public:
     // Adds or replaces a request header (case-insensitive match). A custom Host,
     // User-Agent or Connection entry overrides the matching default.
     void set_header(std::string_view name, std::string_view value) {
-        for (auto& entry : custom_headers_) {
-            if (HttpRequest::equals_ignore_case(entry.first, name)) {
-                entry.second.assign(value);
+        for (auto& [fst, snd] : custom_headers_) {
+            if (HttpRequest::equals_ignore_case(fst, name)) {
+                snd.assign(value);
                 return;
             }
         }

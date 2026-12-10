@@ -70,13 +70,17 @@ downward: a layer may use the layers below it, but never the ones above.
 `RpcServer` can own a reactor pool instead of borrowing one reactor:
 
 - Constructing with a reactor count of `N` (1..`SERVER_MAX_ENDPOINT_COUNT =
-  64`) creates `N` reactors, each driving its own thread. When `N > 1`, the
-  managers bind the same port through `SO_REUSEPORT`; the kernel spreads
-  accepted connections across the loops.
-- All reactors share one service table. Lookups take a `shared_mutex` shared
-  lock and copy a `shared_ptr<Handler>`; a user handler never runs under the
-  registry lock, so registration stays possible while the pool serves
-  traffic.
+  64`) creates `N` reactors, each driving its own thread. When `N > 1`, one
+  listener is registered on the first reactor and every accepted connection is
+  posted to the next reactor in round-robin order, so the spread does not
+  depend on the kernel's `SO_REUSEPORT` hash. The order comes from
+  `tinyrpc::net::AcceptDispatcher`, which is deliberately separate from the
+  client side `LoadBalancer`: one picks a reactor for an inbound connection,
+  the other picks a `BackendNode` for an outbound call.
+- All reactors share one immutable service table published behind an atomic
+  pointer. Readers load the pointer and scan it without taking a lock; a
+  registration builds a new table and retires the previous one, so
+  registration stays possible while the pool serves traffic.
 - **Handler thread**: in this revision a registered handler is invoked
   directly on the reactor thread that received the frame. The handler must
   not block for long; see "Known gaps" in `docs/security.md` for the

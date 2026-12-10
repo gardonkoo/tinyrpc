@@ -7,7 +7,6 @@
 #include <condition_variable>
 #include <cstdarg>
 #include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <functional>

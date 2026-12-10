@@ -8,7 +8,6 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -92,7 +91,7 @@ private:
 // before its response carries `Connection: close`. Incomplete bytes stay in the
 // connection buffer until the remainder arrives; nothing is dropped or parsed
 // twice. Disable reuse with `Options::keep_alive_enabled = false` to restore
-// the legacy one-request-per-connection behaviour.
+// the legacy one-request-per-connection behavior.
 class HttpServer {
 public:
     struct Options {
@@ -131,8 +130,8 @@ public:
         if (!bound.has_value()) {
             return bound.error();
         }
-        acceptor_ = std::make_unique<Acceptor>(reactor_, std::move(*listener),
-                                               [this] { return accept_pending(); });
+        acceptor_ =
+            std::make_unique<Acceptor>(std::move(*listener), [this] { return accept_pending(); });
         const auto added =
             reactor_.add(acceptor_->fd(), acceptor_.get(), EpollReactor::READ_EVENTS | EPOLLET);
         if (!added.has_value()) {
@@ -160,6 +159,9 @@ public:
         return make_ok();
     }
 
+    // Reactor thread only, or after the reactor loop has stopped: it unregisters
+    // descriptors and tears down connections, so it must not race the reactor
+    // dispatching those same connections.
     void stop() {
         if (acceptor_ != nullptr) {
             (void)reactor_.remove(acceptor_->fd());
@@ -172,6 +174,7 @@ public:
             entry.second->close();
         }
         connections_.clear();
+        live_connections_.store(0, std::memory_order_relaxed);
         port_ = 0;
     }
 
@@ -215,7 +218,10 @@ public:
 
     std::uint64_t error_count() const noexcept { return errors_.load(std::memory_order_relaxed); }
 
-    std::size_t connection_count() const noexcept { return connections_.size(); }
+    // Safe to read from any thread; the map itself is reactor-thread owned.
+    std::size_t connection_count() const noexcept {
+        return live_connections_.load(std::memory_order_relaxed);
+    }
 
     void set_keep_alive_enabled(bool enabled) noexcept { options_.keep_alive_enabled = enabled; }
 
@@ -232,8 +238,8 @@ private:
 
     class Acceptor : public EventHandler {
     public:
-        Acceptor(EpollReactor& reactor, FdGuard fd, std::function<bool()> on_accept)
-            : reactor_(reactor), fd_(std::move(fd)), on_accept_(std::move(on_accept)) {}
+        Acceptor(FdGuard fd, std::function<bool()> on_accept)
+            : fd_(std::move(fd)), on_accept_(std::move(on_accept)) {}
 
         bool handle_read() override { return on_accept_(); }
         bool handle_write() override { return true; }
@@ -241,7 +247,6 @@ private:
         int fd() const override { return fd_.get(); }
 
     private:
-        EpollReactor& reactor_;
         FdGuard fd_;
         std::function<bool()> on_accept_;
     };
@@ -492,13 +497,18 @@ private:
         HttpConnection& connection = *iterator->second;
         if (connection.closed()) {
             connections_.erase(iterator);
+            live_connections_.fetch_sub(1, std::memory_order_relaxed);
             return;
         }
         TINYRPC_LOG_INFO("http connection id=%llu idle timeout after %u ms",
                          static_cast<unsigned long long>(id), options_.keep_alive_idle_timeout_ms);
-        (void)reactor_.remove(connection.fd());
-        connection.close();
+        // Drop the map entry before closing the socket: a peer that observes
+        // EOF must not still see the connection in connection_count().
+        auto owned = std::move(iterator->second);
         connections_.erase(iterator);
+        live_connections_.fetch_sub(1, std::memory_order_relaxed);
+        (void)reactor_.remove(owned->fd());
+        owned->close();
     }
 
     bool accept_pending() {
@@ -529,6 +539,7 @@ private:
             TINYRPC_LOG_DEBUG("http accepted fd=%d id=%llu", connection->fd(),
                               static_cast<unsigned long long>(id));
             connections_.emplace(id, std::move(connection));
+            live_connections_.fetch_add(1, std::memory_order_relaxed);
             arm_idle_timer(id);
         }
     }
@@ -540,6 +551,7 @@ private:
                 continue;
             }
             iterator = connections_.erase(iterator);
+            live_connections_.fetch_sub(1, std::memory_order_relaxed);
         }
     }
 
@@ -559,6 +571,8 @@ private:
     std::uint16_t port_ = 0;
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, std::unique_ptr<HttpConnection>> connections_;
+    // Mirrors connections_.size() for readers outside the reactor thread.
+    std::atomic<std::size_t> live_connections_{0};
     std::unordered_map<std::string, Handler> routes_;
     Options options_;
     std::atomic<std::uint64_t> requests_{0};

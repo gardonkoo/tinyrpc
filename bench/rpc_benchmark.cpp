@@ -1,5 +1,9 @@
 #include <benchmark/benchmark.h>
 
+#include <poll.h>
+#include <sys/socket.h>
+
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,12 +15,15 @@
 #include <thread>
 #include <vector>
 
+#include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
 
 namespace {
 
@@ -37,7 +44,8 @@ constexpr std::uint32_t BENCHMARK_CALL_TIMEOUT_MS = 5000;
 class EchoServer {
 public:
     // reactors == 1 keeps an external reactor (classic layout); reactors > 1
-    // uses the RpcServer reactor pool with SO_REUSEPORT.
+    // uses the RpcServer reactor pool, which accepts on one listener and
+    // dispatches round-robin.
     explicit EchoServer(std::size_t reactors = 1) {
         if (reactors <= 1) {
             reactor_ = std::make_unique<EpollReactor>();
@@ -260,7 +268,7 @@ void bm_unary_echo_concurrent(benchmark::State& state) {
 BENCHMARK(bm_unary_echo_concurrent)->ThreadRange(1, 8);
 
 // Reactor pool scaling: the same 8 client threads hit a server that owns N
-// reactors (SO_REUSEPORT, one accept loop each), so the aggregate QPS shows how
+// reactors (one listener, round-robin dispatch), so the aggregate QPS shows how
 // far the server side scales past a single epoll thread.
 void bm_unary_echo_reactor_pool(benchmark::State& state) {
     const std::size_t reactors = static_cast<std::size_t>(state.range(0));
@@ -302,6 +310,181 @@ BENCHMARK(bm_unary_echo_reactor_pool)
     ->Arg(8)
     ->Threads(4)
     ->ArgName("reactors");
+
+bool send_all(int fd, const std::uint8_t* data, std::size_t size) {
+    std::size_t offset = 0;
+    while (offset < size) {
+        const ssize_t sent = ::send(fd, data + offset, size - offset, MSG_NOSIGNAL);
+        if (sent > 0) {
+            offset += static_cast<std::size_t>(sent);
+            continue;
+        }
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd pending{fd, POLLOUT, 0};
+            int ready = 0;
+            // -pg installs a SIGPROF sampling timer; without SA_RESTART it
+            // interrupts poll(), so retry instead of treating EINTR as fatal.
+            do {
+                ready = ::poll(&pending, 1, 5000);
+            } while (ready < 0 && errno == EINTR);
+            if (ready <= 0) {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+// Reads and discards `count` response frames. Decoding many frames out of one
+// read buffer is exactly the path the server batching optimization targets.
+bool read_responses(int fd, std::size_t count) {
+    Buffer incoming;
+    std::size_t received = 0;
+    while (received < count) {
+        const auto decoded = tinyrpc::codec::decode_frame(incoming.view());
+        if (decoded.has_value()) {
+            incoming.consume(decoded->encoded.size());
+            ++received;
+            continue;
+        }
+        if (decoded.error() != ErrorCode::TRUNCATED) {
+            return false;
+        }
+        const tinyrpc::MutableBufferView room = incoming.writable_chunk(64 * 1024);
+        const ssize_t n = ::recv(fd, room.data(), room.size(), 0);
+        if (n > 0) {
+            incoming.commit(static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n == 0) {
+            return false;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            pollfd pending{fd, POLLIN, 0};
+            int ready = 0;
+            do {
+                ready = ::poll(&pending, 1, 5000);
+            } while (ready < 0 && errno == EINTR);
+            if (ready <= 0) {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+// Pipelined unary echo: keep `depth` requests in flight per connection instead
+// of one. A synchronous channel is bounded by the loopback round trip (~40k
+// QPS); pipelining amortizes the round trip and syscalls over the whole batch,
+// which is the only way to reach multi-million aggregate QPS.
+void bm_unary_echo_pipelined(benchmark::State& state) {
+    const std::size_t depth = static_cast<std::size_t>(state.range(0));
+    // range(1) == 0 selects the single external reactor; a positive value
+    // selects a reactor pool of that size.
+    const std::size_t reactors = static_cast<std::size_t>(state.range(1));
+    EchoServer& server = reactors > 0 ? pooled_echo_server(reactors) : echo_server();
+    if (!server.started()) {
+        state.SkipWithError("failed to start the loopback rpc server");
+        return;
+    }
+    const Buffer payload = make_payload(BENCHMARK_CONCURRENT_PAYLOAD_SIZE);
+
+    static thread_local std::unique_ptr<tinyrpc::FdGuard> connection;
+    static thread_local std::uint16_t connection_port = 0;
+    if (connection == nullptr || connection_port != server.port()) {
+        auto connected =
+            tinyrpc::connect_tcp("127.0.0.1", server.port(), BENCHMARK_CALL_TIMEOUT_MS);
+        if (!connected.has_value()) {
+            state.SkipWithError("failed to connect the pipelined client");
+            return;
+        }
+        connection = std::make_unique<tinyrpc::FdGuard>(std::move(connected.value()));
+        connection_port = server.port();
+    }
+    const int fd = connection->get();
+
+    Buffer batch;
+    batch.reserve(depth * (tinyrpc::RPC_FRAME_HEADER_SIZE + payload.size() + 32));
+    for (std::size_t index = 0; index < depth; ++index) {
+        tinyrpc::codec::FrameHeader header;
+        header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+        header.request_id = index + 1;
+        const auto encoded =
+            tinyrpc::codec::encode_frame(header, tinyrpc::BufferView("Echo"),
+                                         tinyrpc::BufferView("Echo"), payload.view(), batch);
+        if (!encoded.has_value()) {
+            state.SkipWithError("failed to encode the pipelined batch");
+            return;
+        }
+    }
+
+    if (!send_all(fd, batch.data(), batch.size()) || !read_responses(fd, depth)) {
+        state.SkipWithError("pipelined warmup failed");
+        return;
+    }
+
+    std::uint64_t calls = 0;
+    const auto started = std::chrono::steady_clock::now();
+    for (auto _ : state) {
+        if (!send_all(fd, batch.data(), batch.size()) || !read_responses(fd, depth)) {
+            state.SkipWithError("pipelined echo failed");
+            break;
+        }
+        calls += depth;
+    }
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    const double qps = seconds > 0.0 ? static_cast<double>(calls) / seconds : 0.0;
+    state.SetBytesProcessed(static_cast<std::int64_t>(calls) * 2 *
+                            static_cast<std::int64_t>(BENCHMARK_CONCURRENT_PAYLOAD_SIZE));
+    state.counters["payload_bytes"] = static_cast<double>(BENCHMARK_CONCURRENT_PAYLOAD_SIZE);
+    state.counters["depth"] = static_cast<double>(depth);
+    state.counters["qps"] = qps;
+    state.SetLabel(std::to_string(depth) + " in flight, " + std::to_string(state.threads()) +
+                   " client(s), " + std::to_string(reactors == 0 ? 1 : reactors) +
+                   " reactor(s), qps is the sum over clients");
+}
+BENCHMARK(bm_unary_echo_pipelined)
+    ->Args({1, 0})
+    ->Args({8, 0})
+    ->Args({32, 0})
+    ->Args({128, 0})
+    ->Args({512, 0})
+    ->Args({1024, 0})
+    ->Threads(1)
+    ->ArgName("depth");
+
+// Aggregate throughput: four pipelined clients spread over a reactor pool.
+// This is the shape a 10M-class result has to take.
+BENCHMARK(bm_unary_echo_pipelined)
+    ->ArgsProduct({{128, 512}, {1, 2, 4, 8}})
+    ->Threads(4)
+    ->ArgName("depth,reactors");
+
+// Eight pipelined clients: enough client threads to saturate a reactor pool
+// without the client itself becoming the bottleneck.
+BENCHMARK(bm_unary_echo_pipelined)
+    ->ArgsProduct({{512, 1024}, {4, 8}})
+    ->Threads(8)
+    ->ArgName("depth,reactors");
+
+// Sixteen pipelined clients against the reactor pool: the client threads are
+// mostly blocked in poll(), so oversubscribing them against the reactors is
+// fine and is what a 10M-class aggregate needs.
+BENCHMARK(bm_unary_echo_pipelined)
+    ->ArgsProduct({{1024}, {8}})
+    ->Threads(16)
+    ->ArgName("depth,reactors");
 
 }  // namespace
 

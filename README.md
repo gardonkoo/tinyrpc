@@ -117,7 +117,8 @@ The RPC benchmark covers three axes:
 | `bm_unary_echo` | payload size vs QPS | 16 B, 256 B, 4 KiB, 64 KiB, 512 KiB, 1 MiB |
 | `bm_unary_echo_pooled` | pool acquire/release overhead | 256 B, 4 KiB, 64 KiB |
 | `bm_unary_echo_concurrent` | connection count | 1, 2, 4, 8 threads, 256 B payload |
-| `bm_unary_echo_reactor_pool` | server reactors (SO_REUSEPORT) | 1, 2, 4, 8 reactors, 4 clients |
+| `bm_unary_echo_reactor_pool` | server reactors (round-robin dispatch) | 1, 2, 4, 8 reactors, 4 clients |
+| `bm_unary_echo_pipelined` | in-flight depth vs aggregate QPS | depth 1..1024, 1..16 clients, 1..8 reactors |
 
 `qps` is measured as calls divided by the wall clock time of the loop itself
 (the concurrent case sums the per-thread rates), `us_per_call` is its reciprocal
@@ -416,18 +417,20 @@ A server can also own a reactor pool instead of borrowing one reactor:
 ```cpp
 tinyrpc::rpc::RpcServer server(4);              // 4 reactors, 4 threads
 server.register_service("Echo", handler);
-server.start("127.0.0.1", 9000);                // SO_REUSEPORT for every reactor
+server.start("127.0.0.1", 9000);                // one listener, round-robin dispatch
 server.start_background();                      // one run() thread per reactor
 // ...
 server.stop();                                  // stops the reactors and joins
 ```
 
-Every reactor binds the same port through `SO_REUSEPORT`, so the kernel spreads
-accepted connections across the loops, and all of them share one service table
-(lookups take a shared lock and copy a `shared_ptr`, handlers never run under
-the registry lock). `accepted_count()` and `accepted_count(index)` expose the
-per endpoint accept counters for metrics. The single reactor constructor remains
-for callers that drive `reactor.run()` themselves.
+A single listener is registered on the first reactor and every accepted
+connection is handed to the next reactor in round-robin order, so the load does
+not depend on the kernel's `SO_REUSEPORT` hash. All reactors share one immutable
+service table published behind an atomic pointer: lookups never take a lock, and
+a handler never runs under the registry lock. `accepted_count()` and
+`accepted_count(index)` expose the per endpoint accept counters for metrics. The
+single reactor constructor remains for callers that drive `reactor.run()`
+themselves.
 
 Generated stubs plug straight in: pass
 `[&channel](service, method, request) { return channel.call(service, method, request); }`
@@ -728,7 +731,9 @@ server.shutdown(std::chrono::seconds(5));
 `HttpServer::drain(grace)` and `AdminServer::drain(grace)` do the same for the
 admin plane: stop taking new work, wait for responses that are already being
 written and answer late requests with `503`. The HTTP server never owns its
-reactor, so the owner still calls `stop()` after its event loop exits.
+reactor: `stop()` unregisters descriptors and frees connections, so it must run
+on the reactor thread or after the event loop exits, never while the loop is
+still dispatching the same connections.
 
 Two caveats worth knowing:
 
@@ -832,9 +837,10 @@ Two caveats worth knowing:
   connection counters, plus a synchronous client channel with connect, request
   and response deadlines, status translation and reconnect on failure.
 - Multi reactor server (`include/tinyrpc/rpc/rpc_server.hpp`): the server can own
-  a reactor pool, binds the same port on every loop through `SO_REUSEPORT`, runs
-  one `run()` thread per reactor, shares one service table behind a shared lock
-  and exposes per endpoint accept counters.
+  a reactor pool, accepts on one listener and hands each connection to the next
+  reactor round-robin, runs one `run()` thread per reactor, shares one immutable
+  service table behind an atomic pointer and exposes per endpoint accept
+  counters.
 - Client connection pool (`include/tinyrpc/rpc/connection_pool.hpp`): per node  channel pool with a hard connection cap, move-only RAII leases that return the
   channel on scope exit, reuse of connected channels, lazy idle expiry and
   immediate retirement of disconnected channels, plus created / dropped / live /

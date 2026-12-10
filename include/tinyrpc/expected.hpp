@@ -19,10 +19,10 @@ namespace tinyrpc {
 //     process; call sites must check has_value() first.
 template <typename T, typename E = ErrorCode>
 class [[nodiscard]] Expected {
-    static_assert(!std::is_reference<T>::value, "Expected cannot hold a reference type");
-    static_assert(!std::is_same<std::remove_cv_t<T>, std::remove_cv_t<E>>::value,
+    static_assert(!std::is_reference_v<T>, "Expected cannot hold a reference type");
+    static_assert(!std::is_same_v<std::remove_cv_t<T>, std::remove_cv_t<E>>,
                   "value type and error type must differ");
-    static_assert(!std::is_void<T>::value, "use Expected<void, E> for empty results");
+    static_assert(!std::is_void_v<T>, "use Expected<void, E> for empty results");
 
 public:
     using value_type = T;
@@ -52,8 +52,8 @@ public:
         }
     }
 
-    Expected(Expected&& other) noexcept(std::is_nothrow_move_constructible<T>::value &&
-                                        std::is_nothrow_move_constructible<E>::value)
+    Expected(Expected&& other) noexcept(std::is_nothrow_move_constructible_v<T> &&
+                                        std::is_nothrow_move_constructible_v<E>)
         : has_value_(other.has_value_) {
         if (has_value_) {
             ::new (static_cast<void*>(&storage_.value)) T(std::move(other.storage_.value));
@@ -86,10 +86,10 @@ public:
         return *this;
     }
 
-    Expected& operator=(Expected&& other) noexcept(std::is_nothrow_move_constructible<T>::value &&
-                                                   std::is_nothrow_move_assignable<T>::value &&
-                                                   std::is_nothrow_move_constructible<E>::value &&
-                                                   std::is_nothrow_move_assignable<E>::value) {
+    Expected& operator=(Expected&& other) noexcept(std::is_nothrow_move_constructible_v<T> &&
+                                                   std::is_nothrow_move_assignable_v<T> &&
+                                                   std::is_nothrow_move_constructible_v<E> &&
+                                                   std::is_nothrow_move_assignable_v<E>) {
         if (this == &other) {
             return *this;
         }
@@ -210,7 +210,7 @@ public:
         }
     }
 
-    Expected(Expected&& other) noexcept(std::is_nothrow_move_constructible<E>::value)
+    Expected(Expected&& other) noexcept(std::is_nothrow_move_constructible_v<E>)
         : has_value_(other.has_value_) {
         if (!has_value_) {
             ::new (static_cast<void*>(&storage_.error)) E(std::move(other.storage_.error));
@@ -235,8 +235,8 @@ public:
         return *this;
     }
 
-    Expected& operator=(Expected&& other) noexcept(std::is_nothrow_move_constructible<E>::value &&
-                                                   std::is_nothrow_move_assignable<E>::value) {
+    Expected& operator=(Expected&& other) noexcept(std::is_nothrow_move_constructible_v<E> &&
+                                                   std::is_nothrow_move_assignable_v<E>) {
         if (this == &other) {
             return *this;
         }

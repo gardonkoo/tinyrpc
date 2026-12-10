@@ -1,8 +1,10 @@
 #ifndef TINYRPC_CODEC_FRAME_HPP
 #define TINYRPC_CODEC_FRAME_HPP
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "tinyrpc/codec/endian.hpp"
 #include "tinyrpc/codec/varint.hpp"
@@ -142,23 +144,17 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
     return header;
 }
 
-// Decodes and validates one complete unary frame.
+// Decodes and validates one complete unary frame given an already parsed
+// header. The read path parses the header once to learn the frame size and then
+// decodes the body through this overload instead of re-parsing it.
 //
-// Streaming frames are recognized but rejected with UNSUPPORTED_FRAME_TYPE so a
-// v1 server never misinterprets a future peer and never crashes.
-inline Expected<Frame> decode_frame(BufferView input) noexcept {
-    const Expected<FrameHeader> parsed_header = decode_frame_header(input);
-    if (!parsed_header) {
-        return parsed_header.error();
-    }
-    const FrameHeader& header = parsed_header.value();
-    if (is_stream_message_type(header.type)) {
-        return ErrorCode::UNSUPPORTED_FRAME_TYPE;
-    }
-    if (header.type == MessageType::PING) {
-        return ErrorCode::UNSUPPORTED_FRAME_TYPE;
-    }
-    if ((header.flags & static_cast<std::uint8_t>(FrameFlags::END_STREAM)) != 0U) {
+// The header is assumed to come from decode_frame_header(), so its message type,
+// reserved flags, status and frame_size bound are already validated; only the
+// streaming and END_STREAM rejection that the header check leaves to this layer
+// is re-applied here.
+inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input) noexcept {
+    if (is_stream_message_type(header.type) || header.type == MessageType::PING ||
+        (header.flags & static_cast<std::uint8_t>(FrameFlags::END_STREAM)) != 0U) {
         return ErrorCode::UNSUPPORTED_FRAME_TYPE;
     }
     if (header.frame_size > input.size()) {
@@ -169,20 +165,20 @@ inline Expected<Frame> decode_frame(BufferView input) noexcept {
         input.subview(RPC_FRAME_HEADER_SIZE, header.frame_size - RPC_FRAME_HEADER_SIZE);
 
     BufferView service_name;
-    const Expected<std::size_t> consumed_service =
+    const Expected<std::size_t> service_consumed =
         decode_length_prefixed(body, RPC_MAX_SERVICE_NAME_LENGTH, service_name);
-    if (!consumed_service) {
-        return consumed_service.error();
+    if (!service_consumed) {
+        return service_consumed.error();
     }
-    body = body.drop(consumed_service.value());
+    body = body.drop(service_consumed.value());
 
     BufferView method_name;
-    const Expected<std::size_t> consumed_method =
+    const Expected<std::size_t> method_consumed =
         decode_length_prefixed(body, RPC_MAX_METHOD_NAME_LENGTH, method_name);
-    if (!consumed_method) {
-        return consumed_method.error();
+    if (!method_consumed) {
+        return method_consumed.error();
     }
-    body = body.drop(consumed_method.value());
+    body = body.drop(method_consumed.value());
 
     if (header.type == MessageType::UNARY_REQUEST &&
         (service_name.empty() || method_name.empty())) {
@@ -201,10 +197,39 @@ inline Expected<Frame> decode_frame(BufferView input) noexcept {
     return frame;
 }
 
+// Decodes and validates one complete unary frame.
+//
+// Streaming frames are recognized but rejected with UNSUPPORTED_FRAME_TYPE so a
+// v1 server never misinterprets a future peer and never crashes.
+inline Expected<Frame> decode_frame(BufferView input) noexcept {
+    const Expected<FrameHeader> parsed_header = decode_frame_header(input);
+    if (!parsed_header) {
+        return parsed_header.error();
+    }
+    return decode_frame(parsed_header.value(), input);
+}
+
 // Encodes a complete unary frame into output.
 //
 // The frame size is validated before any byte is written, so a rejected encode
 // leaves output untouched.
+#if defined(__GNUC__) && !defined(__clang__)
+// GCC 12/13 cannot see through std::vector::resize() inside the inlined growth
+// path of Buffer::writable(), concludes the destination has size zero and
+// reports a false -Warray-bounds / -Wstringop-overflow on the memcpy() calls
+// below. This is the known family of false positives around copying bytes into
+// a vector that just grew: GCC PR 107852 (array-bounds + stringop-overflow when
+// copying into a vector), GCC PR 118817 ("'__builtin_memcpy' offset 80 is out
+// of the bounds [0, 64]" after vector growth), and GCC PR 121487 (the same
+// shape via resize_and_overwrite). The kernel reaches the same conclusion and
+// disables -Warray-bounds for every GCC >= 10, noting it is "still broken in
+// gcc-13" (init/Kconfig, GCC10_NO_ARRAY_BOUNDS, commit 3e00f5802fab). Nothing
+// here is suppressed on clang, which compiles this file clean. The region is
+// sized by writable() and asserted before the first byte.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
 inline Expected<void> encode_frame(const FrameHeader& header, BufferView service_name,
                                    BufferView method_name, BufferView payload, Buffer& output) {
     if (is_stream_message_type(header.type) || header.type == MessageType::PING) {
@@ -234,16 +259,40 @@ inline Expected<void> encode_frame(const FrameHeader& header, BufferView service
     FrameHeader encoded_header = header;
     encoded_header.frame_size = static_cast<std::uint32_t>(total);
 
-    const std::size_t start = output.size();
-    output.reserve(start + total);
-    output.resize(start + RPC_FRAME_HEADER_SIZE);
-    append_length_prefixed(service_name, output);
-    append_length_prefixed(method_name, output);
-    output.append(payload);
+    // Write the whole frame through one writable region, then publish it once:
+    // a single memcpy per field straight into the destination buffer, with no
+    // capacity check or temporary Buffer per part.
+    const MutableBufferView room = output.writable(total);
+    assert(room.size() == total && "writable() must honour the requested size");
+    std::uint8_t* cursor = room.data();
+    encode_frame_header(encoded_header, cursor);
+    cursor += RPC_FRAME_HEADER_SIZE;
 
-    encode_frame_header(encoded_header, output.data() + start);
+    const std::size_t service_prefix = varint_encoded_size(service_name.size());
+    cursor += encode_varint(service_name.size(), cursor, service_prefix);
+    if (!service_name.empty()) {
+        std::memcpy(cursor, service_name.data(), service_name.size());
+        cursor += service_name.size();
+    }
+
+    const std::size_t method_prefix = varint_encoded_size(method_name.size());
+    cursor += encode_varint(method_name.size(), cursor, method_prefix);
+    if (!method_name.empty()) {
+        std::memcpy(cursor, method_name.data(), method_name.size());
+        cursor += method_name.size();
+    }
+
+    if (!payload.empty()) {
+        std::memcpy(cursor, payload.data(), payload.size());
+        cursor += payload.size();
+    }
+
+    output.commit(total);
     return make_ok();
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 }  // namespace tinyrpc::codec
 

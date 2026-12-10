@@ -2,7 +2,6 @@
 #define TINYRPC_HTTP_ADMIN_SERVER_HPP
 
 #include <chrono>
-#include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -26,7 +25,7 @@ namespace tinyrpc::http {
 //   GET  /admin/config    {"version":n,"config":{...}}
 //   POST /admin/config    applies an allowlisted JSON object, bumps the version
 //
-// Only safety relevant parameters are hot updateable. High risk settings (the
+// Only safety relevant parameters are hot updatable. High risk settings (the
 // listen port, frame size limits) are rejected with CONFIG_READ_ONLY, and every
 // value is range checked before the change becomes visible.
 class AdminServer {
@@ -233,25 +232,24 @@ private:
         }
 
         std::map<std::string, std::string> staged;
-        for (const auto& entry : *parsed.value().object_items()) {
-            if (is_read_only_key(entry.first)) {
+        for (const auto& [fst, snd] : *parsed.value().object_items()) {
+            if (is_read_only_key(fst)) {
                 response.status = 400;
-                response.body = "{\"error\":\"read only key: " + json_escape(entry.first) + "\"}";
+                response.body = "{\"error\":\"read only key: " + json_escape(fst) + "\"}";
                 return response;
             }
-            if (!is_allowed_key(entry.first)) {
+            if (!is_allowed_key(fst)) {
                 response.status = 400;
-                response.body = "{\"error\":\"unknown key: " + json_escape(entry.first) + "\"}";
+                response.body = "{\"error\":\"unknown key: " + json_escape(fst) + "\"}";
                 return response;
             }
-            const Expected<void> valid = validate_value(entry.first, entry.second);
-            if (!valid.has_value()) {
+            if (const Expected<void> valid = validate_value(fst, snd); !valid.has_value()) {
                 response.status = 400;
-                response.body = "{\"error\":\"invalid value for " + json_escape(entry.first) +
-                                ": " + std::string(tinyrpc::to_string(valid.error())) + "\"}";
+                response.body = "{\"error\":\"invalid value for " + json_escape(fst) + ": " +
+                                std::string(tinyrpc::to_string(valid.error())) + "\"}";
                 return response;
             }
-            staged[entry.first] = normalize_value(entry.second);
+            staged[fst] = normalize_value(snd);
         }
 
         ChangeCallback callback;
@@ -259,8 +257,8 @@ private:
         std::uint64_t version = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (auto& entry : staged) {
-                config_[entry.first] = std::move(entry.second);
+            for (auto& [fst, snd] : staged) {
+                config_[fst] = std::move(snd);
             }
             version_ += 1;
             version = version_;

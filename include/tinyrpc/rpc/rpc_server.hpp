@@ -4,14 +4,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
-#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
-#include <shared_mutex>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -21,9 +20,11 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/accept_dispatcher.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -37,9 +38,10 @@ namespace tinyrpc::rpc {
 //  - external reactor: the caller owns one EpollReactor, calls start() and then
 //    runs reactor.run() on its own thread (used by the unit tests);
 //  - own reactor pool: construct with a reactor count, call start() and then
-//    start_background(), which binds the same port on every reactor through
-//    SO_REUSEPORT and runs one reactor thread per endpoint. stop() shuts the
-//    pool down and joins the threads.
+//    start_background(). One listener accepts on the first reactor and hands
+//    each new connection to the next reactor in round-robin order, so the load
+//    stays even without relying on the SO_REUSEPORT hash. stop() shuts the pool
+//    down and joins the threads.
 //
 // The service table is shared by every reactor: lookups take a shared lock and
 // copy a shared_ptr, so a handler never runs under the registry lock and
@@ -56,26 +58,25 @@ public:
         : options_(options) {
         Endpoint endpoint;
         endpoint.reactor = &reactor;
-        endpoint.manager = std::make_unique<ConnectionManager>(
+        endpoint.counters = std::make_unique<EndpointCounters>();
+        EndpointCounters* counters = endpoint.counters.get();
+        endpoint.manager = std::make_shared<ConnectionManager>(
             reactor,
-            [this](Connection& connection, const codec::Frame& frame) {
-                return handle_frame(connection, frame);
+            [this, counters](Connection& connection, const codec::Frame& frame) {
+                return handle_frame(connection, frame, *counters);
             },
             options_);
         endpoints_.push_back(std::move(endpoint));
     }
 
-    // reactor_count listeners share one port through SO_REUSEPORT, one reactor
-    // thread each. Kept below SERVER_MAX_ENDPOINT_COUNT.
+    // One reactor thread per endpoint; a single listener dispatches accepted
+    // connections round-robin across them. Kept below SERVER_MAX_ENDPOINT_COUNT.
     explicit RpcServer(std::size_t reactor_count,
                        ConnectionManager::Options options = ConnectionManager::Options{})
         : options_(options), owns_reactors_(true) {
         if (reactor_count == 0 || reactor_count > SERVER_MAX_ENDPOINT_COUNT) {
             failed_ = true;
             return;
-        }
-        if (reactor_count > 1) {
-            options_.reuse_port = true;
         }
         endpoints_.reserve(reactor_count);
         for (std::size_t index = 0; index < reactor_count; ++index) {
@@ -88,10 +89,12 @@ public:
             Endpoint endpoint;
             endpoint.reactor = reactor.get();
             endpoint.owned = std::move(reactor);
-            endpoint.manager = std::make_unique<ConnectionManager>(
+            endpoint.counters = std::make_unique<EndpointCounters>();
+            EndpointCounters* counters = endpoint.counters.get();
+            endpoint.manager = std::make_shared<ConnectionManager>(
                 *endpoint.reactor,
-                [this](Connection& connection, const codec::Frame& frame) {
-                    return handle_frame(connection, frame);
+                [this, counters](Connection& connection, const codec::Frame& frame) {
+                    return handle_frame(connection, frame, *counters);
                 },
                 options_);
             endpoints_.push_back(std::move(endpoint));
@@ -107,18 +110,32 @@ public:
         if (name.empty() || name.size() > RPC_MAX_SERVICE_NAME_LENGTH || !handler) {
             return ErrorCode::INVALID_ARGUMENT;
         }
-        std::unique_lock<std::shared_mutex> lock(handlers_mutex_);
-        if (handlers_.size() >= SERVER_MAX_SERVICE_COUNT) {
-            TINYRPC_LOG_ERROR("service count exceeds %zu", SERVER_MAX_SERVICE_COUNT);
-            return ErrorCode::LIMIT_EXCEEDED;
+        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        const ServiceTable* current = handlers_ptr_.load(std::memory_order_relaxed);
+        if (current != nullptr) {
+            if (current->size() >= SERVER_MAX_SERVICE_COUNT) {
+                TINYRPC_LOG_ERROR("service count exceeds %zu", SERVER_MAX_SERVICE_COUNT);
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            for (const ServiceEntry& entry : *current) {
+                if (entry.name == name) {
+                    TINYRPC_LOG_WARN("service %s is already registered", entry.name.c_str());
+                    return ErrorCode::ALREADY_EXISTS;
+                }
+            }
         }
-        const auto inserted =
-            handlers_.emplace(std::move(name), std::make_shared<Handler>(std::move(handler)));
-        if (!inserted.second) {
-            TINYRPC_LOG_WARN("service %s is already registered", inserted.first->first.c_str());
-            return ErrorCode::ALREADY_EXISTS;
+        // Publish a new immutable table. Readers never take a lock: they load
+        // the pointer and scan the (tiny) vector. Retired tables are kept
+        // alive until destruction so a reader that raced the swap stays valid.
+        auto next = std::make_shared<ServiceTable>();
+        if (current != nullptr) {
+            *next = *current;
+            retired_.push_back(handlers_owner_);
         }
-        TINYRPC_LOG_INFO("registered service %s", inserted.first->first.c_str());
+        next->push_back(ServiceEntry{name, std::make_shared<Handler>(std::move(handler))});
+        TINYRPC_LOG_INFO("registered service %s", name.c_str());
+        handlers_owner_ = std::move(next);
+        handlers_ptr_.store(handlers_owner_.get(), std::memory_order_release);
         return make_ok();
     }
 
@@ -126,22 +143,57 @@ public:
         if (failed_ || endpoints_.empty()) {
             return ErrorCode::SOCKET_ERROR;
         }
-        std::uint16_t bound = port;
-        for (std::size_t index = 0; index < endpoints_.size(); ++index) {
-            Endpoint& endpoint = endpoints_[index];
-            // A multi reactor pool must share one port, so the first bind picks
-            // the ephemeral port and the rest reuse it through SO_REUSEPORT.
-            const Expected<void> started = endpoint.manager->start(ip, bound);
+        if (endpoints_.size() == 1) {
+            const Expected<void> started = endpoints_[0].manager->start(ip, port);
             if (!started) {
-                TINYRPC_LOG_ERROR("reactor %zu failed to start on %s:%u", index,
-                                  std::string(ip).c_str(), bound);
+                TINYRPC_LOG_ERROR("reactor 0 failed to start on %s:%u", std::string(ip).c_str(),
+                                  port);
                 return started.error();
             }
-            if (bound == 0) {
-                bound = endpoint.manager->port();
-            }
+            port_ = endpoints_[0].manager->port();
+            TINYRPC_LOG_INFO("rpc server ready: 1 reactor(s), %zu service(s), port %u",
+                             service_count(), port_);
+            return make_ok();
         }
-        port_ = bound;
+
+        // One listener owned by the server, dispatched round-robin to the
+        // reactors. A single listener avoids the SO_REUSEPORT hash, which on
+        // loopback can pile several connections onto one reactor.
+        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG, false);
+        if (!listener.has_value()) {
+            TINYRPC_LOG_ERROR("failed to create the shared listener on %s:%u",
+                              std::string(ip).c_str(), port);
+            return listener.error();
+        }
+        const Expected<std::uint16_t> bound = bound_port(listener->get());
+        if (!bound.has_value()) {
+            return bound.error();
+        }
+        port_ = bound.value();
+        std::size_t started_endpoints = 0;
+        for (std::size_t index = 0; index < endpoints_.size(); ++index) {
+            const Expected<void> started = endpoints_[index].manager->start_shared(port_);
+            if (!started) {
+                TINYRPC_LOG_ERROR("reactor %zu failed to start on port %u", index, port_);
+                // Leave the pool in the state it had before start(): timers of
+                // the reactors that did start are torn down, the port is
+                // cleared, and the caller can retry or destroy the server.
+                rollback_start(started_endpoints);
+                return started.error();
+            }
+            ++started_endpoints;
+        }
+
+        accept_dispatcher_ = net::AcceptDispatcher(endpoints_.size());
+        acceptor_ = std::make_unique<tinyrpc::detail::AcceptHandler>(
+            *endpoints_[0].reactor, std::move(*listener), [this] { return accept_round_robin(); });
+        const Expected<void> added = endpoints_[0].reactor->add(
+            acceptor_->fd(), acceptor_.get(), EpollReactor::READ_EVENTS | EPOLLET);
+        if (!added.has_value()) {
+            acceptor_.reset();
+            rollback_start(started_endpoints);
+            return added.error();
+        }
         TINYRPC_LOG_INFO("rpc server ready: %zu reactor(s), %zu service(s), port %u",
                          endpoints_.size(), service_count(), port_);
         return make_ok();
@@ -163,6 +215,7 @@ public:
 
     void stop() {
         if (!owns_reactors_) {
+            acceptor_.reset();
             for (Endpoint& endpoint : endpoints_) {
                 endpoint.manager->stop();
             }
@@ -179,6 +232,9 @@ public:
             }
         }
         threads_.clear();
+        // The reactor threads are gone, so it is safe to unregister and close
+        // the shared listener from here.
+        acceptor_.reset();
         for (Endpoint& endpoint : endpoints_) {
             endpoint.manager->stop();
         }
@@ -194,11 +250,10 @@ public:
         }
         draining_.store(true, std::memory_order_release);
         const auto deadline = std::chrono::steady_clock::now() + grace;
-        while (inflight_.load(std::memory_order_acquire) > 0 &&
-               std::chrono::steady_clock::now() < deadline) {
+        while (total_inflight() > 0 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        const std::uint32_t remaining = inflight_.load(std::memory_order_acquire);
+        const std::uint32_t remaining = total_inflight();
         if (remaining > 0) {
             TINYRPC_LOG_WARN("graceful shutdown timed out with %u request(s) in flight", remaining);
         } else {
@@ -213,25 +268,35 @@ public:
 
     bool draining() const noexcept { return draining_.load(std::memory_order_acquire); }
 
-    std::uint32_t inflight_requests() const noexcept {
-        return inflight_.load(std::memory_order_acquire);
-    }
+    std::uint32_t inflight_requests() const noexcept { return total_inflight(); }
 
     std::uint16_t port() const noexcept { return port_; }
 
     std::size_t service_count() const noexcept {
-        std::shared_lock<std::shared_mutex> lock(handlers_mutex_);
-        return handlers_.size();
+        const ServiceTable* table = handlers_ptr_.load(std::memory_order_acquire);
+        return table == nullptr ? 0 : table->size();
     }
 
     std::size_t reactor_count() const noexcept { return endpoints_.size(); }
 
     std::uint64_t request_count() const noexcept {
-        return requests_.load(std::memory_order_relaxed);
+        std::uint64_t total = 0;
+        for (const Endpoint& endpoint : endpoints_) {
+            if (endpoint.counters != nullptr) {
+                total += endpoint.counters->requests.load(std::memory_order_relaxed);
+            }
+        }
+        return total;
     }
 
     std::uint64_t failure_count() const noexcept {
-        return failures_.load(std::memory_order_relaxed);
+        std::uint64_t total = 0;
+        for (const Endpoint& endpoint : endpoints_) {
+            if (endpoint.counters != nullptr) {
+                total += endpoint.counters->failures.load(std::memory_order_relaxed);
+            }
+        }
+        return total;
     }
 
     // Optional Prometheus counters. Passing nullptr detaches the registry; the
@@ -261,7 +326,7 @@ public:
     }
 
     // Per endpoint accepted connections, exposed so tests and metrics can see
-    // that SO_REUSEPORT actually spreads peers across the pool.
+    // that the round-robin dispatcher spreads peers across the pool.
     std::uint64_t accepted_count(std::size_t index) const noexcept {
         if (index >= endpoints_.size()) {
             return 0;
@@ -278,26 +343,54 @@ public:
     }
 
 private:
-    void note_request() noexcept {
-        requests_.fetch_add(1, std::memory_order_relaxed);
+    // Per reactor, padded to its own cache line: the request path updates
+    // these counters on every call, so sharing one global atomic across all
+    // reactors would serialize them on a single cache line.
+    //
+    // Each endpoint's counters are written only by that endpoint's reactor
+    // thread, so a relaxed load + store is enough and avoids the exclusive
+    // monitor that an atomic read-modify-write (fetch_add) needs on aarch64.
+    struct alignas(64) EndpointCounters {
+        std::atomic<std::uint64_t> requests{0};
+        std::atomic<std::uint64_t> failures{0};
+        std::atomic<std::uint32_t> inflight{0};
+    };
+
+    static void bump(std::atomic<std::uint64_t>& counter) noexcept {
+        counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
+
+    void note_request(EndpointCounters& counters) noexcept {
+        bump(counters.requests);
         if (metrics::Registry* registry = metrics_.load(std::memory_order_acquire)) {
             (void)registry->add_counter("tinyrpc_rpc_requests_total",
                                         "Unary RPC requests received");
         }
     }
 
-    void note_failure() noexcept {
-        failures_.fetch_add(1, std::memory_order_relaxed);
+    void note_failure(EndpointCounters& counters) noexcept {
+        bump(counters.failures);
         if (metrics::Registry* registry = metrics_.load(std::memory_order_acquire)) {
             (void)registry->add_counter("tinyrpc_rpc_failures_total",
                                         "Unary RPC requests that failed");
         }
     }
 
+    std::uint32_t total_inflight() const noexcept {
+        std::uint32_t total = 0;
+        for (const Endpoint& endpoint : endpoints_) {
+            if (endpoint.counters != nullptr) {
+                total += endpoint.counters->inflight.load(std::memory_order_relaxed);
+            }
+        }
+        return total;
+    }
+
     struct Endpoint {
         std::unique_ptr<EpollReactor> owned;
         EpollReactor* reactor = nullptr;
-        std::unique_ptr<ConnectionManager> manager;
+        std::unique_ptr<EndpointCounters> counters;
+        std::shared_ptr<ConnectionManager> manager;
     };
 
     static codec::RpcStatus status_for(ErrorCode error) noexcept {
@@ -326,19 +419,76 @@ private:
         }
     }
 
-    std::shared_ptr<Handler> find_handler(std::string_view service) const {
-        std::shared_lock<std::shared_mutex> lock(handlers_mutex_);
-        const auto iterator = handlers_.find(std::string(service));
-        if (iterator == handlers_.end()) {
+    const Handler* find_handler(std::string_view service) const noexcept {
+        const ServiceTable* table = handlers_ptr_.load(std::memory_order_acquire);
+        if (table == nullptr) {
             return nullptr;
         }
-        return iterator->second;
+        for (const ServiceEntry& entry : *table) {
+            if (entry.name.size() == service.size() &&
+                std::memcmp(entry.name.data(), service.data(), service.size()) == 0) {
+                return entry.handler.get();
+            }
+        }
+        return nullptr;
     }
 
-    bool handle_frame(Connection& connection, const codec::Frame& frame) {
+    // Undoes start_shared() for the reactors that came up before a failure, so
+    // a failed start() leaves no idle timer and no half published port behind.
+    void rollback_start(std::size_t started_endpoints) noexcept {
+        port_ = 0;
+        for (std::size_t index = 0; index < started_endpoints; ++index) {
+            endpoints_[index].manager->stop();
+        }
+    }
+
+    // Runs on the first reactor: accepts every pending peer and hands it to the
+    // next reactor in turn, so connection load is even regardless of the
+    // kernel's SO_REUSEPORT hash.
+    bool accept_round_robin() {
+        for (;;) {
+            auto accepted = accept_connection(acceptor_->fd());
+            if (!accepted.has_value()) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return true;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                TINYRPC_LOG_WARN("accept failed: errno=%d", errno);
+                return true;
+            }
+            const std::size_t target = accept_dispatcher_.next();
+            if (target == 0) {
+                const Expected<void> adopted = endpoints_[0].manager->adopt(std::move(*accepted));
+                if (!adopted.has_value()) {
+                    TINYRPC_LOG_WARN("round robin dispatch rejected a connection on reactor 0: %s",
+                                     std::string(tinyrpc::to_string(adopted.error())).c_str());
+                }
+                continue;
+            }
+            // The posted task may never run if the reactor stops first, and it
+            // runs on another thread, so both the fd and the manager are held
+            // through shared ownership rather than a bare pointer.
+            std::shared_ptr<ConnectionManager> manager = endpoints_[target].manager;
+            auto socket = std::make_shared<FdGuard>(accepted->release());
+            endpoints_[target].reactor->post([manager, socket] {
+                const Expected<void> adopted = manager->adopt(std::move(*socket));
+                if (!adopted.has_value()) {
+                    // A peer that is dropped here has already completed the
+                    // handshake, so the rejection has to be visible.
+                    TINYRPC_LOG_WARN("round robin dispatch rejected a connection: %s",
+                                     std::string(tinyrpc::to_string(adopted.error())).c_str());
+                }
+            });
+        }
+    }
+
+    bool handle_frame(Connection& connection, const codec::Frame& frame,
+                      EndpointCounters& counters) {
         if (frame.header.type != codec::MessageType::UNARY_REQUEST) {
             TINYRPC_LOG_WARN("connection id=%llu sent a non unary request frame", connection.id());
-            note_failure();
+            note_failure(counters);
             return false;
         }
 
@@ -350,36 +500,42 @@ private:
             const Buffer empty;
             (void)connection.send_frame(overloaded, frame.service_name, frame.method_name,
                                         empty.view());
-            note_failure();
+            note_failure(counters);
             return true;
         }
 
-        inflight_.fetch_add(1, std::memory_order_acq_rel);
-        note_request();
+        // Single writer (this reactor thread); graceful shutdown only needs an
+        // approximate read, so a relaxed load + store beats an atomic RMW.
+        counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) + 1,
+                                std::memory_order_relaxed);
+        note_request(counters);
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
 
-        const std::string service_name(frame.service_name.as_string_view());
-        const std::string method_name(frame.method_name.as_string_view());
-        const std::shared_ptr<Handler> handler = find_handler(service_name);
+        const std::string_view service_name = frame.service_name.as_string_view();
+        const std::string_view method_name = frame.method_name.as_string_view();
+        const Handler* handler = find_handler(service_name);
         if (handler == nullptr) {
             status = codec::RpcStatus::SERVICE_NOT_FOUND;
-            note_failure();
-            TINYRPC_LOG_WARN("request id=%llu references unknown service %s",
-                             frame.header.request_id, service_name.c_str());
+            note_failure(counters);
+            TINYRPC_LOG_WARN("request id=%llu references unknown service %.*s",
+                             frame.header.request_id, static_cast<int>(service_name.size()),
+                             service_name.data());
         } else {
             Expected<Buffer> handled = (*handler)(method_name, frame.payload);
             if (!handled) {
                 status = status_for(handled.error());
-                note_failure();
-                TINYRPC_LOG_WARN("request id=%llu %s.%s failed: %s", frame.header.request_id,
-                                 service_name.c_str(), method_name.c_str(),
+                note_failure(counters);
+                TINYRPC_LOG_WARN("request id=%llu %.*s.%.*s failed: %s", frame.header.request_id,
+                                 static_cast<int>(service_name.size()), service_name.data(),
+                                 static_cast<int>(method_name.size()), method_name.data(),
                                  std::string(tinyrpc::to_string(handled.error())).c_str());
             } else {
                 response = std::move(handled.value());
-                TINYRPC_LOG_DEBUG("request id=%llu %s.%s served (%zu bytes)",
-                                  frame.header.request_id, service_name.c_str(),
-                                  method_name.c_str(), response.size());
+                TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served (%zu bytes)",
+                                  frame.header.request_id, static_cast<int>(service_name.size()),
+                                  service_name.data(), static_cast<int>(method_name.size()),
+                                  method_name.data(), response.size());
             }
         }
 
@@ -390,7 +546,8 @@ private:
 
         const Expected<void> sent =
             connection.send_frame(header, frame.service_name, frame.method_name, response.view());
-        inflight_.fetch_sub(1, std::memory_order_acq_rel);
+        counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) - 1,
+                                std::memory_order_relaxed);
         if (!sent) {
             TINYRPC_LOG_WARN("connection id=%llu response send failed: %s", connection.id(),
                              std::string(tinyrpc::to_string(sent.error())).c_str());
@@ -403,17 +560,25 @@ private:
     bool owns_reactors_ = false;
     bool failed_ = false;
     std::uint16_t port_ = 0;
+    // Shared listener of the reactor pool, registered on the first reactor.
+    std::unique_ptr<tinyrpc::detail::AcceptHandler> acceptor_;
+    net::AcceptDispatcher accept_dispatcher_{1};
     std::vector<Endpoint> endpoints_;
     std::vector<std::thread> threads_;
 
-    mutable std::shared_mutex handlers_mutex_;
-    std::unordered_map<std::string, std::shared_ptr<Handler>> handlers_;
-    std::atomic<std::uint64_t> requests_{0};
-    std::atomic<std::uint64_t> failures_{0};
+    struct ServiceEntry {
+        std::string name;
+        std::shared_ptr<Handler> handler;
+    };
+    using ServiceTable = std::vector<ServiceEntry>;
+
+    mutable std::mutex handlers_mutex_;  // writers only
+    std::shared_ptr<const ServiceTable> handlers_owner_;
+    std::atomic<const ServiceTable*> handlers_ptr_{nullptr};
+    std::vector<std::shared_ptr<const ServiceTable>> retired_;
     std::atomic<metrics::Registry*> metrics_{nullptr};
     std::atomic<bool> draining_{false};
     std::atomic<bool> shutdown_started_{false};
-    std::atomic<std::uint32_t> inflight_{0};
 };
 
 }  // namespace tinyrpc::rpc

@@ -184,9 +184,11 @@ TEST(GracefulShutdownTest, HttpDrainsSlowResponseAndThenRejects) {
     const std::string rejected = http_exchange(http.port(), "GET /slow HTTP/1.0\r\n\r\n");
     EXPECT_NE(rejected.find("503"), std::string::npos);
 
-    http.stop();
+    // HttpServer::stop() unregisters descriptors and frees connections, so the
+    // reactor loop must be stopped and joined first.
     reactor.stop();
     loop.join();
+    http.stop();
 }
 
 }  // namespace

@@ -9,6 +9,7 @@ add_executable(tinyrpc_tests
     expected_test.cpp
     fd_guard_test.cpp
     buffer_view_test.cpp
+    buffer_test.cpp
     varint_test.cpp
     frame_test.cpp
     idl_codec_test.cpp
@@ -28,6 +29,7 @@ add_executable(tinyrpc_tests
     rpc_server_test.cpp
     connection_pool_test.cpp
     multi_reactor_test.cpp
+    accept_dispatcher_test.cpp
     http_test.cpp
     idl_map_oneof_test.cpp
     http_client_test.cpp

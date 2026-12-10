@@ -135,4 +135,17 @@ TEST_F(RpcServerTest, ReconnectsAfterChannelClose) {
     EXPECT_EQ(server_.request_count(), 2U);
 }
 
+// A payload that spans more than one read chunk: the connection buffer has to
+// keep growing once it is full, and the response comes back in one piece.
+TEST_F(RpcServerTest, EchoesAPayloadLargerThanTheReadChunk) {
+    RpcChannel channel("127.0.0.1", server_.port(), 2000);
+    const std::string payload(3 * tinyrpc::CONNECTION_READ_BUFFER_SIZE, 'x');
+    Buffer request;
+    request.append(std::string_view(payload));
+    const auto response = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response.value().size(), payload.size() + 5U);
+    EXPECT_EQ(response.value().view().first(5).as_string_view(), "pong:");
+}
+
 }  // namespace
