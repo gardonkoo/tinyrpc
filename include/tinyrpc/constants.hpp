@@ -36,6 +36,9 @@ inline constexpr std::size_t SERVER_MAX_ENDPOINT_COUNT = 64;
 inline constexpr std::size_t SERVER_MAX_CONNECTION_COUNT = 65536;
 inline constexpr std::size_t SERVER_MAX_SERVICE_COUNT = 256;
 inline constexpr std::size_t SERVER_MAX_METHOD_COUNT_PER_SERVICE = 256;
+// Ceiling on the per (service, method) metric series one endpoint resolves. It
+// bounds the label cardinality a stream of distinct method names can create.
+inline constexpr std::size_t SERVER_MAX_METHOD_METRIC_COUNT = 256;
 inline constexpr std::uint32_t SERVER_LISTEN_BACKLOG = 1024;
 inline constexpr std::uint32_t SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS = 120;
 

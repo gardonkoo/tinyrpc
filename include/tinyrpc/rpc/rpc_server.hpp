@@ -1,6 +1,7 @@
 #ifndef TINYRPC_RPC_RPC_SERVER_HPP
 #define TINYRPC_RPC_RPC_SERVER_HPP
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -48,6 +49,8 @@ namespace tinyrpc::rpc {
 // registration stays possible while the pool is serving traffic.
 class RpcServer {
 public:
+    using Clock = std::chrono::steady_clock;
+
     // Handler receives the method name and the decoded request payload and
     // returns the response payload. It runs on a reactor thread and must not
     // block for long.
@@ -343,6 +346,29 @@ public:
     }
 
 private:
+    using MetricSeries = metrics::Registry::Series;
+
+    // Per (service, method) handles, resolved on first use on this endpoint's
+    // reactor thread.
+    struct MethodHandles {
+        std::string service;
+        std::string method;
+        MetricSeries* requests = nullptr;
+        MetricSeries* latency = nullptr;
+    };
+
+    // Resolved metric handles for one endpoint. A handle is owned by the registry
+    // and stays valid until the registry dies, so the cache is only reused while
+    // the registry it was resolved against is still the attached one.
+    struct MetricHandles {
+        metrics::Registry* registry = nullptr;
+        MetricSeries* requests = nullptr;
+        MetricSeries* failures = nullptr;
+        std::array<MetricSeries*, static_cast<std::size_t>(codec::RpcStatus::CANCELLED) + 1>
+            status{};
+        std::vector<MethodHandles> methods;
+    };
+
     // Per reactor, padded to its own cache line: the request path updates
     // these counters on every call, so sharing one global atomic across all
     // reactors would serialize them on a single cache line.
@@ -350,30 +376,164 @@ private:
     // Each endpoint's counters are written only by that endpoint's reactor
     // thread, so a relaxed load + store is enough and avoids the exclusive
     // monitor that an atomic read-modify-write (fetch_add) needs on aarch64.
+    // The metric handles that sit beside them are single writer for the same
+    // reason, which is why resolving a series needs no lock.
     struct alignas(64) EndpointCounters {
         std::atomic<std::uint64_t> requests{0};
         std::atomic<std::uint64_t> failures{0};
         std::atomic<std::uint32_t> inflight{0};
+        MetricHandles metrics;
     };
 
     static void bump(std::atomic<std::uint64_t>& counter) noexcept {
         counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     }
 
-    void note_request(EndpointCounters& counters) noexcept {
+    // Returns the handle cache for `registry`, clearing it when the registry was
+    // detached or replaced so that no handle outlives the registry that owns it.
+    static MetricHandles& handles_for(EndpointCounters& counters, metrics::Registry* registry) {
+        MetricHandles& handles = counters.metrics;
+        if (handles.registry != registry) {
+            handles = MetricHandles{};
+            handles.registry = registry;
+        }
+        return handles;
+    }
+
+    // Resolves one series and caches the pointer. A resolution that fails (bad
+    // name, quota exhausted) leaves the slot empty and is reported once per
+    // attach, never on a per request path.
+    static MetricSeries* resolve(metrics::Registry& registry, MetricSeries*& slot,
+                                 std::string_view name, std::string_view help,
+                                 metrics::Registry::Type type, metrics::Registry::Labels labels) {
+        if (slot != nullptr) {
+            return slot;
+        }
+        const Expected<MetricSeries*> sample = registry.series(name, help, type, labels);
+        if (!sample) {
+            TINYRPC_LOG_WARN("cannot register metric %.*s: %s", static_cast<int>(name.size()),
+                             name.data(), std::string(to_string(sample.error())).c_str());
+            return nullptr;
+        }
+        slot = sample.value();
+        return slot;
+    }
+
+    void note_request(EndpointCounters& counters) {
         bump(counters.requests);
-        if (metrics::Registry* registry = metrics_.load(std::memory_order_acquire)) {
-            (void)registry->add_counter("tinyrpc_rpc_requests_total",
-                                        "Unary RPC requests received");
+        metrics::Registry* registry = metrics_.load(std::memory_order_acquire);
+        if (registry == nullptr) {
+            handles_for(counters, nullptr);
+            return;
+        }
+        MetricHandles& handles = handles_for(counters, registry);
+        if (MetricSeries* sample =
+                resolve(*registry, handles.requests, "tinyrpc_rpc_requests_total",
+                        "Unary RPC requests received", metrics::Registry::Type::Counter, {})) {
+            sample->add();
         }
     }
 
-    void note_failure(EndpointCounters& counters) noexcept {
+    void note_failure(EndpointCounters& counters) {
         bump(counters.failures);
-        if (metrics::Registry* registry = metrics_.load(std::memory_order_acquire)) {
-            (void)registry->add_counter("tinyrpc_rpc_failures_total",
-                                        "Unary RPC requests that failed");
+        metrics::Registry* registry = metrics_.load(std::memory_order_acquire);
+        if (registry == nullptr) {
+            return;
         }
+        MetricHandles& handles = handles_for(counters, registry);
+        if (MetricSeries* sample =
+                resolve(*registry, handles.failures, "tinyrpc_rpc_failures_total",
+                        "Unary RPC requests that failed", metrics::Registry::Type::Counter, {})) {
+            sample->add();
+        }
+    }
+
+    // Records the per-status counter, and for a service that is actually
+    // registered the per (service, method) counter and one latency observation.
+    // An unknown service is deliberately not broken out by name: the label would
+    // be peer controlled and would let a stream of junk requests grow the
+    // registry.
+    void note_rpc(EndpointCounters& counters, std::string_view service, std::string_view method,
+                  bool known_service, codec::RpcStatus status, double handler_seconds) {
+        metrics::Registry* registry = metrics_.load(std::memory_order_acquire);
+        if (registry == nullptr) {
+            return;
+        }
+        MetricHandles& handles = handles_for(counters, registry);
+
+        const std::size_t index = static_cast<std::size_t>(status);
+        if (index < handles.status.size()) {
+            if (MetricSeries* sample =
+                    resolve(*registry, handles.status[index], "tinyrpc_rpc_status_total",
+                            "Unary RPC responses by status", metrics::Registry::Type::Counter,
+                            {{"status", status_label(status)}})) {
+                sample->add();
+            }
+        }
+        if (!known_service) {
+            return;
+        }
+
+        MethodHandles* method_handles = find_method(handles, service, method);
+        if (method_handles == nullptr) {
+            if (handles.methods.size() >= SERVER_MAX_METHOD_METRIC_COUNT) {
+                TINYRPC_LOG_WARN("per method metric cardinality is capped at %zu entries",
+                                 SERVER_MAX_METHOD_METRIC_COUNT);
+                return;
+            }
+            handles.methods.push_back(MethodHandles{std::string(service), std::string(method)});
+            method_handles = &handles.methods.back();
+            resolve(*registry, method_handles->requests, "tinyrpc_rpc_method_requests_total",
+                    "Unary RPC requests by service and method", metrics::Registry::Type::Counter,
+                    {{"service", method_handles->service}, {"method", method_handles->method}});
+            resolve(*registry, method_handles->latency, "tinyrpc_rpc_handler_seconds",
+                    "Handler latency in seconds", metrics::Registry::Type::Histogram,
+                    {{"service", method_handles->service}, {"method", method_handles->method}});
+        }
+        if (method_handles->requests != nullptr) {
+            method_handles->requests->add();
+        }
+        if (method_handles->latency != nullptr) {
+            method_handles->latency->observe(handler_seconds);
+        }
+    }
+
+    static MethodHandles* find_method(MetricHandles& handles, std::string_view service,
+                                      std::string_view method) {
+        for (MethodHandles& entry : handles.methods) {
+            if (entry.service.size() != service.size() || entry.method.size() != method.size()) {
+                continue;
+            }
+            if (std::memcmp(entry.service.data(), service.data(), service.size()) == 0 &&
+                std::memcmp(entry.method.data(), method.data(), method.size()) == 0) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
+    static std::string_view status_label(codec::RpcStatus status) noexcept {
+        switch (status) {
+            case codec::RpcStatus::OK:
+                return "ok";
+            case codec::RpcStatus::INVALID_REQUEST:
+                return "invalid_request";
+            case codec::RpcStatus::SERVICE_NOT_FOUND:
+                return "service_not_found";
+            case codec::RpcStatus::METHOD_NOT_FOUND:
+                return "method_not_found";
+            case codec::RpcStatus::DEADLINE_EXCEEDED:
+                return "deadline_exceeded";
+            case codec::RpcStatus::OVERLOADED:
+                return "overloaded";
+            case codec::RpcStatus::INTERNAL_ERROR:
+                return "internal_error";
+            case codec::RpcStatus::NOT_SUPPORTED:
+                return "not_supported";
+            case codec::RpcStatus::CANCELLED:
+                return "cancelled";
+        }
+        return "unknown";
     }
 
     std::uint32_t total_inflight() const noexcept {
@@ -509,8 +669,12 @@ private:
         counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) + 1,
                                 std::memory_order_relaxed);
         note_request(counters);
-        codec::RpcStatus status = codec::RpcStatus::OK;
+        auto status = codec::RpcStatus::OK;
         Buffer response;
+        // Only the handler call is timed. Framing, socket work and queueing are
+        // deliberately outside the histogram, because operator capacity and
+        // timeout decisions are about service time, not about transport cost.
+        double handler_seconds = 0.0;
 
         const std::string_view service_name = frame.service_name.as_string_view();
         const std::string_view method_name = frame.method_name.as_string_view();
@@ -522,7 +686,12 @@ private:
                              frame.header.request_id, static_cast<int>(service_name.size()),
                              service_name.data());
         } else {
+            const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
+            const auto started = Clock::now();
             Expected<Buffer> handled = (*handler)(method_name, frame.payload);
+            if (timed) {
+                handler_seconds = std::chrono::duration<double>(Clock::now() - started).count();
+            }
             if (!handled) {
                 status = status_for(handled.error());
                 note_failure(counters);
@@ -548,6 +717,7 @@ private:
             connection.send_frame(header, frame.service_name, frame.method_name, response.view());
         counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) - 1,
                                 std::memory_order_relaxed);
+        note_rpc(counters, service_name, method_name, handler != nullptr, status, handler_seconds);
         if (!sent) {
             TINYRPC_LOG_WARN("connection id=%llu response send failed: %s", connection.id(),
                              std::string(tinyrpc::to_string(sent.error())).c_str());

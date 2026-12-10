@@ -108,6 +108,60 @@ TEST(MetricsRegistryTest, RendersPrometheusFamilies) {
     EXPECT_FALSE(registry.add_counter("bad name", "x").has_value());
 }
 
+TEST(MetricsRegistryTest, RendersLabeledFamilyAndEscapesValues) {
+    Registry registry;
+    ASSERT_TRUE(registry
+                    .add_counter("tinyrpc_method_calls_total", "calls",
+                                 {{"method", "Echo"}, {"service", "EchoSvc"}})
+                    .has_value());
+    ASSERT_TRUE(registry
+                    .add_counter("tinyrpc_method_calls_total", "calls",
+                                 {{"method", "Echo"}, {"service", "EchoSvc"}}, 4)
+                    .has_value());
+
+    const std::string text = registry.render();
+    // Exactly one family header even though the family has one labeled series.
+    EXPECT_NE(text.find("# HELP tinyrpc_method_calls_total calls\n"), std::string::npos);
+    EXPECT_NE(text.find("# TYPE tinyrpc_method_calls_total counter\n"), std::string::npos);
+    const std::string header = "# TYPE tinyrpc_method_calls_total counter";
+    EXPECT_EQ(text.find(header, text.find(header) + 1), std::string::npos);
+    EXPECT_NE(text.find("tinyrpc_method_calls_total{method=\"Echo\",service=\"EchoSvc\"} 5"),
+              std::string::npos);
+
+    // The unlabeled lookup does not see the labeled series.
+    EXPECT_EQ(registry.counter("tinyrpc_method_calls_total"), 0U);
+
+    // Values with quotes and backslashes are escaped, not injected verbatim.
+    ASSERT_TRUE(
+        registry.add_counter("tinyrpc_odd_total", "odd", {{"path", "a\"b\\c"}}).has_value());
+    EXPECT_NE(registry.render().find("path=\"a\\\"b\\\\c\""), std::string::npos);
+
+    // Label validation rejects malformed names and duplicate keys.
+    EXPECT_FALSE(registry.add_counter("tinyrpc_bad_total", "x", {{"1bad", "v"}}).has_value());
+    EXPECT_FALSE(
+        registry.add_counter("tinyrpc_dup_total", "x", {{"a", "1"}, {"a", "2"}}).has_value());
+}
+
+TEST(MetricsRegistryTest, HistogramBucketsSumAndCount) {
+    Registry registry;
+    ASSERT_TRUE(
+        registry.observe_histogram("tinyrpc_handler_seconds", "latency", 0.003).has_value());
+    ASSERT_TRUE(registry.observe_histogram("tinyrpc_handler_seconds", "latency", 0.02).has_value());
+    ASSERT_TRUE(registry.observe_histogram("tinyrpc_handler_seconds", "latency", 10.0).has_value());
+
+    const std::string text = registry.render();
+    EXPECT_NE(text.find("# TYPE tinyrpc_handler_seconds histogram"), std::string::npos);
+    // Cumulative buckets: +Inf counts every observation.
+    EXPECT_NE(text.find("tinyrpc_handler_seconds_bucket{le=\"+Inf\"} 3"), std::string::npos);
+    EXPECT_NE(text.find("tinyrpc_handler_seconds_count 3"), std::string::npos);
+    EXPECT_NE(text.find("tinyrpc_handler_seconds_sum "), std::string::npos);
+    // The 10 s observation overflows every finite bucket, so le=5 holds two.
+    EXPECT_NE(text.find("tinyrpc_handler_seconds_bucket{le=\"5\"} 2"), std::string::npos);
+
+    // Reusing a histogram name for a counter is rejected.
+    EXPECT_FALSE(registry.add_counter("tinyrpc_handler_seconds", "x").has_value());
+}
+
 class AdminServerTest : public ::testing::Test {
 protected:
     void SetUp() override {

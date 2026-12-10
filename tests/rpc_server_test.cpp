@@ -82,6 +82,31 @@ TEST_F(RpcServerTest, PublishesCountersToMetricsRegistry) {
     EXPECT_NE(rendered.find("tinyrpc_rpc_requests_total 3"), std::string::npos);
     EXPECT_NE(rendered.find("tinyrpc_rpc_failures_total 2"), std::string::npos);
 
+    // Per (service, method) series, one status counter per outcome, and a
+    // handler latency histogram that observed exactly the three calls.
+    EXPECT_NE(
+        rendered.find("tinyrpc_rpc_method_requests_total{method=\"Echo\",service=\"Echo\"} 1"),
+        std::string::npos);
+    EXPECT_NE(
+        rendered.find("tinyrpc_rpc_method_requests_total{method=\"Missing\",service=\"Echo\"} 1"),
+        std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_status_total{status=\"ok\"} 1"), std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_status_total{status=\"method_not_found\"} 1"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_status_total{status=\"service_not_found\"} 1"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("# TYPE tinyrpc_rpc_handler_seconds histogram"), std::string::npos);
+    EXPECT_NE(
+        rendered.find("tinyrpc_rpc_handler_seconds_count{method=\"Echo\",service=\"Echo\"} 1"),
+        std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_handler_seconds_bucket{method=\"Echo\",service=\"Echo\","
+                            "le=\"+Inf\"} 1"),
+              std::string::npos);
+
+    // A peer controlled service name never becomes a label value, so junk
+    // requests cannot grow the registry.
+    EXPECT_EQ(rendered.find("service=\"Missing\""), std::string::npos);
+
     server_.publish_metrics(registry);
     const std::string gauges = registry.render();
     EXPECT_NE(gauges.find("tinyrpc_server_reactors 1"), std::string::npos);
