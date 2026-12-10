@@ -100,8 +100,34 @@ downward: a layer may use the layers below it, but never the ones above.
   stalled by slow consumers.
 - A task exception is contained per task: it is counted in `failed_count()`
   and does not kill the worker.
-- In this revision `RpcServer` does not route service handlers through a
-  `ThreadPool`; the pool is available for caller-owned business work.
+- `RpcServer` routes async services through a pool it owns
+  (`RpcServer::Options::worker_count`, see 2.3.1). The pool is sized
+  `min_workers == max_workers == worker_count`, so a burst waits in the bounded
+  queue and is then rejected with `OVERLOADED` instead of growing the thread
+  count behind the operator's back. With `worker_count == 0`, the default, no
+  pool exists and every handler runs on the reactor thread.
+
+#### 2.3.1 Async handler path
+
+- The reactor thread decodes the frame, copies service, method and payload out
+  of the connection read buffer (the frame's views alias it, and the buffer is
+  reused as soon as the frame is consumed), and submits a closure to the pool.
+- A `RequestContext` carries the reply path. `reply()` exchanges a
+  `std::atomic<bool>`, so only the first answer for a request is forwarded and a
+  handler that answers from both its success and its error path cannot put two
+  frames on the wire.
+- The completion posts back to the reactor that owns the connection and looks it
+  up by id there: the socket, the endpoint counters and the metrics registry are
+  only ever touched from that one thread. A peer that disconnected while the
+  handler ran yields `NOT_FOUND` and the reply is dropped.
+- Queueing and handler time are one observation for async requests: the value
+  recorded in `tinyrpc_rpc_endpoint_handler_seconds` and
+  `tinyrpc_rpc_handler_seconds` spans dispatch to completion. Splitting the two
+  needs a dedicated queueing histogram.
+- `inflight` is incremented on dispatch and decremented in the completion, both
+  on the reactor thread, so `shutdown()` waits for an async request exactly as
+  it waits for a synchronous one. `stop()` is the hard path: it stops the pool
+  first, then the reactors, and replies still inside a handler are lost.
 
 ### 2.4 Timer wheel
 

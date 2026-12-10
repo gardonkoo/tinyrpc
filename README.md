@@ -475,6 +475,40 @@ a handler never runs under the registry lock. `accepted_count()` and
 single reactor constructor remains for callers that drive `reactor.run()`
 themselves.
 
+### Async services
+
+A handler that blocks on a database or another service keeps the reactor busy,
+so a server can own a worker pool and run those handlers off the reactor thread:
+
+```cpp
+tinyrpc::rpc::RpcServer::Options options;
+options.worker_count = 4;                      // 0 (default) keeps everything on the reactor
+tinyrpc::rpc::RpcServer server(reactor, options);
+
+server.register_async_service(
+    "Lookup", [](tinyrpc::rpc::RpcServer::RequestContext context, tinyrpc::Buffer request) {
+        tinyrpc::Buffer reply;
+        // ... work that may block ...
+        context.reply(reply);                  // hops back to the connection's reactor
+    });
+```
+
+The context owns the service and method names and the request bytes, because the
+frame's views point into the connection read buffer. `reply()` is idempotent:
+the second answer for one request is dropped, so a handler may answer from both
+its success and its error path. Passing an `ErrorCode` replies with the matching
+`RpcStatus`; a context dropped without a reply leaves the caller waiting until
+its own deadline, so every handler must answer.
+
+The pool is sized exactly to `worker_count` (`min_workers == max_workers`); its
+queue capacity and idle timeout come from `Options::workers`
+(`ThreadPool::Options`). A full queue answers `OVERLOADED` instead of blocking
+the reactor, and `register_async_service` on a server built without workers is
+refused with `INVALID_ARGUMENT` rather than silently running on the reactor
+thread. `shutdown()` drains in-flight async requests just like synchronous ones;
+`stop()` does not. Latency observations for async services cover queueing plus
+the handler.
+
 Generated stubs plug straight in: pass
 `[&channel](service, method, request) { return channel.call(service, method, request); }`
 to the generated `<Service>Client`, and register a `<Service>Dispatcher` with

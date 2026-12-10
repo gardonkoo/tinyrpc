@@ -256,6 +256,22 @@ public:
 
     const Options& options() const noexcept { return options_; }
 
+    // Answers `id` on behalf of a handler that ran on another thread.
+    //
+    // Reactor thread only: the caller reaches this through EpollReactor::post(),
+    // the same way adopt() is used by the round robin acceptor. A missing
+    // connection is reported rather than skipped, because only the caller can
+    // tell an expected disconnect from a lost reply.
+    Expected<void> send_response(std::uint64_t id, const codec::FrameHeader& header,
+                                 BufferView service_name, BufferView method_name,
+                                 BufferView payload) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end()) {
+            return ErrorCode::NOT_FOUND;
+        }
+        return iterator->second->send_frame(header, service_name, method_name, payload);
+    }
+
 private:
     static Options normalize(Options options) {
         if (options.max_connections == 0) {

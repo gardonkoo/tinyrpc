@@ -3,7 +3,9 @@
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 
+#include <atomic>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -230,6 +232,162 @@ TEST(RpcServerOwnedPoolTest, LabelsReactorPoolWithTheBoundEndpoint) {
     const std::size_t first = rendered.find("tinyrpc_rpc_requests_total{");
     EXPECT_EQ(rendered.find("tinyrpc_rpc_requests_total{", first + 1), std::string::npos);
     server.stop();
+}
+
+// Async services run on the worker pool and answer through the request context.
+// The reactor keeps accepting and decoding while a handler is busy.
+class RpcServerAsyncTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        RpcServer::Options options;
+        options.worker_count = 2;
+        server_ = std::make_unique<RpcServer>(reactor_, options);
+        ASSERT_TRUE(reactor_.open().has_value());
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_->stop();
+    }
+
+    void run() {
+        ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    EpollReactor reactor_;
+    std::unique_ptr<RpcServer> server_;
+    std::thread loop_;
+};
+
+TEST_F(RpcServerAsyncTest, AnswersFromAWorkerThread) {
+    std::atomic<bool> ran_off_the_calling_thread{false};
+    const auto loop_thread = std::this_thread::get_id();
+    const Expected<void> registered = server_->register_async_service(
+        "Echo", [&ran_off_the_calling_thread, loop_thread](RpcServer::RequestContext context,
+                                                           Buffer request) {
+            ran_off_the_calling_thread.store(std::this_thread::get_id() != loop_thread,
+                                             std::memory_order_relaxed);
+            Buffer response;
+            response.append(std::string_view("async:"));
+            response.append(request.view());
+            response.append(std::string_view(":"));
+            response.append(context.method());
+            context.reply(std::move(response));
+        });
+    ASSERT_TRUE(registered.has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    Buffer request;
+    request.append(std::string_view("hello"));
+    const auto response = channel.call("Echo", "Ping", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response.value().to_string(), "async:hello:Ping");
+    EXPECT_TRUE(ran_off_the_calling_thread.load(std::memory_order_relaxed));
+    EXPECT_EQ(server_->request_count(), 1U);
+    EXPECT_EQ(server_->failure_count(), 0U);
+    // The counter is decremented on the reactor thread after the frame is
+    // written, so the caller can read its reply before the window closes. Wait
+    // for it instead of depending on which side wins that race.
+    for (int spin = 0; spin < 200 && server_->inflight_requests() != 0; ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+}
+
+// A handler that answers from both its success and its error path must not put
+// two frames on the wire for one request, otherwise the next call on the same
+// connection reads a reply that belongs to the previous one.
+TEST_F(RpcServerAsyncTest, IgnoresASecondReply) {
+    std::atomic<int> replies{0};
+    ASSERT_TRUE(server_
+                    ->register_async_service("Twice",
+                                             [&replies](RpcServer::RequestContext context, Buffer) {
+                                                 Buffer first;
+                                                 first.append(std::string_view("first"));
+                                                 context.reply(std::move(first));
+                                                 replies.fetch_add(1, std::memory_order_relaxed);
+                                                 Buffer second;
+                                                 second.append(std::string_view("second"));
+                                                 context.reply(std::move(second));
+                                             })
+                    .has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    const Buffer request;
+    const auto first = channel.call("Twice", "Any", request.view());
+    ASSERT_TRUE(first.has_value()) << std::string(tinyrpc::to_string(first.error()));
+    EXPECT_EQ(first.value().to_string(), "first");
+    EXPECT_EQ(replies.load(std::memory_order_relaxed), 1);
+
+    const auto second = channel.call("Twice", "Any", request.view());
+    ASSERT_TRUE(second.has_value()) << std::string(tinyrpc::to_string(second.error()));
+    EXPECT_EQ(second.value().to_string(), "first");
+    EXPECT_EQ(server_->request_count(), 2U);
+}
+
+TEST_F(RpcServerAsyncTest, PropagatesHandlerErrors) {
+    ASSERT_TRUE(server_
+                    ->register_async_service("Broken",
+                                             [](RpcServer::RequestContext context, Buffer) {
+                                                 context.reply(
+                                                     Expected<Buffer>(ErrorCode::INTERNAL_ERROR));
+                                             })
+                    .has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    const Buffer request;
+    const auto response = channel.call("Broken", "Any", request.view());
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server_->failure_count(), 1U);
+}
+
+// Graceful shutdown waits for the request that is inside a handler, so the reply
+// still leaves through a reactor that has not been torn down yet.
+TEST_F(RpcServerAsyncTest, ShutdownWaitsForAnAsyncReply) {
+    ASSERT_TRUE(server_
+                    ->register_async_service("Slow",
+                                             [](RpcServer::RequestContext context, Buffer request) {
+                                                 std::this_thread::sleep_for(
+                                                     std::chrono::milliseconds(200));
+                                                 context.reply(Buffer(request));
+                                             })
+                    .has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    Buffer request;
+    request.append(std::string_view("late"));
+    Expected<Buffer> result = ErrorCode::INTERNAL_ERROR;
+    std::thread caller(
+        [&channel, &request, &result] { result = channel.call("Slow", "Any", request.view()); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    server_->shutdown(std::chrono::milliseconds(3000));
+    caller.join();
+
+    ASSERT_TRUE(result.has_value()) << std::string(tinyrpc::to_string(result.error()));
+    EXPECT_EQ(result.value().to_string(), "late");
+}
+
+TEST(RpcServerAsyncRegistrationTest, RequiresWorkerThreads) {
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    const auto registered = server.register_async_service(
+        "Echo", [](RpcServer::RequestContext context, Buffer) { context.reply(Buffer{}); });
+    ASSERT_FALSE(registered.has_value());
+    EXPECT_EQ(registered.error(), ErrorCode::INVALID_ARGUMENT);
+
+    const auto empty_handler = server.register_async_service("Echo", RpcServer::AsyncHandler{});
+    ASSERT_FALSE(empty_handler.has_value());
+    EXPECT_EQ(empty_handler.error(), ErrorCode::INVALID_ARGUMENT);
 }
 
 }  // namespace
