@@ -2,8 +2,8 @@
 #include "map_oneof.idl.hpp"
 #include "map_oneof.idl.server.hpp"
 
-#include <cstdint>
 #include <fstream>
+#include <ios>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -13,8 +13,8 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
-#include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
 

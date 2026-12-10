@@ -1,7 +1,5 @@
 #include "tinyrpc/governance/circuit_breaker.hpp"
 
-#include <cstdint>
-
 #include <gtest/gtest.h>
 
 namespace {

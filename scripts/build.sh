@@ -7,6 +7,7 @@
 #   scripts/build.sh tsan            # ThreadSanitizer build with unit tests
 #   scripts/build.sh bench           # Release build with benchmarks
 #   scripts/build.sh fuzz            # clang build with fuzz targets
+#   scripts/build.sh iwyu            # Release build that fails on an unused include
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,6 +38,10 @@ case "${MODE}" in
         CONFIGURE_ARGS=(-S "${PROJECT_DIR}" -DCMAKE_BUILD_TYPE=RelWithDebInfo
                         -DCMAKE_CXX_COMPILER=clang++
                         -DTINYRPC_BUILD_FUZZ=ON)
+        ;;
+    iwyu)
+        BUILD_DIR="${PROJECT_DIR}/build/iwyu"
+        CONFIGURE_ARGS+=(-DTINYRPC_ENABLE_IWYU=ON)
         ;;
     *)
         echo "unknown mode: ${MODE}" >&2

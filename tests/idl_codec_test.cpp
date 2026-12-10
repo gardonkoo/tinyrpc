@@ -1,8 +1,8 @@
 #include "tinyrpc/idl/binary_codec.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
-#include <string_view>
 
 #include <gtest/gtest.h>
 
@@ -11,6 +11,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/idl/descriptor.hpp"
 #include "tinyrpc/idl/dynamic_message.hpp"
+#include "tinyrpc/idl/field_type.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 

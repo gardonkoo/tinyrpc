@@ -1,7 +1,8 @@
 #include "tinyrpc/rpc/rpc_server.hpp"
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 
-#include <cstdint>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -11,6 +12,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
 
@@ -79,6 +81,31 @@ TEST_F(RpcServerTest, PublishesCountersToMetricsRegistry) {
     const std::string rendered = registry.render();
     EXPECT_NE(rendered.find("tinyrpc_rpc_requests_total 3"), std::string::npos);
     EXPECT_NE(rendered.find("tinyrpc_rpc_failures_total 2"), std::string::npos);
+
+    // Per (service, method) series, one status counter per outcome, and a
+    // handler latency histogram that observed exactly the three calls.
+    EXPECT_NE(
+        rendered.find("tinyrpc_rpc_method_requests_total{method=\"Echo\",service=\"Echo\"} 1"),
+        std::string::npos);
+    EXPECT_NE(
+        rendered.find("tinyrpc_rpc_method_requests_total{method=\"Missing\",service=\"Echo\"} 1"),
+        std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_status_total{status=\"ok\"} 1"), std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_status_total{status=\"method_not_found\"} 1"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_status_total{status=\"service_not_found\"} 1"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("# TYPE tinyrpc_rpc_handler_seconds histogram"), std::string::npos);
+    EXPECT_NE(
+        rendered.find("tinyrpc_rpc_handler_seconds_count{method=\"Echo\",service=\"Echo\"} 1"),
+        std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_handler_seconds_bucket{method=\"Echo\",service=\"Echo\","
+                            "le=\"+Inf\"} 1"),
+              std::string::npos);
+
+    // A peer controlled service name never becomes a label value, so junk
+    // requests cannot grow the registry.
+    EXPECT_EQ(rendered.find("service=\"Missing\""), std::string::npos);
 
     server_.publish_metrics(registry);
     const std::string gauges = registry.render();

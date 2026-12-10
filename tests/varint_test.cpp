@@ -1,11 +1,13 @@
 #include "tinyrpc/codec/varint.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
-#include <vector>
+#include <string_view>
 
 #include <gtest/gtest.h>
 
+#include "tinyrpc/codec/zigzag.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"

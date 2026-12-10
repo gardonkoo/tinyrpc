@@ -237,7 +237,9 @@ they are not mistaken for existing protection:
    until an auth layer exists.
 3. **No per-IP or connection-rate limiting.** The 65536 cap is global;
    there is no source-address quota, no accept throttle and no slow-connection
-   minimum read rate.
+   minimum read rate. (A client-side `ConnectionBudget` caps the summed
+   outbound channels across pools, which is a different concern: it protects
+   the local process's file descriptors, not the server from a peer.)
 4. **No server-side handler isolation or request deadline.** A registered
    service handler runs on the reactor thread. A blocking or long-running
    handler stalls that reactor loop for all its connections; the base
@@ -251,9 +253,14 @@ they are not mistaken for existing protection:
 6. **Dynamic config is not auto-applied to existing components.** A valid
    POST only updates the admin snapshot and invokes the change callback.
    Already-constructed circuit breakers, limiters and balancers do not
-   adopt new values unless the callback reconfigures them.
-7. **No global client-side connection cap.** Pools are capped per backend
-   node; there is no process-wide ceiling on pooled client channels.
+   adopt new values unless the callback reconfigures them. `RpcClient` exposes
+   `balancer()`, `breaker()` and `limiter()` precisely so that callback can
+   reach the live objects, but the wiring itself is still the caller's job.
+7. **No global client-side connection cap by default.** Pools are capped per
+   backend node. `ConnectionBudget` provides an opt-in process-wide ceiling that
+   several pools can share, but it is not attached unless the caller passes one
+   to `ConnectionPool::set_budget()` or `RpcClientOptions::budget`, and it
+   accounts for the channels a pool already holds when it is attached.
 8. **No sandboxing of decoded payloads.** Decoded messages and buffers are
    ordinary in-process memory; there is no isolate, seccomp policy or
    resource cgroup around untrusted peers.

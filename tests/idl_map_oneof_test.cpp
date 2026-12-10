@@ -1,11 +1,15 @@
+#include "tinyrpc/codec/varint.hpp"
 #include "tinyrpc/idl/binary_codec.hpp"
+#include "tinyrpc/idl/field_type.hpp"
 #include "tinyrpc/idl/generator.hpp"
 #include "tinyrpc/idl/parser.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <gtest/gtest.h>
 

@@ -1,10 +1,11 @@
 #include "tinyrpc/config/json.hpp"
 
-#include <cstdint>
+#include <cstddef>
 #include <string>
 
 #include <gtest/gtest.h>
 
+#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 
 namespace {
