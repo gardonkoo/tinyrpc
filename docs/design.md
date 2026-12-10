@@ -296,9 +296,10 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   are answered `NOT_SUPPORTED` with the server's range still in the payload, so
   the caller can report what the server speaks.
 - The framing byte stays `1` while the header layout is unchanged. A later
-  revision turns optional payload features (metadata TLV, deadline, trace id) on
-  by raising `RPC_PROTOCOL_VERSION_MAX`, which keeps an old peer usable at the
-  version it knows instead of forking the header.
+  revision turns optional payload features on by raising
+  `RPC_PROTOCOL_VERSION_MAX`, which keeps an old peer usable at the version it
+  knows instead of forking the header. Version 2 is the metadata block
+  (`HAS_METADATA`): the deadline, trace id and span id of one request.
 - A `PING` never enters the request path: it allocates no worker task, takes no
   in-flight slot, does not touch `inflight` and is not counted in
   `tinyrpc_rpc_requests_total` or the latency histograms.
@@ -306,10 +307,26 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   before writing a request. A rejected or malformed answer closes the socket and
   surfaces as `UNSUPPORTED_VERSION`, so a version mismatch costs one round trip
   and never looks like a failed call.
-- The server keeps no per-connection negotiated state yet: it answers each PING
-  from its own range, and every frame it accepts already has to match the framing
-  version it understands. Per-connection enforcement belongs to the change that
-  first gives the negotiated number something to gate.
+- The server keeps no per-connection negotiated state: it answers each PING from
+  its own range, and every frame it accepts already has to match the framing
+  version it understands. It therefore accepts a metadata block from any peer
+  that sends one, and the client side is what keeps a version 1 server from
+  seeing the flag at all. Enforcement of the negotiated number belongs to the
+  change that first needs it, and would be one field on `Connection`.
+- The metadata block is where request scoped context lives, because the payload
+  is the caller's: `deadline_unix_ms`, `trace_id` and `span_id` travel outside
+  it, so a handler can act on them without the service schema knowing about
+  them. A deadline is absolute unix epoch milliseconds, so a request that queued
+  on the way is recognized as stale instead of getting a fresh budget.
+- Deadline handling is split in two on purpose. A request whose deadline has
+  already passed when the frame is read is answered `DEADLINE_EXCEEDED` without
+  being dispatched: the caller stopped waiting, so running the handler would only
+  take a slot from a live call. A deadline that expires *while* a handler runs
+  needs a timer keyed on the connection's in-flight request, and belongs to the
+  timer change; until then a slow handler is bounded by the caller's own timeout.
+- The trace ids are carried and exposed (`RequestContext::metadata()` on the
+  async path) but not yet written into the log lines or propagated to callees.
+  Both are follow-ups; the wire format is the part that has to be right first.
 
 ## 5. Backpressure and upper bounds
 
