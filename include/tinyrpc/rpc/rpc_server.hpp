@@ -154,6 +154,7 @@ public:
                 return started.error();
             }
             port_ = endpoints_[0].manager->port();
+            set_endpoint_labels(ip, port_);
             TINYRPC_LOG_INFO("rpc server ready: 1 reactor(s), %zu service(s), port %u",
                              service_count(), port_);
             return make_ok();
@@ -173,6 +174,7 @@ public:
             return bound.error();
         }
         port_ = bound.value();
+        set_endpoint_labels(ip, port_);
         std::size_t started_endpoints = 0;
         for (std::size_t index = 0; index < endpoints_.size(); ++index) {
             const Expected<void> started = endpoints_[index].manager->start_shared(port_);
@@ -315,7 +317,17 @@ public:
     void publish_metrics(metrics::Registry& registry) const {
         std::uint64_t live = 0;
         for (const Endpoint& endpoint : endpoints_) {
-            live += endpoint.manager->connection_count();
+            const std::uint64_t endpoint_live = endpoint.manager->connection_count();
+            live += endpoint_live;
+            if (endpoint.counters->endpoint.empty()) {
+                continue;
+            }
+            // Per endpoint gauge so a scrape can tell an uneven dispatcher from
+            // an evenly loaded pool; the process wide sum stays available below.
+            (void)registry.set_gauge("tinyrpc_server_endpoint_active_connections",
+                                     "Live server connections per listening endpoint",
+                                     {{"endpoint", endpoint.counters->endpoint}},
+                                     static_cast<double>(endpoint_live));
         }
         (void)registry.set_gauge("tinyrpc_server_active_connections", "Live server connections",
                                  static_cast<double>(live));
@@ -366,6 +378,7 @@ private:
         metrics::Registry* registry = nullptr;
         MetricSeries* requests = nullptr;
         MetricSeries* failures = nullptr;
+        MetricSeries* latency = nullptr;
         std::array<MetricSeries*, static_cast<std::size_t>(codec::RpcStatus::CANCELLED) + 1>
             status{};
         std::vector<MethodHandles> methods;
@@ -384,6 +397,9 @@ private:
         std::atomic<std::uint64_t> requests{0};
         std::atomic<std::uint64_t> failures{0};
         std::atomic<std::uint32_t> inflight{0};
+        // "ip:port" this endpoint answers on. Written once by start(), before
+        // the reactor serves traffic, and read by the request path afterwards.
+        std::string endpoint;
         MetricHandles metrics;
     };
 
@@ -431,7 +447,8 @@ private:
         MetricHandles& handles = handles_for(counters, registry);
         if (MetricSeries* sample =
                 resolve(*registry, handles.requests, "tinyrpc_rpc_requests_total",
-                        "Unary RPC requests received", metrics::Registry::Type::Counter, {})) {
+                        "Unary RPC requests received", metrics::Registry::Type::Counter,
+                        {{"endpoint", counters.endpoint}})) {
             sample->add();
         }
     }
@@ -445,7 +462,8 @@ private:
         MetricHandles& handles = handles_for(counters, registry);
         if (MetricSeries* sample =
                 resolve(*registry, handles.failures, "tinyrpc_rpc_failures_total",
-                        "Unary RPC requests that failed", metrics::Registry::Type::Counter, {})) {
+                        "Unary RPC requests that failed", metrics::Registry::Type::Counter,
+                        {{"endpoint", counters.endpoint}})) {
             sample->add();
         }
     }
@@ -468,12 +486,21 @@ private:
             if (MetricSeries* sample =
                     resolve(*registry, handles.status[index], "tinyrpc_rpc_status_total",
                             "Unary RPC responses by status", metrics::Registry::Type::Counter,
-                            {{"status", status_label(status)}})) {
+                            {{"endpoint", counters.endpoint}, {"status", status_label(status)}})) {
                 sample->add();
             }
         }
         if (!known_service) {
             return;
+        }
+        // Per endpoint latency keeps a slice per listener without multiplying the
+        // per method families, which would put endpoint count * method count
+        // series in the registry.
+        if (MetricSeries* sample =
+                resolve(*registry, handles.latency, "tinyrpc_rpc_endpoint_handler_seconds",
+                        "Handler latency in seconds, per listening endpoint",
+                        metrics::Registry::Type::Histogram, {{"endpoint", counters.endpoint}})) {
+            sample->observe(handler_seconds);
         }
 
         MethodHandles* method_handles = find_method(handles, service, method);
@@ -593,6 +620,25 @@ private:
             }
         }
         return nullptr;
+    }
+
+    // The endpoint label is the "ip:port" the listener answers on. Every reactor
+    // shares that one listener, so all endpoints carry the same value; it is only
+    // known once the port is bound, which is why it is set from start() rather
+    // than from the constructor. Clearing the handle cache makes a restart on a
+    // different port re-resolve its series instead of recording into the series
+    // of the address it used to serve.
+    void set_endpoint_labels(std::string_view ip, std::uint16_t port) {
+        std::string label(ip);
+        label += ':';
+        label += std::to_string(port);
+        for (Endpoint& endpoint : endpoints_) {
+            if (endpoint.counters == nullptr) {
+                continue;
+            }
+            endpoint.counters->endpoint = label;
+            endpoint.counters->metrics = MetricHandles{};
+        }
     }
 
     // Undoes start_shared() for the reactors that came up before a failure, so

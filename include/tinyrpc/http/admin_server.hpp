@@ -2,9 +2,11 @@
 #define TINYRPC_HTTP_ADMIN_SERVER_HPP
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -14,10 +16,32 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
+#include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 
 namespace tinyrpc::http {
+
+// Deployment policy for the admin plane.
+//
+// The plane reads live configuration and can change traffic shaping parameters,
+// so the defaults keep it on the loopback interface and refuse to bind anywhere
+// else until the operator says so explicitly. As soon as it is bound beyond the
+// loopback interface a bearer token is mandatory: an unauthenticated admin port
+// is a remote configuration write, not a convenience.
+struct AdminServerOptions {
+    // Bearer token required on /metrics and /admin/*. Empty means no token, which
+    // is only accepted while the plane stays on the loopback interface.
+    std::string auth_token;
+
+    // Allow binding an address that is not on the loopback interface. Requires a
+    // non-empty auth_token.
+    bool allow_remote = false;
+
+    // Also guard /health. Off by default so a liveness probe needs no secret; the
+    // route reveals nothing but process liveness.
+    bool protect_health = false;
+};
 
 // Admin API on top of HttpServer:
 //   GET  /health          liveness probe, "ok"
@@ -33,14 +57,21 @@ public:
     using ChangeCallback = std::function<void(std::uint64_t version,
                                               const std::map<std::string, std::string>& config)>;
 
-    AdminServer(EpollReactor& reactor, metrics::Registry& registry)
-        : http_(reactor), registry_(registry) {
-        http_.route(HttpMethod::GET, "/health", [](const HttpRequest&) {
+    AdminServer(EpollReactor& reactor, metrics::Registry& registry,
+                AdminServerOptions options = AdminServerOptions{})
+        : http_(reactor), registry_(registry), options_(std::move(options)) {
+        http_.route(HttpMethod::GET, "/health", [this](const HttpRequest& request) {
+            if (const auto denied = authorize(request)) {
+                return *denied;
+            }
             HttpResponse response;
             response.body = "ok";
             return response;
         });
-        http_.route(HttpMethod::GET, "/metrics", [this](const HttpRequest&) {
+        http_.route(HttpMethod::GET, "/metrics", [this](const HttpRequest& request) {
+            if (const auto denied = authorize(request)) {
+                return *denied;
+            }
             if (refresher_) {
                 refresher_(registry_);
             }
@@ -49,13 +80,37 @@ public:
             response.body = registry_.render();
             return response;
         });
-        http_.route(HttpMethod::GET, "/admin/config",
-                    [this](const HttpRequest&) { return render_config(); });
-        http_.route(HttpMethod::POST, "/admin/config",
-                    [this](const HttpRequest& request) { return apply_config(request); });
+        http_.route(HttpMethod::GET, "/admin/config", [this](const HttpRequest& request) {
+            if (const auto denied = authorize(request)) {
+                return *denied;
+            }
+            return render_config();
+        });
+        http_.route(HttpMethod::POST, "/admin/config", [this](const HttpRequest& request) {
+            if (const auto denied = authorize(request)) {
+                return *denied;
+            }
+            return apply_config(request);
+        });
     }
 
-    Expected<void> start(std::string_view ip, std::uint16_t port) { return http_.start(ip, port); }
+    // Refuses a bind address that would expose the plane beyond the loopback
+    // interface without the operator's consent, or without a token to protect it.
+    Expected<void> start(std::string_view ip, std::uint16_t port) {
+        if (!is_loopback_address(ip)) {
+            if (!options_.allow_remote) {
+                TINYRPC_LOG_ERROR("refusing to bind the admin plane on %s: allow_remote is off",
+                                  std::string(ip).c_str());
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (options_.auth_token.empty()) {
+                TINYRPC_LOG_ERROR("refusing to bind the admin plane on %s without an auth token",
+                                  std::string(ip).c_str());
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+        }
+        return http_.start(ip, port);
+    }
 
     void stop() { http_.stop(); }
 
@@ -103,6 +158,62 @@ public:
     }
 
 private:
+    // True for the loopback interface in the forms start() can be handed: the
+    // 127.0.0.0/8 block, the IPv6 loopback and the usual name for either.
+    static bool is_loopback_address(std::string_view ip) noexcept {
+        if (ip == "::1" || ip == "localhost") {
+            return true;
+        }
+        return ip.size() >= 4 && ip.substr(0, 4) == "127.";
+    }
+
+    // Compares without an early exit so the position of the first wrong byte does
+    // not decide how long the comparison runs. The length still leaks, which is
+    // fine: token length is a deployment constant, not a secret.
+    static bool constant_time_equal(std::string_view left, std::string_view right) noexcept {
+        if (left.size() != right.size()) {
+            return false;
+        }
+        unsigned char difference = 0;
+        for (std::size_t index = 0; index < left.size(); ++index) {
+            difference |= static_cast<unsigned char>(left[index] ^ right[index]);
+        }
+        return difference == 0;
+    }
+
+    static HttpResponse unauthorized_response() {
+        HttpResponse response;
+        response.status = 401;
+        response.content_type = "application/json";
+        response.headers.emplace_back("WWW-Authenticate", "Bearer");
+        response.body = "{\"error\":\"unauthorized\"}";
+        return response;
+    }
+
+    // Empty optional means "allowed". A token is checked on every route except
+    // /health, whose answer is a constant and whose caller is usually a probe that
+    // has no credentials to offer.
+    std::optional<HttpResponse> authorize(const HttpRequest& request) const {
+        const bool public_health = request.path == "/health" && !options_.protect_health;
+        if (public_health || options_.auth_token.empty()) {
+            return std::nullopt;
+        }
+        const std::string* header = request.header("authorization");
+        if (header == nullptr) {
+            return unauthorized_response();
+        }
+        constexpr std::string_view scheme = "Bearer ";
+        const std::string_view value = *header;
+        if (value.size() <= scheme.size() ||
+            !HttpRequest::equals_ignore_case(value.substr(0, scheme.size()), scheme)) {
+            return unauthorized_response();
+        }
+        if (!constant_time_equal(value.substr(scheme.size()), options_.auth_token)) {
+            return unauthorized_response();
+        }
+        return std::nullopt;
+    }
+
     static std::string json_escape(std::string_view text) {
         std::string output;
         output.reserve(text.size() + 2);
@@ -275,6 +386,7 @@ private:
 
     HttpServer http_;
     metrics::Registry& registry_;
+    AdminServerOptions options_;
     std::function<void(metrics::Registry&)> refresher_;
 
     mutable std::mutex mutex_;

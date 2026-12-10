@@ -17,6 +17,40 @@ server.set_metrics(&registry);
 admin.start("127.0.0.1", 9100);
 ```
 
+## Exposure and authentication
+
+The plane reads live configuration and writes the parameters that shape traffic,
+so it is closed by default:
+
+- `start()` accepts the loopback interface (`127.0.0.0/8`, `::1`, `localhost`)
+  without any further configuration, and answers every route.
+- Any other address needs `AdminServerOptions::allow_remote`, and that flag is
+  only honoured together with a non-empty `AdminServerOptions::auth_token`.
+  Either condition missing makes `start()` fail with `INVALID_ARGUMENT` instead of
+  opening an unauthenticated admin port.
+- With a token configured, `/metrics` and both `/admin/config` routes require
+  `Authorization: Bearer <token>`. A missing, malformed or wrong credential
+  answers `401` with `WWW-Authenticate: Bearer` and an
+  `{"error":"unauthorized"}` body, and the refused request has no side effect.
+  The scheme name is matched case insensitively, the token is not, and the token
+  comparison does not exit on the first differing byte.
+- `/health` stays public because its answer is a constant and probes usually have
+  no credentials. `AdminServerOptions::protect_health` puts it behind the token
+  too.
+
+```cpp
+tinyrpc::http::AdminServerOptions options;
+options.auth_token = read_token_from_secret_store();
+options.allow_remote = true;                     // e.g. bind 0.0.0.0:9100
+options.protect_health = true;                   // optional
+tinyrpc::http::AdminServer admin(reactor, registry, options);
+```
+
+The token is held in memory for the lifetime of the server; there is no rotation
+and no per-client accounting yet, so a long random secret and a network policy
+that keeps the port off the public internet are both part of the deployment, not
+optional hardening.
+
 ## Routes
 
 ### `GET /health`
@@ -34,19 +68,26 @@ Counters exported by `RpcServer::set_metrics`:
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `tinyrpc_rpc_requests_total` | counter | none | Unary request frames received |
-| `tinyrpc_rpc_failures_total` | counter | none | Frames answered with a non-OK status |
+| `tinyrpc_rpc_requests_total` | counter | `endpoint` | Unary request frames received |
+| `tinyrpc_rpc_failures_total` | counter | `endpoint` | Frames answered with a non-OK status |
 | `tinyrpc_rpc_method_requests_total` | counter | `service`, `method` | Requests per registered service and method |
-| `tinyrpc_rpc_status_total` | counter | `status` | Responses by final `RpcStatus` (`ok`, `method_not_found`, `overloaded`, ...) |
+| `tinyrpc_rpc_status_total` | counter | `endpoint`, `status` | Responses by final `RpcStatus` (`ok`, `method_not_found`, `overloaded`, ...) |
 
-Histogram exported by `RpcServer::set_metrics`:
+Histograms exported by `RpcServer::set_metrics`:
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
+| `tinyrpc_rpc_endpoint_handler_seconds` | histogram | `endpoint` | Handler latency per listener |
 | `tinyrpc_rpc_handler_seconds` | histogram | `service`, `method` | Handler latency in seconds (excludes framing and socket work) |
 
-The histogram uses the registry's default bounds (`kDefaultHistogramBounds`, one
-microsecond to five seconds) and emits cumulative `_bucket{le="..."}`, `_sum` and
+`endpoint` is the `host:port` the listener was bound to, so two servers in one
+process, or one server and one separate admin-only deployment, do not collide in
+an aggregated scrape. The per method families do not carry it: `endpoints *
+methods` series is unbounded in practice, which is why the per listener latency
+slice is its own histogram instead.
+
+The histograms use the registry's default bounds (`kDefaultHistogramBounds`, one
+microsecond to five seconds) and emit cumulative `_bucket{le="..."}`, `_sum` and
 `_count` series. P99 can be derived from the bucket counts; there is no
 per-request tag, so cardinality stays bounded by the number of registered methods
 and statuses.
@@ -62,11 +103,12 @@ Two limits keep a peer from choosing how much of the registry it occupies:
 
 Gauges exported by `RpcServer::publish_metrics`:
 
-| Metric | Type | Meaning |
-| --- | --- | --- |
-| `tinyrpc_server_active_connections` | gauge | Live connections across all reactors |
-| `tinyrpc_server_reactors` | gauge | Reactor threads in the pool |
-| `tinyrpc_server_services` | gauge | Registered services |
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `tinyrpc_server_endpoint_active_connections` | gauge | `endpoint` | Live connections per listener |
+| `tinyrpc_server_active_connections` | gauge | none | Live connections across all reactors |
+| `tinyrpc_server_reactors` | gauge | none | Reactor threads in the pool |
+| `tinyrpc_server_services` | gauge | none | Registered services |
 
 ### `GET /admin/config`
 

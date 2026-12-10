@@ -96,7 +96,8 @@ element count and string/bytes length limits during encode and decode.
 
 HTTP error mapping: `405` for unsupported methods, `413` for body above
 64 KiB, `431` for header block above 8 KiB or more than 64 headers, `400`
-for other malformed requests, `404` for unknown paths.
+for other malformed requests, `401` for a missing or wrong bearer token on a
+guarded route, `404` for unknown paths.
 
 ### 3.3 Config input
 
@@ -189,6 +190,9 @@ for other malformed requests, `404` for unknown paths.
     read-only and answered `400`.
   - The applied snapshot is versioned, and changes are delivered through a
     single change callback.
+  - The route is behind a shared bearer token whenever one is configured, and
+    `start()` refuses an address outside the loopback interface unless
+    `allow_remote` and a token are both set. A refused request applies nothing.
 
 ### 4.6 Log flooding
 
@@ -231,10 +235,17 @@ they are not mistaken for existing protection:
 
 1. **No transport encryption.** RPC and admin HTTP run over plain TCP; there
    is no TLS, no certificate verification and no encrypted channel.
-2. **No authentication or authorization on the admin endpoint.** There is
-   no login, token, API key or origin/CSRF check. The endpoint must be
-   bound to `127.0.0.1`; exposing it on a routable interface is unsafe
-   until an auth layer exists.
+2. **The admin endpoint has a single shared bearer token and no identity.** The
+   token is checked on `/metrics` and both `/admin/config` routes, a request
+   without it is refused with `401`, and the plane refuses to bind beyond the
+   loopback interface unless `allow_remote` and a token are both configured.
+   What is still missing: no per-user identity, so the token grants every route
+   and no request is attributable to a principal; no rotation, expiry or
+   revocation (the token is fixed for the lifetime of the server); no
+   per-token or per-IP attempt accounting, so offline guessing of a short token
+   is not slowed down (use a long random secret); and `/health` is public unless
+   `protect_health` is set. There is also no CSRF defence, which matters only if
+   a browser can reach the port.
 3. **No per-IP or connection-rate limiting.** The 65536 cap is global;
    there is no source-address quota, no accept throttle and no slow-connection
    minimum read rate. (A client-side `ConnectionBudget` caps the summed
