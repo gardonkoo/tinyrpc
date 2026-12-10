@@ -491,9 +491,10 @@ Buffer encode_ping(std::uint64_t request_id, tinyrpc::codec::ProtocolVersionRang
 }
 
 // One unary request carrying the metadata block a version 2 caller sends, so the
-// server's deadline check runs over a real socket instead of on a hand built
+// server's deadline handling runs over a real socket instead of on a hand built
 // frame.
-Buffer encode_request_with_deadline(std::uint64_t request_id, std::uint64_t deadline_unix_ms) {
+Buffer encode_request_with_deadline(const char* service, std::uint64_t request_id,
+                                    std::uint64_t deadline_unix_ms) {
     tinyrpc::codec::FrameMetadata metadata;
     metadata.deadline_unix_ms = deadline_unix_ms;
     tinyrpc::codec::FrameHeader header;
@@ -501,7 +502,7 @@ Buffer encode_request_with_deadline(std::uint64_t request_id, std::uint64_t dead
     header.request_id = request_id;
     Buffer encoded;
     const auto result = tinyrpc::codec::encode_frame(
-        header, metadata, BufferView("Echo"), BufferView("Echo"), BufferView("hello"), encoded);
+        header, metadata, BufferView(service), BufferView("Echo"), BufferView("hello"), encoded);
     (void)result;
     return encoded;
 }
@@ -636,7 +637,7 @@ TEST(RpcServerMetadataTest, AnswersAnExpiredDeadlineWithoutDispatching) {
     auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
     ASSERT_TRUE(client.has_value());
 
-    const Buffer expired = encode_request_with_deadline(31, now_unix_ms() - 1000);
+    const Buffer expired = encode_request_with_deadline("Echo", 31, now_unix_ms() - 1000);
     ASSERT_EQ(::send(client->get(), expired.data(), expired.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(expired.size()));
     tinyrpc::codec::FrameHeader header;
@@ -647,7 +648,7 @@ TEST(RpcServerMetadataTest, AnswersAnExpiredDeadlineWithoutDispatching) {
     EXPECT_EQ(header.request_id, 31U);
     EXPECT_EQ(handled.load(), 0);
 
-    const Buffer fresh = encode_request_with_deadline(32, now_unix_ms() + 30000);
+    const Buffer fresh = encode_request_with_deadline("Echo", 32, now_unix_ms() + 30000);
     ASSERT_EQ(::send(client->get(), fresh.data(), fresh.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(fresh.size()));
     ASSERT_TRUE(read_frame(client->get(), header, payload));
@@ -693,6 +694,86 @@ TEST(RpcServerMetadataTest, ChannelSendsMetadataOnlyAtVersionTwo) {
     ASSERT_TRUE(untraced.has_value()) << std::string(tinyrpc::to_string(untraced.error()));
     EXPECT_EQ(untraced->to_string(), "with trace");
 
+    server.stop();
+}
+
+// A handler that is still running when the deadline passes is cut off: the timer
+// answers DEADLINE_EXCEEDED through the same reply-once gate, so the caller stops
+// waiting and the connection window slot comes back. The handler itself cannot be
+// interrupted, and the reply it would have sent is dropped.
+TEST(RpcServerDeadlineTest, ExpiresAnAsyncHandlerThatNeverReplies) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    RpcServer server(1, options);
+    const auto slow = [](RpcServer::RequestContext context, Buffer) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        context.reply(Buffer{});
+    };
+    ASSERT_TRUE(server.register_async_service("Slow", slow).has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(client.has_value());
+    const Buffer request = encode_request_with_deadline("Slow", 41, now_unix_ms() + 50);
+    ASSERT_EQ(::send(client->get(), request.data(), request.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(request.size()));
+
+    tinyrpc::codec::FrameHeader header;
+    std::string payload;
+    ASSERT_TRUE(read_frame(client->get(), header, payload));
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::DEADLINE_EXCEEDED);
+    EXPECT_EQ(header.request_id, 41U);
+
+    // The slot returns to the window even though the handler never answered.
+    bool released = false;
+    for (int spin = 0; spin < 300 && !released; ++spin) {
+        released = server.inflight_requests() == 0;
+        if (!released) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    EXPECT_TRUE(released);
+
+    client->reset();
+    server.stop();
+}
+
+// A handler that answers inside the deadline wins, and the timer that was armed
+// for it must not produce a second response for the same request id.
+TEST(RpcServerDeadlineTest, AnswersOnceWhenTheHandlerWins) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    RpcServer server(1, options);
+    ASSERT_TRUE(server
+                    .register_async_service("Fast",
+                                            [](RpcServer::RequestContext context, Buffer) {
+                                                Buffer response;
+                                                response.append(std::string_view("done"));
+                                                context.reply(std::move(response));
+                                            })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(client.has_value());
+    const Buffer request = encode_request_with_deadline("Fast", 42, now_unix_ms() + 50);
+    ASSERT_EQ(::send(client->get(), request.data(), request.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(request.size()));
+
+    tinyrpc::codec::FrameHeader header;
+    std::string payload;
+    ASSERT_TRUE(read_frame(client->get(), header, payload));
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OK);
+    EXPECT_EQ(payload, "done");
+
+    // Well past the deadline: a duplicated answer would already be on the wire.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    std::uint8_t extra[64];
+    EXPECT_LE(::recv(client->get(), extra, sizeof(extra), MSG_DONTWAIT), 0);
+
+    client->reset();
     server.stop();
 }
 

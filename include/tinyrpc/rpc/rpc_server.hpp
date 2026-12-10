@@ -1028,6 +1028,11 @@ private:
         // another thread. Shared rather than stored in the state, so the
         // completion never has to hold the state it belongs to.
         auto queue_micros = std::make_shared<std::atomic<std::uint64_t>>(0);
+        // Id of the deadline timer guarding this request, 0 when there is none.
+        // Written and read on the reactor thread only, so a plain value behind a
+        // shared_ptr is enough: the completion needs it to cancel, and it outlives
+        // this call.
+        auto deadline_timer = std::make_shared<std::uint64_t>(0);
         // The completion runs on a worker thread, so it hops back to the reactor
         // that owns the connection before touching the connection, its counters
         // or the metrics registry. Captures are per-POD plus a weak reference to
@@ -1037,15 +1042,42 @@ private:
                            manager = std::weak_ptr<ConnectionManager>(endpoint.manager),
                            reactor = endpoint.reactor, connection_id,
                            request_id = state->request_id, service = state->service,
-                           method = state->method, dispatched, timed,
-                           queue_micros](Expected<Buffer>&& result) {
+                           method = state->method, dispatched, timed, queue_micros,
+                           deadline_timer](Expected<Buffer>&& result) {
             reactor->post([this, counters, manager, connection_id, request_id, service, method,
-                           dispatched, timed, queue_micros, result = std::move(result)]() mutable {
+                           dispatched, timed, queue_micros, deadline_timer,
+                           result = std::move(result)]() mutable {
+                // The request is answering, so its deadline no longer applies.
+                if (*deadline_timer != 0) {
+                    if (const std::shared_ptr<ConnectionManager> owner = manager.lock();
+                        owner != nullptr) {
+                        (void)owner->cancel_timer(*deadline_timer);
+                    }
+                    *deadline_timer = 0;
+                }
                 complete_async(counters, manager, connection_id, request_id, service, method,
                                std::move(result), dispatched, timed,
                                queue_micros->load(std::memory_order_relaxed));
             });
         };
+
+        // Expiry while the handler runs. The timer answers through the same
+        // reply-once gate as the handler, so whichever is first wins and the other
+        // becomes a no-op: a handler that is simply slow is cut off with
+        // DEADLINE_EXCEEDED and its slot returns to the window, while a handler
+        // that answers in time cancels the timer above.
+        //
+        // Armed before the task reaches the pool, so the handler cannot answer
+        // before the id is stored.
+        if (frame.metadata.deadline_unix_ms.has_value()) {
+            // Captures the state, not a RequestContext: the context is move only,
+            // and the timer holds its own reference anyway.
+            *deadline_timer = endpoint.manager->schedule_timer(
+                deadline_delay_ms(*frame.metadata.deadline_unix_ms), [state]() {
+                    RequestContext deadline_reply(state);
+                    deadline_reply.reply(ErrorCode::DEADLINE_EXCEEDED);
+                });
+        }
 
         const Expected<void> queued = workers_->submit(
             [handler, state, queue_micros, dispatched, request = Buffer(frame.payload)]() mutable {
@@ -1124,6 +1156,30 @@ private:
     // Tail shared by every reply path that already incremented inflight.
     // The counter is decremented after the frame is handed to the socket, so a
     // graceful shutdown that observes inflight == 0 can assume the answer left.
+    // Milliseconds since the unix epoch. The deadline on the wire is absolute wall
+    // clock, so this is the only clock the deadline checks read; the reactor's
+    // steady clock stays for durations.
+    static std::uint64_t wall_now_ms() noexcept {
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+    }
+
+    // How long from now the wheel should wait, clamped to the wheel's useful
+    // horizon. A deadline that has already passed gets 0, which fires on the next
+    // tick rather than now: the frame was still dispatching, so the request may
+    // have a little time left by the time the timer runs.
+    static std::uint32_t deadline_delay_ms(std::uint64_t deadline_unix_ms) noexcept {
+        const std::uint64_t now_ms = wall_now_ms();
+        if (deadline_unix_ms <= now_ms) {
+            return 0;
+        }
+        const std::uint64_t remaining = deadline_unix_ms - now_ms;
+        return remaining > RPC_MAX_DEADLINE_TIMER_MS
+                   ? static_cast<std::uint32_t>(RPC_MAX_DEADLINE_TIMER_MS)
+                   : static_cast<std::uint32_t>(remaining);
+    }
+
     // OK when the frame carries no deadline, or when that deadline is still in
     // the future. The comparison is against the wall clock because the deadline
     // is an absolute unix epoch value: a peer whose clock runs ahead gets its
@@ -1133,11 +1189,8 @@ private:
         if (!metadata.deadline_unix_ms.has_value()) {
             return codec::RpcStatus::OK;
         }
-        const auto now = std::chrono::system_clock::now().time_since_epoch();
-        const auto now_ms = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
-        return now_ms >= *metadata.deadline_unix_ms ? codec::RpcStatus::DEADLINE_EXCEEDED
-                                                    : codec::RpcStatus::OK;
+        return wall_now_ms() >= *metadata.deadline_unix_ms ? codec::RpcStatus::DEADLINE_EXCEEDED
+                                                           : codec::RpcStatus::OK;
     }
 
     bool send_reply(Connection& connection, Endpoint& endpoint, const codec::Frame& frame,
