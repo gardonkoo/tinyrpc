@@ -282,6 +282,24 @@ public:
         return sent;
     }
 
+    // Arms `task` on the same timing wheel that sweeps idle connections, so a
+    // waiter does not need a clock of its own. Resolution is one
+    // TIMER_WHEEL_TICK_MS and the delay is clamped by the caller.
+    //
+    // Reactor thread only, and only while the manager is started: a wheel with no
+    // tick behind it would never fire, so returning 0 lets the caller skip the
+    // bookkeeping instead of arming a timer that cannot run.
+    std::uint64_t schedule_timer(std::uint32_t delay_ms, std::function<void()> task) {
+        if (clock_ == nullptr) {
+            return 0;
+        }
+        return wheel_.schedule(delay_ms, std::move(task));
+    }
+
+    // Reactor thread only. A timer that is already firing is unaffected, so
+    // cancelling from the completion of the very request it guards is safe.
+    bool cancel_timer(std::uint64_t id) { return id != 0 && wheel_.cancel(id); }
+
 private:
     static Options normalize(Options options) {
         if (options.max_connections == 0) {

@@ -168,6 +168,10 @@ inline constexpr std::size_t LOG_MAX_FILE_SIZE = 64U * 1024U * 1024U;
 
 inline constexpr std::size_t TIMER_WHEEL_SLOT_COUNT = 512;  // power of two
 inline constexpr std::uint32_t TIMER_WHEEL_TICK_MS = 100;
+// Longest delay the request deadline timer asks the wheel for. A deadline further
+// away than this is clamped: a request does not outlive that by design, and an
+// unbounded delay would only pin a wheel slot.
+inline constexpr std::uint64_t RPC_MAX_DEADLINE_TIMER_MS = 3'600'000;
 
 inline constexpr std::size_t METRICS_MAX_LABEL_COUNT = 16;
 // One series is roughly a hundred bytes, so the cap is a memory bound rather
