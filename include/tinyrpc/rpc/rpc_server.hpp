@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -56,27 +57,102 @@ public:
     // block for long.
     using Handler = std::function<Expected<Buffer>(std::string_view method, BufferView request)>;
 
+    // One in-flight async request. The context owns the service and method names
+    // and the request bytes, because the frame's views point into the connection's
+    // read buffer and that buffer is reused as soon as the frame is consumed.
+    //
+    // reply() hops back to the reactor that owns the connection, so a handler may
+    // run on any thread and never touches a socket. It is idempotent: the second
+    // call on one context is dropped, which keeps a handler that answers from both
+    // its success and its error path from writing two frames for one request.
+    class RequestContext {
+    public:
+        RequestContext(RequestContext&& other) noexcept = default;
+        RequestContext& operator=(RequestContext&& other) noexcept = default;
+
+        const std::string& service() const noexcept { return state_->service; }
+
+        const std::string& method() const noexcept { return state_->method; }
+
+        std::uint64_t request_id() const noexcept { return state_->request_id; }
+
+        // Queues the response. Empty `response` replies with the status that the
+        // error maps to; a context destroyed without a reply leaves the caller
+        // waiting until its own deadline, so a handler must always answer.
+        void reply(Expected<Buffer> response) const {
+            if (state_ == nullptr || state_->replied.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            state_->complete(std::move(response));
+        }
+
+    private:
+        friend class RpcServer;
+
+        struct State {
+            std::function<void(Expected<Buffer>&&)> complete;
+            std::string service;
+            std::string method;
+            std::uint64_t request_id = 0;
+            std::atomic<bool> replied{false};
+        };
+
+        explicit RequestContext(std::shared_ptr<State> state) : state_(std::move(state)) {}
+
+        std::shared_ptr<State> state_;
+    };
+
+    // Runs on a worker thread with the request bytes handed over, and answers
+    // through the context. Only services registered with register_async_service
+    // take this path.
+    using AsyncHandler = std::function<void(RequestContext context, Buffer request)>;
+
+    struct Options {
+        ConnectionManager::Options connections;
+
+        // Worker threads that run async handlers. Zero, the default, keeps every
+        // handler on the reactor thread: the v1 behaviour, and the only mode in
+        // which a blocking handler stalls the connections it shares a reactor
+        // with.
+        std::size_t worker_count = 0;
+
+        // Queue capacity and idle timeout of that pool. Its size is fixed to
+        // worker_count, so a burst is absorbed by the queue and then rejected
+        // with OVERLOADED instead of growing the thread count behind the
+        // operator's back.
+        ThreadPool::Options workers;
+    };
+
     explicit RpcServer(EpollReactor& reactor,
                        ConnectionManager::Options options = ConnectionManager::Options{})
-        : options_(options) {
+        : RpcServer(reactor, only_connections(std::move(options))) {}
+
+    // External reactor mode with an async handler pool.
+    explicit RpcServer(EpollReactor& reactor, Options options) : options_(std::move(options)) {
         Endpoint endpoint;
         endpoint.reactor = &reactor;
         endpoint.counters = std::make_unique<EndpointCounters>();
-        EndpointCounters* counters = endpoint.counters.get();
-        endpoint.manager = std::make_shared<ConnectionManager>(
-            reactor,
-            [this, counters](Connection& connection, const codec::Frame& frame) {
-                return handle_frame(connection, frame, *counters);
-            },
-            options_);
         endpoints_.push_back(std::move(endpoint));
+        // The frame handler keeps this pointer for the lifetime of the endpoint,
+        // so it must never dangle: endpoints_ is filled once, in the constructor,
+        // and nothing is pushed after the element the pointer refers to.
+        Endpoint* handle = &endpoints_.back();
+        handle->manager = std::make_shared<ConnectionManager>(
+            reactor,
+            [this, handle](Connection& connection, const codec::Frame& frame) {
+                return handle_frame(connection, frame, *handle);
+            },
+            options_.connections);
     }
 
     // One reactor thread per endpoint; a single listener dispatches accepted
     // connections round-robin across them. Kept below SERVER_MAX_ENDPOINT_COUNT.
     explicit RpcServer(std::size_t reactor_count,
                        ConnectionManager::Options options = ConnectionManager::Options{})
-        : options_(options), owns_reactors_(true) {
+        : RpcServer(reactor_count, only_connections(std::move(options))) {}
+
+    explicit RpcServer(std::size_t reactor_count, Options options)
+        : options_(std::move(options)), owns_reactors_(true) {
         if (reactor_count == 0 || reactor_count > SERVER_MAX_ENDPOINT_COUNT) {
             failed_ = true;
             return;
@@ -93,14 +169,14 @@ public:
             endpoint.reactor = reactor.get();
             endpoint.owned = std::move(reactor);
             endpoint.counters = std::make_unique<EndpointCounters>();
-            EndpointCounters* counters = endpoint.counters.get();
-            endpoint.manager = std::make_shared<ConnectionManager>(
-                *endpoint.reactor,
-                [this, counters](Connection& connection, const codec::Frame& frame) {
-                    return handle_frame(connection, frame, *counters);
-                },
-                options_);
             endpoints_.push_back(std::move(endpoint));
+            Endpoint* handle = &endpoints_.back();
+            handle->manager = std::make_shared<ConnectionManager>(
+                *handle->reactor,
+                [this, handle](Connection& connection, const codec::Frame& frame) {
+                    return handle_frame(connection, frame, *handle);
+                },
+                options_.connections);
         }
     }
 
@@ -110,36 +186,27 @@ public:
     RpcServer& operator=(const RpcServer&) = delete;
 
     Expected<void> register_service(std::string name, Handler handler) {
-        if (name.empty() || name.size() > RPC_MAX_SERVICE_NAME_LENGTH || !handler) {
+        if (!handler) {
             return ErrorCode::INVALID_ARGUMENT;
         }
-        std::lock_guard<std::mutex> lock(handlers_mutex_);
-        const ServiceTable* current = handlers_ptr_.load(std::memory_order_relaxed);
-        if (current != nullptr) {
-            if (current->size() >= SERVER_MAX_SERVICE_COUNT) {
-                TINYRPC_LOG_ERROR("service count exceeds %zu", SERVER_MAX_SERVICE_COUNT);
-                return ErrorCode::LIMIT_EXCEEDED;
-            }
-            for (const ServiceEntry& entry : *current) {
-                if (entry.name == name) {
-                    TINYRPC_LOG_WARN("service %s is already registered", entry.name.c_str());
-                    return ErrorCode::ALREADY_EXISTS;
-                }
-            }
+        return publish_service(std::move(name), std::make_shared<Handler>(std::move(handler)),
+                               nullptr, "sync");
+    }
+
+    // Registers a service whose handler runs on the worker pool. Refused when the
+    // server was built without workers: silently running it on the reactor thread
+    // would be the opposite of what the caller asked for.
+    Expected<void> register_async_service(std::string name, AsyncHandler handler) {
+        if (!handler) {
+            return ErrorCode::INVALID_ARGUMENT;
         }
-        // Publish a new immutable table. Readers never take a lock: they load
-        // the pointer and scan the (tiny) vector. Retired tables are kept
-        // alive until destruction so a reader that raced the swap stays valid.
-        auto next = std::make_shared<ServiceTable>();
-        if (current != nullptr) {
-            *next = *current;
-            retired_.push_back(handlers_owner_);
+        if (options_.worker_count == 0) {
+            TINYRPC_LOG_ERROR("service %s is async but the server has no worker threads",
+                              name.c_str());
+            return ErrorCode::INVALID_ARGUMENT;
         }
-        next->push_back(ServiceEntry{name, std::make_shared<Handler>(std::move(handler))});
-        TINYRPC_LOG_INFO("registered service %s", name.c_str());
-        handlers_owner_ = std::move(next);
-        handlers_ptr_.store(handlers_owner_.get(), std::memory_order_release);
-        return make_ok();
+        return publish_service(std::move(name), nullptr,
+                               std::make_shared<AsyncHandler>(std::move(handler)), "async");
     }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
@@ -155,6 +222,12 @@ public:
             }
             port_ = endpoints_[0].manager->port();
             set_endpoint_labels(ip, port_);
+            const Expected<void> workers = start_workers();
+            if (!workers) {
+                endpoints_[0].manager->stop();
+                port_ = 0;
+                return workers.error();
+            }
             TINYRPC_LOG_INFO("rpc server ready: 1 reactor(s), %zu service(s), port %u",
                              service_count(), port_);
             return make_ok();
@@ -199,8 +272,35 @@ public:
             rollback_start(started_endpoints);
             return added.error();
         }
+        const Expected<void> workers = start_workers();
+        if (!workers) {
+            acceptor_.reset();
+            rollback_start(started_endpoints);
+            return workers.error();
+        }
         TINYRPC_LOG_INFO("rpc server ready: %zu reactor(s), %zu service(s), port %u",
                          endpoints_.size(), service_count(), port_);
+        return make_ok();
+    }
+
+    // Starts the async worker pool once the listener is up, so a failed bind
+    // never leaves threads behind. The pool is sized exactly to worker_count:
+    // a burst waits in the bounded queue and is then rejected with OVERLOADED
+    // instead of a thread count that drifts with the load.
+    Expected<void> start_workers() {
+        if (options_.worker_count == 0) {
+            return make_ok();
+        }
+        ThreadPool::Options pool = options_.workers;
+        pool.min_workers = options_.worker_count;
+        pool.max_workers = options_.worker_count;
+        workers_ = std::make_unique<ThreadPool>(pool);
+        const Expected<void> started = workers_->start();
+        if (!started) {
+            workers_.reset();
+            return started.error();
+        }
+        TINYRPC_LOG_INFO("async handler pool ready: %zu worker(s)", options_.worker_count);
         return make_ok();
     }
 
@@ -218,7 +318,12 @@ public:
         }
     }
 
+    // Closes the listeners and the reactors. Async replies that are still queued
+    // or running are not awaited: stop() is the hard path, shutdown() is the one
+    // that drains. The pool goes first so the completions it produces land on a
+    // reactor that is still running.
     void stop() {
+        workers_.reset();
         if (!owns_reactors_) {
             acceptor_.reset();
             for (Endpoint& endpoint : endpoints_) {
@@ -582,6 +687,15 @@ private:
         std::shared_ptr<ConnectionManager> manager;
     };
 
+    // One published service. Exactly one of the two handlers is set: a service
+    // is either synchronous on the reactor thread or asynchronous on the pool.
+    struct ServiceEntry {
+        std::string name;
+        std::shared_ptr<Handler> handler;
+        std::shared_ptr<AsyncHandler> async_handler;
+    };
+    using ServiceTable = std::vector<ServiceEntry>;
+
     static codec::RpcStatus status_for(ErrorCode error) noexcept {
         switch (error) {
             case ErrorCode::SERVICE_NOT_FOUND:
@@ -608,7 +722,7 @@ private:
         }
     }
 
-    const Handler* find_handler(std::string_view service) const noexcept {
+    const ServiceEntry* find_entry(std::string_view service) const noexcept {
         const ServiceTable* table = handlers_ptr_.load(std::memory_order_acquire);
         if (table == nullptr) {
             return nullptr;
@@ -616,10 +730,47 @@ private:
         for (const ServiceEntry& entry : *table) {
             if (entry.name.size() == service.size() &&
                 std::memcmp(entry.name.data(), service.data(), service.size()) == 0) {
-                return entry.handler.get();
+                return &entry;
             }
         }
         return nullptr;
+    }
+
+    // Shared body of the two registration entry points. The table is published
+    // only after every check passed, so a rejected registration leaves the
+    // visible service set untouched.
+    Expected<void> publish_service(std::string name, std::shared_ptr<Handler> handler,
+                                   std::shared_ptr<AsyncHandler> async_handler, const char* kind) {
+        if (name.empty() || name.size() > RPC_MAX_SERVICE_NAME_LENGTH) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        const ServiceTable* current = handlers_ptr_.load(std::memory_order_relaxed);
+        if (current != nullptr) {
+            if (current->size() >= SERVER_MAX_SERVICE_COUNT) {
+                TINYRPC_LOG_ERROR("service count exceeds %zu", SERVER_MAX_SERVICE_COUNT);
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            for (const ServiceEntry& entry : *current) {
+                if (entry.name == name) {
+                    TINYRPC_LOG_WARN("service %s is already registered", entry.name.c_str());
+                    return ErrorCode::ALREADY_EXISTS;
+                }
+            }
+        }
+        // Publish a new immutable table. Readers never take a lock: they load
+        // the pointer and scan the (tiny) vector. Retired tables are kept
+        // alive until destruction so a reader that raced the swap stays valid.
+        auto next = std::make_shared<ServiceTable>();
+        if (current != nullptr) {
+            *next = *current;
+            retired_.push_back(handlers_owner_);
+        }
+        next->push_back(ServiceEntry{name, std::move(handler), std::move(async_handler)});
+        TINYRPC_LOG_INFO("registered %s service %s", kind, name.c_str());
+        handlers_owner_ = std::move(next);
+        handlers_ptr_.store(handlers_owner_.get(), std::memory_order_release);
+        return make_ok();
     }
 
     // The endpoint label is the "ip:port" the listener answers on. Every reactor
@@ -692,8 +843,8 @@ private:
         }
     }
 
-    bool handle_frame(Connection& connection, const codec::Frame& frame,
-                      EndpointCounters& counters) {
+    bool handle_frame(Connection& connection, const codec::Frame& frame, Endpoint& endpoint) {
+        EndpointCounters& counters = *endpoint.counters;
         if (frame.header.type != codec::MessageType::UNARY_REQUEST) {
             TINYRPC_LOG_WARN("connection id=%llu sent a non unary request frame", connection.id());
             note_failure(counters);
@@ -717,55 +868,166 @@ private:
         counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) + 1,
                                 std::memory_order_relaxed);
         note_request(counters);
-        auto status = codec::RpcStatus::OK;
-        Buffer response;
-        // Only the handler call is timed. Framing, socket work and queueing are
-        // deliberately outside the histogram, because operator capacity and
-        // timeout decisions are about service time, not about transport cost.
-        double handler_seconds = 0.0;
 
         const std::string_view service_name = frame.service_name.as_string_view();
         const std::string_view method_name = frame.method_name.as_string_view();
-        const Handler* handler = find_handler(service_name);
-        if (handler == nullptr) {
-            status = codec::RpcStatus::SERVICE_NOT_FOUND;
-            note_failure(counters);
+        const ServiceEntry* entry = find_entry(service_name);
+        if (entry == nullptr) {
             TINYRPC_LOG_WARN("request id=%llu references unknown service %.*s",
                              frame.header.request_id, static_cast<int>(service_name.size()),
                              service_name.data());
-        } else {
-            const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
-            const auto started = Clock::now();
-            Expected<Buffer> handled = (*handler)(method_name, frame.payload);
-            if (timed) {
-                handler_seconds = std::chrono::duration<double>(Clock::now() - started).count();
-            }
-            if (!handled) {
-                status = status_for(handled.error());
-                note_failure(counters);
-                TINYRPC_LOG_WARN("request id=%llu %.*s.%.*s failed: %s", frame.header.request_id,
-                                 static_cast<int>(service_name.size()), service_name.data(),
-                                 static_cast<int>(method_name.size()), method_name.data(),
-                                 std::string(tinyrpc::to_string(handled.error())).c_str());
-            } else {
-                response = std::move(handled.value());
-                TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served (%zu bytes)",
-                                  frame.header.request_id, static_cast<int>(service_name.size()),
-                                  service_name.data(), static_cast<int>(method_name.size()),
-                                  method_name.data(), response.size());
-            }
+            note_failure(counters);
+            return send_reply(connection, endpoint, frame, codec::RpcStatus::SERVICE_NOT_FOUND,
+                              Buffer{}, false, 0.0);
         }
+
+        if (entry->async_handler != nullptr) {
+            if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame)) {
+                // The queue is full. The request never reached a handler, so the
+                // caller is told so right away instead of waiting for the pool.
+                note_failure(counters);
+                return send_reply(connection, endpoint, frame, codec::RpcStatus::OVERLOADED,
+                                  Buffer{}, false, 0.0);
+            }
+            return true;
+        }
+
+        // Only the handler call is timed. Framing, socket work and queueing are
+        // deliberately outside the histogram, because operator capacity and
+        // timeout decisions are about service time, not about transport cost.
+        const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
+        const auto started = Clock::now();
+        Expected<Buffer> handled = (*entry->handler)(method_name, frame.payload);
+        const double handler_seconds =
+            timed ? std::chrono::duration<double>(Clock::now() - started).count() : 0.0;
+
+        codec::RpcStatus status = codec::RpcStatus::OK;
+        Buffer response;
+        if (!handled) {
+            status = status_for(handled.error());
+            note_failure(counters);
+            TINYRPC_LOG_WARN("request id=%llu %.*s.%.*s failed: %s", frame.header.request_id,
+                             static_cast<int>(service_name.size()), service_name.data(),
+                             static_cast<int>(method_name.size()), method_name.data(),
+                             std::string(tinyrpc::to_string(handled.error())).c_str());
+        } else {
+            response = std::move(handled.value());
+            TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served (%zu bytes)",
+                              frame.header.request_id, static_cast<int>(service_name.size()),
+                              service_name.data(), static_cast<int>(method_name.size()),
+                              method_name.data(), response.size());
+        }
+
+        return send_reply(connection, endpoint, frame, status, std::move(response), true,
+                          handler_seconds);
+    }
+
+    // Hands one frame to the worker pool and returns whether it was accepted.
+    // The frame's views point into the connection's read buffer, which is reused
+    // as soon as this callback returns, so the payload is copied into a Buffer
+    // owned by the task. Sharing those bytes instead of copying them needs a
+    // refcounted read buffer and is left for a later change.
+    bool dispatch_async(Endpoint& endpoint, const std::shared_ptr<AsyncHandler>& handler,
+                        std::uint64_t connection_id, const codec::Frame& frame) {
+        auto state = std::make_shared<RequestContext::State>();
+        state->service = std::string(frame.service_name.as_string_view());
+        state->method = std::string(frame.method_name.as_string_view());
+        state->request_id = frame.header.request_id;
+
+        const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
+        const auto dispatched = Clock::now();
+        // The completion runs on a worker thread, so it hops back to the reactor
+        // that owns the connection before touching the connection, its counters
+        // or the metrics registry. Captures are per-POD plus a weak reference to
+        // the manager, which keeps a completion that arrives after stop() from
+        // reaching a destroyed manager.
+        state->complete = [this, counters = endpoint.counters.get(),
+                           manager = std::weak_ptr<ConnectionManager>(endpoint.manager),
+                           reactor = endpoint.reactor, connection_id,
+                           request_id = state->request_id, service = state->service,
+                           method = state->method, dispatched, timed](Expected<Buffer>&& result) {
+            reactor->post([this, counters, manager, connection_id, request_id, service, method,
+                           dispatched, timed, result = std::move(result)]() mutable {
+                complete_async(counters, manager, connection_id, request_id, service, method,
+                               std::move(result), dispatched, timed);
+            });
+        };
+
+        const Expected<void> queued =
+            workers_->submit([handler, state, request = Buffer(frame.payload)]() mutable {
+                (*handler)(RequestContext(state), std::move(request));
+            });
+        if (!queued) {
+            TINYRPC_LOG_WARN("worker pool rejected request id=%llu: %s", frame.header.request_id,
+                             std::string(tinyrpc::to_string(queued.error())).c_str());
+            return false;
+        }
+        return true;
+    }
+
+    // Reactor thread: writes the answer of an async request and closes its
+    // inflight window. `dispatched` is when the frame was queued, so the value
+    // recorded in the latency histogram covers queueing as well as the handler
+    // for this path; splitting the two needs its own histogram and is left for a
+    // later change.
+    void complete_async(EndpointCounters* counters, const std::weak_ptr<ConnectionManager>& manager,
+                        std::uint64_t connection_id, std::uint64_t request_id,
+                        const std::string& service, const std::string& method,
+                        Expected<Buffer> result, Clock::time_point dispatched, bool timed) {
+        codec::RpcStatus status = codec::RpcStatus::OK;
+        Buffer response;
+        if (!result) {
+            status = status_for(result.error());
+            note_failure(*counters);
+            TINYRPC_LOG_WARN("request id=%llu %s.%s failed: %s", request_id, service.c_str(),
+                             method.c_str(),
+                             std::string(tinyrpc::to_string(result.error())).c_str());
+        } else {
+            response = std::move(result.value());
+        }
+        const double elapsed =
+            timed ? std::chrono::duration<double>(Clock::now() - dispatched).count() : 0.0;
 
         codec::FrameHeader header;
         header.type = codec::MessageType::UNARY_RESPONSE;
         header.status = status;
-        header.request_id = frame.header.request_id;
+        header.request_id = request_id;
+        const std::shared_ptr<ConnectionManager> owner = manager.lock();
+        if (owner == nullptr) {
+            TINYRPC_LOG_WARN("dropping the reply to request id=%llu: the server is gone",
+                             request_id);
+        } else {
+            const Expected<void> sent = owner->send_response(
+                connection_id, header, BufferView(service.data(), service.size()),
+                BufferView(method.data(), method.size()), response.view());
+            if (!sent && sent.error() != ErrorCode::NOT_FOUND) {
+                TINYRPC_LOG_WARN("reply to request id=%llu failed: %s", request_id,
+                                 std::string(tinyrpc::to_string(sent.error())).c_str());
+            }
+        }
+        // Method level metrics stay on for async services as well, so traffic per
+        // service and method does not silently depend on where the handler runs.
+        counters->inflight.store(counters->inflight.load(std::memory_order_relaxed) - 1,
+                                 std::memory_order_relaxed);
+        note_rpc(*counters, service, method, true, status, elapsed);
+    }
 
+    // Tail shared by every reply path that already incremented inflight.
+    // The counter is decremented after the frame is handed to the socket, so a
+    // graceful shutdown that observes inflight == 0 can assume the answer left.
+    bool send_reply(Connection& connection, Endpoint& endpoint, const codec::Frame& frame,
+                    codec::RpcStatus status, Buffer response, bool routed, double handler_seconds) {
+        codec::FrameHeader header;
+        header.type = codec::MessageType::UNARY_RESPONSE;
+        header.status = status;
+        header.request_id = frame.header.request_id;
         const Expected<void> sent =
             connection.send_frame(header, frame.service_name, frame.method_name, response.view());
+        EndpointCounters& counters = *endpoint.counters;
         counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) - 1,
                                 std::memory_order_relaxed);
-        note_rpc(counters, service_name, method_name, handler != nullptr, status, handler_seconds);
+        note_rpc(counters, frame.service_name.as_string_view(), frame.method_name.as_string_view(),
+                 routed, status, handler_seconds);
         if (!sent) {
             TINYRPC_LOG_WARN("connection id=%llu response send failed: %s", connection.id(),
                              std::string(tinyrpc::to_string(sent.error())).c_str());
@@ -774,7 +1036,15 @@ private:
         return true;
     }
 
-    ConnectionManager::Options options_;
+    // Keeps the pre-Options constructors source compatible: they carry
+    // connection settings only, and a server built that way has no workers.
+    static Options only_connections(ConnectionManager::Options connections) {
+        Options options;
+        options.connections = std::move(connections);
+        return options;
+    }
+
+    Options options_;
     bool owns_reactors_ = false;
     bool failed_ = false;
     std::uint16_t port_ = 0;
@@ -783,12 +1053,9 @@ private:
     net::AcceptDispatcher accept_dispatcher_{1};
     std::vector<Endpoint> endpoints_;
     std::vector<std::thread> threads_;
-
-    struct ServiceEntry {
-        std::string name;
-        std::shared_ptr<Handler> handler;
-    };
-    using ServiceTable = std::vector<ServiceEntry>;
+    // Created in start() and stopped before the reactors: a completion that is
+    // still queued on a worker must find a running reactor to land on.
+    std::unique_ptr<ThreadPool> workers_;
 
     mutable std::mutex handlers_mutex_;  // writers only
     std::shared_ptr<const ServiceTable> handlers_owner_;
