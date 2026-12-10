@@ -30,6 +30,30 @@ downward: a layer may use the layers below it, but never the ones above.
 | IDL | `idl/field_type.hpp`, `idl/descriptor.hpp`, `idl/schema.hpp`, `idl/dynamic_message.hpp`, `idl/parser.hpp`, `idl/binary_codec.hpp`, `idl/generator.hpp` | Schema model, descriptor-driven message codec, IDL parser and code generator | Codec, Base |
 | Metrics | `metrics/registry.hpp` | Counter/gauge/histogram registry with labels and Prometheus rendering | Base |
 
+### 1.1.1 Transport seam
+
+`Connection` does not touch the socket directly. It reads and writes through a
+`net::Transport` (`include/tinyrpc/net/transport.hpp`), and the plain TCP
+implementation is one `recv` / `send` pair with no buffering of its own. The
+interface exists because a TLS record layer has exactly the shape the connection
+already handles: a write may accept only part of what it was given, a read may
+return less than asked for, and a buffering stream may still owe bytes after the
+caller's backlog is empty (`pending_output()`).
+
+The seam is deliberately one interface and one option:
+
+- `Connection` takes a `std::unique_ptr<Transport>` and asks it for `fd()`, so
+  epoll interest and edge re-arming stay where they are.
+- `ConnectionManager::Options::transport_factory` builds the stream for an
+  accepted descriptor; empty means plain TCP. A factory that returns nothing
+  rejects the peer instead of handing the connection a dead descriptor.
+- Nothing in framing, the read buffer, the write backlog, backpressure or the
+  timer wheel knows that transports exist.
+
+TLS itself is **not** implemented and is not planned as part of this phase: no
+OpenSSL dependency, no `TINYRPC_ENABLE_TLS`. What exists is the place it would go,
+so that adding it does not mean rewriting the connection.
+
 ### 1.2 Dependency rules
 
 - `util/`, `constants.hpp`, `error_code.hpp` and `expected.hpp` are leaf
