@@ -862,8 +862,51 @@ private:
         }
     }
 
+    // A PING is answered on the reactor thread: it allocates no worker task,
+    // takes no in-flight slot and is not counted as a request, so a client can
+    // negotiate without moving the request metrics. The answer always carries
+    // this build's own range, which is what lets a peer that shares no version
+    // report what is supported instead of guessing at a closed socket.
+    //
+    // The connection stays open on a rejected offer: the answer has to leave the
+    // socket first, and the peer is the one that decides to hang up.
+    bool handle_ping(Connection& connection, const codec::Frame& frame) {
+        constexpr codec::ProtocolVersionRange local{RPC_PROTOCOL_VERSION_MIN,
+                                                    RPC_PROTOCOL_VERSION_MAX};
+        codec::RpcStatus status = codec::RpcStatus::OK;
+        const Expected<codec::ProtocolVersionRange> offer =
+            codec::decode_version_range(frame.payload);
+        if (!offer) {
+            status = codec::RpcStatus::INVALID_REQUEST;
+            TINYRPC_LOG_WARN("connection id=%llu sent a ping without a usable version range",
+                             connection.id());
+        } else if (!codec::ranges_overlap(*offer, local)) {
+            status = codec::RpcStatus::NOT_SUPPORTED;
+            TINYRPC_LOG_WARN("connection id=%llu speaks protocol %u..%u, this server %u..%u",
+                             connection.id(), offer->min, offer->max, local.min, local.max);
+        }
+
+        std::uint8_t answer[RPC_PING_PAYLOAD_SIZE];
+        codec::encode_version_range(local, answer);
+        codec::FrameHeader header;
+        header.type = codec::MessageType::PING;
+        header.status = status;
+        header.request_id = frame.header.request_id;
+        const Expected<void> sent = connection.send_frame(header, BufferView{}, BufferView{},
+                                                          BufferView(answer, sizeof(answer)));
+        if (!sent) {
+            TINYRPC_LOG_WARN("cannot answer the ping of connection id=%llu: %s", connection.id(),
+                             std::string(tinyrpc::to_string(sent.error())).c_str());
+            return false;
+        }
+        return true;
+    }
+
     bool handle_frame(Connection& connection, const codec::Frame& frame, Endpoint& endpoint) {
         EndpointCounters& counters = *endpoint.counters;
+        if (frame.header.type == codec::MessageType::PING) {
+            return handle_ping(connection, frame);
+        }
         if (frame.header.type != codec::MessageType::UNARY_REQUEST) {
             TINYRPC_LOG_WARN("connection id=%llu sent a non unary request frame", connection.id());
             note_failure(counters);

@@ -82,6 +82,47 @@ inline constexpr bool is_known_rpc_status(std::uint8_t raw) noexcept {
     return raw <= static_cast<std::uint8_t>(RpcStatus::CANCELLED);
 }
 
+// Protocol version range exchanged in a PING frame. Both directions use the same
+// shape, {min u16, max u16} little endian: the client offers what it speaks, the
+// server answers with its own range, and each side derives the version it will
+// use as the top of the overlap.
+struct ProtocolVersionRange {
+    std::uint16_t min = 0;
+    std::uint16_t max = 0;
+};
+
+inline constexpr bool ranges_overlap(const ProtocolVersionRange& a,
+                                     const ProtocolVersionRange& b) noexcept {
+    return a.min <= b.max && b.min <= a.max;
+}
+
+// Top of the overlap: the newest version both sides speak. Only meaningful when
+// ranges_overlap() holds.
+inline constexpr std::uint16_t negotiated_version(const ProtocolVersionRange& a,
+                                                  const ProtocolVersionRange& b) noexcept {
+    return a.max < b.max ? a.max : b.max;
+}
+
+inline void encode_version_range(const ProtocolVersionRange& range, std::uint8_t* output) noexcept {
+    store_u16_le(output, range.min);
+    store_u16_le(output + 2, range.max);
+}
+
+// Requires exactly one PING payload and a well formed range, so a peer cannot
+// send a short range and have the tail read as zero.
+inline Expected<ProtocolVersionRange> decode_version_range(BufferView payload) noexcept {
+    if (payload.size() != RPC_PING_PAYLOAD_SIZE) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
+    ProtocolVersionRange range;
+    range.min = load_u16_le(payload.data());
+    range.max = load_u16_le(payload.data() + 2);
+    if (range.min == 0 || range.max < range.min) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
+    return range;
+}
+
 inline constexpr std::size_t frame_total_size(std::size_t service_name_size,
                                               std::size_t method_name_size,
                                               std::size_t payload_size) noexcept {
@@ -144,16 +185,16 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
     return header;
 }
 
-// Decodes and validates one complete unary frame given an already parsed
-// header. The read path parses the header once to learn the frame size and then
-// decodes the body through this overload instead of re-parsing it.
+// Decodes and validates one complete frame given an already parsed header. The
+// read path parses the header once to learn the frame size and then decodes the
+// body through this overload instead of re-parsing it.
 //
 // The header is assumed to come from decode_frame_header(), so its message type,
 // reserved flags, status and frame_size bound are already validated; only the
 // streaming and END_STREAM rejection that the header check leaves to this layer
-// is re-applied here.
+// is re-applied here, plus the routing a PING must not carry.
 inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input) noexcept {
-    if (is_stream_message_type(header.type) || header.type == MessageType::PING ||
+    if (is_stream_message_type(header.type) ||
         (header.flags & static_cast<std::uint8_t>(FrameFlags::END_STREAM)) != 0U) {
         return ErrorCode::UNSUPPORTED_FRAME_TYPE;
     }
@@ -184,6 +225,11 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input)
         (service_name.empty() || method_name.empty())) {
         return ErrorCode::MALFORMED_FRAME;
     }
+    // A control frame carries no routing: its payload is the whole message, so a
+    // peer that fills in a name is not speaking this protocol.
+    if (header.type == MessageType::PING && (!service_name.empty() || !method_name.empty())) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
     if (body.size() > RPC_FRAME_MAX_PAYLOAD_SIZE) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
@@ -197,7 +243,7 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input)
     return frame;
 }
 
-// Decodes and validates one complete unary frame.
+// Decodes and validates one complete frame.
 //
 // Streaming frames are recognized but rejected with UNSUPPORTED_FRAME_TYPE so a
 // v1 server never misinterprets a future peer and never crashes.
@@ -209,7 +255,7 @@ inline Expected<Frame> decode_frame(BufferView input) noexcept {
     return decode_frame(parsed_header.value(), input);
 }
 
-// Encodes a complete unary frame into output.
+// Encodes a complete frame into output.
 //
 // The frame size is validated before any byte is written, so a rejected encode
 // leaves output untouched.
@@ -232,7 +278,7 @@ inline Expected<Frame> decode_frame(BufferView input) noexcept {
 #endif
 inline Expected<void> encode_frame(const FrameHeader& header, BufferView service_name,
                                    BufferView method_name, BufferView payload, Buffer& output) {
-    if (is_stream_message_type(header.type) || header.type == MessageType::PING) {
+    if (is_stream_message_type(header.type)) {
         return ErrorCode::UNSUPPORTED_FRAME_TYPE;
     }
     if ((header.flags & RPC_FRAME_RESERVED_FLAGS_MASK) != 0U) {
@@ -247,6 +293,10 @@ inline Expected<void> encode_frame(const FrameHeader& header, BufferView service
     }
     if (header.type == MessageType::UNARY_REQUEST &&
         (service_name.empty() || method_name.empty())) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    if (header.type == MessageType::PING && (!service_name.empty() || !method_name.empty() ||
+                                             payload.size() != RPC_PING_PAYLOAD_SIZE)) {
         return ErrorCode::INVALID_ARGUMENT;
     }
 

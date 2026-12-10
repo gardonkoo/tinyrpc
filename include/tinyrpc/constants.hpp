@@ -25,6 +25,17 @@ inline constexpr std::size_t RPC_FRAME_HEADER_SIZE = 20;
 inline constexpr std::size_t RPC_FRAME_MAX_TOTAL_SIZE = 8U * 1024U * 1024U;
 inline constexpr std::size_t RPC_FRAME_MAX_PAYLOAD_SIZE =
     RPC_FRAME_MAX_TOTAL_SIZE - RPC_FRAME_HEADER_SIZE;
+// Payload of a PING frame: the version range the sender speaks, see
+// codec::ProtocolVersionRange. A PING carries no service name, no method name
+// and nothing else.
+inline constexpr std::size_t RPC_PING_PAYLOAD_SIZE = 4;
+// Protocol versions this build speaks, negotiated once per connection with a
+// PING frame. The framing byte above stays 1 while the header layout is
+// unchanged: a later revision keeps this header and turns optional features
+// (metadata TLV, deadline, trace id) on by raising this range, so a peer can
+// still talk to it at the version it knows.
+inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_MIN = 1;
+inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_MAX = 1;
 inline constexpr std::size_t RPC_MAX_SERVICE_NAME_LENGTH = 128;
 inline constexpr std::size_t RPC_MAX_METHOD_NAME_LENGTH = 128;
 inline constexpr std::size_t VARINT_MAX_ENCODED_BYTES = 10;
