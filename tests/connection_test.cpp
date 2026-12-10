@@ -2,6 +2,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -222,6 +223,68 @@ TEST(ConnectionTest, EvictsIdleConnections) {
     EXPECT_TRUE(wait_for([&server] { return server.manager.connection_count() == 0; },
                          std::chrono::seconds(3)));
     EXPECT_EQ(server.manager.idle_closed_count(), 1U);
+}
+
+// A handler that keeps requests outstanding fills the per connection window. At
+// the cap the connection stops reading: the peer is pushed back by TCP instead
+// of queueing unbounded work, and one answer at a time releases one slot and one
+// more buffered frame.
+TEST(ConnectionTest, SuspendsReadsWhenTheInflightWindowIsFull) {
+    constexpr std::size_t kWindow = tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION;
+    std::atomic<std::size_t> handled{0};
+    std::atomic<std::uint64_t> connection_id{0};
+
+    tinyrpc::EpollReactor reactor;
+    tinyrpc::ConnectionManager manager(
+        reactor,
+        [&handled, &connection_id](tinyrpc::Connection& connection, const Frame& frame) {
+            if (frame.header.type != MessageType::UNARY_REQUEST) {
+                return true;
+            }
+            // Stands in for an async dispatch: the request stays outstanding until
+            // the test answers it through the manager.
+            connection.note_request_started();
+            connection_id.store(connection.id());
+            handled.fetch_add(1);
+            return true;
+        },
+        {16, 5000, 50});
+    ASSERT_TRUE(reactor.open().has_value());
+    ASSERT_TRUE(manager.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", manager.port());
+    ASSERT_TRUE(client.has_value());
+
+    tinyrpc::Buffer burst;
+    for (std::uint64_t id = 1; id <= kWindow + 3; ++id) {
+        burst.append(encode_request(id, "x").view());
+    }
+    ASSERT_TRUE(send_all(client->get(), burst.view()));
+
+    ASSERT_TRUE(
+        wait_for([&handled] { return handled.load() == kWindow; }, std::chrono::seconds(2)));
+    // Nothing more is decoded while the window is full, even though the rest of
+    // the burst is already in the read buffer.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(handled.load(), kWindow);
+
+    FrameHeader response;
+    response.type = MessageType::UNARY_RESPONSE;
+    response.request_id = 1;
+    const tinyrpc::Buffer empty;
+    const std::uint64_t id = connection_id.load();
+    reactor.post([&manager, id, response, &empty] {
+        (void)manager.send_response(id, response, tinyrpc::BufferView("echo", 4),
+                                    tinyrpc::BufferView("say", 3), empty.view());
+    });
+
+    EXPECT_TRUE(
+        wait_for([&handled] { return handled.load() == kWindow + 1; }, std::chrono::seconds(2)));
+
+    reactor.stop();
+    loop.join();
+    manager.stop();
 }
 
 }  // namespace
