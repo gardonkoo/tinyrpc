@@ -484,6 +484,7 @@ private:
         MetricSeries* requests = nullptr;
         MetricSeries* failures = nullptr;
         MetricSeries* latency = nullptr;
+        MetricSeries* queue = nullptr;
         std::array<MetricSeries*, static_cast<std::size_t>(codec::RpcStatus::CANCELLED) + 1>
             status{};
         std::vector<MethodHandles> methods;
@@ -629,6 +630,24 @@ private:
         }
         if (method_handles->latency != nullptr) {
             method_handles->latency->observe(handler_seconds);
+        }
+    }
+
+    // Reactor thread: how long an async request waited for a worker. Kept apart
+    // from the handler histograms so a saturated pool reads as queueing rather
+    // than as slow handlers, and labelled by endpoint only to bound cardinality
+    // the same way the endpoint latency is.
+    void note_queue(EndpointCounters& counters, double queue_seconds) {
+        metrics::Registry* registry = metrics_.load(std::memory_order_acquire);
+        if (registry == nullptr) {
+            return;
+        }
+        MetricHandles& handles = handles_for(counters, registry);
+        if (MetricSeries* sample =
+                resolve(*registry, handles.queue, "tinyrpc_rpc_queue_seconds",
+                        "Time an async request waited for a worker, per listening endpoint",
+                        metrics::Registry::Type::Histogram, {{"endpoint", counters.endpoint}})) {
+            sample->observe(queue_seconds);
         }
     }
 
@@ -939,6 +958,11 @@ private:
 
         const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
         const auto dispatched = Clock::now();
+        // Written by the worker when it picks the task up and read by the
+        // completion: an atomic, because a handler is free to answer from yet
+        // another thread. Shared rather than stored in the state, so the
+        // completion never has to hold the state it belongs to.
+        auto queue_micros = std::make_shared<std::atomic<std::uint64_t>>(0);
         // The completion runs on a worker thread, so it hops back to the reactor
         // that owns the connection before touching the connection, its counters
         // or the metrics registry. Captures are per-POD plus a weak reference to
@@ -948,16 +972,24 @@ private:
                            manager = std::weak_ptr<ConnectionManager>(endpoint.manager),
                            reactor = endpoint.reactor, connection_id,
                            request_id = state->request_id, service = state->service,
-                           method = state->method, dispatched, timed](Expected<Buffer>&& result) {
+                           method = state->method, dispatched, timed,
+                           queue_micros](Expected<Buffer>&& result) {
             reactor->post([this, counters, manager, connection_id, request_id, service, method,
-                           dispatched, timed, result = std::move(result)]() mutable {
+                           dispatched, timed, queue_micros, result = std::move(result)]() mutable {
                 complete_async(counters, manager, connection_id, request_id, service, method,
-                               std::move(result), dispatched, timed);
+                               std::move(result), dispatched, timed,
+                               queue_micros->load(std::memory_order_relaxed));
             });
         };
 
-        const Expected<void> queued =
-            workers_->submit([handler, state, request = Buffer(frame.payload)]() mutable {
+        const Expected<void> queued = workers_->submit(
+            [handler, state, queue_micros, dispatched, request = Buffer(frame.payload)]() mutable {
+                const auto picked = Clock::now();
+                queue_micros->store(
+                    static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(picked - dispatched)
+                            .count()),
+                    std::memory_order_relaxed);
                 (*handler)(RequestContext(state), std::move(request));
             });
         if (!queued) {
@@ -969,14 +1001,14 @@ private:
     }
 
     // Reactor thread: writes the answer of an async request and closes its
-    // inflight window. `dispatched` is when the frame was queued, so the value
-    // recorded in the latency histogram covers queueing as well as the handler
-    // for this path; splitting the two needs its own histogram and is left for a
-    // later change.
+    // inflight window. `dispatched` is when the frame was queued and
+    // `queue_micros` when a worker picked it up, so the two histograms split the
+    // wait for a worker from the time the handler itself took.
     void complete_async(EndpointCounters* counters, const std::weak_ptr<ConnectionManager>& manager,
                         std::uint64_t connection_id, std::uint64_t request_id,
                         const std::string& service, const std::string& method,
-                        Expected<Buffer> result, Clock::time_point dispatched, bool timed) {
+                        Expected<Buffer> result, Clock::time_point dispatched, bool timed,
+                        std::uint64_t queue_micros) {
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
         if (!result) {
@@ -990,6 +1022,10 @@ private:
         }
         const double elapsed =
             timed ? std::chrono::duration<double>(Clock::now() - dispatched).count() : 0.0;
+        const double queued = static_cast<double>(queue_micros) / 1'000'000.0;
+        // Service time for this path starts when a worker picked the task up, so
+        // a saturated pool shows up as queueing instead of as slow handlers.
+        const double served = elapsed > queued ? elapsed - queued : 0.0;
 
         codec::FrameHeader header;
         header.type = codec::MessageType::UNARY_RESPONSE;
@@ -1010,9 +1046,14 @@ private:
         }
         // Method level metrics stay on for async services as well, so traffic per
         // service and method does not silently depend on where the handler runs.
+        note_rpc(*counters, service, method, true, status, served);
+        if (timed) {
+            note_queue(*counters, queued);
+        }
+        // Closed after the outcome is recorded, so a caller that sees inflight at
+        // zero also sees this request in the metrics.
         counters->inflight.store(counters->inflight.load(std::memory_order_relaxed) - 1,
                                  std::memory_order_relaxed);
-        note_rpc(*counters, service, method, true, status, elapsed);
     }
 
     // Tail shared by every reply path that already incremented inflight.
