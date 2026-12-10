@@ -187,6 +187,39 @@ enum class RpcStatus : std::uint8_t {
     CANCELLED = 8,
 };
 
+// Maps a local error to the status a peer is told. Lives here rather than in the
+// server because the client needs the same answer for the other direction: an
+// exported client span has to name the outcome of the call it recorded, and two
+// copies of this table would drift apart the first time one side learns a new code.
+inline constexpr RpcStatus to_rpc_status(ErrorCode error) noexcept {
+    switch (error) {
+        case ErrorCode::OK:
+            return RpcStatus::OK;
+        case ErrorCode::SERVICE_NOT_FOUND:
+            return RpcStatus::SERVICE_NOT_FOUND;
+        case ErrorCode::METHOD_NOT_FOUND:
+            return RpcStatus::METHOD_NOT_FOUND;
+        case ErrorCode::DEADLINE_EXCEEDED:
+        case ErrorCode::CONNECTION_TIMEOUT:
+            return RpcStatus::DEADLINE_EXCEEDED;
+        case ErrorCode::OVERLOADED:
+        case ErrorCode::RESOURCE_EXHAUSTED:
+            return RpcStatus::OVERLOADED;
+        case ErrorCode::RPC_CANCELLED:
+            return RpcStatus::CANCELLED;
+        case ErrorCode::INVALID_ARGUMENT:
+        case ErrorCode::MALFORMED_FRAME:
+        case ErrorCode::LIMIT_EXCEEDED:
+            return RpcStatus::INVALID_REQUEST;
+        case ErrorCode::NOT_SUPPORTED:
+        case ErrorCode::UNSUPPORTED_FRAME_TYPE:
+        case ErrorCode::UNSUPPORTED_VERSION:
+            return RpcStatus::NOT_SUPPORTED;
+        default:
+            return RpcStatus::INTERNAL_ERROR;
+    }
+}
+
 struct FrameHeader {
     MessageType type = MessageType::UNARY_REQUEST;
     std::uint8_t flags = 0;

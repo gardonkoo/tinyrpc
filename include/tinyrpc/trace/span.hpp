@@ -11,6 +11,14 @@
 
 namespace tinyrpc::trace {
 
+// Which side of a call produced the span. One hop is recorded by both ends under
+// the same ids, so without this a collector sees two records per call and no way to
+// tell which one came from where.
+enum class SpanKind : std::uint8_t {
+    SERVER = 0,
+    CLIENT = 1,
+};
+
 // One finished request, in the shape an exporter hands on: the ids that tie it to
 // the rest of the trace, what was called, when it started, how long it took and
 // how it ended.
@@ -19,6 +27,7 @@ struct SpanRecord {
     std::uint64_t span_id = 0;
     std::string service;
     std::string method;
+    SpanKind kind = SpanKind::SERVER;
     // Start of the span, unix epoch nanoseconds, from the wall clock: it has to be
     // comparable with the timestamps of other machines.
     std::uint64_t start_unix_ns = 0;
@@ -59,13 +68,14 @@ public:
     std::uint64_t span_id() const noexcept { return span_id_; }
 
     // The record of `service`.`method` finishing with `status` now.
-    SpanRecord record(std::string_view service, std::string_view method,
-                      codec::RpcStatus status) const {
+    SpanRecord record(std::string_view service, std::string_view method, codec::RpcStatus status,
+                      SpanKind kind = SpanKind::SERVER) const {
         SpanRecord record;
         record.trace_id = trace_id_;
         record.span_id = span_id_;
         record.service = std::string(service);
         record.method = std::string(method);
+        record.kind = kind;
         record.start_unix_ns = started_unix_ns_;
         const auto elapsed =
             std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started_).count();

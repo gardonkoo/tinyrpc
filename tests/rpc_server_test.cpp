@@ -1163,4 +1163,134 @@ TEST(RpcServerTraceTest, MintsIdsForAPeerThatSentNone) {
     server.stop();
 }
 
+// The client side of a traced hop: the channel records the call under the ids it
+// sent, and the server records the same hop under the same ids. The kind is what
+// tells the two records apart in a collector.
+TEST(RpcChannelTraceTest, RecordsBothSidesOfOneHop) {
+    RpcServer::Options options;
+    auto server_spans = std::make_shared<CollectingExporter>();
+    options.exporter = server_spans;
+    options.sampler = std::make_shared<tinyrpc::trace::AlwaysOnSampler>();
+    RpcServer server(1, options);
+    ASSERT_TRUE(server.register_service("Echo", echo_service).has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    auto client_spans = std::make_shared<CollectingExporter>();
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    channel.set_trace_pipeline(std::make_shared<tinyrpc::trace::AlwaysOnSampler>(), client_spans);
+
+    tinyrpc::codec::TraceId trace_id{};
+    trace_id.fill(0x5C);
+    channel.set_trace_context(trace_id, 0x5D);
+
+    Buffer request;
+    request.append(std::string_view("hello"));
+    const auto response = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+
+    // The channel exports before call() returns; the server exports on its reactor.
+    const std::vector<tinyrpc::trace::SpanRecord> client = client_spans->snapshot();
+    ASSERT_EQ(client.size(), 1U);
+    EXPECT_EQ(client[0].kind, tinyrpc::trace::SpanKind::CLIENT);
+    EXPECT_EQ(client[0].trace_id, trace_id);
+    EXPECT_EQ(client[0].span_id, 0x5DU);
+    EXPECT_EQ(client[0].status, tinyrpc::codec::RpcStatus::OK);
+
+    ASSERT_TRUE(server_spans->wait_for_count(1));
+    const std::vector<tinyrpc::trace::SpanRecord> server_side = server_spans->snapshot();
+    ASSERT_EQ(server_side.size(), 1U);
+    EXPECT_EQ(server_side[0].kind, tinyrpc::trace::SpanKind::SERVER);
+    EXPECT_EQ(server_side[0].trace_id, client[0].trace_id);
+    EXPECT_EQ(server_side[0].span_id, client[0].span_id);
+
+    server.stop();
+}
+
+// A channel nobody set a context on still produces a traced call: it mints the ids,
+// sends them, and the server picks them up. Without that, outbound tracing would
+// require every call site to invent a trace id first.
+TEST(RpcChannelTraceTest, StartsATraceWhenTheCallerSetNone) {
+    RpcServer::Options options;
+    auto server_spans = std::make_shared<CollectingExporter>();
+    options.exporter = server_spans;
+    RpcServer server(1, options);
+    ASSERT_TRUE(server.register_service("Echo", echo_service).has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    auto client_spans = std::make_shared<CollectingExporter>();
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    channel.set_trace_pipeline(nullptr, client_spans);
+
+    Buffer request;
+    request.append(std::string_view("hello"));
+    const auto response = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+
+    const std::vector<tinyrpc::trace::SpanRecord> client = client_spans->snapshot();
+    ASSERT_EQ(client.size(), 1U);
+    EXPECT_NE(client[0].trace_id, tinyrpc::codec::TraceId{});
+    EXPECT_NE(client[0].span_id, 0U);
+
+    ASSERT_TRUE(server_spans->wait_for_count(1));
+    const std::vector<tinyrpc::trace::SpanRecord> server_side = server_spans->snapshot();
+    ASSERT_EQ(server_side.size(), 1U);
+    // The server span is under the trace the channel minted, which is the whole point
+    // of minting it on the client.
+    EXPECT_EQ(server_side[0].trace_id, client[0].trace_id);
+
+    server.stop();
+}
+
+// A channel whose sampler says no records nothing, and still sends whatever context
+// the caller set: the sampler is about exporting, not about propagating.
+TEST(RpcChannelTraceTest, ExportsNothingWhenTheSamplerSaysNo) {
+    RpcServer server(1);
+    ASSERT_TRUE(server.register_service("Echo", echo_service).has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    auto client_spans = std::make_shared<CollectingExporter>();
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    channel.set_trace_pipeline(std::make_shared<tinyrpc::trace::NeverSampleSampler>(),
+                               client_spans);
+
+    tinyrpc::codec::TraceId trace_id{};
+    trace_id.fill(0x6C);
+    channel.set_trace_context(trace_id, 0x6D);
+
+    Buffer request;
+    request.append(std::string_view("hello"));
+    const auto response = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(client_spans->count(), 0U);
+
+    server.stop();
+}
+
+// A failed call is a span too: the status is the reason to collect client spans in
+// the first place, and the mapping has to agree with what the server would have said.
+TEST(RpcChannelTraceTest, RecordsAFailedCallWithItsStatus) {
+    RpcServer server(1);
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    auto client_spans = std::make_shared<CollectingExporter>();
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    channel.set_trace_pipeline(std::make_shared<tinyrpc::trace::AlwaysOnSampler>(), client_spans);
+
+    Buffer request;
+    const auto response = channel.call("Missing", "Any", request.view());
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), ErrorCode::SERVICE_NOT_FOUND);
+
+    const std::vector<tinyrpc::trace::SpanRecord> client = client_spans->snapshot();
+    ASSERT_EQ(client.size(), 1U);
+    EXPECT_EQ(client[0].status, tinyrpc::codec::RpcStatus::SERVICE_NOT_FOUND);
+    EXPECT_EQ(client[0].kind, tinyrpc::trace::SpanKind::CLIENT);
+
+    server.stop();
+}
+
 }  // namespace

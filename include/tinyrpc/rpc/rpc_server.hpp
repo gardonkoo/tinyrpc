@@ -734,32 +734,6 @@ private:
     };
     using ServiceTable = std::vector<ServiceEntry>;
 
-    static codec::RpcStatus status_for(ErrorCode error) noexcept {
-        switch (error) {
-            case ErrorCode::SERVICE_NOT_FOUND:
-                return codec::RpcStatus::SERVICE_NOT_FOUND;
-            case ErrorCode::METHOD_NOT_FOUND:
-                return codec::RpcStatus::METHOD_NOT_FOUND;
-            case ErrorCode::DEADLINE_EXCEEDED:
-                return codec::RpcStatus::DEADLINE_EXCEEDED;
-            case ErrorCode::OVERLOADED:
-            case ErrorCode::RESOURCE_EXHAUSTED:
-                return codec::RpcStatus::OVERLOADED;
-            case ErrorCode::RPC_CANCELLED:
-                return codec::RpcStatus::CANCELLED;
-            case ErrorCode::INVALID_ARGUMENT:
-            case ErrorCode::MALFORMED_FRAME:
-            case ErrorCode::LIMIT_EXCEEDED:
-                return codec::RpcStatus::INVALID_REQUEST;
-            case ErrorCode::NOT_SUPPORTED:
-            case ErrorCode::UNSUPPORTED_FRAME_TYPE:
-            case ErrorCode::UNSUPPORTED_VERSION:
-                return codec::RpcStatus::NOT_SUPPORTED;
-            default:
-                return codec::RpcStatus::INTERNAL_ERROR;
-        }
-    }
-
     const ServiceEntry* find_entry(std::string_view service) const noexcept {
         const ServiceTable* table = handlers_ptr_.load(std::memory_order_acquire);
         if (table == nullptr) {
@@ -1042,7 +1016,7 @@ private:
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
         if (!handled) {
-            status = status_for(handled.error());
+            status = codec::to_rpc_status(handled.error());
             note_failure(counters);
             TINYRPC_LOG_WARN("request id=%llu %.*s.%.*s failed: %s%s", frame.header.request_id,
                              static_cast<int>(service_name.size()), service_name.data(),
@@ -1175,7 +1149,7 @@ private:
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
         if (!result) {
-            status = status_for(result.error());
+            status = codec::to_rpc_status(result.error());
             note_failure(*counters);
             TINYRPC_LOG_WARN(
                 "request id=%llu %s.%s failed: %s%s", request_id, service.c_str(), method.c_str(),
@@ -1319,7 +1293,8 @@ private:
         if (!span.sampled() || options_.exporter == nullptr) {
             return;
         }
-        options_.exporter->export_span(span.record(service, method, status));
+        options_.exporter->export_span(
+            span.record(service, method, status, trace::SpanKind::SERVER));
     }
 
     // A connection remembers the version its PING settled, so a peer that promised

@@ -92,7 +92,16 @@ TEST(TraceSpanTest, RecordsTheIdsTheOutcomeAndTheTime) {
     EXPECT_EQ(record.service, "Echo");
     EXPECT_EQ(record.method, "Call");
     EXPECT_EQ(record.status, RpcStatus::OK);
+    EXPECT_EQ(record.kind, tinyrpc::trace::SpanKind::SERVER);
     EXPECT_GT(record.start_unix_ns, 0U);
+}
+
+TEST(TraceSpanTest, RecordsWhichSideOfTheCallItCameFrom) {
+    const Span span(id_with_first_byte(0x03), 0x11, true);
+    EXPECT_EQ(span.record("Echo", "Call", RpcStatus::OK, tinyrpc::trace::SpanKind::CLIENT).kind,
+              tinyrpc::trace::SpanKind::CLIENT);
+    EXPECT_EQ(span.record("Echo", "Call", RpcStatus::OK, tinyrpc::trace::SpanKind::SERVER).kind,
+              tinyrpc::trace::SpanKind::SERVER);
 }
 
 TEST(TraceSpanTest, ASpanTheSamplerDroppedStillCarriesItsIds) {
@@ -132,6 +141,7 @@ TEST(TraceExporterTest, LineExporterWritesOneLinePerSpan) {
     record.start_unix_ns = 1'700'000'000'000'000'000ULL;
     record.duration_ns = 42;
     record.status = RpcStatus::DEADLINE_EXCEEDED;
+    record.kind = tinyrpc::trace::SpanKind::CLIENT;
 
     exporter.export_span(record);
     exporter.export_span(record);
@@ -148,6 +158,7 @@ TEST(TraceExporterTest, LineExporterWritesOneLinePerSpan) {
     EXPECT_NE(text.find("span=0000000000000099"), std::string::npos) << text;
     EXPECT_NE(text.find("service=Echo method=Call"), std::string::npos) << text;
     EXPECT_NE(text.find("status=deadline_exceeded"), std::string::npos) << text;
+    EXPECT_NE(text.find("kind=client"), std::string::npos) << text;
     EXPECT_NE(text.find("duration_ns=42"), std::string::npos) << text;
 }
 

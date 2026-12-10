@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +19,9 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/trace/exporter.hpp"
+#include "tinyrpc/trace/sampler.hpp"
+#include "tinyrpc/trace/span.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -52,59 +56,37 @@ public:
         if (service.empty() || method.empty()) {
             return ErrorCode::INVALID_ARGUMENT;
         }
-        const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
-        const auto deadline = Clock::now() + std::chrono::milliseconds(budget);
+        // The ids this call travels under: the caller's context when it set one,
+        // fresh ones otherwise. Minting on the client is what lets a deployment trace
+        // outbound calls without touching every call site, and the server span lands
+        // under the same trace without the caller naming it. Without an exporter the
+        // ids stay zero, so an untraced channel puts nothing new on the wire.
+        const codec::TraceId trace_id =
+            trace_id_.has_value() ? *trace_id_
+                                  : (tracing() ? trace::new_trace_id() : codec::TraceId{});
+        const std::uint64_t span_id =
+            span_id_.has_value() ? *span_id_ : (tracing() ? trace::new_span_id() : 0);
+        const trace::Span span = begin_span(trace_id, span_id);
 
-        const Expected<void> connected = ensure_connected(deadline);
-        if (!connected) {
-            return connected.error();
-        }
-        const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
-        if (!negotiated) {
-            return negotiated.error();
-        }
-
-        const std::uint64_t request_id = next_request_id_++;
-        codec::FrameHeader header;
-        header.type = codec::MessageType::UNARY_REQUEST;
-        header.request_id = request_id;
-
-        // The deadline and the trace context travel in the metadata block, which
-        // only goes out when the peer speaks version 2: a version 1 server would
-        // reject the flag, so the channel downgrades to the bare payload instead
-        // of failing the call.
-        const codec::FrameMetadata metadata = call_metadata(*negotiated, budget);
-
-        Buffer encoded;
-        const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
-                                                          BufferView(method), request, encoded);
-        if (!framed) {
-            return framed.error();
-        }
-        const Expected<void> sent = send_all(encoded.view(), deadline);
-        if (!sent) {
-            close();
-            return sent.error();
-        }
-
-        Expected<Incoming> incoming =
-            receive_frame(codec::MessageType::UNARY_RESPONSE, request_id, deadline);
-        if (!incoming) {
-            // A framing or timeout failure leaves the stream unusable.
-            if (incoming.error() == ErrorCode::CONNECTION_TIMEOUT ||
-                incoming.error() == ErrorCode::MALFORMED_FRAME ||
-                incoming.error() == ErrorCode::TRUNCATED ||
-                incoming.error() == ErrorCode::CONNECTION_CLOSED) {
-                close();
-            }
-            return incoming.error();
-        }
-        const Expected<void> status = check_status(incoming->status);
-        if (!status) {
-            return status.error();
-        }
-        return std::move(incoming->payload);
+        Expected<Buffer> result =
+            call_once(service, method, request, timeout_ms, trace_id, span_id);
+        export_span(span, service, method, result);
+        return result;
     }
+
+    // Span pipeline of this channel. The exporter is the switch, the same way it is
+    // on the server: with none set a call produces no span, mints no ids and sends
+    // only the context the caller set.
+    //
+    // Exports run on the calling thread, not on a reactor, so a sink here may block
+    // without stalling anyone else — the opposite of what a server exporter may do.
+    void set_trace_pipeline(std::shared_ptr<trace::Sampler> sampler,
+                            std::shared_ptr<trace::Exporter> exporter) noexcept {
+        sampler_ = std::move(sampler);
+        exporter_ = std::move(exporter);
+    }
+
+    bool tracing() const noexcept { return exporter_ != nullptr; }
 
     void close() noexcept {
         socket_.reset();
@@ -147,10 +129,95 @@ public:
     std::uint16_t port() const noexcept { return port_; }
 
 private:
+    // One call, with the ids it travels under decided by the caller. Kept apart from
+    // call() so the span has exactly one place to start and one place to end, instead
+    // of an export on every early return.
+    Expected<Buffer> call_once(std::string_view service, std::string_view method,
+                               BufferView request, std::uint32_t timeout_ms,
+                               const codec::TraceId& trace_id, std::uint64_t span_id) {
+        const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(budget);
+
+        const Expected<void> connected = ensure_connected(deadline);
+        if (!connected) {
+            return connected.error();
+        }
+        const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
+        if (!negotiated) {
+            return negotiated.error();
+        }
+
+        const std::uint64_t request_id = next_request_id_++;
+        codec::FrameHeader header;
+        header.type = codec::MessageType::UNARY_REQUEST;
+        header.request_id = request_id;
+
+        // The deadline and the trace context travel in the metadata block, which
+        // only goes out when the peer speaks version 2: a version 1 server would
+        // reject the flag, so the channel downgrades to the bare payload instead
+        // of failing the call.
+        const codec::FrameMetadata metadata = call_metadata(*negotiated, budget, trace_id, span_id);
+
+        Buffer encoded;
+        const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
+                                                          BufferView(method), request, encoded);
+        if (!framed) {
+            return framed.error();
+        }
+        const Expected<void> sent = send_all(encoded.view(), deadline);
+        if (!sent) {
+            close();
+            return sent.error();
+        }
+
+        Expected<Incoming> incoming =
+            receive_frame(codec::MessageType::UNARY_RESPONSE, request_id, deadline);
+        if (!incoming) {
+            // A framing or timeout failure leaves the stream unusable.
+            if (incoming.error() == ErrorCode::CONNECTION_TIMEOUT ||
+                incoming.error() == ErrorCode::MALFORMED_FRAME ||
+                incoming.error() == ErrorCode::TRUNCATED ||
+                incoming.error() == ErrorCode::CONNECTION_CLOSED) {
+                close();
+            }
+            return incoming.error();
+        }
+        const Expected<void> status = check_status(incoming->status);
+        if (!status) {
+            return status.error();
+        }
+        return std::move(incoming->payload);
+    }
+
+    // Inactive unless an exporter is attached, and inactive when the sampler drops
+    // the trace. The ids are minted by the caller either way, because the server's
+    // span is derived from them.
+    trace::Span begin_span(const codec::TraceId& trace_id, std::uint64_t span_id) const {
+        if (exporter_ == nullptr) {
+            return trace::Span{};
+        }
+        const bool sampled = sampler_ == nullptr ? true : sampler_->should_sample(trace_id);
+        return trace::Span(trace_id, span_id, sampled);
+    }
+
+    // The client side of one hop. Recorded with the same ids the server will use, so
+    // the two records line up in a collector and can be told apart by their kind.
+    void export_span(const trace::Span& span, std::string_view service, std::string_view method,
+                     const Expected<Buffer>& result) const {
+        if (!span.sampled() || exporter_ == nullptr) {
+            return;
+        }
+        const codec::RpcStatus status =
+            result.has_value() ? codec::RpcStatus::OK : codec::to_rpc_status(result.error());
+        exporter_->export_span(span.record(service, method, status, trace::SpanKind::CLIENT));
+    }
+
     // Metadata for one request. The deadline is the absolute end of this call's
     // budget, so a request that sat in a queue on the way is recognized as stale
     // instead of getting a fresh full timeout on arrival.
-    codec::FrameMetadata call_metadata(std::uint16_t negotiated, std::uint32_t budget) const {
+    codec::FrameMetadata call_metadata(std::uint16_t negotiated, std::uint32_t budget,
+                                       const codec::TraceId& trace_id,
+                                       std::uint64_t span_id) const {
         codec::FrameMetadata metadata;
         if (negotiated < RPC_PROTOCOL_VERSION_METADATA) {
             return metadata;
@@ -159,8 +226,16 @@ private:
         const auto now_ms = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
         metadata.deadline_unix_ms = now_ms + budget;
-        metadata.trace_id = trace_id_;
-        metadata.span_id = span_id_;
+        // Zero is what "none" looks like on the wire, so an untraced channel that was
+        // never given a context adds nothing to the block. The two ids are decided
+        // separately because a forwarded context may name a trace without naming a
+        // span, and dropping the trace then would break the chain.
+        if (trace_id != codec::TraceId{}) {
+            metadata.trace_id = trace_id;
+        }
+        if (span_id != 0) {
+            metadata.span_id = span_id;
+        }
         return metadata;
     }
 
@@ -382,6 +457,8 @@ private:
     std::optional<std::uint16_t> negotiated_version_;
     std::optional<codec::TraceId> trace_id_;
     std::optional<std::uint64_t> span_id_;
+    std::shared_ptr<trace::Sampler> sampler_;
+    std::shared_ptr<trace::Exporter> exporter_;
 };
 
 }  // namespace tinyrpc::rpc
