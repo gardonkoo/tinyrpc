@@ -889,6 +889,9 @@ private:
                 return send_reply(connection, endpoint, frame, codec::RpcStatus::OVERLOADED,
                                   Buffer{}, false, 0.0);
             }
+            // Fills one slot of the per connection window. The decode loop stops
+            // reading once it is full; the answering completion reopens it.
+            connection.note_request_started();
             return true;
         }
 

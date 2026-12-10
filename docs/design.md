@@ -124,6 +124,12 @@ downward: a layer may use the layers below it, but never the ones above.
   recorded in `tinyrpc_rpc_endpoint_handler_seconds` and
   `tinyrpc_rpc_handler_seconds` spans dispatch to completion. Splitting the two
   needs a dedicated queueing histogram.
+- Each connection has an in-flight window of
+  `SERVER_MAX_INFLIGHT_PER_CONNECTION` async requests (see 5.2). Dispatch fills
+  a slot, the answering completion releases it; when the window is full the
+  decode loop stops and the connection drops `EPOLLIN`, so the peer sees TCP
+  backpressure instead of an ever growing queue. Requests are never dropped
+  because of the window.
 - `inflight` is incremented on dispatch and decremented in the completion, both
   on the reactor thread, so `shutdown()` waits for an async request exactly as
   it waits for a synchronous one. `stop()` is the hard path: it stops the pool
@@ -298,6 +304,13 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
 - The business thread pool queue holds at most
   `THREAD_POOL_MAX_PENDING_TASK_COUNT = 65536` pending tasks; a full queue
   rejects the task fast with `RESOURCE_EXHAUSTED`.
+- One connection may have at most
+  `SERVER_MAX_INFLIGHT_PER_CONNECTION = 64` requests inside an async handler.
+  At the cap the connection stops reading (`EPOLLIN` cleared, edge detection
+  re-armed when reading resumes) and the rest of the burst waits in the read
+  buffer, so a single peer is pushed back by TCP instead of queueing unbounded
+  work; an answer reopens the window and drains the buffered frames. Sync
+  handlers never occupy a slot.
 - The logger queue holds `LOG_RING_BUFFER_CAPACITY = 8192` records. When it
   is full the producer blocks briefly (bounded by `LOG_FLUSH_INTERVAL_MS`)
   waiting for space; write failures are counted in `dropped_count()`.
