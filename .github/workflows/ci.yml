@@ -1,0 +1,96 @@
+# Continuous integration.
+#
+# The gates mirror what proj.rules section 13 asks a change to pass: the unit
+# tests in Release, ASAN and TSAN, plus the formatting and unused-include
+# checks. The build itself is always driven through scripts/build.sh so a
+# developer and CI configure the same way.
+#
+# Two details are runner specific and deliberate:
+#   * TSAN needs `setarch -R` on current kernels, otherwise the sanitizer aborts
+#     with "unexpected memory mapping" before a single test runs.
+#   * clang-format is pinned to the major version in .clang-format users run
+#     locally (18); a different major reflows unrelated lines.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  format:
+    name: clang-format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format-18
+
+      - name: Check formatting
+        run: |
+          mapfile -d '' files < <(git ls-files -z -- '*.hpp' '*.cpp' '*.cc' '*.cxx')
+          echo "checking ${#files[@]} file(s)"
+          clang-format-18 --dry-run -Werror "${files[@]}"
+
+  test:
+    name: ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [release, asan, tsan]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ cmake make util-linux
+
+      - name: Build and test
+        run: |
+          case "${{ matrix.mode }}" in
+            release|asan)
+              bash scripts/build.sh "${{ matrix.mode }}"
+              ;;
+            tsan)
+              setarch "$(uname -m)" -R bash scripts/build.sh tsan
+              ;;
+            *)
+              echo "unknown mode: ${{ matrix.mode }}" >&2
+              exit 2
+              ;;
+          esac
+
+  includes:
+    name: include-what-you-use
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          # clang provides the resource headers IWYU parses against; the IWYU
+          # binary itself is fetched and checksum verified by the build.
+          sudo apt-get install -y --no-install-recommends \
+            g++ cmake make clang
+
+      - name: Check for unused includes
+        run: bash scripts/build.sh iwyu
