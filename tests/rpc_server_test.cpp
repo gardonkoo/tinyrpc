@@ -376,6 +376,56 @@ TEST_F(RpcServerAsyncTest, ShutdownWaitsForAnAsyncReply) {
     EXPECT_EQ(result.value().to_string(), "late");
 }
 
+// The async path reports two histograms, so a scrape can tell a saturated pool
+// (queueing grows) from slow handlers (service time grows).
+TEST_F(RpcServerAsyncTest, SplitsQueueingFromHandlerTime) {
+    ASSERT_TRUE(
+        server_
+            ->register_async_service("Echo", [](RpcServer::RequestContext context,
+                                                Buffer request) { context.reply(Buffer(request)); })
+            .has_value());
+    run();
+
+    tinyrpc::metrics::Registry registry;
+    server_->set_metrics(&registry);
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    Buffer request;
+    request.append(std::string_view("hello"));
+    const auto response = channel.call("Echo", "Ping", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+
+    // The reply reaches the caller before the completion records its metrics, but
+    // the window closes after them, so waiting for it makes the scrape below
+    // deterministic.
+    for (int spin = 0; spin < 200 && server_->inflight_requests() != 0; ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(server_->inflight_requests(), 0U);
+    const std::string endpoint = "127.0.0.1:" + std::to_string(server_->port());
+    const std::string rendered = registry.render();
+    server_->set_metrics(nullptr);
+    // Join the reactor before the registry dies: the completion records the
+    // sample from that thread, and only the join orders those writes before the
+    // destructor of the registry that owns the series.
+    reactor_.stop();
+    if (loop_.joinable()) {
+        loop_.join();
+    }
+
+    EXPECT_NE(rendered.find("# TYPE tinyrpc_rpc_queue_seconds histogram"), std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_queue_seconds_count{endpoint=\"" + endpoint + "\"} 1"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_queue_seconds_bucket{endpoint=\"" + endpoint +
+                            "\",le=\"+Inf\"} 1"),
+              std::string::npos);
+    // Handler time excludes the wait for a worker, and one call is still one
+    // sample there.
+    EXPECT_NE(rendered.find("tinyrpc_rpc_endpoint_handler_seconds_count{endpoint=\"" + endpoint +
+                            "\"} 1"),
+              std::string::npos);
+}
+
 TEST(RpcServerAsyncRegistrationTest, RequiresWorkerThreads) {
     EpollReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
