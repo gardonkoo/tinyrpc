@@ -490,6 +490,28 @@ Buffer encode_ping(std::uint64_t request_id, tinyrpc::codec::ProtocolVersionRang
     return encoded;
 }
 
+// One unary request carrying the metadata block a version 2 caller sends, so the
+// server's deadline check runs over a real socket instead of on a hand built
+// frame.
+Buffer encode_request_with_deadline(std::uint64_t request_id, std::uint64_t deadline_unix_ms) {
+    tinyrpc::codec::FrameMetadata metadata;
+    metadata.deadline_unix_ms = deadline_unix_ms;
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    header.request_id = request_id;
+    Buffer encoded;
+    const auto result = tinyrpc::codec::encode_frame(
+        header, metadata, BufferView("Echo"), BufferView("Echo"), BufferView("hello"), encoded);
+    (void)result;
+    return encoded;
+}
+
+std::uint64_t now_unix_ms() {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
 // A PING is answered on the reactor thread before any routing happens, so a
 // client can learn the server's protocol range without touching the request
 // path or the request metrics.
@@ -537,7 +559,10 @@ TEST(RpcServerPingTest, RejectsAnIncompatibleRange) {
 
     auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
     ASSERT_TRUE(client.has_value());
-    const Buffer ping = encode_ping(11, {2, 3});
+    // Above the server's range, derived from the constants so that raising the
+    // supported range cannot silently turn this into an overlapping offer.
+    const auto above = static_cast<std::uint16_t>(tinyrpc::RPC_PROTOCOL_VERSION_MAX + 1);
+    const Buffer ping = encode_ping(11, {above, static_cast<std::uint16_t>(above + 1)});
     ASSERT_EQ(::send(client->get(), ping.data(), ping.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(ping.size()));
 
@@ -584,6 +609,89 @@ TEST(RpcServerPingTest, ChannelNegotiatesOnTheFirstCall) {
     EXPECT_EQ(*channel.negotiated_version(), tinyrpc::RPC_PROTOCOL_VERSION_MAX);
     // The negotiation frame is not a request.
     EXPECT_EQ(server.request_count(), 1U);
+
+    server.stop();
+}
+
+// A request whose deadline already passed is answered without reaching the
+// handler: the caller stopped waiting before the frame arrived, so running it
+// would only take a slot from a live call. A deadline still in the future is
+// served normally, which is what makes the first case about the deadline rather
+// than about the metadata block being rejected.
+TEST(RpcServerMetadataTest, AnswersAnExpiredDeadlineWithoutDispatching) {
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    std::atomic<int> handled{0};
+    const auto echo = [&handled](std::string_view, BufferView request) -> Expected<Buffer> {
+        handled.fetch_add(1);
+        Buffer response;
+        response.append(request);
+        return response;
+    };
+    ASSERT_TRUE(server.register_service("Echo", echo).has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(client.has_value());
+
+    const Buffer expired = encode_request_with_deadline(31, now_unix_ms() - 1000);
+    ASSERT_EQ(::send(client->get(), expired.data(), expired.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(expired.size()));
+    tinyrpc::codec::FrameHeader header;
+    std::string payload;
+    ASSERT_TRUE(read_frame(client->get(), header, payload));
+    EXPECT_EQ(header.type, tinyrpc::codec::MessageType::UNARY_RESPONSE);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::DEADLINE_EXCEEDED);
+    EXPECT_EQ(header.request_id, 31U);
+    EXPECT_EQ(handled.load(), 0);
+
+    const Buffer fresh = encode_request_with_deadline(32, now_unix_ms() + 30000);
+    ASSERT_EQ(::send(client->get(), fresh.data(), fresh.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(fresh.size()));
+    ASSERT_TRUE(read_frame(client->get(), header, payload));
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OK);
+    EXPECT_EQ(header.request_id, 32U);
+    EXPECT_EQ(payload, "hello");
+    EXPECT_EQ(handled.load(), 1);
+
+    client->reset();
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+// The channel attaches its own call deadline once the peer speaks version 2, so a
+// plain call over the negotiated connection still succeeds and the version is
+// what the range says, not what the caller assumed.
+TEST(RpcServerMetadataTest, ChannelSendsMetadataOnlyAtVersionTwo) {
+    RpcServer server(1);
+    const auto echo = [](std::string_view, BufferView request) -> Expected<Buffer> {
+        Buffer response;
+        response.append(request);
+        return response;
+    };
+    ASSERT_TRUE(server.register_service("Echo", echo).has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    tinyrpc::codec::TraceId trace_id{};
+    trace_id[0] = 0x5A;
+    channel.set_trace_context(trace_id, 0x99ULL);
+
+    Buffer request;
+    request.append(std::string_view("with trace"));
+    const auto response = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response->to_string(), "with trace");
+    EXPECT_EQ(*channel.negotiated_version(), tinyrpc::RPC_PROTOCOL_VERSION_METADATA);
+
+    channel.clear_trace_context();
+    const auto untraced = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(untraced.has_value()) << std::string(tinyrpc::to_string(untraced.error()));
+    EXPECT_EQ(untraced->to_string(), "with trace");
 
     server.stop();
 }
