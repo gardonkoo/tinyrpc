@@ -5,8 +5,10 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <optional>
+#include <string>
 
 #include "tinyrpc/codec/endian.hpp"
 #include "tinyrpc/codec/varint.hpp"
@@ -207,6 +209,44 @@ struct Frame {
 
 inline constexpr bool has_metadata_flag(const FrameHeader& header) noexcept {
     return (header.flags & static_cast<std::uint8_t>(FrameFlags::HAS_METADATA)) != 0U;
+}
+
+// Trace context for a call made while serving `parent`: the trace id travels
+// unchanged, the span id names the new hop. A caller that has no trace id of its
+// own passes an empty metadata and gets an empty result, so propagation stays
+// opt in at every level.
+inline FrameMetadata child_metadata(const FrameMetadata& parent, std::uint64_t span_id) noexcept {
+    FrameMetadata child;
+    child.trace_id = parent.trace_id;
+    child.span_id = span_id;
+    return child;
+}
+
+// " trace=<32 hex> span=<16 hex>" for a request scoped log line, or an empty
+// string when the peer sent neither. Callers place it at the end of a format
+// string as %s; the logger only formats when its level is enabled, so a disabled
+// level pays nothing for this.
+inline std::string trace_log_fields(const FrameMetadata& metadata) {
+    if (!metadata.trace_id.has_value() && !metadata.span_id.has_value()) {
+        return {};
+    }
+    std::string fields;
+    fields.reserve(64);
+    if (metadata.trace_id.has_value()) {
+        fields += " trace=";
+        for (const std::uint8_t byte : *metadata.trace_id) {
+            char pair[3];
+            std::snprintf(pair, sizeof(pair), "%02x", byte);
+            fields += pair;
+        }
+    }
+    if (metadata.span_id.has_value()) {
+        char span[24];
+        std::snprintf(span, sizeof(span), " span=%016llx",
+                      static_cast<unsigned long long>(*metadata.span_id));
+        fields += span;
+    }
+    return fields;
 }
 
 inline constexpr bool is_stream_message_type(MessageType type) noexcept {

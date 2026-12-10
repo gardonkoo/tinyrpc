@@ -126,6 +126,16 @@ public:
         span_id_.reset();
     }
 
+    // Adopts the trace context of the request being served, which is what makes
+    // one trace span several hops: a handler that calls out passes
+    // `codec::child_metadata(context.metadata(), new_span_id)` here, so the
+    // downstream call carries the same trace id under a new span. Metadata with no
+    // trace id clears the context instead of inventing one.
+    void set_trace_context(const codec::FrameMetadata& metadata) noexcept {
+        trace_id_ = metadata.trace_id;
+        span_id_ = metadata.span_id;
+    }
+
     bool connected() const noexcept { return socket_.valid(); }
 
     // Version agreed on the current connection; empty before the first
