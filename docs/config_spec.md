@@ -7,8 +7,8 @@ and ranges are taken from `include/tinyrpc/config/ini.hpp`,
 `include/tinyrpc/rpc/connection_pool.hpp`,
 `include/tinyrpc/net/connection_manager.hpp`,
 `include/tinyrpc/concurrency/thread_pool.hpp`,
-`include/tinyrpc/memory/memory_pool.hpp`, `include/tinyrpc/log/logger.hpp`
-and `include/tinyrpc/http/admin_server.hpp`.
+`include/tinyrpc/memory/memory_pool.hpp`, `include/tinyrpc/log/logger.hpp`,
+`include/tinyrpc/trace/config.hpp` and `include/tinyrpc/http/admin_server.hpp`.
 
 ## 1. INI dialect
 
@@ -46,6 +46,12 @@ deliberately small INI dialect:
 - `get_bool(section, key)` accepts `true` / `1` / `yes` / `on` and
   `false` / `0` / `no` / `off` case-insensitively; anything else is
   `CONFIG_PARSE_ERROR`.
+- `get_double(section, key)` parses a decimal floating point value with the
+  same arithmetic grammar as `strtod` minus leading whitespace (`0.25`,
+  `1`, `1e-3`). Junk is `CONFIG_PARSE_ERROR`; a value the `double` cannot
+  hold is `CONFIG_VALUE_OUT_OF_RANGE`. `inf` / `nan` parse successfully
+  because they are valid doubles — rejecting them is the caller's decision,
+  and the one ratio setting in this library does reject them.
 - Document-level overloads (file, line, section, key count) fail with
   `LIMIT_EXCEEDED`; a malformed line fails with `CONFIG_PARSE_ERROR`.
 
@@ -105,7 +111,49 @@ Sample file: `examples/client.ini`.
 | `request_timeout_ms` | integer | 3000 (`CLIENT_DEFAULT_REQUEST_TIMEOUT_MS`) | Per-call deadline; 0 normalized to default | `ConnectionPoolOptions.request_timeout_ms` |
 | `idle_timeout_ms` | integer | 30000 (`CLIENT_CONNECTION_IDLE_TIMEOUT_MS`) | Channels idle past this are closed instead of reused | `ConnectionPoolOptions.idle_timeout_ms` |
 
-### 2.6 HTTP server keep-alive (programmatic interface only)
+### 2.6 Trace section `[trace]`
+
+Sample file: `examples/server.ini`. Parsed by `trace::parse_trace_options`
+(`include/tinyrpc/trace/config.hpp`) and turned into a pipeline by
+`trace::make_trace_pipeline`; `RpcServer::Options` takes the two halves as
+`sampler` / `exporter`, `RpcClient::set_trace_pipeline` takes the same pair.
+The section is optional — a document without it is a disabled pipeline with the
+defaults below.
+
+| Key | Type | Default | Range / notes | Component |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | The switch. Off means no span, no minted id and no extra clock read on the request path | `TraceOptions::enabled` |
+| `endpoint` | string | none | `host:port` of the OTLP/HTTP collector; required once `enabled` is true, port 1..65535. Host is what `http::HttpClient` accepts, an IPv4 literal | `TraceOptions::endpoint` |
+| `service_name` | string | `tinyrpc` | 1..128 bytes (`TRACE_MAX_SERVICE_NAME_LENGTH`); written as the `service.name` resource attribute | `OtlpHttpExporterOptions::service_name` |
+| `path` | string | `/v1/traces` | Must start with `/`, 1..256 bytes (`TRACE_MAX_HTTP_PATH_LENGTH`); OTLP/HTTP carries the signal in the path | `OtlpHttpExporterOptions::path` |
+| `sample_ratio` | double | 1.0 | 0..1, finite; quantized to 1/10000 (`TRACE_SAMPLE_BUCKET_COUNT`). 0 and 1 pick a sampler that skips the hash | `RatioSampler` / `AlwaysOnSampler` / `NeverSampleSampler` |
+| `batch_max_spans` | integer | 256 (`TRACE_BATCH_MAX_SPANS`) | 1..4096 (`TRACE_CONFIG_MAX_BATCH_SPANS`); records per POST | `BatchExporterOptions::max_batch` |
+| `batch_queue_max_spans` | integer | 8192 (`TRACE_BATCH_QUEUE_MAX_SPANS`) | At least `batch_max_spans`, at most 65536 (`TRACE_CONFIG_MAX_QUEUE_SPANS`); a full queue drops and counts | `BatchExporterOptions::max_queue` |
+| `flush_interval_ms` | integer | 500 (`TRACE_BATCH_FLUSH_INTERVAL_MS`) | 1..60000 (`TRACE_CONFIG_MAX_FLUSH_INTERVAL_MS`); longest a span waits in an idle process | `BatchExporterOptions::flush_interval_ms` |
+| `connect_timeout_ms` | integer | 1000 (`CLIENT_DEFAULT_CONNECT_TIMEOUT_MS`) | 1..60000 (`TRACE_CONFIG_MAX_HTTP_TIMEOUT_MS`); connect deadline of one POST | `HttpClientOptions::connect_timeout_ms` |
+| `request_timeout_ms` | integer | 3000 (`CLIENT_DEFAULT_REQUEST_TIMEOUT_MS`) | 1..60000; write and read deadline of one POST | `HttpClientOptions::write_timeout_ms` / `read_timeout_ms` |
+
+Notes:
+
+- A key that is present but unreadable fails the section
+  (`CONFIG_PARSE_ERROR` / `CONFIG_VALUE_OUT_OF_RANGE`) instead of leaving a
+  default behind: starting with a sample rate nobody asked for is worse than
+  not starting. Unknown keys in the section are ignored, because the INI
+  dialect carries no schema anywhere in this project.
+- Values are validated whether or not `enabled` is true, so a section that
+  could not be honoured is refused at startup rather than on the day someone
+  flips the switch. The only check that follows the switch is the presence of
+  `endpoint`.
+- A missing `endpoint` with `enabled = true` is `CONFIG_KEY_NOT_FOUND`. An
+  `endpoint` without a port, or with an empty host, is `CONFIG_PARSE_ERROR`; a
+  port outside 1..65535 is `CONFIG_VALUE_OUT_OF_RANGE`.
+- `endpoint` set while `enabled` is false is accepted with a warning: the
+  address is kept, and turning tracing on is then a one-word edit.
+- Unlike the pool and timeout keys above, `0` is not normalized to the default
+  for the batch knobs: those numbers describe a queue, and zero of them is a
+  configuration error rather than a request for the default.
+
+### 2.7 HTTP server keep-alive (programmatic interface only)
 
 The HTTP server's keep-alive behaviour has **no static INI key and no dynamic
 admin key**. It is configured entirely through the `HttpServer` programmatic

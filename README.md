@@ -704,6 +704,59 @@ from the balancer but does not move the shared breaker. `balancer()`,
 `breaker()`, `limiter()` and `set_balancer()` expose the underlying objects for
 tuning and for wiring the admin config callback.
 
+## Tracing
+
+`include/tinyrpc/trace/` carries one hop of a call as a span: the ids that tie it
+to the rest of the trace, what was called, how long it took and how it ended.
+Nothing is traced until an exporter is attached, and the `[trace]` section of the
+startup INI is the switch:
+
+```ini
+[trace]
+enabled = true
+endpoint = 127.0.0.1:4318        ; OTLP/HTTP collector
+service_name = checkout-api
+sample_ratio = 0.1               ; keep a tenth of the traces
+```
+
+```cpp
+#include "tinyrpc/trace/config.hpp"
+
+auto document = tinyrpc::config::IniDocument::load_file("examples/server.ini");
+auto options = tinyrpc::trace::parse_trace_options(document.value());
+auto pipeline = tinyrpc::trace::make_trace_pipeline(std::move(options.value()));
+if (!pipeline) {
+    // CONFIG_*: the section cannot be honoured, and says which value is wrong
+}
+tinyrpc::rpc::RpcServer::Options server_options;
+server_options.sampler = pipeline.value().sampler();
+server_options.exporter = pipeline.value().exporter();
+```
+
+Both accessors are null while `enabled` is false, which is what keeps an
+untraced deployment at its old cost: the server, the channel and the client
+facade each test the exporter once per request, and with none set no span is
+started and no id is minted for one.
+
+Exports are batched onto their own thread, so a reactor never waits for a
+collector:
+
+```cpp
+pipeline.value().flush();                 // on shutdown: deliver what was accepted
+pipeline.value().exported_span_count();   // spans the sink took
+pipeline.value().dropped_span_count();    // spans the queue could not hold
+```
+
+A queue that fills up drops spans and counts them, because losing a sample beats
+stalling the request that produced it; `OtlpHttpExporter::failed_batch_count()`
+and `last_status()` separate "collector rejected us" from "collector was not
+there". Sampling is a verdict on the trace id alone (`RatioSampler`), so every hop
+of one trace agrees without a flag on the wire. `make_trace_pipeline` takes an
+optional sink, which is how a test runs the configured pipeline without a
+collector behind it. The keys and their bounds are in `docs/config_spec.md`
+§2.6; a program that builds its own options can skip the INI and call
+`make_trace_pipeline` directly.
+
 ## Configuration
 
 ```cpp
@@ -1124,7 +1177,8 @@ Two caveats worth knowing:
   manager uses it for idle deadlines and periodic reaping; `clear()` drops all
   pending timers on shutdown.
 - INI configuration (`include/tinyrpc/config/ini.hpp`): bounded parser for
-  sections and key/value pairs, typed `get_int` / `get_bool` accessors, tolerant
+  sections and key/value pairs, typed `get_int` / `get_double` / `get_bool`
+  accessors, tolerant
   comment, blank line, CRLF and whitespace handling, plus hard limits on file
   size, line length, section count and keys per section.
 - Restricted JSON (`include/tinyrpc/config/json.hpp`): hand-written recursive
@@ -1185,7 +1239,19 @@ Two caveats worth knowing:
   connection is capped at `HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION`
   requests, and `Options::keep_alive_enabled = false` restores the legacy
   one-shot mode.
-- Unit tests (246 cases in `tinyrpc_tests`, 7 in the echo idlc generated
+- Trace pipeline (`include/tinyrpc/trace`): one span per request on the server and
+  on the channel, one per attempt at the client facade, a `Sampler` whose verdict
+  is a hash of the trace id so every hop of a trace agrees without a flag on the
+  wire, `LineExporter` and an OTLP/HTTP exporter that encodes an
+  `ExportTraceServiceRequest` as JSON by hand, and a `BatchExporter` that moves
+  delivery to its own thread with a bounded queue that drops and counts instead of
+  blocking a reactor.
+- Trace configuration (`include/tinyrpc/trace/config.hpp`): the `[trace]` INI
+  section parsed into `TraceOptions` with a range check per key, and
+  `make_trace_pipeline` assembling sampler, batcher and OTLP sink from it. A
+  document without the section is a disabled pipeline whose accessors are null,
+  which is what keeps an untraced deployment at its old request-path cost.
+- Unit tests (349 cases in `tinyrpc_tests`, 7 in the echo idlc generated
   target, 2 in the map/oneof features generated target) including end to end
   idlc tests that generate message,
   client and server headers from `tests/data/echo.idl` and
