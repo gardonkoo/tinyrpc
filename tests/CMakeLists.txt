@@ -22,6 +22,7 @@ add_executable(tinyrpc_tests
     connection_test.cpp
     timer_wheel_test.cpp
     trace_test.cpp
+    batch_exporter_test.cpp
     ini_test.cpp
     json_test.cpp
     load_balancer_test.cpp
