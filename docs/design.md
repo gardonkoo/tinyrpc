@@ -400,9 +400,22 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   request, after the answer is queued, so a sink that blocks would stall every
   connection on that reactor. The interface says so and `LineExporter` is the
   only implementation here: one text line per span, threaded through the pipeline
-  and written through a mutex because reactors share the stream. Batching, a
-  network sink or an OTLP encoder belong behind this interface, on the
-  exporter's own thread.
+  and written through a mutex because reactors share the stream. A sink that pays a
+  fixed cost per delivery — an HTTP POST, an fsync — overrides `export_batch` and is
+  driven by `BatchExporter` instead.
+- `trace::BatchExporter` decorates a sink and is the arrangement that makes a slow
+  one safe: `export_span` appends to a queue and returns, and one thread drains up to
+  `TRACE_BATCH_MAX_SPANS` records per `export_batch` call. The queue is drained when
+  it fills, on `flush()`, on destruction, and otherwise every
+  `TRACE_BATCH_FLUSH_INTERVAL_MS` — the interval is what bounds the age of a trace in
+  an idle process, where a batch would never fill.
+- The queue is bounded at `TRACE_BATCH_QUEUE_MAX_SPANS` and a full one drops the
+  span and counts it, because tracing is diagnostics: losing samples is the right
+  trade against stalling the requests that produce them, and the counter is the
+  signal that the sink cannot keep up. Blocking a reactor to deliver a span would
+  turn a slow collector into a stalled server. Drain-on-destruction exists for the
+  opposite reason: the spans accepted just before shutdown are usually the interesting
+  ones.
 - The client records its half. `RpcChannel::set_trace_pipeline` attaches a sampler
   and an exporter to the channel, `call()` wraps the whole call — connection,
   negotiation, send, wait — in one span, and the export happens on the calling
