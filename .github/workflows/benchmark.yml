@@ -1,0 +1,83 @@
+# Benchmarks are a refresh, not a gate: the numbers depend on the runner, so they
+# are published for the About page and compared between runs by hand rather than
+# asserted.
+#
+# They live in their own workflow because a path filter can only be expressed per
+# workflow, and this is the one job whose input is the library itself: a
+# documentation or CI-only change has nothing to measure, while a change to the
+# headers, the implementation, the benchmark sources or the build files does.
+
+name: Benchmark
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'include/**'
+      - 'src/**'
+      - 'bench/**'
+      - 'tests/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'scripts/build.sh'
+      - '.github/workflows/benchmark.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  benchmark:
+    name: benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ cmake make
+
+      - name: Cache fetched dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/bench/_deps
+          key: deps-${{ runner.os }}-bench-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-bench-
+
+      - name: Build and run benchmarks
+        run: |
+          set -o pipefail
+          bash scripts/build.sh bench 2>&1 | tee bench.log
+
+      - name: Publish the headline numbers
+        run: |
+          {
+            echo "## Benchmark"
+            echo
+            echo "| Benchmark | Time | CPU | Iterations | Counters |"
+            echo "| --- | --- | --- | --- | --- |"
+            # google-benchmark prints lower case names; matching ^BM_ silently
+            # produced an empty table, so match what is actually on the wire.
+            grep -E '^bm_' bench.log |
+              awk '{
+                counters = "";
+                for (i = 7; i <= NF; i++) counters = counters (i > 7 ? " " : "") $i;
+                printf "| %s | %s %s | %s %s | %s | %s |\n",
+                       $1, $2, $3, $4, $5, $6, counters;
+              }'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the full benchmark log
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-log
+          path: bench.log
+          if-no-files-found: error

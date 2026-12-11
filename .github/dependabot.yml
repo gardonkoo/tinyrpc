@@ -1,0 +1,16 @@
+version: 2
+
+# The workflows pin every action to a commit SHA, which is what makes a tag
+# being repointed unable to change what a build runs. This is the other half of
+# that: a weekly pull request that moves the pins.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build
+    groups:
+      actions:
+        patterns: ['*']

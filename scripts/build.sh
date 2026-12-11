@@ -53,7 +53,15 @@ cmake "${CONFIGURE_ARGS[@]}" -B "${BUILD_DIR}"
 cmake --build "${BUILD_DIR}" -j "$(nproc)"
 
 if [ "${MODE}" = "release" ] || [ "${MODE}" = "asan" ] || [ "${MODE}" = "tsan" ]; then
-    ctest --test-dir "${BUILD_DIR}" --output-on-failure
+    # One binary per test file, so the suite parallelises cleanly: every server in
+    # the tests binds port 0. The Release run is the long one and takes all cores;
+    # the sanitizer runs stay serial, because their failures are the ones read by
+    # hand and a concurrent run only blurs which case produced the report.
+    if [ "${MODE}" = "release" ]; then
+        ctest --test-dir "${BUILD_DIR}" --output-on-failure --parallel "$(nproc)"
+    else
+        ctest --test-dir "${BUILD_DIR}" --output-on-failure
+    fi
 fi
 
 if [ "${MODE}" = "bench" ]; then

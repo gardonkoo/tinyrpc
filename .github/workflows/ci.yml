@@ -10,6 +10,10 @@
 #     with "unexpected memory mapping" before a single test runs.
 #   * clang-format is pinned to the major version in .clang-format users run
 #     locally (18); a different major reflows unrelated lines.
+#
+# Actions are pinned to commit SHAs (the trailing comment names the release they
+# belong to) and .github/dependabot.yml moves them: a tag can be repointed, a SHA
+# cannot.
 
 name: CI
 
@@ -32,7 +36,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install clang-format
         run: |
@@ -54,13 +58,24 @@ jobs:
       matrix:
         mode: [release, asan, tsan]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             g++ cmake make util-linux
+
+      # The fetched test dependency is small, but it is fetched over the network on
+      # every run; keeping the source tree of a completed fetch removes that from
+      # the critical path of all three modes.
+      - name: Cache fetched dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/${{ matrix.mode }}/_deps
+          key: deps-${{ runner.os }}-${{ matrix.mode }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-${{ matrix.mode }}-
 
       - name: Build and test
         run: |
@@ -82,7 +97,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install toolchain
         run: |
@@ -95,49 +110,3 @@ jobs:
 
       - name: Check for unused includes
         run: bash scripts/build.sh iwyu
-
-  # Benchmarks are a refresh, not a gate: the numbers depend on the runner, so
-  # they are published for the About page and compared between runs by hand
-  # rather than asserted. They run on pull requests too, because the About data
-  # is refreshed from a run of the change itself.
-  benchmark:
-    name: benchmark
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++ cmake make
-
-      - name: Build and run benchmarks
-        run: |
-          set -o pipefail
-          bash scripts/build.sh bench 2>&1 | tee bench.log
-
-      - name: Publish the headline numbers
-        run: |
-          {
-            echo "## Benchmark"
-            echo
-            echo "| Benchmark | Time | CPU | Iterations | Counters |"
-            echo "| --- | --- | --- | --- | --- |"
-            # google-benchmark prints lower case names; matching ^BM_ silently
-            # produced an empty table, so match what is actually on the wire.
-            grep -E '^bm_' bench.log |
-              awk '{
-                counters = "";
-                for (i = 7; i <= NF; i++) counters = counters (i > 7 ? " " : "") $i;
-                printf "| %s | %s %s | %s %s | %s | %s |\n",
-                       $1, $2, $3, $4, $5, $6, counters;
-              }'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload the full benchmark log
-        uses: actions/upload-artifact@v4
-        with:
-          name: benchmark-log
-          path: bench.log
-          if-no-files-found: error

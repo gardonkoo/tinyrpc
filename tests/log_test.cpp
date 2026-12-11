@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 #include <gtest/gtest.h>
 
 #include "tinyrpc/constants.hpp"
@@ -24,7 +26,12 @@ using tinyrpc::log::LogQueue;
 
 std::string next_path() {
     static std::atomic<int> counter{0};
-    return "tinyrpc_log_test_" + std::to_string(counter.fetch_add(1)) + ".log";
+    // ctest runs one process per case, all of them in this directory, so the
+    // counter on its own names the same file in two cases that run at once and
+    // they overwrite each other's log. The pid separates processes, the counter
+    // separates cases inside one.
+    return "tinyrpc_log_test_" + std::to_string(::getpid()) + "_" +
+           std::to_string(counter.fetch_add(1)) + ".log";
 }
 
 std::string read_file(const std::string& path) {
