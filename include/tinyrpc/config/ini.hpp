@@ -133,6 +133,34 @@ public:
         return value;
     }
 
+    // A decimal floating point value, for the handful of settings that are a ratio rather
+    // than a count (the sampling share is the one in this library). Parsed by from_chars
+    // with the same error split as get_int: junk is a parse error, a value the double
+    // cannot hold is out of range. A non-finite spelling such as `inf` or `nan` parses
+    // successfully here because it is a valid double; rejecting it belongs to the
+    // component that knows the number is a share.
+    Expected<double> get_double(std::string_view section, std::string_view key) const {
+        const auto text = get(section, key);
+        if (!text.has_value()) {
+            return text.error();
+        }
+        const std::string_view raw = text.value();
+        if (raw.empty()) {
+            return ErrorCode::CONFIG_PARSE_ERROR;
+        }
+        double value = 0.0;
+        const char* first = raw.data();
+        const char* last = raw.data() + raw.size();
+        const auto [ptr, ec] = std::from_chars(first, last, value);
+        if (ec == std::errc::result_out_of_range) {
+            return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+        }
+        if (ec != std::errc() || ptr != last) {
+            return ErrorCode::CONFIG_PARSE_ERROR;
+        }
+        return value;
+    }
+
     Expected<bool> get_bool(std::string_view section, std::string_view key) const {
         const auto text = get(section, key);
         if (!text.has_value()) {
