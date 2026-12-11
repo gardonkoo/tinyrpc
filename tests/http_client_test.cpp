@@ -8,8 +8,11 @@
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
+#include <gtest/gtest.h>
+#include <sys/poll.h>
 #include <sys/socket.h>
-
+#include <unistd.h>
+#include <cerrno>  // IWYU pragma: keep
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -17,9 +20,6 @@
 #include <string_view>
 #include <thread>
 #include <utility>
-
-#include <gtest/gtest.h>
-#include <unistd.h>
 
 namespace {
 
@@ -272,3 +272,371 @@ TEST(HttpClientConnectionTest, RejectsUpgradeResponse) {
 }
 
 }  // namespace
+
+// ---- merged from tests/http_protocol_edge_test.cpp ----
+// Wire-level edge cases for the HTTP client and server: responses the client
+// has to reject, and requests the server has to answer with a 4xx instead of
+// trusting the peer.
+
+namespace http_protocol_edge_test {
+
+using tinyrpc::EpollReactor;
+using tinyrpc::ErrorCode;
+using tinyrpc::FdGuard;
+using tinyrpc::http::HttpClient;
+using tinyrpc::http::HttpClientOptions;
+using tinyrpc::http::HttpMethod;
+using tinyrpc::http::HttpResponse;
+using tinyrpc::http::HttpServer;
+
+// Listens on an ephemeral port, swallows whatever the client sends and then
+// replies with a fixed byte script. `hold_open` keeps the socket around after
+// the script so the client sees backpressure instead of an early EOF.
+class ScriptedServer {
+public:
+    explicit ScriptedServer(std::string reply, bool hold_open = false)
+        : reply_(std::move(reply)), hold_open_(hold_open) {
+        auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
+        if (!listener.has_value()) {
+            return;
+        }
+        listener_ = std::move(*listener);
+        const auto port = tinyrpc::bound_port(listener_.get());
+        port_ = port.has_value() ? port.value() : 0;
+    }
+
+    ~ScriptedServer() { join(); }
+
+    ScriptedServer(const ScriptedServer&) = delete;
+    ScriptedServer& operator=(const ScriptedServer&) = delete;
+
+    std::uint16_t port() const { return port_; }
+
+    void start() {
+        if (listener_.get() < 0) {
+            return;
+        }
+        thread_ = std::thread([this] { serve(); });
+    }
+
+    void join() {
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+private:
+    // The listener is non-blocking, so accept goes through poll and retries the
+    // transient errors instead of treating EAGAIN as a closed listener.
+    int accept_client() {
+        // A hundred rounds of 20 ms: the bound is a retry budget, not a clock
+        // reading, so the case needs no timing facility of its own.
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            pollfd pending{};
+            pending.fd = listener_.get();
+            pending.events = POLLIN;
+            if (::poll(&pending, 1, 20) <= 0) {
+                continue;
+            }
+            const int fd = ::accept(listener_.get(), nullptr, nullptr);
+            if (fd >= 0) {
+                return fd;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    void serve() {
+        const int fd = accept_client();
+        if (fd < 0) {
+            return;
+        }
+        char sink[4096];
+        (void)::recv(fd, sink, sizeof(sink), 0);
+        std::size_t offset = 0;
+        while (offset < reply_.size()) {
+            const ssize_t sent =
+                ::send(fd, reply_.data() + offset, reply_.size() - offset, MSG_NOSIGNAL);
+            if (sent <= 0) {
+                break;
+            }
+            offset += static_cast<std::size_t>(sent);
+        }
+        if (hold_open_) {
+            ::usleep(250000);
+        }
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
+    }
+
+    std::string reply_;
+    bool hold_open_ = false;
+    FdGuard listener_;
+    std::uint16_t port_ = 0;
+    std::thread thread_;
+};
+
+// One request against a scripted peer, returning the error the client reported.
+ErrorCode failure_of(ScriptedServer& server) {
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto result = client.get("/");
+    server.join();
+    if (result.has_value()) {
+        return ErrorCode::OK;
+    }
+    return result.error();
+}
+
+TEST(HttpConnectErrnoTest, ClassifiesEveryConnectErrno) {
+    using tinyrpc::http::detail::classify_connect_errno;
+    EXPECT_EQ(classify_connect_errno(ECONNREFUSED), ErrorCode::HTTP_CONNECTION_REFUSED);
+    EXPECT_EQ(classify_connect_errno(ETIMEDOUT), ErrorCode::CONNECTION_TIMEOUT);
+    EXPECT_EQ(classify_connect_errno(EHOSTUNREACH), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(ENETUNREACH), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(EADDRNOTAVAIL), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(EHOSTDOWN), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(ENETDOWN), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(EACCES), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(EPERM), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(EBADF), ErrorCode::SOCKET_ERROR);
+}
+
+TEST(HttpClientEdgeTest, RejectsTargetsThatAreNotAbsolute) {
+    HttpClient client("127.0.0.1", 1);
+    EXPECT_EQ(client.get("metrics").error(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(client.get("").error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(HttpClientEdgeTest, ReportsConnectionRefused) {
+    std::uint16_t port = 0;
+    {
+        auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
+        ASSERT_TRUE(listener.has_value());
+        const auto bound = tinyrpc::bound_port(listener->get());
+        ASSERT_TRUE(bound.has_value());
+        port = bound.value();
+    }
+    HttpClient client("127.0.0.1", port, HttpClientOptions{200, 200, 200});
+    EXPECT_EQ(client.get("/").error(), ErrorCode::HTTP_CONNECTION_REFUSED);
+}
+
+TEST(HttpClientEdgeTest, ReplacesRepeatedCustomHeaders) {
+    ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    client.set_header("User-Agent", "first");
+    client.set_header("user-agent", "second");
+    const auto response = client.get("/");
+    server.join();
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(response->status, 200);
+    EXPECT_EQ(response->body, "ok");
+    // A header the peer did not send is reported as absent.
+    EXPECT_EQ(response->header("x-missing"), nullptr);
+}
+
+TEST(HttpClientResponseTest, RejectsMalformedStatusLines) {
+    {
+        ScriptedServer server("HTTP/1.1\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    }
+    {
+        ScriptedServer server("HTTP/1.1 200\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    }
+    {
+        ScriptedServer server("HTTP/2 200 OK\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    }
+    {
+        ScriptedServer server("HTTP/1.1 20 OK\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    }
+    {
+        ScriptedServer server("HTTP/1.1 2A0 OK\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    }
+    {
+        ScriptedServer server("HTTP/1.1 999 OK\r\nContent-Length: 0\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::OK);
+    }
+}
+
+TEST(HttpClientResponseTest, RejectsMalformedHeaders) {
+    {
+        ScriptedServer server("HTTP/1.1 200 OK\r\nNoColon\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    }
+    {
+        ScriptedServer server("HTTP/1.1 200 OK\r\n: empty-name\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    }
+}
+
+TEST(HttpClientResponseTest, RejectsContentLengthMismatches) {
+    {
+        ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    }
+    {
+        ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 1x\r\n\r\nx");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    }
+    {
+        ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_BODY_TOO_LARGE);
+    }
+}
+
+TEST(HttpClientResponseTest, RejectsTooManyHeaders) {
+    std::string reply = "HTTP/1.1 200 OK\r\n";
+    for (int index = 0; index < 80; ++index) {
+        reply += "X-Pad: 1\r\n";
+    }
+    reply += "\r\n";
+    ScriptedServer server(reply);
+    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_TOO_MANY_HEADERS);
+}
+
+TEST(HttpClientResponseTest, RejectsOversizedHeaderBlocks) {
+    ScriptedServer server(std::string("HTTP/1.1 200 OK\r\nX-Pad: ") + std::string(9000, 'a'), true);
+    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_HEADER_TOO_LARGE);
+}
+
+TEST(HttpClientResponseTest, ReportsPartialResponses) {
+    {
+        // The peer closes in the middle of the status line.
+        ScriptedServer server("HTTP/1.1 200 OK\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_PARTIAL_RESPONSE);
+    }
+    {
+        // The body is shorter than the advertised Content-Length.
+        ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_PARTIAL_RESPONSE);
+    }
+}
+
+TEST(HttpClientResponseTest, RefusesUpgradesAndChunkedBodies) {
+    {
+        ScriptedServer server("HTTP/1.1 101 Switching Protocols\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_PROTOCOL_UNSUPPORTED);
+    }
+    {
+        ScriptedServer server(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_PROTOCOL_UNSUPPORTED);
+    }
+}
+
+// Sends raw bytes to a listener and returns everything the peer wrote back.
+std::string raw_exchange(std::uint16_t port, std::string_view request) {
+    auto socket = tinyrpc::connect_tcp("127.0.0.1", port, 1000);
+    if (!socket.has_value()) {
+        return std::string();
+    }
+    std::size_t offset = 0;
+    while (offset < request.size()) {
+        const ssize_t sent =
+            ::send(socket->get(), request.data() + offset, request.size() - offset, MSG_NOSIGNAL);
+        if (sent <= 0) {
+            return std::string();
+        }
+        offset += static_cast<std::size_t>(sent);
+    }
+    std::string response;
+    char chunk[1024];
+    for (;;) {
+        const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+        if (received > 0) {
+            response.append(chunk, static_cast<std::size_t>(received));
+            continue;
+        }
+        if (received == 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            pollfd pending{};
+            pending.fd = socket->get();
+            pending.events = POLLIN;
+            if (::poll(&pending, 1, 1000) <= 0) {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    return response;
+}
+
+class HttpServerProtocolTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        server_.route(HttpMethod::GET, "/ok", [](const tinyrpc::http::HttpRequest&) {
+            HttpResponse response;
+            response.status = 200;
+            response.body = "ok";
+            return response;
+        });
+        ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.stop();
+    }
+
+    std::string exchange(std::string_view request) const {
+        return raw_exchange(server_.port(), request);
+    }
+
+    EpollReactor reactor_;
+    HttpServer server_{reactor_};
+    std::thread loop_;
+};
+
+TEST_F(HttpServerProtocolTest, AnswersRequestsWithTheRoutedBody) {
+    const std::string response = exchange("GET /ok HTTP/1.0\r\n\r\n");
+    EXPECT_NE(response.find("HTTP/1.0 200 OK"), std::string::npos);
+    EXPECT_NE(response.find("\r\n\r\nok"), std::string::npos);
+}
+
+TEST_F(HttpServerProtocolTest, RejectsUnsupportedMethodsWith405) {
+    const std::string response = exchange("PUT /ok HTTP/1.0\r\n\r\n");
+    EXPECT_NE(response.find("405"), std::string::npos);
+}
+
+TEST_F(HttpServerProtocolTest, RejectsOversizedBodiesWith413) {
+    const std::string response = exchange("POST /ok HTTP/1.0\r\nContent-Length: 999999999\r\n\r\n");
+    EXPECT_NE(response.find("413"), std::string::npos);
+}
+
+TEST_F(HttpServerProtocolTest, RejectsOversizedHeadersWith431) {
+    std::string request = "GET /ok HTTP/1.0\r\nX-Pad: ";
+    request += std::string(9000, 'a');
+    const std::string response = exchange(request);
+    EXPECT_NE(response.find("431"), std::string::npos);
+}
+
+TEST_F(HttpServerProtocolTest, RejectsMalformedRequestsWith400) {
+    const std::string response = exchange("GET /ok HTTP/1.0\r\nNoColon\r\n\r\n");
+    EXPECT_NE(response.find("400"), std::string::npos);
+}
+
+TEST_F(HttpServerProtocolTest, ServesUnknownPathsWith404) {
+    const std::string response = exchange("GET /nope HTTP/1.0\r\n\r\n");
+    EXPECT_NE(response.find("404"), std::string::npos);
+}
+
+}  // namespace http_protocol_edge_test

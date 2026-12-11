@@ -1,0 +1,137 @@
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/http/http_message.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+
+namespace {
+
+using tinyrpc::ErrorCode;
+using tinyrpc::http::HttpRequest;
+using tinyrpc::http::HttpResponse;
+using tinyrpc::http::parse_http_request;
+using tinyrpc::http::trim;
+
+tinyrpc::Expected<HttpRequest> parse(std::string_view text) {
+    return parse_http_request(tinyrpc::BufferView(text));
+}
+
+struct Rejection {
+    std::string text;
+    ErrorCode expected;
+};
+
+TEST(HttpMessageTest, ParsesARequestWithAQuery) {
+    const auto parsed = parse("GET /items?id=7 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->method, tinyrpc::http::HttpMethod::GET);
+    EXPECT_EQ(parsed->path, "/items");
+    EXPECT_EQ(parsed->query, "id=7");
+    EXPECT_EQ(parsed->minor_version, 1);
+    ASSERT_NE(parsed->header("host"), nullptr);
+    EXPECT_EQ(*parsed->header("host"), "localhost");
+}
+
+TEST(HttpMessageTest, KeepsTheConnectionWhenThePeerAsks) {
+    const auto keep = parse("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n");
+    ASSERT_TRUE(keep.has_value());
+    EXPECT_TRUE(keep->keep_alive());
+
+    const auto close = parse("GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+    ASSERT_TRUE(close.has_value());
+    EXPECT_FALSE(close->keep_alive());
+
+    const auto defaulted = parse("GET / HTTP/1.0\r\n\r\n");
+    ASSERT_TRUE(defaulted.has_value());
+    EXPECT_FALSE(defaulted->keep_alive());
+}
+
+TEST(HttpMessageTest, ReportsWhyItCannotParseARequest) {
+    std::string oversized(static_cast<std::size_t>(tinyrpc::HTTP_MAX_HEADER_SIZE) + 1, 'a');
+    std::string long_line(static_cast<std::size_t>(tinyrpc::HTTP_MAX_REQUEST_LINE_LENGTH) + 1, 'a');
+    const std::string many_headers = [&] {
+        std::string text = "GET / HTTP/1.1\r\n";
+        for (std::size_t i = 0; i <= tinyrpc::HTTP_MAX_HEADER_COUNT; ++i) {
+            text += "X-Pad: 1\r\n";
+        }
+        return text + "\r\n";
+    }();
+
+    const std::vector<Rejection> rejections{
+        {oversized, ErrorCode::HTTP_HEADER_TOO_LARGE},
+        {"GET / HTTP/1.1", ErrorCode::TRUNCATED},
+        {"GET " + long_line + " HTTP/1.1\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET /\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"PUT / HTTP/1.1\r\n\r\n", ErrorCode::HTTP_METHOD_NOT_ALLOWED},
+        {"GET items HTTP/1.1\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET / HTTP/2.0\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET / HTTP/1.2\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {many_headers, ErrorCode::HTTP_TOO_MANY_HEADERS},
+        {"GET / HTTP/1.1\r\nNoColon\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET / HTTP/1.1\r\n: empty-name\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nabcd",
+         ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET / HTTP/1.1\r\nContent-Length: \r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET / HTTP/1.1\r\nContent-Length: 12x\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n", ErrorCode::HTTP_BODY_TOO_LARGE},
+        {"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nab", ErrorCode::TRUNCATED},
+    };
+    for (const Rejection& rejection : rejections) {
+        SCOPED_TRACE(rejection.text.substr(0, 40));
+        const auto parsed = parse(rejection.text);
+        ASSERT_FALSE(parsed.has_value());
+        EXPECT_EQ(parsed.error(), rejection.expected);
+    }
+}
+
+TEST(HttpMessageTest, ReadsTheBodyItWasPromised) {
+    const auto parsed = parse("POST /submit HTTP/1.0\r\nContent-Length: 5\r\n\r\nhello");
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->method, tinyrpc::http::HttpMethod::POST);
+    EXPECT_EQ(parsed->body, "hello");
+    EXPECT_EQ(parsed->encoded_size, std::string_view("POST /submit HTTP/1.0\r\n"
+                                                     "Content-Length: 5\r\n\r\nhello")
+                                        .size());
+}
+
+TEST(HttpMessageTest, TrimsSurroundingBlanksOnly) {
+    EXPECT_EQ(trim("  value  "), "value");
+    EXPECT_EQ(trim("\tvalue\t"), "value");
+    EXPECT_EQ(trim("   "), "");
+    EXPECT_EQ(trim("a b"), "a b");
+}
+
+TEST(HttpMessageTest, NamesEveryStatusItEmits) {
+    EXPECT_EQ(HttpResponse::reason_phrase(200), "OK");
+    EXPECT_EQ(HttpResponse::reason_phrase(204), "No Content");
+    EXPECT_EQ(HttpResponse::reason_phrase(400), "Bad Request");
+    EXPECT_EQ(HttpResponse::reason_phrase(401), "Unauthorized");
+    EXPECT_EQ(HttpResponse::reason_phrase(404), "Not Found");
+    EXPECT_EQ(HttpResponse::reason_phrase(405), "Method Not Allowed");
+    EXPECT_EQ(HttpResponse::reason_phrase(413), "Payload Too Large");
+    EXPECT_EQ(HttpResponse::reason_phrase(431), "Request Header Fields Too Large");
+    EXPECT_EQ(HttpResponse::reason_phrase(500), "Internal Server Error");
+    EXPECT_EQ(HttpResponse::reason_phrase(599), "Unknown");
+}
+
+TEST(HttpMessageTest, SerialisesTheResponseThePeerExpects) {
+    HttpResponse response;
+    response.status = 204;
+    response.headers.emplace_back("X-Trace", "abc");
+    const std::string serialized = response.serialize(true);
+    EXPECT_EQ(serialized.substr(0, std::string_view("HTTP/1.0 204 No Content").size()),
+              "HTTP/1.0 204 No Content");
+    EXPECT_NE(serialized.find("Connection: keep-alive\r\n"), std::string::npos);
+    EXPECT_NE(serialized.find("X-Trace: abc\r\n"), std::string::npos);
+}
+
+}  // namespace

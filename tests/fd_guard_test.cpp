@@ -57,13 +57,13 @@ TEST(FdGuardTest, MoveTransfersOwnership) {
     {
         tinyrpc::FdGuard first(read_end);
         tinyrpc::FdGuard second(std::move(first));
-        EXPECT_FALSE(first.valid());
+        EXPECT_FALSE(first.valid());  // NOLINT(bugprone-use-after-move)
         EXPECT_EQ(second.get(), read_end);
 
         tinyrpc::FdGuard third;
         EXPECT_FALSE(third.valid());
         third = std::move(second);
-        EXPECT_FALSE(second.valid());
+        EXPECT_FALSE(second.valid());  // NOLINT(bugprone-use-after-move)
         EXPECT_EQ(third.get(), read_end);
     }
 

@@ -1,6 +1,7 @@
 #ifndef TINYRPC_TRACE_SAMPLER_HPP
 #define TINYRPC_TRACE_SAMPLER_HPP
 
+#include <cmath>
 #include <cstdint>
 
 #include "tinyrpc/codec/frame.hpp"
@@ -60,7 +61,7 @@ private:
             return TRACE_SAMPLE_BUCKET_COUNT;
         }
         const double scaled = ratio * static_cast<double>(TRACE_SAMPLE_BUCKET_COUNT);
-        const auto buckets = static_cast<std::uint32_t>(scaled + 0.5);
+        const auto buckets = static_cast<std::uint32_t>(std::lround(scaled));
         return buckets > TRACE_SAMPLE_BUCKET_COUNT ? TRACE_SAMPLE_BUCKET_COUNT : buckets;
     }
 

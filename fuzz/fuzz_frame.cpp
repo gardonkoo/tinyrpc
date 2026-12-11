@@ -7,7 +7,7 @@
 
 // Fuzz entry point for frame header and frame body decoding. Every accepted
 // frame is re-encoded so the encoder is exercised with hostile field values.
-extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
+extern "C" int tinyrpc_fuzz_one_input(const std::uint8_t* data, std::size_t size) {
     const tinyrpc::BufferView input(data, size);
 
     const auto header = tinyrpc::codec::decode_frame_header(input);

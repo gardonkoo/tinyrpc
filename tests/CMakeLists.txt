@@ -7,6 +7,8 @@ tinyrpc_fetch_googletest()
 
 add_executable(tinyrpc_tests
     expected_test.cpp
+    socket_helper_test.cpp
+    error_code_test.cpp
     fd_guard_test.cpp
     buffer_view_test.cpp
     buffer_test.cpp
@@ -16,17 +18,24 @@ add_executable(tinyrpc_tests
     idl_parser_test.cpp
     idl_generator_test.cpp
     log_test.cpp
+    log_edge_test.cpp
     thread_pool_test.cpp
     memory_pool_test.cpp
     reactor_test.cpp
     connection_test.cpp
+    connection_manager_test.cpp
     timer_wheel_test.cpp
     trace_test.cpp
     batch_exporter_test.cpp
     otlp_exporter_test.cpp
     trace_config_test.cpp
+    trace_config_bounds_test.cpp
+    trace_exporter_label_test.cpp
     ini_test.cpp
     json_test.cpp
+    config_limits_test.cpp
+    metrics_registry_test.cpp
+    util_edge_test.cpp
     load_balancer_test.cpp
     circuit_breaker_test.cpp
     rate_limiter_test.cpp
@@ -36,15 +45,16 @@ add_executable(tinyrpc_tests
     multi_reactor_test.cpp
     accept_dispatcher_test.cpp
     http_test.cpp
-    idl_map_oneof_test.cpp
+    http_message_test.cpp
     http_client_test.cpp
-    http_keepalive_test.cpp
+    admin_server_config_test.cpp
+    option_bounds_test.cpp
     examples_config_test.cpp
     graceful_shutdown_test.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(tinyrpc_tests PRIVATE GTest::gtest_main Threads::Threads)
+target_link_libraries(tinyrpc_tests PRIVATE GTest::gmock_main Threads::Threads)
 
 include(GoogleTest)
 gtest_discover_tests(tinyrpc_tests DISCOVERY_TIMEOUT 30)
@@ -83,7 +93,7 @@ if(TARGET idlc)
     target_compile_definitions(tinyrpc_idlc_generated_tests
         PRIVATE TINYRPC_TEST_IDL_PATH="${TINYRPC_ECHO_IDL}")
     target_link_libraries(tinyrpc_idlc_generated_tests
-        PRIVATE GTest::gtest_main Threads::Threads)
+        PRIVATE GTest::gmock_main Threads::Threads)
 
     gtest_discover_tests(tinyrpc_idlc_generated_tests DISCOVERY_TIMEOUT 30)
 
@@ -110,7 +120,7 @@ if(TARGET idlc)
         VERBATIM)
 
     add_executable(tinyrpc_idlc_features_generated_tests
-        idl_map_oneof_generated_test.cpp
+        idl_map_oneof_test.cpp
         "${TINYRPC_FEATURES_HEADER}"
         "${TINYRPC_FEATURES_CLIENT_HEADER}"
         "${TINYRPC_FEATURES_SERVER_HEADER}")
@@ -120,7 +130,7 @@ if(TARGET idlc)
     target_compile_definitions(tinyrpc_idlc_features_generated_tests
         PRIVATE TINYRPC_TEST_FEATURES_IDL_PATH="${TINYRPC_FEATURES_IDL}")
     target_link_libraries(tinyrpc_idlc_features_generated_tests
-        PRIVATE GTest::gtest_main Threads::Threads)
+        PRIVATE GTest::gmock_main Threads::Threads)
 
     gtest_discover_tests(tinyrpc_idlc_features_generated_tests DISCOVERY_TIMEOUT 30)
 endif()

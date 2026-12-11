@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+# The exported target links Threads (the async logger owns a thread), so a
+# consumer that only includes the headers still needs that package found first:
+# a targets file cannot express a dependency it does not own.
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/tinyrpcTargets.cmake")
+
+check_required_components(tinyrpc)

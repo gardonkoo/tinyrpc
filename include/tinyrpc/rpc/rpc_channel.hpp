@@ -61,11 +61,8 @@ public:
         // outbound calls without touching every call site, and the server span lands
         // under the same trace without the caller naming it. Without an exporter the
         // ids stay zero, so an untraced channel puts nothing new on the wire.
-        const codec::TraceId trace_id =
-            trace_id_.has_value() ? *trace_id_
-                                  : (tracing() ? trace::new_trace_id() : codec::TraceId{});
-        const std::uint64_t span_id =
-            span_id_.has_value() ? *span_id_ : (tracing() ? trace::new_span_id() : 0);
+        const codec::TraceId trace_id = call_trace_id();
+        const std::uint64_t span_id = call_span_id();
         const trace::Span span = begin_span(trace_id, span_id);
 
         Expected<Buffer> result =
@@ -129,6 +126,20 @@ public:
     std::uint16_t port() const noexcept { return port_; }
 
 private:
+    codec::TraceId call_trace_id() const {
+        if (trace_id_.has_value()) {
+            return *trace_id_;
+        }
+        return tracing() ? trace::new_trace_id() : codec::TraceId{};
+    }
+
+    std::uint64_t call_span_id() const {
+        if (span_id_.has_value()) {
+            return *span_id_;
+        }
+        return tracing() ? trace::new_span_id() : 0;
+    }
+
     // One call, with the ids it travels under decided by the caller. Kept apart from
     // call() so the span has exactly one place to start and one place to end, instead
     // of an export on every early return.

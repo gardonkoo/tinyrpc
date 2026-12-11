@@ -6,7 +6,7 @@
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
 
-extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
+extern "C" int tinyrpc_fuzz_one_input(const std::uint8_t* data, std::size_t size) {
     if (size > tinyrpc::IDL_MAX_SOURCE_SIZE) {
         return 0;
     }

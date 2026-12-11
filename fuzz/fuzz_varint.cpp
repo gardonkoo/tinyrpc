@@ -5,7 +5,7 @@
 #include "tinyrpc/util/buffer_view.hpp"
 
 // Fuzz entry point for the varint / ZigZag / length prefixed decoders.
-extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
+extern "C" int tinyrpc_fuzz_one_input(const std::uint8_t* data, std::size_t size) {
     const tinyrpc::BufferView input(data, size);
 
     std::uint64_t unsigned_value = 0;

@@ -1,18 +1,4 @@
 #include "tinyrpc/net/connection.hpp"
-#include <sys/socket.h>
-#include <sys/types.h>
-
-#include <atomic>
-#include <cstddef>
-#include <cstdint>
-#include <memory>
-#include <string>
-#include <string_view>
-#include <thread>
-#include <vector>
-
-#include <gtest/gtest.h>
-
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -23,6 +9,27 @@
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
+
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <algorithm>
+#include <atomic>
+#include <cerrno>  // IWYU pragma: keep
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include "scripted_transport.hpp"
 
 namespace {
 
@@ -335,3 +342,441 @@ TEST(ConnectionTest, SuspendsReadsWhenTheInflightWindowIsFull) {
 }
 
 }  // namespace
+
+// ---- scripted transport cases ----
+
+namespace connection_scripted_test {
+
+using ::testing::_;
+using ::testing::Return;
+using tinyrpc::codec::Frame;
+using tinyrpc::codec::FrameHeader;
+using tinyrpc::codec::MessageType;
+using tinyrpc::codec::RpcStatus;
+using tinyrpc::test::ScriptedTransport;
+
+int errc(std::errc value) {
+    return static_cast<int>(value);
+}
+
+// One scripted read(): `result` is what the transport returns, `error` what it
+// leaves in errno and `bytes` what it stores into the destination.
+struct ReadStep {
+    std::ptrdiff_t result = 0;
+    int error = 0;
+    std::string bytes;
+};
+
+// One scripted write(): a positive result is the number of bytes put on the wire,
+// 0 means the stream cannot take more right now, negative is fatal.
+struct WriteStep {
+    std::ptrdiff_t result = 0;
+    int error = 0;
+};
+
+class NullEventHandler final : public tinyrpc::EventHandler {
+public:
+    bool handle_read() override { return true; }
+    bool handle_write() override { return true; }
+    void handle_error() override {}
+    int fd() const override { return -1; }
+};
+
+tinyrpc::Buffer encode_request(std::uint64_t request_id, std::string_view payload) {
+    tinyrpc::Buffer encoded;
+    FrameHeader header;
+    header.type = MessageType::UNARY_REQUEST;
+    header.request_id = request_id;
+    const auto result =
+        tinyrpc::codec::encode_frame(header, "echo", "say", tinyrpc::BufferView(payload), encoded);
+    EXPECT_TRUE(result.has_value());
+    return encoded;
+}
+
+tinyrpc::Connection::FrameHandler echo_handler() {
+    return [](tinyrpc::Connection& connection, const Frame& frame) {
+        FrameHeader header;
+        header.type = MessageType::UNARY_RESPONSE;
+        header.request_id = frame.header.request_id;
+        header.status = RpcStatus::OK;
+        return connection.send_frame(header, frame.service_name, frame.method_name, frame.payload)
+            .has_value();
+    };
+}
+
+// Drives one Connection over a scripted transport. The descriptor behind the
+// transport is real so the reactor can actually arm and disarm it; only the
+// read and write syscalls are faked.
+class ConnectionScriptedTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        int fds[2] = {-1, -1};
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+        socket_.reset(fds[0]);
+        peer_.reset(fds[1]);
+        ASSERT_TRUE(
+            reactor_
+                .add(socket_.get(), &registration_, tinyrpc::EpollReactor::READ_EVENTS | EPOLLET)
+                .has_value());
+        arm_transport();
+    }
+
+    void TearDown() override {
+        connection_.reset();
+        if (socket_.valid()) {
+            (void)reactor_.remove(socket_.get());
+        }
+    }
+
+    void arm_transport() {
+        auto transport = std::make_unique<ScriptedTransport>();
+        transport_ = transport.get();
+        ON_CALL(*transport_, fd()).WillByDefault(Return(socket_.get()));
+        ON_CALL(*transport_, pending_output()).WillByDefault(Return(std::size_t{0}));
+        ON_CALL(*transport_, read(_)).WillByDefault([this](tinyrpc::MutableBufferView room) {
+            return take_read(room);
+        });
+        ON_CALL(*transport_, write(_)).WillByDefault([this](tinyrpc::BufferView source) {
+            return take_write(source);
+        });
+        transport_holder_ = std::move(transport);
+    }
+
+    tinyrpc::Connection& make_connection(tinyrpc::Connection::FrameHandler handler) {
+        connection_ = std::make_unique<tinyrpc::Connection>(reactor_, std::move(transport_holder_),
+                                                            kConnectionId, std::move(handler));
+        return *connection_;
+    }
+
+    std::ptrdiff_t take_read(tinyrpc::MutableBufferView room) {
+        ++read_calls_;
+        if (reads_.empty()) {
+            errno = errc(std::errc::resource_unavailable_try_again);
+            return -1;
+        }
+        const ReadStep step = std::move(reads_.front());
+        reads_.pop_front();
+        if (step.result > 0 && !step.bytes.empty()) {
+            const std::size_t count = std::min(static_cast<std::size_t>(step.result), room.size());
+            std::memcpy(room.data(), step.bytes.data(), count);
+        }
+        errno = step.error;
+        return step.result;
+    }
+
+    std::ptrdiff_t take_write(tinyrpc::BufferView source) {
+        ++write_calls_;
+        if (writes_.empty()) {
+            written_.append(reinterpret_cast<const char*>(source.data()), source.size());
+            return static_cast<std::ptrdiff_t>(source.size());
+        }
+        const WriteStep step = writes_.front();
+        writes_.pop_front();
+        if (step.result > 0) {
+            written_.append(reinterpret_cast<const char*>(source.data()),
+                            static_cast<std::size_t>(step.result));
+        }
+        errno = step.error;
+        return step.result;
+    }
+
+    static constexpr std::uint64_t kConnectionId = 7;
+
+    tinyrpc::EpollReactor reactor_;
+    NullEventHandler registration_;
+    tinyrpc::FdGuard socket_;
+    tinyrpc::FdGuard peer_;
+    ScriptedTransport* transport_ = nullptr;
+    std::unique_ptr<tinyrpc::Transport> transport_holder_;
+    std::unique_ptr<tinyrpc::Connection> connection_;
+    std::deque<ReadStep> reads_;
+    std::deque<WriteStep> writes_;
+    std::string written_;
+    int read_calls_ = 0;
+    int write_calls_ = 0;
+};
+
+TEST_F(ConnectionScriptedTest, ClosesWhenThePeerGoesAway) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    reads_.push_back(ReadStep{0, 0, {}});
+
+    EXPECT_FALSE(connection.handle_read());
+    EXPECT_TRUE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, ClosesOnAFatalReadError) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    reads_.push_back(ReadStep{-1, static_cast<int>(std::errc::connection_reset), {}});
+
+    EXPECT_FALSE(connection.handle_read());
+    EXPECT_TRUE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, RetriesAnInterruptedRead) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    reads_.push_back(ReadStep{-1, static_cast<int>(std::errc::interrupted), {}});
+
+    EXPECT_TRUE(connection.handle_read());
+    EXPECT_FALSE(connection.closed());
+    EXPECT_GE(read_calls_, 2);
+}
+
+// A burst is decoded frame by frame and answered with a single flush: one
+// send() for the whole burst, not one per response.
+TEST_F(ConnectionScriptedTest, FlushesOncePerBurst) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    std::string burst = encode_request(1, "one").to_string();
+    burst += encode_request(2, "two").to_string();
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(burst.size()), 0, burst});
+
+    EXPECT_TRUE(connection.handle_read());
+    EXPECT_FALSE(connection.closed());
+    EXPECT_EQ(connection.frames_received(), 2U);
+    EXPECT_EQ(connection.frames_sent(), 2U);
+    EXPECT_EQ(write_calls_, 1);
+}
+
+TEST_F(ConnectionScriptedTest, ClosesOnAMalformedFrameHeader) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    const std::string garbage(tinyrpc::RPC_FRAME_HEADER_SIZE, '\x5a');
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(garbage.size()), 0, garbage});
+
+    EXPECT_FALSE(connection.handle_read());
+    EXPECT_TRUE(connection.closed());
+    EXPECT_EQ(connection.frames_received(), 0U);
+}
+
+TEST_F(ConnectionScriptedTest, ClosesOnAMalformedFrameBody) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    std::string frame = encode_request(3, "payload").to_string();
+    // The body starts with the service name length; a prefix that promises more
+    // bytes than the frame carries is the malformed shape.
+    frame[tinyrpc::RPC_FRAME_HEADER_SIZE] = '\x7f';
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(frame.size()), 0, frame});
+
+    EXPECT_FALSE(connection.handle_read());
+    EXPECT_TRUE(connection.closed());
+    EXPECT_EQ(connection.frames_received(), 0U);
+}
+
+TEST_F(ConnectionScriptedTest, ClosesWhenTheFrameIsTooLargeToAnnounce) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    std::uint8_t header[tinyrpc::RPC_FRAME_HEADER_SIZE] = {};
+    FrameHeader announced;
+    announced.frame_size = static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_MAX_TOTAL_SIZE) + 1;
+    tinyrpc::codec::encode_frame_header(announced, header);
+    const std::string bytes(reinterpret_cast<const char*>(header), sizeof(header));
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(bytes.size()), 0, bytes});
+
+    EXPECT_FALSE(connection.handle_read());
+    EXPECT_TRUE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, WaitsForWritabilityWhenTheStreamIsFull) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    writes_.push_back(WriteStep{0, errc(std::errc::resource_unavailable_try_again)});
+    std::string frame = encode_request(4, "blocked").to_string();
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(frame.size()), 0, frame});
+
+    EXPECT_TRUE(connection.handle_read());
+    EXPECT_FALSE(connection.closed());
+    // Nothing left the process, so the whole frame is still queued.
+    EXPECT_TRUE(written_.empty());
+
+    EXPECT_TRUE(connection.handle_write());
+    EXPECT_FALSE(connection.closed());
+    EXPECT_FALSE(written_.empty());
+}
+
+TEST_F(ConnectionScriptedTest, RetriesAnInterruptedWrite) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    writes_.push_back(WriteStep{-1, errc(std::errc::interrupted)});
+    std::string frame = encode_request(5, "retry").to_string();
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(frame.size()), 0, frame});
+
+    EXPECT_TRUE(connection.handle_read());
+    EXPECT_FALSE(connection.closed());
+    EXPECT_EQ(connection.frames_sent(), 1U);
+    EXPECT_FALSE(written_.empty());
+}
+
+TEST_F(ConnectionScriptedTest, ClosesWhenTheWriteFails) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    writes_.push_back(WriteStep{-1, errc(std::errc::bad_file_descriptor)});
+    std::string frame = encode_request(6, "broken").to_string();
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(frame.size()), 0, frame});
+
+    EXPECT_FALSE(connection.handle_read());
+    EXPECT_TRUE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, ClosesWhenTheResponseCannotBeQueued) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    ON_CALL(*transport_, fd()).WillByDefault(Return(-1));
+
+    const tinyrpc::Buffer empty;
+    const auto result = connection.send_frame(FrameHeader{}, tinyrpc::BufferView("a"),
+                                              tinyrpc::BufferView("b"), empty.view());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::CONNECTION_CLOSED);
+    EXPECT_TRUE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, RejectsBytesAfterClose) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    ON_CALL(*transport_, fd()).WillByDefault(Return(-1));
+
+    const auto result = connection.send_bytes(tinyrpc::BufferView("x"));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::CONNECTION_CLOSED);
+}
+
+TEST_F(ConnectionScriptedTest, RejectsAServiceNameTheCodecCannotEncode) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    const std::string oversized(tinyrpc::RPC_MAX_SERVICE_NAME_LENGTH + 1, 's');
+    const tinyrpc::Buffer empty;
+    const auto result = connection.send_frame(FrameHeader{}, tinyrpc::BufferView(oversized),
+                                              tinyrpc::BufferView("m"), empty.view());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST_F(ConnectionScriptedTest, RejectsBytesBeyondTheWriteBacklog) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    writes_.clear();
+    // A stream that never accepts anything: the backlog keeps growing until the
+    // connection refuses more instead of buffering without bound.
+    ON_CALL(*transport_, write(_)).WillByDefault(Return(std::ptrdiff_t{0}));
+
+    const std::vector<std::uint8_t> megabyte(1024U * 1024U, 0x41);
+    const tinyrpc::BufferView chunk(megabyte.data(), megabyte.size());
+    tinyrpc::ErrorCode last = tinyrpc::ErrorCode::OK;
+    for (std::size_t i = 0; i <= tinyrpc::CONNECTION_MAX_WRITE_BACKLOG_SIZE / chunk.size(); ++i) {
+        const auto queued = connection.send_bytes(chunk);
+        if (!queued.has_value()) {
+            last = queued.error();
+            break;
+        }
+    }
+    EXPECT_EQ(last, tinyrpc::ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_FALSE(connection.closed());
+
+    const tinyrpc::Buffer empty;
+    const auto framed = connection.send_frame(FrameHeader{}, tinyrpc::BufferView("s"),
+                                              tinyrpc::BufferView("m"), empty.view());
+    ASSERT_FALSE(framed.has_value());
+    EXPECT_EQ(framed.error(), tinyrpc::ErrorCode::RESOURCE_EXHAUSTED);
+}
+
+TEST_F(ConnectionScriptedTest, FailsWhenTheWriteInterestCannotBeArmed) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    ASSERT_TRUE(reactor_.remove(socket_.get()).has_value());
+    ON_CALL(*transport_, write(_)).WillByDefault(Return(std::ptrdiff_t{0}));
+
+    const tinyrpc::Buffer empty;
+    const auto result = connection.send_frame(FrameHeader{}, tinyrpc::BufferView("s"),
+                                              tinyrpc::BufferView("m"), empty.view());
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::SOCKET_ERROR);
+}
+
+TEST_F(ConnectionScriptedTest, WaitsWhenTheTransportStillOwesBytes) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    ON_CALL(*transport_, pending_output()).WillByDefault(Return(std::size_t{12}));
+
+    const tinyrpc::Buffer empty;
+    const auto result = connection.send_frame(FrameHeader{}, tinyrpc::BufferView("s"),
+                                              tinyrpc::BufferView("m"), empty.view());
+    EXPECT_TRUE(result.has_value());
+    EXPECT_FALSE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, SuspendsReadsWhenTheWindowIsFull) {
+    std::size_t noted = 0;
+    tinyrpc::Connection& connection =
+        make_connection([&noted](tinyrpc::Connection& current, const Frame&) {
+            current.note_request_started();
+            ++noted;
+            return true;
+        });
+    std::string burst;
+    for (std::size_t i = 0; i < tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION + 4; ++i) {
+        burst += encode_request(i + 1, "x").to_string();
+    }
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(burst.size()), 0, burst});
+
+    EXPECT_TRUE(connection.handle_read());
+    EXPECT_FALSE(connection.closed());
+    EXPECT_EQ(noted, tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION);
+
+    EXPECT_TRUE(connection.finish_request());
+    EXPECT_FALSE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, ClosesWhenReadsCannotBeSuspended) {
+    tinyrpc::Connection& connection =
+        make_connection([](tinyrpc::Connection& current, const Frame&) {
+            current.note_request_started();
+            return true;
+        });
+    ASSERT_TRUE(reactor_.remove(socket_.get()).has_value());
+    std::string burst;
+    for (std::size_t i = 0; i < tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION + 1; ++i) {
+        burst += encode_request(i + 1, "x").to_string();
+    }
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(burst.size()), 0, burst});
+
+    EXPECT_FALSE(connection.handle_read());
+    EXPECT_TRUE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, SkipsReadingWhileTheWindowIsFull) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    for (std::size_t i = 0; i < tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION; ++i) {
+        connection.note_request_started();
+    }
+    reads_.push_back(ReadStep{0, 0, {}});
+
+    EXPECT_TRUE(connection.handle_read());
+    EXPECT_EQ(read_calls_, 0);
+    EXPECT_FALSE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, IgnoresAnAnswerForNothingInFlight) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    EXPECT_FALSE(connection.finish_request());
+    EXPECT_FALSE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, ClosesOnAnEpollError) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    connection.handle_error();
+    EXPECT_TRUE(connection.closed());
+    // A second report finds the descriptor already gone and still leaves the
+    // connection closed rather than re-raising.
+    connection.handle_error();
+    EXPECT_TRUE(connection.closed());
+}
+
+TEST_F(ConnectionScriptedTest, CloseIsIdempotent) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    connection.close();
+    EXPECT_TRUE(connection.closed());
+    connection.close();
+    EXPECT_TRUE(connection.closed());
+    EXPECT_EQ(connection.frames_received(), 0U);
+}
+
+TEST_F(ConnectionScriptedTest, DropsBufferedFramesWhenTheHandlerSaysStop) {
+    tinyrpc::Connection& connection =
+        make_connection([](tinyrpc::Connection&, const Frame&) { return false; });
+    std::string frame = encode_request(9, "stop").to_string();
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(frame.size()), 0, frame});
+
+    EXPECT_FALSE(connection.handle_read());
+    EXPECT_TRUE(connection.closed());
+    EXPECT_EQ(connection.frames_received(), 1U);
+}
+
+}  // namespace connection_scripted_test

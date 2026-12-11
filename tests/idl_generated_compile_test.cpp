@@ -81,17 +81,18 @@ TEST(IdlcGeneratedTest, RoundTripsTypedStructs) {
         << std::string(tinyrpc::to_string(decoded_result.error()));
 
     EXPECT_EQ(decoded.text, "hello");
-    ASSERT_TRUE(decoded.count.has_value());
-    EXPECT_EQ(*decoded.count, 42);
+    EXPECT_EQ(decoded.count, 42);
     ASSERT_EQ(decoded.tags.size(), 2U);
     EXPECT_EQ(decoded.tags[1], "beta");
-    ASSERT_TRUE(decoded.meta.has_value());
-    EXPECT_EQ(decoded.meta->trace_id, "trace-1");
-    EXPECT_EQ(decoded.meta->created_at, 1700000000);
+    if (const auto& meta = decoded.meta) {
+        EXPECT_EQ(meta->trace_id, "trace-1");
+        EXPECT_EQ(meta->created_at, 1700000000);
+    } else {
+        ADD_FAILURE() << "meta is missing";
+    }
     ASSERT_EQ(decoded.numbers.size(), 2U);
     EXPECT_EQ(decoded.numbers[1], -9);
-    ASSERT_TRUE(decoded.ratio.has_value());
-    EXPECT_FLOAT_EQ(*decoded.ratio, 0.25F);
+    EXPECT_FLOAT_EQ(decoded.ratio.value_or(-1.0F), 0.25F);
     EXPECT_EQ(decoded.blob, std::string("\x01\x02", 2));
     EXPECT_EQ(decoded.state, State::FAILED);
     ASSERT_EQ(decoded.history.size(), 1U);
@@ -113,8 +114,11 @@ TEST(IdlcGeneratedTest, DecodesResponseWithTypedOverloads) {
     EchoResponse decoded;
     ASSERT_TRUE(demo::echo::decode(encoded.view(), schema, decoded).has_value());
     EXPECT_EQ(decoded.text, "pong");
-    ASSERT_TRUE(decoded.meta.has_value());
-    EXPECT_EQ(decoded.meta->created_at, 3);
+    if (const auto& meta = decoded.meta) {
+        EXPECT_EQ(meta->created_at, 3);
+    } else {
+        ADD_FAILURE() << "meta is missing";
+    }
 }
 
 TEST(IdlcGeneratedTest, ReportsMissingRequiredField) {

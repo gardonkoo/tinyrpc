@@ -23,10 +23,10 @@ include/tinyrpc/        public headers (the whole core library)
   net/                  reactor, sockets, connections (Linux)
   timer/                hashed timing wheel for timeouts and heartbeats
 tools/idlc/             IDL compiler executable (.idl -> typed C++ header)
-examples/               runnable samples (server.ini configuration)
+examples/               sample configuration files read by the tests
 tests/                  unit tests (gtest)
 bench/                  performance benchmarks (google-benchmark)
-fuzz/                   fuzz targets (libFuzzer entry points)
+fuzz/                   fuzz entry points, driven by honggfuzz
 cmake/Dependencies.cmake pinned third-party downloads
 scripts/build.sh        build helper
 ```
@@ -52,7 +52,7 @@ pin an upstream tag and a SHA256 checksum; the two tools that only inspect code
 | --- | --- | --- | --- | --- |
 | googletest | v1.14.0 | unit tests | `TINYRPC_BUILD_TESTS` | github.com/google/googletest |
 | google-benchmark | v1.9.0 | benchmarks | `TINYRPC_BUILD_BENCHMARK` | github.com/google/benchmark |
-| libFuzzer | clang runtime | fuzz targets | `TINYRPC_BUILD_FUZZ` | compiler-rt shipped with clang |
+| honggfuzz | 2.6 | fuzz entry points | `TINYRPC_BUILD_FUZZ` | github.com/google/honggfuzz (installed, never linked) |
 | include-what-you-use | 0.21 (clang 17) | unused-include gate | `TINYRPC_ENABLE_IWYU` | platform package manager (apt, dnf, pacman, brew) |
 
 Notes:
@@ -72,11 +72,15 @@ Notes:
   book. A missing tool is a configure error, so an enabled gate can never
   quietly turn into a no-op; point `-DTINYRPC_IWYU_EXE=` at a private prefix if
   it is not on `PATH`.
-- libFuzzer is a compiler runtime, not a fetched package: clang links it via
-  `-fsanitize=fuzzer`. On Ubuntu install it with `sudo apt install
-  libfuzzer-18-dev` (or any `libfuzzer-<clang major>-dev`). Without the runtime,
-  the same entry points are built with a standalone driver
-  (`TINYRPC_FUZZ_STANDALONE=ON`, the default) so CI can replay corpus files.
+- honggfuzz is the fuzz engine, and it is the one tool no build depends on:
+  `TINYRPC_BUILD_FUZZ` compiles ordinary executables, so neither the library, the
+  tests nor a consumer links a fuzzing runtime. `scripts/fuzz.sh` installs nothing
+  and expects honggfuzz with its `hfuzz_cc` wrappers on `PATH`; the CI job builds
+  tag `2.6` from source, which is the version a finding is judged by. Build it once
+  with `make -j && sudo make install` (needs `libunwind-dev` and `binutils-dev`),
+  then `scripts/fuzz.sh --toolchain gcc` configures the targets through `hfuzz-g++`
+  and runs them. Without a wrapper the same binaries still replay files, they just
+  get no coverage feedback.
 
 ## Build
 
@@ -84,9 +88,11 @@ Notes:
 # Release build plus unit tests
 scripts/build.sh
 
-# Sanitizer builds
+# Sanitizer builds. ASAN and TSAN are exclusive; UBSan instruments single
+# operations rather than the address space, so it also stacks on either one.
 scripts/build.sh asan
 scripts/build.sh tsan
+scripts/build.sh ubsan
 # Kernels that randomise the address space aggressively break the TSAN runtime
 # ("unexpected memory mapping"); build and run under:
 #   setarch $(uname -m) -R scripts/build.sh tsan
@@ -94,6 +100,9 @@ scripts/build.sh tsan
 # Benchmarks and fuzz targets
 scripts/build.sh bench
 scripts/build.sh fuzz
+
+# Fuzz the entry points (honggfuzz with its wrappers has to be installed first)
+scripts/fuzz.sh --toolchain gcc --seconds 60
 
 # Header hygiene: unused includes fail the compile
 scripts/build.sh iwyu
@@ -121,7 +130,7 @@ sudo apt install iwyu clang                  # Debian / Ubuntu
 sudo dnf install include-what-you-use clang  # Fedora
 sudo pacman -S include-what-you-use clang    # Arch
 brew install include-what-you-use llvm       # macOS
-cmake -S . -B build/iwyu -DTINYRPC_ENABLE_IWYU=ON
+cmake -S . -B build/gcc/iwyu -DTINYRPC_ENABLE_IWYU=ON
 ```
 
 Configure fails when the tool is missing, when its mapping set is not the one
@@ -133,10 +142,25 @@ found (IWYU parses with clang; `clang -print-resource-dir` is asked first, and
 Straight CMake usage:
 
 ```bash
-cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_TESTS=ON
-cmake --build build/release -j
-ctest --test-dir build/release --output-on-failure
+cmake -S . -B build/gcc/release -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_TESTS=ON
+cmake --build build/gcc/release -j
+ctest --test-dir build/gcc/release --output-on-failure
 ```
+
+The library is header only, so what it has to compile under is your compiler, not
+ours: both GCC and Clang have to accept every header. One configure builds with
+one compiler, `TINYRPC_CXX_COMPILER` names it (`gcc`, `clang`, or a path) and
+`TINYRPC_TOOLCHAIN` reports the name it derived, which is also the directory
+`scripts/build.sh` uses:
+
+```bash
+bash scripts/build.sh --toolchain clang asan   # build/clang/asan
+bash scripts/build.sh --toolchain gcc ubsan    # build/gcc/ubsan
+```
+
+CI runs `release`, `asan`, `tsan` and `ubsan` under both compilers, and fuzzes the
+entry points under both as well: the engine drives an ordinary executable, so there
+is nothing compiler specific left in that gate.
 
 The core library is header only, so consuming code only needs:
 
@@ -155,9 +179,9 @@ target_link_libraries(your_target PRIVATE tinyrpc::tinyrpc)
   `ConnectionPool` variant) on the calling thread, real request/response frames.
 
 ```bash
-cmake -S . -B build/bench -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_BENCHMARK=ON
-cmake --build build/bench -j
-./build/bench/bench/tinyrpc_rpc_bench --benchmark_min_time=0.1s
+cmake -S . -B build/gcc/bench -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_BENCHMARK=ON
+cmake --build build/gcc/bench -j
+./build/gcc/bench/bench/tinyrpc_rpc_bench --benchmark_min_time=0.1s
 ```
 
 The RPC benchmark covers three axes:
@@ -265,7 +289,7 @@ Service definitions can additionally be split into a client stub header and a
 server interface header, so the two sides only compile their own half:
 
 ```bash
-build/release/tools/idlc/idlc \
+build/gcc/release/tools/idlc/idlc \
     --input echo.idl \
     --output echo.idl.hpp \
     --client-output echo.idl.client.hpp \

@@ -1,18 +1,18 @@
-#include "tinyrpc/idl/field_type.hpp"
-#include "tinyrpc/idl/parser.hpp"
-
-#include <string>
-#include <string_view>
-
-#include <gtest/gtest.h>
-
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/idl/binary_codec.hpp"
 #include "tinyrpc/idl/descriptor.hpp"
 #include "tinyrpc/idl/dynamic_message.hpp"
+#include "tinyrpc/idl/field_type.hpp"
+#include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
 #include "tinyrpc/util/buffer.hpp"
+
+#include <gtest/gtest.h>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -236,3 +236,394 @@ TEST(IdlParserTest, ClearsSchemaOnFailure) {
 }
 
 }  // namespace
+
+// ---- merged from tests/idl_parser_edge_test.cpp ----
+
+namespace idl_parser_edge_test {
+
+using tinyrpc::ErrorCode;
+using tinyrpc::idl::parse_idl;
+using tinyrpc::idl::Schema;
+
+struct Rejection {
+    std::string_view source;
+    ErrorCode expected;
+};
+
+TEST(IdlParserEdgeTest, ReportsTheFirstProblem) {
+    const Rejection rejections[] = {
+        // Lexer.
+        {"#", ErrorCode::IDL_SYNTAX_ERROR},
+        {"/* unterminated", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional int32 a = 99999999999999999999; }", ErrorCode::VALUE_OVERFLOW},
+        // Top level.
+        {"foo bar", ErrorCode::IDL_SYNTAX_ERROR},
+        {"package a; package b;", ErrorCode::IDL_DUPLICATE_SYMBOL},
+        {"package a#;", ErrorCode::IDL_SYNTAX_ERROR},
+        {"package .a;", ErrorCode::IDL_SYNTAX_ERROR},
+        {"package a.;", ErrorCode::IDL_SYNTAX_ERROR},
+        // Message shape.
+        {"message", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional int32 1 = 1; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional int32 a 1; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional int32 a = 1 }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional int32 a = 1#; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional int32 a = 1; ", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional int32 a = 0; }", ErrorCode::IDL_INVALID_FIELD_NUMBER},
+        {"message M { optional int32 a = 999999999; }", ErrorCode::IDL_INVALID_FIELD_NUMBER},
+        {"message M { optional Missing a = 1; }", ErrorCode::IDL_UNKNOWN_TYPE},
+        // Field options.
+        {"message M { repeated int32 a = 1 [unknown = true]; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { repeated int32 a = 1 [packed = maybe]; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { repeated int32 a = 1 [packed true]; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional int32 a = 1 [packed = true]; }", ErrorCode::IDL_SYNTAX_ERROR},
+        // Maps.
+        {"message M { map<string int32> m = 1; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { map<string, int32 m = 1; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { map<string, int32> m = 0; }", ErrorCode::IDL_INVALID_FIELD_NUMBER},
+        {"message M { map<float, int32> m = 1; }", ErrorCode::IDL_INVALID_MAP_KEY_TYPE},
+        {"message M { map<string, Missing> m = 1; }", ErrorCode::IDL_UNKNOWN_TYPE},
+        // Oneof.
+        {"message M { oneof c { int32 a = 0; } }", ErrorCode::IDL_INVALID_FIELD_NUMBER},
+        {"message M { oneof c { optional int32 a = 1; } }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { oneof c { int32 a 1; } }", ErrorCode::IDL_SYNTAX_ERROR},
+        // Duplicate members inside one message.
+        {"message M { optional int32 a = 1; optional int32 b = 1; }",
+         ErrorCode::IDL_DUPLICATE_FIELD},
+        {"message M { optional int32 a = 1; optional int64 a = 2; }",
+         ErrorCode::IDL_DUPLICATE_FIELD},
+        // Duplicate symbols.
+        {"message M { } message M { }", ErrorCode::IDL_DUPLICATE_SYMBOL},
+        {"message A { } enum A { X = 0; }", ErrorCode::IDL_DUPLICATE_SYMBOL},
+        {"message A { } service A { }", ErrorCode::IDL_DUPLICATE_SYMBOL},
+        {"enum E { A = 0; } enum E { B = 0; }", ErrorCode::IDL_DUPLICATE_SYMBOL},
+        {"enum E { A = 0; A = 1; }", ErrorCode::IDL_DUPLICATE_SYMBOL},
+        // Enums.
+        {"enum E { A = 2147483648; }", ErrorCode::IDL_INVALID_FIELD_NUMBER},
+        {"enum E { A = -; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"enum E { A 0; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"enum E { 0 = 0; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"enum E { A = 0 }", ErrorCode::IDL_SYNTAX_ERROR},
+        // Services.
+        {"service S { foo; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"service S { rpc (A) returns (B); }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"service S { rpc F A) returns (B); }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"service S { rpc F (A) (B); }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"service S { rpc F (A returns (B); }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"service S { rpc F (A) returns B); }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"service S { rpc F (A) returns (B) }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message A { } message B { } service S { rpc F (A) returns (Missing); }",
+         ErrorCode::IDL_UNKNOWN_TYPE},
+        {"message A { } message B { } service S { rpc F (Missing) returns (B); }",
+         ErrorCode::IDL_UNKNOWN_TYPE},
+        {"message A { } message B { } service S { rpc F (A) returns (B); rpc F (A) returns (B); }",
+         ErrorCode::IDL_DUPLICATE_SYMBOL},
+    };
+
+    for (const Rejection& rejection : rejections) {
+        Schema schema;
+        const auto result = parse_idl(rejection.source, schema);
+        ASSERT_FALSE(result.has_value()) << rejection.source;
+        EXPECT_EQ(result.error(), rejection.expected) << rejection.source;
+    }
+}
+
+TEST(IdlParserEdgeTest, RejectsAnOversizedIdentifier) {
+    const std::string source = "message M { optional int32 " + std::string(200, 'a') + " = 1; }";
+    Schema schema;
+    const auto result = parse_idl(source, schema);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlParserEdgeTest, AcceptsTheShapesThatAreLegal) {
+    Schema schema;
+    const auto result = parse_idl(R"(
+/* a block
+   comment */
+message M {
+    repeated int32 a = 1 [packed = false, ];
+    repeated int32 b = 2 [packed = true, packed = false];
+    map<string, M> nested = 3;
+}
+enum E {
+    NEGATIVE = -1;
+    ZERO = 0;
+}
+message Call {
+    optional M payload = 1;
+}
+service S {
+    rpc Call (Call) returns (Call);
+}
+)",
+                                  schema);
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(schema.message_count(), 2U);
+    EXPECT_EQ(schema.enum_count(), 1U);
+    EXPECT_EQ(schema.service_count(), 1U);
+}
+
+}  // namespace idl_parser_edge_test
+
+// ---- merged from tests/idl_parser_lexer_test.cpp ----
+// Lexer and grammar error paths of the IDL parser. Each case places a token the
+// lexer cannot produce right after the construct under test, so the error has to
+// travel back through that construct's own check instead of being reported by the
+// top level dispatcher.
+
+namespace idl_parser_lexer_test {
+
+using tinyrpc::ErrorCode;
+using tinyrpc::idl::parse_idl;
+using tinyrpc::idl::Schema;
+
+// An unterminated string literal: the lexer refuses it, so any advance() that
+// reads this token fails and the surrounding check has to propagate the error.
+constexpr std::string_view kPoison = "\"oops";
+
+bool parses(std::string_view source) {
+    Schema schema;
+    return parse_idl(source, schema).has_value();
+}
+
+void expect_refused(const std::vector<std::string>& sources) {
+    for (const std::string& source : sources) {
+        EXPECT_FALSE(parses(source)) << source;
+    }
+}
+
+TEST(IdlParserLexerEdgeTest, PropagatesFailuresWhileReadingNames) {
+    expect_refused({
+        "package " + std::string(kPoison),
+        "package a." + std::string(kPoison),
+        "package a.;",
+        "package a",
+        "package a; package b;",
+        "message " + std::string(kPoison),
+        "message M " + std::string(kPoison),
+        "message M {",
+        "message M { required " + std::string(kPoison),
+        "message M { optional int32 a = 1; }" + std::string(kPoison),
+        "message M { required int32 5 = 1; }",
+        "message M { required int32 a 1; }",
+        "message M { required int32 a = x; }",
+        "message M { required int32 a = 1 x }",
+    });
+}
+
+TEST(IdlParserLexerEdgeTest, PropagatesFailuresWhileReadingFieldOptions) {
+    expect_refused({
+        "message M { required int32 a = 1 [" + std::string(kPoison),
+        "message M { required int32 a = 1 [1] }",
+        "message M { required int32 a = 1 [packed = " + std::string(kPoison),
+        "message M { required int32 a = 1 [packed = true, " + std::string(kPoison),
+        "message M { required int32 a = 1 [packed = true] }",
+    });
+}
+
+TEST(IdlParserLexerEdgeTest, PropagatesFailuresInsideAMapField) {
+    expect_refused({
+        "message M { map " + std::string(kPoison),
+        "message M { map string, int32> m = 1; }",
+        "message M { map<1, int32> m = 1; }",
+        "message M { map<string int32> m = 1; }",
+        "message M { map<string, > m = 1; }",
+        "message M { map<string, int32 5 = 1; }",
+        "message M { map<string, int32> 5 = 1; }",
+        "message M { map<string, int32> m 1; }",
+        "message M { map<string, int32> m = x; }",
+        "message M { map<string, int32> m = 1 x }",
+        "message M { map<string, int32> m = 1 }",
+    });
+}
+
+TEST(IdlParserLexerEdgeTest, PropagatesFailuresInsideAOneof) {
+    expect_refused({
+        "message M { oneof " + std::string(kPoison),
+        "message M { oneof 5 { } }",
+        "message M { oneof c " + std::string(kPoison),
+        "message M { oneof c { }" + std::string(kPoison),
+        "message M { oneof c { 5 = 1; } }",
+        "message M { oneof c { int32 = 1; } }",
+        "message M { oneof c { int32 a 1; } }",
+        "message M { oneof c { int32 a = x; } }",
+        "message M { oneof c { int32 a = 1 x } }",
+        "message M { oneof c { int32 a = 0; } }",
+    });
+}
+
+TEST(IdlParserLexerEdgeTest, PropagatesFailuresInsideAnEnum) {
+    expect_refused({
+        "enum " + std::string(kPoison),
+        "enum E 5 { }",
+        "enum E { A = -" + std::string(kPoison),
+        "enum E { A = 1 }",
+        "enum E { A = 1; }" + std::string(kPoison),
+        "enum E { 5 = 1; }",
+        "enum E { A 1; }",
+        "enum E { A = 1.5; }",
+    });
+}
+
+TEST(IdlParserLexerEdgeTest, PropagatesFailuresInsideAService) {
+    // The two message types exist, so a case that mentions X and Y fails for the
+    // injected token rather than for an unresolved type.
+    const std::string types = "message X {} message Y {} ";
+    expect_refused({
+        "service " + std::string(kPoison),
+        "service S 5 { }",
+        "service S { 5 }",
+        "service S { rpc " + std::string(kPoison),
+        types + "service S { rpc Echo " + std::string(kPoison),
+        types + "service S { rpc Echo (" + std::string(kPoison),
+        types + "service S { rpc Echo (X " + std::string(kPoison),
+        types + "service S { rpc Echo (X) " + std::string(kPoison),
+        types + "service S { rpc Echo (X) returns " + std::string(kPoison),
+        types + "service S { rpc Echo (X) returns (" + std::string(kPoison),
+        types + "service S { rpc Echo (X) returns (Y " + std::string(kPoison),
+        types + "service S { rpc Echo (X) returns (Y) x }",
+        types + "service S { rpc Echo (X) returns (Y); }" + std::string(kPoison),
+    });
+}
+
+TEST(IdlParserLimitTest, RefusesOneMessageTooMany) {
+    std::string source;
+    for (std::size_t index = 0; index <= tinyrpc::IDL_MAX_MESSAGE_COUNT; ++index) {
+        source += "message M";
+        source += std::to_string(index);
+        source += " {}\n";
+    }
+    Schema schema;
+    const auto parsed = parse_idl(source, schema);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlParserLimitTest, RefusesOneFieldTooMany) {
+    std::string source = "message M {\n";
+    for (std::size_t index = 0; index <= tinyrpc::IDL_MAX_FIELD_COUNT_PER_MESSAGE; ++index) {
+        source += "required int32 f";
+        source += std::to_string(index + 1);
+        source += " = ";
+        source += std::to_string(index + 1);
+        source += ";\n";
+    }
+    source += "}\n";
+    Schema schema;
+    const auto parsed = parse_idl(source, schema);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlParserLimitTest, RefusesOneOneofTooMany) {
+    std::string source = "message M {\n";
+    for (std::size_t index = 0; index <= tinyrpc::IDL_MAX_ONEOF_COUNT_PER_MESSAGE; ++index) {
+        source += "oneof c";
+        source += std::to_string(index);
+        source += " { int32 a";
+        source += std::to_string(index);
+        source += " = ";
+        source += std::to_string(index + 1);
+        source += "; }\n";
+    }
+    source += "}\n";
+    Schema schema;
+    const auto parsed = parse_idl(source, schema);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlParserLimitTest, RefusesOneOneofMemberTooMany) {
+    std::string source = "message M { oneof c {\n";
+    for (std::size_t index = 0; index <= tinyrpc::IDL_MAX_ONEOF_MEMBER_COUNT; ++index) {
+        source += "int32 a";
+        source += std::to_string(index);
+        source += " = ";
+        source += std::to_string(index + 1);
+        source += ";\n";
+    }
+    source += "} }\n";
+    Schema schema;
+    const auto parsed = parse_idl(source, schema);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlParserLimitTest, RefusesOneEnumTooMany) {
+    std::string source;
+    for (std::size_t index = 0; index <= tinyrpc::IDL_MAX_ENUM_COUNT; ++index) {
+        source += "enum E";
+        source += std::to_string(index);
+        source += " { A = 0; }\n";
+    }
+    Schema schema;
+    const auto parsed = parse_idl(source, schema);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlParserLimitTest, RefusesOneEnumValueTooMany) {
+    std::string source = "enum E {\n";
+    for (std::size_t index = 0; index <= tinyrpc::IDL_MAX_ENUM_VALUE_COUNT; ++index) {
+        source += "V";
+        source += std::to_string(index);
+        source += " = ";
+        source += std::to_string(index);
+        source += ";\n";
+    }
+    source += "}\n";
+    Schema schema;
+    const auto parsed = parse_idl(source, schema);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlParserLimitTest, RefusesOneServiceTooMany) {
+    std::string source = "message X {}\n";
+    for (std::size_t index = 0; index <= tinyrpc::IDL_MAX_SERVICE_COUNT; ++index) {
+        source += "service S";
+        source += std::to_string(index);
+        source += " { }\n";
+    }
+    Schema schema;
+    const auto parsed = parse_idl(source, schema);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlParserLimitTest, RefusesOneMethodTooMany) {
+    std::string source = "message X {}\nservice S {\n";
+    for (std::size_t index = 0; index <= tinyrpc::IDL_MAX_METHOD_COUNT_PER_SERVICE; ++index) {
+        source += "rpc M";
+        source += std::to_string(index);
+        source += " (X) returns (X);\n";
+    }
+    source += "}\n";
+    Schema schema;
+    const auto parsed = parse_idl(source, schema);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlParserLimitTest, RefusesADuplicateFieldNumber) {
+    Schema schema;
+    const auto parsed =
+        parse_idl("message M { required int32 a = 1; optional int32 b = 1; }", schema);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), ErrorCode::IDL_DUPLICATE_FIELD);
+}
+
+TEST(IdlParserLexerEdgeTest, AcceptsTheWellFormedShapes) {
+    // The same constructs with legal tokens, so the cases above are known to fail
+    // for the injected token and not for the shape of the source.
+    EXPECT_TRUE(parses("package demo;"));
+    EXPECT_TRUE(parses("message M { required int32 a = 1; optional string b = 2; }"));
+    EXPECT_TRUE(parses("message M { required int32 a = 1 [packed = false]; }"));
+    EXPECT_TRUE(parses("message V { required int32 a = 1; } message M { map<string, V> m = 1; }"));
+    EXPECT_TRUE(parses("message M { oneof c { int32 a = 1; string b = 2; } }"));
+    EXPECT_TRUE(parses("enum E { A = 0; B = -1; }"));
+    EXPECT_TRUE(parses("message Q {}\nservice S { rpc M (Q) returns (Q); }"));
+}
+
+}  // namespace idl_parser_lexer_test

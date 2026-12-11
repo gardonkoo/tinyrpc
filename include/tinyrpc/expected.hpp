@@ -10,6 +10,15 @@
 
 namespace tinyrpc {
 
+namespace detail {
+
+template <typename T>
+void* slot_address(T* slot) noexcept {
+    return reinterpret_cast<void*>(slot);
+}
+
+}  // namespace detail
+
 // A minimal Expected<T, E> used across the framework instead of exceptions.
 //
 // Contract:
@@ -29,26 +38,26 @@ public:
     using error_type = E;
 
     Expected(const T& value) : has_value_(true) {
-        ::new (static_cast<void*>(&storage_.value)) T(value);
+        ::new (detail::slot_address(&storage_.value)) T(value);
     }
 
     Expected(T&& value) : has_value_(true) {
-        ::new (static_cast<void*>(&storage_.value)) T(std::move(value));
+        ::new (detail::slot_address(&storage_.value)) T(std::move(value));
     }
 
     Expected(const E& error) : has_value_(false) {
-        ::new (static_cast<void*>(&storage_.error)) E(error);
+        ::new (detail::slot_address(&storage_.error)) E(error);
     }
 
     Expected(E&& error) : has_value_(false) {
-        ::new (static_cast<void*>(&storage_.error)) E(std::move(error));
+        ::new (detail::slot_address(&storage_.error)) E(std::move(error));
     }
 
     Expected(const Expected& other) : has_value_(other.has_value_) {
         if (has_value_) {
-            ::new (static_cast<void*>(&storage_.value)) T(other.storage_.value);
+            ::new (detail::slot_address(&storage_.value)) T(other.storage_.value);
         } else {
-            ::new (static_cast<void*>(&storage_.error)) E(other.storage_.error);
+            ::new (detail::slot_address(&storage_.error)) E(other.storage_.error);
         }
     }
 
@@ -56,9 +65,9 @@ public:
                                         std::is_nothrow_move_constructible_v<E>)
         : has_value_(other.has_value_) {
         if (has_value_) {
-            ::new (static_cast<void*>(&storage_.value)) T(std::move(other.storage_.value));
+            ::new (detail::slot_address(&storage_.value)) T(std::move(other.storage_.value));
         } else {
-            ::new (static_cast<void*>(&storage_.error)) E(std::move(other.storage_.error));
+            ::new (detail::slot_address(&storage_.error)) E(std::move(other.storage_.error));
         }
     }
 
@@ -79,9 +88,9 @@ public:
         destroy();
         has_value_ = other.has_value_;
         if (has_value_) {
-            ::new (static_cast<void*>(&storage_.value)) T(other.storage_.value);
+            ::new (detail::slot_address(&storage_.value)) T(other.storage_.value);
         } else {
-            ::new (static_cast<void*>(&storage_.error)) E(other.storage_.error);
+            ::new (detail::slot_address(&storage_.error)) E(other.storage_.error);
         }
         return *this;
     }
@@ -104,9 +113,9 @@ public:
         destroy();
         has_value_ = other.has_value_;
         if (has_value_) {
-            ::new (static_cast<void*>(&storage_.value)) T(std::move(other.storage_.value));
+            ::new (detail::slot_address(&storage_.value)) T(std::move(other.storage_.value));
         } else {
-            ::new (static_cast<void*>(&storage_.error)) E(std::move(other.storage_.error));
+            ::new (detail::slot_address(&storage_.error)) E(std::move(other.storage_.error));
         }
         return *this;
     }
@@ -197,23 +206,23 @@ public:
     Expected() noexcept : has_value_(true) {}
 
     Expected(const E& error) : has_value_(false) {
-        ::new (static_cast<void*>(&storage_.error)) E(error);
+        ::new (detail::slot_address(&storage_.error)) E(error);
     }
 
     Expected(E&& error) : has_value_(false) {
-        ::new (static_cast<void*>(&storage_.error)) E(std::move(error));
+        ::new (detail::slot_address(&storage_.error)) E(std::move(error));
     }
 
     Expected(const Expected& other) : has_value_(other.has_value_) {
         if (!has_value_) {
-            ::new (static_cast<void*>(&storage_.error)) E(other.storage_.error);
+            ::new (detail::slot_address(&storage_.error)) E(other.storage_.error);
         }
     }
 
     Expected(Expected&& other) noexcept(std::is_nothrow_move_constructible_v<E>)
         : has_value_(other.has_value_) {
         if (!has_value_) {
-            ::new (static_cast<void*>(&storage_.error)) E(std::move(other.storage_.error));
+            ::new (detail::slot_address(&storage_.error)) E(std::move(other.storage_.error));
         }
     }
 
@@ -230,7 +239,7 @@ public:
         destroy();
         has_value_ = other.has_value_;
         if (!has_value_) {
-            ::new (static_cast<void*>(&storage_.error)) E(other.storage_.error);
+            ::new (detail::slot_address(&storage_.error)) E(other.storage_.error);
         }
         return *this;
     }
@@ -247,7 +256,7 @@ public:
         destroy();
         has_value_ = other.has_value_;
         if (!has_value_) {
-            ::new (static_cast<void*>(&storage_.error)) E(std::move(other.storage_.error));
+            ::new (detail::slot_address(&storage_.error)) E(std::move(other.storage_.error));
         }
         return *this;
     }

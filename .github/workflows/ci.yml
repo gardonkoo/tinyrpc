@@ -1,9 +1,10 @@
 # Continuous integration.
 #
 # The gates mirror what proj.rules section 13 asks a change to pass: the unit
-# tests in Release, ASAN and TSAN, plus the formatting and unused-include
-# checks. The build itself is always driven through scripts/build.sh so a
-# developer and CI configure the same way.
+# tests in Release, ASAN, TSAN and UBSAN, the fuzz entry points under honggfuzz,
+# plus the formatting, unused-include, standalone-header, clang-tidy, coverage and
+# consumed-install checks. The build itself is always driven through
+# scripts/build.sh so a developer and CI configure the same way.
 #
 # Two details are runner specific and deliberate:
 #   * TSAN needs `setarch -R` on current kernels, otherwise the sanitizer aborts
@@ -40,7 +41,13 @@ jobs:
 
       - name: Install clang-format
         run: |
-          sudo apt-get update
+          # Neither of these repositories is needed here, and one of them answers
+          # 403 often enough that apt-get update exits 100 before a package is
+          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
+          # lists arrive first, so an install still works, and a genuinely broken
+          # index fails loudly at the install instead of here.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
           sudo apt-get install -y --no-install-recommends clang-format-18
 
       - name: Check formatting
@@ -50,47 +57,106 @@ jobs:
           clang-format-18 --dry-run -Werror "${files[@]}"
 
   test:
-    name: ${{ matrix.mode }}
+    name: ${{ matrix.toolchain }} / ${{ matrix.mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        mode: [release, asan, tsan]
+        # The library is header-only, so a header that only GCC accepts is a
+        # defect for half the users; both compilers run every mode.
+        toolchain: [gcc, clang]
+        mode: [release, asan, tsan, ubsan]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install toolchain
         run: |
-          sudo apt-get update
+          # Neither of these repositories is needed here, and one of them answers
+          # 403 often enough that apt-get update exits 100 before a package is
+          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
+          # lists arrive first, so an install still works, and a genuinely broken
+          # index fails loudly at the install instead of here.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
           sudo apt-get install -y --no-install-recommends \
-            g++ cmake make util-linux
+            g++ clang cmake make util-linux
 
       # The fetched test dependency is small, but it is fetched over the network on
       # every run; keeping the source tree of a completed fetch removes that from
-      # the critical path of all three modes.
+      # the critical path of every mode.
       - name: Cache fetched dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: build/${{ matrix.mode }}/_deps
-          key: deps-${{ runner.os }}-${{ matrix.mode }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          path: build/${{ matrix.toolchain }}/${{ matrix.mode }}/_deps
+          key: deps-${{ runner.os }}-${{ matrix.toolchain }}-${{ matrix.mode }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
           restore-keys: |
-            deps-${{ runner.os }}-${{ matrix.mode }}-
+            deps-${{ runner.os }}-${{ matrix.toolchain }}-${{ matrix.mode }}-
 
       - name: Build and test
         run: |
           case "${{ matrix.mode }}" in
-            release|asan)
-              bash scripts/build.sh "${{ matrix.mode }}"
+            release|asan|ubsan)
+              bash scripts/build.sh --toolchain "${{ matrix.toolchain }}" "${{ matrix.mode }}"
               ;;
             tsan)
-              setarch "$(uname -m)" -R bash scripts/build.sh tsan
+              # ThreadSanitizer misreads the address space layout under ASLR on
+              # some kernels and reports races that are not there.
+              setarch "$(uname -m)" -R \
+                bash scripts/build.sh --toolchain "${{ matrix.toolchain }}" tsan
               ;;
             *)
               echo "unknown mode: ${{ matrix.mode }}" >&2
               exit 2
               ;;
           esac
+
+  # The engine is honggfuzz, not libFuzzer (issue 39, item 2). libFuzzer lives
+  # inside the Clang runtime, so a libFuzzer job can only ever run under one
+  # compiler; honggfuzz drives an ordinary executable through its ___FILE___
+  # placeholder, which is what makes the fuzz gate part of the same matrix as the
+  # tests. A crash is a saved input, so the script fails on the workspace rather
+  # than on an exit status honggfuzz does not use for that.
+  #
+  # The engine is built from a pinned tag instead of installed from the
+  # distribution: what a finding is judged by should be a property of this
+  # repository, not of whatever the image's mirror happens to carry.
+  fuzz:
+    name: fuzz (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [gcc, clang]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install toolchain
+        run: |
+          # Neither of these repositories is needed here, and one of them answers
+          # 403 often enough that apt-get update exits 100 before a package is
+          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
+          # lists arrive first, so an install still works, and a genuinely broken
+          # index fails loudly at the install instead of here.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+          # libunwind and bfd are what honggfuzz unwinds and resolves stacks with;
+          # clang is the other compiler it has to wrap.
+          sudo apt-get install -y --no-install-recommends \
+            g++ clang cmake make libunwind-dev binutils-dev
+
+      - name: Build honggfuzz
+        run: |
+          git clone --depth 1 --branch 2.6 https://github.com/google/honggfuzz
+          make -C honggfuzz -j "$(nproc)"
+          sudo make -C honggfuzz install
+          # The wrappers are the part the gate depends on: they add the coverage
+          # feedback, and the build picks one by toolchain.
+          command -v honggfuzz hfuzz-g++ hfuzz-clang++
+
+      - name: Fuzz every entry point
+        run: bash scripts/fuzz.sh --toolchain "${{ matrix.toolchain }}" --seconds 60
 
   includes:
     name: include-what-you-use
@@ -101,7 +167,13 @@ jobs:
 
       - name: Install toolchain
         run: |
-          sudo apt-get update
+          # Neither of these repositories is needed here, and one of them answers
+          # 403 often enough that apt-get update exits 100 before a package is
+          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
+          # lists arrive first, so an install still works, and a genuinely broken
+          # index fails loudly at the install instead of here.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
           # Both come from the distribution, the way clang-format does: the gate is
           # the 0.21 release Ubuntu packages, and clang provides the resource
           # headers IWYU parses against. Nothing is downloaded by the build itself.
@@ -110,3 +182,137 @@ jobs:
 
       - name: Check for unused includes
         run: bash scripts/build.sh iwyu
+
+  headers:
+    name: standalone headers (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Syntax only on a handful of headers, so both compilers cost seconds
+        # here — and this is the gate where a compiler disagreement shows up
+        # first, because each header is the only include of its unit.
+        toolchain: [gcc, clang]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install toolchain
+        run: |
+          # Neither of these repositories is needed here, and one of them answers
+          # 403 often enough that apt-get update exits 100 before a package is
+          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
+          # lists arrive first, so an install still works, and a genuinely broken
+          # index fails loudly at the install instead of here.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+          sudo apt-get install -y --no-install-recommends g++ clang
+
+      # A consumer includes one header. The unit tests include several in an order
+      # that hides a missing include, so this compiles each public header as the
+      # only include of a translation unit, with the project's warning set.
+      - name: Compile every public header on its own
+        run: bash scripts/check_headers.sh --toolchain "${{ matrix.toolchain }}"
+
+  # The check set lives in .clang-tidy, next to the count each disabled family
+  # reported when it was excluded. A diagnostic is a failure there, so this job
+  # only has to run the script: no threshold or filter is restated here.
+  tidy:
+    name: clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install toolchain
+        run: |
+          # Neither of these repositories is needed here, and one of them answers
+          # 403 often enough that apt-get update exits 100 before a package is
+          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
+          # lists arrive first, so an install still works, and a genuinely broken
+          # index fails loudly at the install instead of here.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+          # clang-tidy 18, the same major as clang-format: a newer major carries
+          # checks this configuration has never been measured against.
+          sudo apt-get install -y --no-install-recommends g++ cmake make clang-tidy-18
+
+      - name: Cache fetched dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/gcc/tidy/_deps
+          key: deps-${{ runner.os }}-tidy-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-tidy-
+
+      - name: Run clang-tidy over every translation unit
+        run: TIDY=clang-tidy-18 bash scripts/tidy.sh
+
+  # Coverage is a gate on the library, not a badge: the two floors in the script
+  # fail the job instead of uploading a number nobody acts on.
+  coverage:
+    name: coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install toolchain
+        run: |
+          # Neither of these repositories is needed here, and one of them answers
+          # 403 often enough that apt-get update exits 100 before a package is
+          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
+          # lists arrive first, so an install still works, and a genuinely broken
+          # index fails loudly at the install instead of here.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+          sudo apt-get install -y --no-install-recommends \
+            g++ cmake make gcovr python3
+
+      - name: Cache fetched dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/gcc/coverage/_deps
+          key: deps-${{ runner.os }}-coverage-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-coverage-
+
+      - name: Measure coverage
+        run: bash scripts/coverage.sh
+
+      # The per-line detail is what makes the floor actionable: the job summary has
+      # the per-file totals, and the annotated report has the uncovered lines.
+      - name: Upload the coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-report
+          path: |
+            build/gcc/coverage/coverage.txt
+            build/gcc/coverage/coverage.xml
+            build/gcc/coverage/coverage-summary.json
+          if-no-files-found: warn
+
+  package:
+    name: installed package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install toolchain
+        run: |
+          # Neither of these repositories is needed here, and one of them answers
+          # 403 often enough that apt-get update exits 100 before a package is
+          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
+          # lists arrive first, so an install still works, and a genuinely broken
+          # index fails loudly at the install instead of here.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+          sudo apt-get install -y --no-install-recommends g++ cmake make
+
+      # Builds in-tree prove nothing about what gets installed: the export can be
+      # missing its config file, and an INSTALL_INTERFACE can expand to nothing.
+      # This installs into a throwaway prefix and consumes it from another project.
+      - name: Install and consume the package
+        run: bash scripts/check_package.sh

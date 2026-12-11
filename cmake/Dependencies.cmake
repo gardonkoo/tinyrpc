@@ -5,8 +5,10 @@
 #
 #   googletest        unit tests               (TINYRPC_BUILD_TESTS)
 #   google-benchmark  performance benchmarks   (TINYRPC_BUILD_BENCHMARK)
-#   libFuzzer         fuzz targets             (TINYRPC_BUILD_FUZZ, clang runtime,
-#                                               ships with clang and is not fetched)
+#
+# The fuzz targets (TINYRPC_BUILD_FUZZ) fetch nothing either: honggfuzz is the
+# engine, it drives the compiled executables from the outside, and the targets
+# build without it.
 #
 # Every download pins an exact upstream tag and archive checksum, so builds are
 # reproducible and a corrupted archive is rejected at configure time.
@@ -25,9 +27,9 @@ set(TINYRPC_BENCHMARK_SHA256
 option(TINYRPC_DEPS_USE_MIRROR
        "Fetch googletest from the gitcode mirror instead of github.com" OFF)
 
-# Fetches googletest and exposes GTest::gtest_main.
+# Fetches googletest and exposes GTest::gtest_main and GTest::gmock_main.
 function(tinyrpc_fetch_googletest)
-    if(TARGET GTest::gtest_main)
+    if(TARGET GTest::gtest_main AND TARGET GTest::gmock_main)
         return()
     endif()
 
@@ -46,7 +48,9 @@ function(tinyrpc_fetch_googletest)
             URL_HASH SHA256=${TINYRPC_GOOGLETEST_SHA256})
     endif()
 
-    set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+    # gmock is built from the same archive: the tests need it to assert on a
+    # collaborator instead of inferring its behaviour from a side effect.
+    set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
 endfunction()

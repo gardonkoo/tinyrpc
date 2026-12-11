@@ -41,7 +41,7 @@ const MessageDescriptor& envelope_descriptor() {
 
 // Fuzz entry point for the descriptor driven message decoder. Accepted input is
 // re-encoded so the encoder is also exercised with hostile field values.
-extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
+extern "C" int tinyrpc_fuzz_one_input(const std::uint8_t* data, std::size_t size) {
     const tinyrpc::BufferView input(data, size);
 
     tinyrpc::idl::DynamicMessage message(&envelope_descriptor());

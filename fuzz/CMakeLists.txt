@@ -1,74 +1,25 @@
-# libFuzzer targets.
+# Fuzz targets, driven by Honggfuzz.
 #
-# libFuzzer ships with the clang runtime (compiler-rt) and is not a fetched
-# package: clang links it through -fsanitize=fuzzer. Availability of the
-# fuzzing and address sanitizer runtimes is probed at configure time. When they
-# are missing, the same entry points are built with a standalone driver
-# (TINYRPC_FUZZ_STANDALONE) so CI can still replay corpus files.
-
-include(CheckCXXSourceCompiles)
-
-function(tinyrpc_probe_compile flag code out_var)
-    set(CMAKE_REQUIRED_FLAGS "${flag}")
-    check_cxx_source_compiles("${code}" ${out_var})
-    unset(CMAKE_REQUIRED_FLAGS)
-endfunction()
-
-# The libFuzzer runtime provides main(), so the probe must not define its own.
-tinyrpc_probe_compile("-fsanitize=fuzzer"
-    "extern \"C\" int LLVMFuzzerTestOneInput(const unsigned char* data, unsigned long size);
-     int LLVMFuzzerTestOneInput(const unsigned char*, unsigned long) { return 0; }"
-    TINYRPC_HAVE_LIBFUZZER)
-
-tinyrpc_probe_compile("-fsanitize=address" "int main() { return 0; }"
-    TINYRPC_HAVE_ADDRESS_SANITIZER)
-
-option(TINYRPC_FUZZ_STANDALONE
-       "Build a standalone driver for fuzz entry points when libFuzzer is unavailable" ON)
+# Each entry point is a plain C function, tinyrpc_fuzz_one_input, and a small
+# file-driven main runs it, so one binary serves three jobs: replay a crash,
+# replay a corpus, and be fuzzed by honggfuzz through its file placeholder.
+#
+# Nothing here links a fuzzing runtime. libFuzzer ships inside the Clang runtime, and
+# depending on it made this the one gate that could only run under one compiler;
+# honggfuzz drives an ordinary executable and takes its coverage feedback from the
+# compiler wrapper the build was configured with (hfuzz-g++ / hfuzz-clang++, which
+# scripts/build.sh fuzz accepts through FUZZ_CXX). Configured with a plain compiler
+# the same binary still replays files, it just gets no guidance.
 
 function(tinyrpc_add_fuzz_target target source)
-    add_executable(${target} ${source})
-    target_link_libraries(${target} PRIVATE tinyrpc::tinyrpc)
-    target_compile_options(${target} PRIVATE -g -O1 -Wall -Wextra -Wpedantic)
-    if(TINYRPC_ENABLE_WERROR)
-        target_compile_options(${target} PRIVATE -Werror)
-    endif()
-
-    if(TINYRPC_HAVE_LIBFUZZER)
-        if(TINYRPC_HAVE_ADDRESS_SANITIZER)
-            target_compile_options(${target} PRIVATE -fsanitize=fuzzer,address
-                                                      -fno-omit-frame-pointer)
-            target_link_options(${target} PRIVATE -fsanitize=fuzzer,address)
-        else()
-            target_compile_options(${target} PRIVATE -fsanitize=fuzzer)
-            target_link_options(${target} PRIVATE -fsanitize=fuzzer)
-        endif()
-    else()
-        target_sources(${target} PRIVATE standalone_driver.cpp)
-        if(TINYRPC_HAVE_ADDRESS_SANITIZER)
-            target_compile_options(${target} PRIVATE -fsanitize=address
-                                                      -fno-omit-frame-pointer)
-            target_link_options(${target} PRIVATE -fsanitize=address)
-        endif()
-    endif()
+    add_executable(${target} ${source} fuzz_driver.cpp)
+    tinyrpc_apply_build_options(${target})
+    # -O1 keeps the instrumented code small enough for the engine to explore rather
+    # than to walk, and the frame pointer is what turns a crash inside a header into
+    # a stack instead of an address.
+    target_compile_options(${target} PRIVATE -g -O1 -fno-omit-frame-pointer)
 endfunction()
 
-if(TINYRPC_HAVE_LIBFUZZER)
-    message(STATUS "libFuzzer runtime detected, building real fuzz targets")
-    tinyrpc_add_fuzz_target(fuzz_varint fuzz_varint.cpp)
-    tinyrpc_add_fuzz_target(fuzz_frame fuzz_frame.cpp)
-    tinyrpc_add_fuzz_target(fuzz_message fuzz_message.cpp)
-    tinyrpc_add_fuzz_target(fuzz_idl_parser fuzz_idl_parser.cpp)
-    tinyrpc_add_fuzz_target(fuzz_http fuzz_http.cpp)
-elseif(TINYRPC_FUZZ_STANDALONE)
-    message(WARNING
-        "libFuzzer runtime not found (install libfuzzer-18-dev); "
-        "building standalone fuzz drivers instead")
-    tinyrpc_add_fuzz_target(fuzz_varint fuzz_varint.cpp)
-    tinyrpc_add_fuzz_target(fuzz_frame fuzz_frame.cpp)
-    tinyrpc_add_fuzz_target(fuzz_message fuzz_message.cpp)
-    tinyrpc_add_fuzz_target(fuzz_idl_parser fuzz_idl_parser.cpp)
-    tinyrpc_add_fuzz_target(fuzz_http fuzz_http.cpp)
-else()
-    message(WARNING "libFuzzer runtime not found, fuzz targets are skipped")
-endif()
+foreach(tinyrpc_fuzz_target IN ITEMS varint frame message idl_parser http)
+    tinyrpc_add_fuzz_target(fuzz_${tinyrpc_fuzz_target} fuzz_${tinyrpc_fuzz_target}.cpp)
+endforeach()
