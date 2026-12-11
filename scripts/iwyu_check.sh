@@ -7,9 +7,8 @@
 # a link step is passed straight through.
 #
 # Environment:
-#   IWYU_BIN            the include-what-you-use binary (default: a local
-#                       install under $HOME/.local/iwyu, else PATH)
-#   IWYU_MAPPING_DIR    directory holding gcc.stl.headers.imp
+#   IWYU_BIN            the include-what-you-use binary (default: PATH)
+#   IWYU_MAPPING_DIR    directory holding the mapping files IWYU ships
 #   IWYU_RESOURCE_DIR   clang resource directory providing stddef.h and friends
 set -u
 
@@ -29,9 +28,6 @@ if [ "${is_compile}" -eq 0 ]; then
 fi
 
 IWYU_BIN="${IWYU_BIN:-}"
-if [ -z "${IWYU_BIN}" ] && [ -x "${HOME}/.local/iwyu/usr/bin/include-what-you-use" ]; then
-    IWYU_BIN="${HOME}/.local/iwyu/usr/bin/include-what-you-use"
-fi
 if [ -z "${IWYU_BIN}" ]; then
     IWYU_BIN="$(command -v include-what-you-use || true)"
 fi
@@ -40,18 +36,17 @@ if [ -z "${IWYU_BIN}" ]; then
     exit 2
 fi
 
-# A user-local install (dpkg -x into $HOME) keeps its libclang next to the
-# binary; make sure the loader can see it.
-if [ -d "$(dirname "${IWYU_BIN}")/../lib/x86_64-linux-gnu" ]; then
-    LD_LIBRARY_PATH="$(cd "$(dirname "${IWYU_BIN}")/../lib/x86_64-linux-gnu" && pwd)${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-    export LD_LIBRARY_PATH
-fi
-
 if [ -z "${IWYU_MAPPING_DIR:-}" ]; then
     IWYU_MAPPING_DIR="$(cd "$(dirname "${IWYU_BIN}")/../share/include-what-you-use" 2>/dev/null && pwd || true)"
 fi
+# Where clang keeps stddef.h is a property of the clang install, not of the
+# distribution, so ask clang itself; the glob covers a box that has only LLVM
+# packages and no clang driver.
 if [ -z "${IWYU_RESOURCE_DIR:-}" ]; then
-    IWYU_RESOURCE_DIR="$(ls -d /usr/lib/llvm-*/lib/clang/*/ 2>/dev/null | tail -1)"
+    IWYU_RESOURCE_DIR="$(clang -print-resource-dir 2>/dev/null || true)"
+fi
+if [ -z "${IWYU_RESOURCE_DIR:-}" ]; then
+    IWYU_RESOURCE_DIR="$(ls -d /usr/lib/llvm-*/lib/clang/*/ /usr/lib/clang/*/ 2>/dev/null | tail -1)"
 fi
 if [ -z "${IWYU_RESOURCE_DIR}" ] || [ ! -f "${IWYU_RESOURCE_DIR}/include/stddef.h" ]; then
     echo "iwyu: no clang resource directory (set IWYU_RESOURCE_DIR)" >&2
@@ -79,13 +74,24 @@ done
 # view from one instantiation; for a header-only library that yields removals
 # which do not compile (a type named only in a template signature looks unused),
 # so headers are checked through the sources that include them.
-iwyu_flags=(-Xiwyu --no_default_mappings)
-if [ -n "${IWYU_MAPPING_DIR}" ] && [ -f "${IWYU_MAPPING_DIR}/gcc.stl.headers.imp" ]; then
-    iwyu_flags+=(-Xiwyu --mapping_file="${IWYU_MAPPING_DIR}/gcc.stl.headers.imp")
-fi
-if [ -n "${IWYU_MAPPING_DIR}" ] && [ -f "${IWYU_MAPPING_DIR}/gcc.symbols.imp" ]; then
-    iwyu_flags+=(-Xiwyu --mapping_file="${IWYU_MAPPING_DIR}/gcc.symbols.imp")
-fi
+#
+# The gcc mapping set is what makes a clang based tool judge a libstdc++ build
+# correctly, and it is also the flag that keeps the verdict stable across IWYU
+# releases: without it IWYU falls back to mappings that assume libc++, so the
+# gate would report removals the 0.21 line never reports. A missing mapping set
+# is therefore a configuration error, not a reason to analyse with a different
+# rule book.
+for mapping in gcc.stl.headers.imp gcc.symbols.imp; do
+    if [ ! -f "${IWYU_MAPPING_DIR}/${mapping}" ]; then
+        echo "iwyu: ${IWYU_MAPPING_DIR}/${mapping} is missing" >&2
+        echo "iwyu: this gate needs the mapping set shipped by include-what-you-use 0.21 (clang 17)" >&2
+        exit 2
+    fi
+done
+
+iwyu_flags=(-Xiwyu --no_default_mappings
+    -Xiwyu "--mapping_file=${IWYU_MAPPING_DIR}/gcc.stl.headers.imp"
+    -Xiwyu "--mapping_file=${IWYU_MAPPING_DIR}/gcc.symbols.imp")
 
 report="$(mktemp)"
 trap 'rm -f "${report}"' EXIT
@@ -107,9 +113,11 @@ for arg in "$@"; do
 done
 source_abs="$(cd "$(dirname "${source_file}")" && pwd)/$(basename "${source_file}")"
 
-if awk -v src="${source_abs}" '
+# IWYU names a file the way it was given on the command line, and CMake hands the
+# launcher absolute paths while a hand run usually does not, so accept both forms.
+if awk -v src="${source_file}" -v src_abs="${source_abs}" '
     / should remove these lines:$/ { cur = $0; sub(/ should remove these lines:$/, "", cur) }
-    /^- #include/ { if (cur == src) { found = 1 } }
+    /^- #include/ { if (cur == src || cur == src_abs) { found = 1 } }
     END { exit found ? 0 : 1 }
 ' "${report}"; then
     echo "iwyu: ${source_file} includes a header it never uses (see above)" >&2

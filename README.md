@@ -43,15 +43,17 @@ scripts/build.sh        build helper
 
 ## Third-party dependencies
 
-Nothing below is linked into the core library; each package is fetched only when
-its feature is enabled. Downloads pin an upstream tag and a SHA256 checksum.
+Nothing below is linked into the core library. Test, benchmark and fuzz
+dependencies are fetched only when their feature is enabled, and those downloads
+pin an upstream tag and a SHA256 checksum; the two tools that only inspect code
+(clang-format and include-what-you-use) come from the platform instead.
 
 | Dependency | Version | Used by | Option | Source |
 | --- | --- | --- | --- | --- |
 | googletest | v1.14.0 | unit tests | `TINYRPC_BUILD_TESTS` | github.com/google/googletest |
 | google-benchmark | v1.9.0 | benchmarks | `TINYRPC_BUILD_BENCHMARK` | github.com/google/benchmark |
 | libFuzzer | clang runtime | fuzz targets | `TINYRPC_BUILD_FUZZ` | compiler-rt shipped with clang |
-| include-what-you-use | 0.21 (Ubuntu 24.04 package) | unused-include gate | `TINYRPC_ENABLE_IWYU` | Ubuntu archive, fetched by [scripts/fetch_iwyu.sh](scripts/fetch_iwyu.sh) |
+| include-what-you-use | 0.21 (clang 17) | unused-include gate | `TINYRPC_ENABLE_IWYU` | platform package manager (apt, dnf, pacman, brew) |
 
 Notes:
 
@@ -60,14 +62,16 @@ Notes:
 - googletest and google-benchmark are downloaded through CMake `FetchContent`.
   If `github.com` is blocked, configure with `-DTINYRPC_DEPS_USE_MIRROR=ON` to
   take googletest from the gitcode mirror instead.
-- include-what-you-use is not required to build the library. When the gate is
-  enabled and the tool is not installed, `scripts/fetch_iwyu.sh` downloads
-  three pinned Ubuntu packages (`iwyu`, `libclang-cpp17t64`, `libllvm17t64`),
-  checks each SHA256 and unpacks them under `<build>/_deps/iwyu`. Nothing is
-  written outside the build tree and no root is needed. **A download or
-  checksum failure aborts the configure step**, so an enabled gate can never
-  quietly turn into a no-op. Pass `-DTINYRPC_IWYU_FETCH=OFF` to require a
-  system install instead.
+- include-what-you-use is not required to build the library, and it is the one
+  dependency this repository does **not** download: it comes from the platform,
+  the way clang-format does. That keeps the version the gate judges with a
+  property of the machine rather than of a pinned artifact of one distribution,
+  so the same checkout is checkable on any Linux or macOS. The gate expects the
+  `0.21` line built against clang 17 and fails loudly when the installed tool
+  ships a different mapping set, instead of silently judging by another rule
+  book. A missing tool is a configure error, so an enabled gate can never
+  quietly turn into a no-op; point `-DTINYRPC_IWYU_EXE=` at a private prefix if
+  it is not on `PATH`.
 - libFuzzer is a compiler runtime, not a fetched package: clang links it via
   `-fsanitize=fuzzer`. On Ubuntu install it with `sudo apt install
   libfuzzer-18-dev` (or any `libfuzzer-<clang major>-dev`). Without the runtime,
@@ -106,22 +110,25 @@ the compiler already enforces that a symbol must be reachable. Only source files
 are judged: a header's includes are checked through the sources that use them.
 The pass roughly doubles compile time, which is why it is off by default.
 
-The tool is treated as a build dependency rather than a manual install. CMake
-looks for `include-what-you-use` on `PATH`; when it is absent,
-[scripts/fetch_iwyu.sh](scripts/fetch_iwyu.sh) downloads the pinned packages,
-verifies their SHA256 sums and unpacks them into `<build>/_deps/iwyu`, and the
-build uses that copy. Configure fails if the download, the checksum or the
-unpacking fails, and also when no clang resource directory with `stddef.h` is
-available (IWYU parses with clang; install `clang` or set
-`TINYRPC_IWYU_RESOURCE_DIR`). To use a system install instead:
+The tool comes from the platform, so the configure step never downloads it:
+install it once, next to a clang whose headers IWYU can parse against, and CMake
+finds both. The gate needs the `0.21` line (clang 17): that is the release whose
+gcc mapping set the launcher passes, and a different one is refused rather than
+judged by another rule book.
 
 ```bash
-sudo apt install iwyu            # 0.21 on Ubuntu 24.04, clang 17
-cmake -S . -B build/iwyu -DTINYRPC_ENABLE_IWYU=ON -DTINYRPC_IWYU_FETCH=OFF
+sudo apt install iwyu clang                  # Debian / Ubuntu
+sudo dnf install include-what-you-use clang  # Fedora
+sudo pacman -S include-what-you-use clang    # Arch
+brew install include-what-you-use llvm       # macOS
+cmake -S . -B build/iwyu -DTINYRPC_ENABLE_IWYU=ON
 ```
 
-`IWYU_BIN` overrides the binary the launcher picks up, which is handy when the
-tool lives in a private prefix.
+Configure fails when the tool is missing, when its mapping set is not the one
+this gate expects, or when no clang resource directory with `stddef.h` can be
+found (IWYU parses with clang; `clang -print-resource-dir` is asked first, and
+`TINYRPC_IWYU_RESOURCE_DIR` overrides it). `IWYU_BIN` and
+`-DTINYRPC_IWYU_EXE=` point at a private prefix when the tool is not on `PATH`.
 
 Straight CMake usage:
 
