@@ -8,6 +8,7 @@
 #include <mutex>
 #include <ostream>
 #include <string>
+#include <vector>
 
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/trace/span.hpp"
@@ -16,11 +17,12 @@ namespace tinyrpc::trace {
 
 // Receives the spans the sampler kept.
 //
-// Called on the reactor thread that finished the request, right after the answer
-// was queued. An implementation must therefore not block: a slow sink would stall
-// every connection that reactor serves, which is the same rule the handlers live
-// by. Buffering, batching and the network write belong on the exporter's own
-// thread, not here.
+// export_span is called on the reactor thread that finished the request, right after
+// the answer was queued. An implementation must therefore not block: a slow sink would
+// stall every connection that reactor serves, which is the same rule the handlers live
+// by. Buffering, batching and the network write belong on the exporter's own thread,
+// not here — BatchExporter in batch_exporter.hpp is that arrangement, and a sink
+// written to be batched only has to implement export_batch.
 class Exporter {
 public:
     Exporter(const Exporter&) = delete;
@@ -29,6 +31,16 @@ public:
     virtual ~Exporter() = default;
 
     virtual void export_span(const SpanRecord& span) = 0;
+
+    // Several spans in one call, for a sink that pays a fixed cost per delivery: an
+    // HTTP request, a write, a lock. Called off the reactor by BatchExporter, so blocking
+    // here is allowed and expected; the default keeps exporters that only implement
+    // export_span working.
+    virtual void export_batch(const std::vector<SpanRecord>& spans) {
+        for (const SpanRecord& span : spans) {
+            export_span(span);
+        }
+    }
 
 protected:
     Exporter() = default;

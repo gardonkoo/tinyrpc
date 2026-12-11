@@ -179,6 +179,14 @@ inline constexpr std::uint64_t RPC_MAX_DEADLINE_TIMER_MS = 3'600'000;
 // hand, and keeps the decision to one modulo on a 64 bit hash.
 inline constexpr std::uint32_t TRACE_SAMPLE_BUCKET_COUNT = 10'000;
 
+// Batching of finished spans on their way to a sink. The queue is what keeps a slow
+// collector from stalling a reactor: it is bounded, and a full queue drops instead of
+// blocking. 8192 records of roughly 200 bytes is a couple of megabytes — enough to ride
+// out a collector restart, small enough that a dead one cannot eat the process.
+inline constexpr std::size_t TRACE_BATCH_MAX_SPANS = 256;
+inline constexpr std::size_t TRACE_BATCH_QUEUE_MAX_SPANS = 8192;
+inline constexpr std::uint32_t TRACE_BATCH_FLUSH_INTERVAL_MS = 500;
+
 inline constexpr std::size_t METRICS_MAX_LABEL_COUNT = 16;
 // One series is roughly a hundred bytes, so the cap is a memory bound rather
 // than a performance one. The server's worst case, with every metric family
