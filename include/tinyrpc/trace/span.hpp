@@ -28,6 +28,10 @@ struct SpanRecord {
     std::string service;
     std::string method;
     SpanKind kind = SpanKind::SERVER;
+    // Which backend the client sent the attempt to, empty when there is none — a
+    // server does not know the name its caller gave it, and a client that was
+    // rejected before a node was chosen has nothing to name.
+    std::string peer;
     // Start of the span, unix epoch nanoseconds, from the wall clock: it has to be
     // comparable with the timestamps of other machines.
     std::uint64_t start_unix_ns = 0;
