@@ -1,15 +1,21 @@
 #include "tinyrpc/rpc/rpc_client.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
+#include "collecting_exporter.hpp"
+#include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
+#include "tinyrpc/trace/sampler.hpp"
+#include "tinyrpc/trace/span.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -54,15 +60,56 @@ protected:
         server_.stop();
     }
 
-    static Buffer payload(std::string_view text) {
-        Buffer buffer;
-        buffer.append(text);
-        return buffer;
-    }
-
     EpollReactor reactor_;
     RpcServer server_{reactor_};
     std::thread loop_;
+};
+
+Buffer make_payload(std::string_view text) {
+    Buffer buffer;
+    buffer.append(text);
+    return buffer;
+}
+
+// Backend with an echo service, owned by the test rather than by the fixture, because
+// the trace tests need their own exporter on the server side. Constructing it cannot
+// assert, so the setup result is kept and the test asserts on ok().
+class TraceServer {
+public:
+    explicit TraceServer(std::shared_ptr<tinyrpc::testing::CollectingExporter> exporter = nullptr) {
+        RpcServer::Options options;
+        options.exporter = std::move(exporter);
+        options.sampler = std::make_shared<tinyrpc::trace::AlwaysOnSampler>();
+        server_ = std::make_unique<RpcServer>(1, options);
+        ready_ = server_->register_service("Echo", echo).has_value() &&
+                 server_->start("127.0.0.1", 0).has_value();
+        if (ready_) {
+            server_->start_background();
+        }
+    }
+
+    ~TraceServer() {
+        if (server_ != nullptr) {
+            server_->stop();
+        }
+    }
+
+    TraceServer(const TraceServer&) = delete;
+    TraceServer& operator=(const TraceServer&) = delete;
+
+    bool ok() const noexcept { return ready_; }
+
+    std::uint16_t port() const noexcept { return server_->port(); }
+
+private:
+    static Expected<Buffer> echo(std::string_view, tinyrpc::BufferView request) {
+        Buffer response;
+        response.append(request);
+        return response;
+    }
+
+    std::unique_ptr<RpcServer> server_;
+    bool ready_ = false;
 };
 
 TEST_F(RpcClientTest, CallsThroughTheGovernanceChain) {
@@ -70,7 +117,7 @@ TEST_F(RpcClientTest, CallsThroughTheGovernanceChain) {
     ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
     EXPECT_EQ(client.node_count(), 1U);
 
-    const Buffer request = payload("ping");
+    const Buffer request = make_payload("ping");
     const auto response = client.call("Echo", "Echo", request.view());
     ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
     EXPECT_EQ(response.value().to_string(), "pong:ping");
@@ -89,7 +136,7 @@ TEST_F(RpcClientTest, RejectsWhenTheBucketIsDry) {
     RpcClient client(options);
     ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
 
-    const Buffer request = payload("first");
+    const Buffer request = make_payload("first");
     ASSERT_TRUE(client.call("Echo", "Echo", request.view()).has_value());
 
     const auto rejected = client.call("Echo", "Echo", request.view());
@@ -106,7 +153,7 @@ TEST_F(RpcClientTest, OpensTheBreakerAfterBackendFailures) {
     ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
     stop_server();
 
-    const Buffer request = payload("unreachable");
+    const Buffer request = make_payload("unreachable");
     for (int attempt = 0; attempt < 2; ++attempt) {
         const auto failed = client.call("Echo", "Echo", request.view());
         ASSERT_FALSE(failed.has_value());
@@ -128,7 +175,7 @@ TEST_F(RpcClientTest, ReportsNoAvailableBackendOnceTheOnlyNodeIsIsolated) {
     ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
     stop_server();
 
-    const Buffer request = payload("unreachable");
+    const Buffer request = make_payload("unreachable");
     ASSERT_FALSE(client.call("Echo", "Echo", request.view()).has_value());
     ASSERT_TRUE(client.balancer().node_at(0)->isolated());
 
@@ -145,7 +192,7 @@ TEST_F(RpcClientTest, RejectedRequestDoesNotIsolateTheNode) {
     RpcClient client(options);
     ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
 
-    const Buffer request = payload("ping");
+    const Buffer request = make_payload("ping");
     const auto missing = client.call("Echo", "NoSuchMethod", request.view());
     ASSERT_FALSE(missing.has_value());
     EXPECT_EQ(missing.error(), ErrorCode::METHOD_NOT_FOUND);
@@ -164,7 +211,7 @@ TEST_F(RpcClientTest, BudgetCapsChannelsAcrossNodes) {
     ASSERT_TRUE(client.add_node("first", "127.0.0.1", server_.port()).has_value());
     ASSERT_TRUE(client.add_node("second", "127.0.0.1", server_.port()).has_value());
 
-    const Buffer request = payload("ping");
+    const Buffer request = make_payload("ping");
     ASSERT_TRUE(client.call("Echo", "Echo", request.view()).has_value());
     EXPECT_EQ(budget->live_count(), 1U);
 
@@ -180,6 +227,128 @@ TEST_F(RpcClientTest, RejectsBalancerReplacementAfterNodesExist) {
     RpcClient client;
     ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
     EXPECT_FALSE(client.set_balancer(std::unique_ptr<RpcClient::LoadBalancer>()).has_value());
+}
+
+// One attempt, one record: the facade covers the whole chain, so the span names the
+// backend it settled on and the outcome of the call as a whole.
+TEST(RpcClientTraceTest, RecordsTheAttemptAndTheBackendItWentTo) {
+    TraceServer server;
+    ASSERT_TRUE(server.ok());
+    auto spans = std::make_shared<tinyrpc::testing::CollectingExporter>();
+
+    RpcClient client;
+    client.set_trace_pipeline(std::make_shared<tinyrpc::trace::AlwaysOnSampler>(), spans);
+    ASSERT_TRUE(client.add_node("echo-a", "127.0.0.1", server.port()).has_value());
+
+    const Buffer request = make_payload("ping");
+    const auto response = client.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+
+    const std::vector<tinyrpc::trace::SpanRecord> record = spans->snapshot();
+    ASSERT_EQ(record.size(), 1U);
+    EXPECT_EQ(record[0].kind, tinyrpc::trace::SpanKind::CLIENT);
+    EXPECT_EQ(record[0].peer, "echo-a");
+    EXPECT_EQ(record[0].service, "Echo");
+    EXPECT_EQ(record[0].method, "Echo");
+    EXPECT_EQ(record[0].status, tinyrpc::codec::RpcStatus::OK);
+    // A traced facade mints its own ids when the caller set none.
+    EXPECT_NE(record[0].trace_id, tinyrpc::codec::TraceId{});
+    EXPECT_NE(record[0].span_id, 0U);
+    EXPECT_GT(record[0].start_unix_ns, 0U);
+}
+
+// The ids the facade stamps are the ones the backend records, so one hop is one trace
+// entry from two vantage points, and the peer name says which node it was.
+TEST(RpcClientTraceTest, SendsItsIdsSoTheBackendRecordsTheSameHop) {
+    auto server_spans = std::make_shared<tinyrpc::testing::CollectingExporter>();
+    TraceServer server(server_spans);
+    ASSERT_TRUE(server.ok());
+    auto client_spans = std::make_shared<tinyrpc::testing::CollectingExporter>();
+
+    RpcClient client;
+    client.set_trace_pipeline(std::make_shared<tinyrpc::trace::AlwaysOnSampler>(), client_spans);
+    tinyrpc::codec::TraceId trace_id{};
+    trace_id.fill(0x71);
+    client.set_trace_context(trace_id);
+    ASSERT_TRUE(client.add_node("echo-a", "127.0.0.1", server.port()).has_value());
+
+    const Buffer request = make_payload("ping");
+    ASSERT_TRUE(client.call("Echo", "Echo", request.view()).has_value());
+
+    const std::vector<tinyrpc::trace::SpanRecord> client_record = client_spans->snapshot();
+    ASSERT_EQ(client_record.size(), 1U);
+    EXPECT_EQ(client_record[0].trace_id, trace_id);
+    // The attempt's own span id, minted by the facade rather than taken from a context.
+    EXPECT_NE(client_record[0].span_id, 0U);
+
+    ASSERT_TRUE(server_spans->wait_for_count(1));
+    const std::vector<tinyrpc::trace::SpanRecord> server_record = server_spans->snapshot();
+    ASSERT_EQ(server_record.size(), 1U);
+    EXPECT_EQ(server_record[0].trace_id, trace_id);
+    EXPECT_EQ(server_record[0].span_id, client_record[0].span_id);
+    EXPECT_EQ(server_record[0].kind, tinyrpc::trace::SpanKind::SERVER);
+}
+
+// The reason a facade level span exists at all: a call the governance chain refuses
+// never reaches a channel, so without this it would be a hole in the trace.
+TEST(RpcClientTraceTest, RecordsARejectionThatNeverReachedABackend) {
+    auto spans = std::make_shared<tinyrpc::testing::CollectingExporter>();
+    RpcClient client;
+    client.set_trace_pipeline(std::make_shared<tinyrpc::trace::AlwaysOnSampler>(), spans);
+
+    const Buffer request = make_payload("ping");
+    const auto rejected = client.call("Echo", "Echo", request.view());
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::NO_AVAILABLE_BACKEND);
+
+    const std::vector<tinyrpc::trace::SpanRecord> record = spans->snapshot();
+    ASSERT_EQ(record.size(), 1U);
+    EXPECT_EQ(record[0].status, tinyrpc::codec::RpcStatus::INTERNAL_ERROR);
+    // No node was ever chosen, so there is nobody to name.
+    EXPECT_TRUE(record[0].peer.empty());
+}
+
+// A breaker that is open costs bytes on the wire, not a trace entry.
+TEST(RpcClientTraceTest, RecordsACallTheBreakerRefusedWithTheNodeItWasMeantFor) {
+    RpcClientOptions options;
+    options.breaker.failure_threshold = 1;
+    auto spans = std::make_shared<tinyrpc::testing::CollectingExporter>();
+    RpcClient client(options);
+    client.set_trace_pipeline(std::make_shared<tinyrpc::trace::AlwaysOnSampler>(), spans);
+    // One trace for both calls, so the two records are the two attempts of one caller.
+    tinyrpc::codec::TraceId trace_id{};
+    trace_id.fill(0x81);
+    client.set_trace_context(trace_id);
+    // Nothing listens on the discard port, so the first call fails at connect.
+    ASSERT_TRUE(client.add_node("echo-a", "127.0.0.1", 1).has_value());
+
+    const Buffer request = make_payload("ping");
+    ASSERT_FALSE(client.call("Echo", "Echo", request.view()).has_value());
+    const auto refused = client.call("Echo", "Echo", request.view());
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::CIRCUIT_OPEN);
+
+    const std::vector<tinyrpc::trace::SpanRecord> record = spans->snapshot();
+    ASSERT_EQ(record.size(), 2U);
+    EXPECT_EQ(record[1].status, tinyrpc::codec::RpcStatus::INTERNAL_ERROR);
+    EXPECT_EQ(record[1].peer, "echo-a");
+    // Two attempts, two span ids under one trace: a retry stays visible as two tries.
+    EXPECT_EQ(record[0].trace_id, trace_id);
+    EXPECT_EQ(record[1].trace_id, trace_id);
+    EXPECT_NE(record[0].span_id, record[1].span_id);
+}
+
+TEST(RpcClientTraceTest, ExportsNothingWhenTheSamplerSaysNo) {
+    TraceServer server;
+    ASSERT_TRUE(server.ok());
+    auto spans = std::make_shared<tinyrpc::testing::CollectingExporter>();
+    RpcClient client;
+    client.set_trace_pipeline(std::make_shared<tinyrpc::trace::NeverSampleSampler>(), spans);
+    ASSERT_TRUE(client.add_node("echo-a", "127.0.0.1", server.port()).has_value());
+
+    const Buffer request = make_payload("ping");
+    ASSERT_TRUE(client.call("Echo", "Echo", request.view()).has_value());
+    EXPECT_EQ(spans->count(), 0U);
 }
 
 }  // namespace
