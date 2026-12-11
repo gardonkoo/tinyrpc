@@ -456,6 +456,42 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   means a pooled channel has to be told when an attempt is *not* traced: it clears
   the context instead of inheriting the ids of its previous call.
 
+### 4.6 Configuring the pipeline
+
+- `trace::parse_trace_options` reads one `[trace]` section into `TraceOptions`, and
+  `trace::make_trace_pipeline` turns those options into the pair the server and the
+  client consume. The split exists because the two halves answer different questions:
+  parsing is about what an operator wrote, building is about which sampler and which
+  sink those words add up to, and a program that assembles options in code skips the
+  first without losing the checks of the second.
+- The section is optional and off by default. A missing `[trace]` is a disabled
+  pipeline, not an error: every deployment starts untraced, so making the section
+  mandatory would only teach people to write one they never read.
+- Disabled means both halves are null, and that is the whole cost model: the server
+  tests the exporter once per request (`RpcServer::Options::exporter`), the channel
+  and the facade do the same, so with tracing off no id is minted for a span, no span
+  is started and no clock is read beyond what the request already needed. A
+  `NeverSampleSampler` would not give that — it is a verdict taken per request, and a
+  verdict is work.
+- Values are validated whether or not the switch is on. A ratio outside `[0, 1]`, a
+  path that is not absolute, a queue smaller than one batch or a port that is not a
+  port are refused at startup; discovering them on the day someone enables tracing
+  would mean the mistake sat in the file for months. The only check that follows the
+  switch is the presence of `endpoint`, because that is the one thing an untraced
+  deployment may legitimately leave out.
+- Everything the section describes is a `TraceOptions` field, and the defaults there
+  are the documented ones. That is why the config surface is not a second, parallel
+  description of the pipeline: the ini keys are a spelling of the struct, and the
+  struct is what the code reads.
+- One pipeline serves both ends of a process. The sampler is a function of the trace
+  id and the sink does not care which side produced a record — `SpanKind` says so —
+  so a program that both serves and calls attaches the same `sampler()` / `exporter()`
+  pair twice, and both halves share one queue, one flush and one pair of counters.
+- `make_trace_pipeline` takes an optional sink, and only a test passes one. It is
+  still wrapped in `BatchExporter`, so a configured pipeline exercised with a
+  `LineExporter` batches, counts and drains exactly like the deployment's OTLP one;
+  without the seam the only way to test the wiring would be to run a collector.
+
 ## 5. Backpressure and upper bounds
 
 ### 5.1 Per-connection bounds

@@ -1,12 +1,16 @@
 // Verifies that the shipped examples/client.ini is loadable by the real INI
 // parser and that every parsed value matches the key table in
-// docs/config_spec.md.
+// docs/config_spec.md. The server sample gets the same treatment, including the
+// [trace] section, because a sample that no longer parses into the documented
+// options is a documentation bug that a reader would hit before any test does.
 #include "tinyrpc/config/ini.hpp"
 
 #include <gtest/gtest.h>
 #include <string>
 
+#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
+#include "tinyrpc/trace/config.hpp"
 
 namespace {
 
@@ -66,6 +70,37 @@ TEST(ExamplesConfigTest, RejectsUnknownKeyLookups) {
     const auto missing = document->get("client", "not_a_real_key");
     ASSERT_FALSE(missing.has_value());
     EXPECT_EQ(missing.error(), ErrorCode::CONFIG_KEY_NOT_FOUND);
+}
+
+TEST(ExamplesServerConfigTest, LoadsServerIni) {
+    const auto document =
+        IniDocument::load_file(std::string(TINYRPC_SOURCE_DIR) + "/examples/server.ini");
+    ASSERT_TRUE(document.has_value()) << tinyrpc::to_string(document.error());
+
+    EXPECT_TRUE(document->has_section("server"));
+    EXPECT_TRUE(document->has_section("thread_pool"));
+    EXPECT_TRUE(document->has_section("memory_pool"));
+    EXPECT_TRUE(document->has_section("log"));
+    EXPECT_TRUE(document->has_section("trace"));
+}
+
+TEST(ExamplesServerConfigTest, TraceSectionResolvesIntoTheDocumentedOptions) {
+    const auto document =
+        IniDocument::load_file(std::string(TINYRPC_SOURCE_DIR) + "/examples/server.ini");
+    ASSERT_TRUE(document.has_value()) << tinyrpc::to_string(document.error());
+
+    const auto options = tinyrpc::trace::parse_trace_options(document.value());
+    ASSERT_TRUE(options.has_value()) << tinyrpc::to_string(options.error());
+
+    // The sample ships with tracing off and no collector address: it has to start on a
+    // machine where nothing listens on 4318.
+    EXPECT_FALSE(options.value().enabled);
+    EXPECT_TRUE(options.value().endpoint.empty());
+    EXPECT_EQ(options.value().service_name, "tinyrpc-example");
+    EXPECT_DOUBLE_EQ(options.value().sample_ratio, 1.0);
+    EXPECT_EQ(options.value().batch_max_spans, tinyrpc::TRACE_BATCH_MAX_SPANS);
+    EXPECT_EQ(options.value().batch_queue_max_spans, tinyrpc::TRACE_BATCH_QUEUE_MAX_SPANS);
+    EXPECT_EQ(options.value().flush_interval_ms, tinyrpc::TRACE_BATCH_FLUSH_INTERVAL_MS);
 }
 
 }  // namespace

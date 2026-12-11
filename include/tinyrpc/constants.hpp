@@ -187,6 +187,19 @@ inline constexpr std::size_t TRACE_BATCH_MAX_SPANS = 256;
 inline constexpr std::size_t TRACE_BATCH_QUEUE_MAX_SPANS = 8192;
 inline constexpr std::uint32_t TRACE_BATCH_FLUSH_INTERVAL_MS = 500;
 
+// Bounds a `[trace]` section may ask for. They are checked once at startup, because a
+// value that is out of range here fails much later and somewhere that cannot explain
+// itself: a queue the size of the process, a flush interval of zero that turns the
+// exporter into a spin, an endpoint whose port is not a port. The upper bounds are far
+// above any sane deployment and stay well inside the INI value length, so a refusal to
+// start is a configuration mistake rather than a design limit.
+inline constexpr std::size_t TRACE_MAX_SERVICE_NAME_LENGTH = 128;
+inline constexpr std::size_t TRACE_MAX_HTTP_PATH_LENGTH = 256;
+inline constexpr std::size_t TRACE_CONFIG_MAX_BATCH_SPANS = 4096;
+inline constexpr std::size_t TRACE_CONFIG_MAX_QUEUE_SPANS = 65'536;
+inline constexpr std::uint32_t TRACE_CONFIG_MAX_FLUSH_INTERVAL_MS = 60'000;
+inline constexpr std::uint32_t TRACE_CONFIG_MAX_HTTP_TIMEOUT_MS = 60'000;
+
 inline constexpr std::size_t METRICS_MAX_LABEL_COUNT = 16;
 // One series is roughly a hundred bytes, so the cap is a memory bound rather
 // than a performance one. The server's worst case, with every metric family
