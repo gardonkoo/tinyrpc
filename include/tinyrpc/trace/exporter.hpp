@@ -61,6 +61,10 @@ public:
         line += status_label(span.status);
         line += " kind=";
         line += span.kind == SpanKind::CLIENT ? "client" : "server";
+        if (!span.peer.empty()) {
+            line += " peer=";
+            line += span.peer;
+        }
         line += " start_unix_ns=";
         line += std::to_string(span.start_unix_ns);
         line += " duration_ns=";

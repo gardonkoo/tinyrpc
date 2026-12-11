@@ -7,11 +7,13 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -20,6 +22,10 @@
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
+#include "tinyrpc/rpc/rpc_channel.hpp"
+#include "tinyrpc/trace/exporter.hpp"
+#include "tinyrpc/trace/sampler.hpp"
+#include "tinyrpc/trace/span.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -73,6 +79,9 @@ struct RpcClientOptions {
 // out by LoadBalancer::select() stay valid for the lifetime of the facade, and
 // the node to pool mapping is published as an immutable table, so the call path
 // takes no lock to find it.
+//
+// Attaching an exporter turns each attempt into one span covering the whole chain,
+// including the rejections that never reach a backend; see set_trace_pipeline().
 class RpcClient {
 public:
     using Clock = std::chrono::steady_clock;
@@ -131,54 +140,76 @@ public:
         return make_ok();
     }
 
-    // Issues one unary call through the whole governance chain.
+    // Issues one unary call through the whole governance chain, as one traced attempt.
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
                           std::uint32_t timeout_ms = 0) {
-        const std::uint64_t now_ms = now_millis();
+        // The pipeline is read once per call and carried through it: a reconfiguration
+        // in flight then cannot start a span one way and export it another. The snapshot
+        // stays alive because superseded ones are retired rather than freed.
+        const TracePipeline* pipeline = pipeline_.load(std::memory_order_acquire);
+        const bool traced = pipeline != nullptr && pipeline->exporter != nullptr;
+        const codec::TraceId trace_id = trace_id_.has_value()
+                                            ? *trace_id_
+                                            : (traced ? trace::new_trace_id() : codec::TraceId{});
+        // A fresh span id per attempt, never taken from the context: a caller that retries
+        // a failed call then shows up as several attempts under one trace instead of one
+        // span that hides where the time went.
+        const std::uint64_t span_id = traced ? trace::new_span_id() : 0;
 
-        if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
-            return ErrorCode::OVERLOADED;
-        }
+        const trace::Span span = begin_span(pipeline, trace_id, span_id);
 
-        const Expected<BackendNode*> selected = balancer_->select(now_ms);
-        if (!selected) {
-            return selected.error();
-        }
-        BackendNode* node = selected.value();
-
-        ConnectionPool* pool = find_pool(node);
-        if (pool == nullptr) {
-            TINYRPC_LOG_ERROR("backend %s has no channel pool", node->name().c_str());
-            return ErrorCode::INTERNAL_ERROR;
-        }
-
-        Expected<ConnectionLease> lease = pool->acquire(now_ms);
-        if (!lease) {
-            // Local capacity, not backend health: shed the node so traffic can
-            // spread to its peers, but leave the shared breaker alone.
-            balancer_->report_failure(*node, now_ms);
-            return lease.error();
-        }
-
-        if (!breaker_.allow(now_ms)) {
-            return ErrorCode::CIRCUIT_OPEN;
-        }
-
-        const Expected<Buffer> response = lease->call(service, method, request, timeout_ms);
-        if (response) {
-            balancer_->report_success(*node);
-            breaker_.on_success();
-            return response;
-        }
-
-        // A rejected request or a missing service/method says nothing about the
-        // node's health, so only backend failures feed the balancer and breaker.
-        if (is_backend_failure(response.error())) {
-            balancer_->report_failure(*node, now_ms);
-            breaker_.on_failure(now_ms);
-        }
-        return response;
+        // Filled in once a backend was chosen, so the span can name the node even when
+        // the call was rejected after the choice instead of on the wire.
+        const BackendNode* node = nullptr;
+        Expected<Buffer> result =
+            call_once(service, method, request, timeout_ms, trace_id, span_id, node);
+        export_span(pipeline, span, service, method, result, node);
+        return result;
     }
+
+    // Span pipeline of this facade. The exporter is the switch, the same way it is on
+    // a channel: with none set no span is produced, no id is minted and the wire
+    // carries only the context the caller set.
+    //
+    // The pooled channels are deliberately left without a pipeline of their own. One
+    // attempt has to produce one record, and the attempt is the facade's unit: it
+    // covers the rate limiter, the balancer and the breaker as well as the wire, so a
+    // call rejected before it touched a backend still leaves a trace. Attaching a
+    // pipeline to a pooled channel would double every record.
+    //
+    // Exports run on the calling thread, so a sink here may block: the cost is the
+    // caller's own call, not a reactor's.
+    void set_trace_pipeline(std::shared_ptr<trace::Sampler> sampler,
+                            std::shared_ptr<trace::Exporter> exporter) {
+        auto pipeline = std::make_unique<TracePipeline>();
+        pipeline->sampler = std::move(sampler);
+        pipeline->exporter = std::move(exporter);
+        const TracePipeline* published = pipeline.get();
+        std::lock_guard<std::mutex> lock(mutex_);
+        retired_pipelines_.push_back(std::move(pipeline));
+        pipeline_.store(published, std::memory_order_release);
+    }
+
+    bool tracing() const noexcept {
+        const TracePipeline* pipeline = pipeline_.load(std::memory_order_acquire);
+        return pipeline != nullptr && pipeline->exporter != nullptr;
+    }
+
+    // Trace this facade stamps its attempts with. Zero means none: an untraced facade
+    // leaves the wire as it was. Only the trace id is taken from the context, because
+    // the span id belongs to the attempt — setting one here would make a retry
+    // indistinguishable from the call it retried. Like the channel's context, this is a
+    // plain member, so set it before issuing calls rather than while other threads are
+    // inside call().
+    void set_trace_context(codec::TraceId trace_id) noexcept { trace_id_ = trace_id; }
+
+    // Adopts the trace of the request being served, so a handler that fans out on
+    // behalf of its caller keeps the trace whole while still opening its own span.
+    void set_trace_context(const codec::FrameMetadata& metadata) noexcept {
+        trace_id_ = metadata.trace_id;
+    }
+
+    void clear_trace_context() noexcept { trace_id_.reset(); }
 
     LoadBalancer& balancer() noexcept { return *balancer_; }
 
@@ -207,6 +238,112 @@ private:
     struct PoolTable {
         std::vector<PoolSlot> slots;
     };
+
+    // Immutable snapshot of the tracing configuration, published the same way and for
+    // the same reason: the call path reads it without a lock, and a call that loaded
+    // the old one keeps a live object until it is done with it.
+    struct TracePipeline {
+        std::shared_ptr<trace::Sampler> sampler;
+        std::shared_ptr<trace::Exporter> exporter;
+    };
+
+    // One attempt: everything from the bucket to the answer. The node it settled on is
+    // written back through `node_out` so the caller's span can name it.
+    Expected<Buffer> call_once(std::string_view service, std::string_view method,
+                               BufferView request, std::uint32_t timeout_ms,
+                               const codec::TraceId& trace_id, std::uint64_t span_id,
+                               const BackendNode*& node_out) {
+        const std::uint64_t now_ms = now_millis();
+
+        if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
+            return ErrorCode::OVERLOADED;
+        }
+
+        const Expected<BackendNode*> selected = balancer_->select(now_ms);
+        if (!selected) {
+            return selected.error();
+        }
+        BackendNode* node = selected.value();
+        // Reported before the call, so a rejection after the choice still names the node
+        // it was meant for.
+        node_out = node;
+
+        ConnectionPool* pool = find_pool(node);
+        if (pool == nullptr) {
+            TINYRPC_LOG_ERROR("backend %s has no channel pool", node->name().c_str());
+            return ErrorCode::INTERNAL_ERROR;
+        }
+
+        Expected<ConnectionLease> lease = pool->acquire(now_ms);
+        if (!lease) {
+            // Local capacity, not backend health: shed the node so traffic can
+            // spread to its peers, but leave the shared breaker alone.
+            balancer_->report_failure(*node, now_ms);
+            return lease.error();
+        }
+
+        if (!breaker_.allow(now_ms)) {
+            return ErrorCode::CIRCUIT_OPEN;
+        }
+
+        // The ids ride on the wire so the backend records the same hop this span
+        // describes. A pooled channel still holds the context of its previous call, so
+        // an untraced attempt clears it rather than inheriting someone else's ids.
+        if (RpcChannel* channel = lease->channel(); channel != nullptr) {
+            if (span_id != 0) {
+                channel->set_trace_context(trace_id, span_id);
+            } else {
+                channel->clear_trace_context();
+            }
+        }
+
+        const Expected<Buffer> response = lease->call(service, method, request, timeout_ms);
+        if (response) {
+            balancer_->report_success(*node);
+            breaker_.on_success();
+            return response;
+        }
+
+        // A rejected request or a missing service/method says nothing about the
+        // node's health, so only backend failures feed the balancer and breaker.
+        if (is_backend_failure(response.error())) {
+            balancer_->report_failure(*node, now_ms);
+            breaker_.on_failure(now_ms);
+        }
+        return response;
+    }
+
+    // Inactive unless the snapshot has an exporter, and inactive when the sampler drops
+    // the trace. The ids are decided by the caller either way, because the backend's
+    // span is derived from them.
+    static trace::Span begin_span(const TracePipeline* pipeline, const codec::TraceId& trace_id,
+                                  std::uint64_t span_id) {
+        if (pipeline == nullptr || pipeline->exporter == nullptr) {
+            return trace::Span{};
+        }
+        const bool sampled =
+            pipeline->sampler == nullptr ? true : pipeline->sampler->should_sample(trace_id);
+        return trace::Span(trace_id, span_id, sampled);
+    }
+
+    // One attempt as the facade saw it. Recorded whatever the outcome was, including
+    // the rejections that never reached the wire — a dry bucket or an open breaker is
+    // exactly what a client span is wanted for — so the trace and the metrics cannot
+    // disagree about a call that failed locally.
+    static void export_span(const TracePipeline* pipeline, const trace::Span& span,
+                            std::string_view service, std::string_view method,
+                            const Expected<Buffer>& result, const BackendNode* node) {
+        if (pipeline == nullptr || pipeline->exporter == nullptr || !span.sampled()) {
+            return;
+        }
+        const codec::RpcStatus status =
+            result.has_value() ? codec::RpcStatus::OK : codec::to_rpc_status(result.error());
+        trace::SpanRecord record = span.record(service, method, status, trace::SpanKind::CLIENT);
+        if (node != nullptr) {
+            record.peer = node->name();
+        }
+        pipeline->exporter->export_span(record);
+    }
 
     // Failures that indicate the backend is unhealthy rather than the request
     // being bad. Only these isolate a node or move the breaker.
@@ -279,6 +416,12 @@ private:
     std::vector<std::unique_ptr<ConnectionPool>> pools_;
     std::vector<std::unique_ptr<PoolTable>> retired_;
     std::atomic<const PoolTable*> table_{nullptr};
+
+    std::vector<std::unique_ptr<TracePipeline>> retired_pipelines_;
+    std::atomic<const TracePipeline*> pipeline_{nullptr};
+    // Trace id stamped on every attempt. Unset means the facade mints one when it traces
+    // and sends nothing when it does not.
+    std::optional<codec::TraceId> trace_id_;
 };
 
 }  // namespace tinyrpc::rpc

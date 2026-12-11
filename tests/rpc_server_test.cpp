@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -19,10 +18,10 @@
 
 #include <gtest/gtest.h>
 
+#include "collecting_exporter.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
-#include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/trace/span.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -866,41 +865,8 @@ Buffer encode_traced_request(const char* service, std::uint64_t request_id,
     return encoded;
 }
 
-// Keeps what the pipeline handed it: the server exports on its reactor thread while
-// the test reads from its own, so the handover has to be synchronized.
-class CollectingExporter final : public tinyrpc::trace::Exporter {
-public:
-    void export_span(const tinyrpc::trace::SpanRecord& span) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        spans_.push_back(span);
-    }
-
-    std::vector<tinyrpc::trace::SpanRecord> snapshot() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return spans_;
-    }
-
-    std::size_t count() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return spans_.size();
-    }
-
-    // The export happens after the answer is queued, so a caller that reads the
-    // response can still be ahead of the exporter.
-    bool wait_for_count(std::size_t expected) const {
-        for (int spin = 0; spin < 2000; ++spin) {
-            if (count() == expected) {
-                return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return count() == expected;
-    }
-
-private:
-    mutable std::mutex mutex_;
-    std::vector<tinyrpc::trace::SpanRecord> spans_;
-};
+// Keeps what the pipeline handed it, see collecting_exporter.hpp.
+using tinyrpc::testing::CollectingExporter;
 
 Expected<Buffer> echo_service(std::string_view, BufferView request) {
     Buffer response;

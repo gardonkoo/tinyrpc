@@ -160,6 +160,14 @@ TEST(TraceExporterTest, LineExporterWritesOneLinePerSpan) {
     EXPECT_NE(text.find("status=deadline_exceeded"), std::string::npos) << text;
     EXPECT_NE(text.find("kind=client"), std::string::npos) << text;
     EXPECT_NE(text.find("duration_ns=42"), std::string::npos) << text;
+    // A record whose peer is unknown does not get one invented.
+    EXPECT_EQ(text.find("peer="), std::string::npos) << text;
+
+    // The peer a client span names is printed next to the kind it explains.
+    record.peer = "echo-a";
+    exporter.export_span(record);
+    const std::string with_peer = out.str();
+    EXPECT_NE(with_peer.find("kind=client peer=echo-a"), std::string::npos) << with_peer;
 }
 
 }  // namespace
