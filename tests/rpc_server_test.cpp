@@ -1,11 +1,21 @@
 #include "tinyrpc/rpc/rpc_server.hpp"
+#include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
+#include "tinyrpc/trace/sampler.hpp"
+#include "tinyrpc/trace/span.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 
+#include <gtest/gtest.h>
+#include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -16,16 +26,7 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
-
 #include "collecting_exporter.hpp"
-#include "tinyrpc/error_code.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
-#include "tinyrpc/net/socket.hpp"
-#include "tinyrpc/trace/sampler.hpp"
-#include "tinyrpc/trace/span.hpp"
-#include "tinyrpc/util/buffer.hpp"
-#include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
 
@@ -617,8 +618,7 @@ TEST(RpcServerPingTest, ChannelNegotiatesOnTheFirstCall) {
     ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
     EXPECT_EQ(response->to_string(), "hello");
 
-    ASSERT_TRUE(channel.negotiated_version().has_value());
-    EXPECT_EQ(*channel.negotiated_version(), tinyrpc::RPC_PROTOCOL_VERSION_MAX);
+    EXPECT_EQ(channel.negotiated_version(), tinyrpc::RPC_PROTOCOL_VERSION_MAX);
     // The negotiation frame is not a request.
     EXPECT_EQ(server.request_count(), 1U);
 
@@ -698,7 +698,7 @@ TEST(RpcServerMetadataTest, ChannelSendsMetadataOnlyAtVersionTwo) {
     const auto response = channel.call("Echo", "Echo", request.view());
     ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
     EXPECT_EQ(response->to_string(), "with trace");
-    EXPECT_EQ(*channel.negotiated_version(), tinyrpc::RPC_PROTOCOL_VERSION_METADATA);
+    EXPECT_EQ(channel.negotiated_version(), tinyrpc::RPC_PROTOCOL_VERSION_METADATA);
 
     channel.clear_trace_context();
     const auto untraced = channel.call("Echo", "Echo", request.view());
@@ -1260,3 +1260,336 @@ TEST(RpcChannelTraceTest, RecordsAFailedCallWithItsStatus) {
 }
 
 }  // namespace
+
+// ---- merged from tests/rpc_server_startup_test.cpp ----
+// Construction and start-up failures of RpcServer: the server has to report them
+// instead of coming up half started.
+
+namespace rpc_server_startup_test {
+
+using tinyrpc::ErrorCode;
+using tinyrpc::rpc::RpcServer;
+
+TEST(RpcServerStartupTest, RefusesToStartWhenNoReactorCouldBeBuilt) {
+    RpcServer none(0);
+    const auto started = none.start("127.0.0.1", 0);
+    ASSERT_FALSE(started.has_value());
+    EXPECT_EQ(started.error(), ErrorCode::SOCKET_ERROR);
+}
+
+TEST(RpcServerStartupTest, RefusesMoreReactorsThanTheLimit) {
+    RpcServer too_many(tinyrpc::SERVER_MAX_ENDPOINT_COUNT + 1);
+    const auto started = too_many.start("127.0.0.1", 0);
+    ASSERT_FALSE(started.has_value());
+    EXPECT_EQ(started.error(), ErrorCode::SOCKET_ERROR);
+}
+
+TEST(RpcServerStartupTest, ReportsASharedListenerThatCannotBind) {
+    auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
+    ASSERT_TRUE(listener.has_value());
+    const auto port = tinyrpc::bound_port(listener->get());
+    ASSERT_TRUE(port.has_value());
+
+    RpcServer server(2);
+    const auto started = server.start("127.0.0.1", port.value());
+    ASSERT_FALSE(started.has_value());
+    // The failed start leaves the pool exactly as it was: no port to report.
+    EXPECT_EQ(server.port(), 0U);
+}
+
+}  // namespace rpc_server_startup_test
+
+// ---- merged from tests/rpc_frame_wire_test.cpp ----
+// Frames the server has to answer without ever entering the request path: a ping
+// that carries no usable range, a frame type a request channel never sends, and
+// a request naming a service nobody registered.
+
+namespace rpc_frame_wire_test {
+
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
+using tinyrpc::EpollReactor;
+using tinyrpc::ErrorCode;
+using tinyrpc::rpc::RpcServer;
+
+class RpcWireTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.stop();
+    }
+
+    // Reads one frame, or reports CONNECTION_CLOSED when the peer hung up first.
+    static tinyrpc::Expected<tinyrpc::codec::Frame> read_frame(int fd) {
+        Buffer incoming;
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            const auto decoded = tinyrpc::codec::decode_frame(incoming.view());
+            if (decoded.has_value()) {
+                return decoded.value();
+            }
+            if (decoded.error() != ErrorCode::TRUNCATED) {
+                return decoded.error();
+            }
+            pollfd pending{};
+            pending.fd = fd;
+            pending.events = POLLIN;
+            if (::poll(&pending, 1, 50) <= 0) {
+                continue;
+            }
+            std::uint8_t chunk[512];
+            const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+            if (received <= 0) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            incoming.append(BufferView(chunk, static_cast<std::size_t>(received)));
+        }
+        return ErrorCode::CONNECTION_TIMEOUT;
+    }
+
+    static void write_frame(int fd, const tinyrpc::codec::FrameHeader& header, BufferView service,
+                            BufferView method, BufferView payload) {
+        Buffer encoded;
+        ASSERT_TRUE(
+            tinyrpc::codec::encode_frame(header, service, method, payload, encoded).has_value());
+        ASSERT_EQ(::send(fd, encoded.data(), encoded.size(), MSG_NOSIGNAL),
+                  static_cast<ssize_t>(encoded.size()));
+    }
+
+    // The encoder refuses a ping whose payload is not exactly one version range,
+    // so a peer that sends a short one has to be imitated by hand: two zero
+    // length prefixes and no payload.
+    static void write_short_ping(int fd, const tinyrpc::codec::FrameHeader& header) {
+        std::vector<std::uint8_t> bytes(tinyrpc::codec::frame_total_size(0, 0, 0), 0);
+        tinyrpc::codec::FrameHeader announced = header;
+        announced.frame_size = static_cast<std::uint32_t>(bytes.size());
+        tinyrpc::codec::encode_frame_header(announced, bytes.data());
+        ASSERT_EQ(::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL),
+                  static_cast<ssize_t>(bytes.size()));
+    }
+
+    EpollReactor reactor_;
+    RpcServer server_{reactor_};
+    std::thread loop_;
+};
+
+TEST_F(RpcWireTest, RejectsAPingThatCarriesNoRange) {
+    auto socket = tinyrpc::connect_tcp("127.0.0.1", server_.port(), 1000);
+    ASSERT_TRUE(socket.has_value());
+
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::PING;
+    header.request_id = 11;
+    write_short_ping(socket->get(), header);
+
+    const auto answer = read_frame(socket->get());
+    ASSERT_TRUE(answer.has_value()) << std::string(tinyrpc::to_string(answer.error()));
+    EXPECT_EQ(answer.value().header.status, tinyrpc::codec::RpcStatus::INVALID_REQUEST);
+    EXPECT_EQ(answer.value().header.request_id, 11U);
+    // The server still reports its own range so the peer can retry.
+    EXPECT_EQ(answer.value().payload.size(), tinyrpc::RPC_PING_PAYLOAD_SIZE);
+}
+
+TEST_F(RpcWireTest, NegotiatesThenRefusesAnUnknownService) {
+    auto socket = tinyrpc::connect_tcp("127.0.0.1", server_.port(), 1000);
+    ASSERT_TRUE(socket.has_value());
+
+    std::uint8_t range[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_version_range(
+        tinyrpc::codec::ProtocolVersionRange{tinyrpc::RPC_PROTOCOL_VERSION_MIN,
+                                             tinyrpc::RPC_PROTOCOL_VERSION_MAX},
+        range);
+    tinyrpc::codec::FrameHeader ping;
+    ping.type = tinyrpc::codec::MessageType::PING;
+    ping.request_id = 21;
+    write_frame(socket->get(), ping, BufferView{}, BufferView{}, BufferView(range, sizeof(range)));
+
+    const auto negotiated = read_frame(socket->get());
+    ASSERT_TRUE(negotiated.has_value()) << std::string(tinyrpc::to_string(negotiated.error()));
+    EXPECT_EQ(negotiated.value().header.status, tinyrpc::codec::RpcStatus::OK);
+
+    tinyrpc::codec::FrameHeader request;
+    request.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    request.request_id = 22;
+    write_frame(socket->get(), request, BufferView("NoSuchService"), BufferView("NoSuchMethod"),
+                BufferView{});
+    const auto answer = read_frame(socket->get());
+    ASSERT_TRUE(answer.has_value()) << std::string(tinyrpc::to_string(answer.error()));
+    EXPECT_EQ(answer.value().header.status, tinyrpc::codec::RpcStatus::SERVICE_NOT_FOUND);
+}
+
+TEST_F(RpcWireTest, DropsAConnectionThatSendsAResponseFrame) {
+    auto socket = tinyrpc::connect_tcp("127.0.0.1", server_.port(), 1000);
+    ASSERT_TRUE(socket.has_value());
+
+    tinyrpc::codec::FrameHeader response;
+    response.type = tinyrpc::codec::MessageType::UNARY_RESPONSE;
+    response.request_id = 31;
+    write_frame(socket->get(), response, BufferView{}, BufferView{}, BufferView{});
+
+    // A response frame is never accepted from a peer, so the socket is closed
+    // without an answer.
+    EXPECT_FALSE(read_frame(socket->get()).has_value());
+    EXPECT_EQ(server_.request_count(), 0U);
+}
+
+}  // namespace rpc_frame_wire_test
+
+// ---- merged from tests/rpc_status_matrix_test.cpp ----
+// Drives one RPC round trip per application status so the two conversion tables
+// (error -> wire status on the server, wire status -> error on the client) and
+// the metric status labels are all checked against the real wire format.
+
+namespace rpc_status_matrix_test {
+
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
+using tinyrpc::EpollReactor;
+using tinyrpc::ErrorCode;
+using tinyrpc::Expected;
+using tinyrpc::metrics::Registry;
+using tinyrpc::rpc::RpcChannel;
+using tinyrpc::rpc::RpcServer;
+
+// Method name to handler outcome, so one service can serve every status.
+Expected<Buffer> outcome_for(std::string_view method) {
+    if (method == "invalid") {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    if (method == "deadline") {
+        return ErrorCode::DEADLINE_EXCEEDED;
+    }
+    if (method == "exhausted") {
+        return ErrorCode::RESOURCE_EXHAUSTED;
+    }
+    if (method == "unsupported") {
+        return ErrorCode::NOT_SUPPORTED;
+    }
+    if (method == "cancelled") {
+        return ErrorCode::RPC_CANCELLED;
+    }
+    if (method == "broken") {
+        return ErrorCode::IO_ERROR;
+    }
+    if (method == "notfound") {
+        return ErrorCode::METHOD_NOT_FOUND;
+    }
+    Buffer response;
+    response.append(std::string_view("ok"));
+    return response;
+}
+
+class RpcStatusMatrixTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(server_
+                        .register_service(
+                            "Status",
+                            [](std::string_view method, BufferView request) -> Expected<Buffer> {
+                                (void)request;
+                                return outcome_for(method);
+                            })
+                        .has_value());
+        ASSERT_TRUE(reactor_.open().has_value());
+        server_.set_metrics(&registry_);
+        ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.stop();
+    }
+
+    ErrorCode call(std::string_view method) {
+        RpcChannel channel("127.0.0.1", server_.port(), 2000);
+        const Buffer request;
+        const auto response = channel.call("Status", method, request.view());
+        if (response.has_value()) {
+            return ErrorCode::OK;
+        }
+        return response.error();
+    }
+
+    EpollReactor reactor_;
+    Registry registry_;
+    RpcServer server_{reactor_};
+    std::thread loop_;
+};
+
+TEST_F(RpcStatusMatrixTest, RoundTripsEveryApplicationStatus) {
+    EXPECT_EQ(call("ok"), ErrorCode::OK);
+    // INVALID_REQUEST on the wire is reported as INVALID_ARGUMENT locally.
+    EXPECT_EQ(call("invalid"), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(call("deadline"), ErrorCode::DEADLINE_EXCEEDED);
+    // RESOURCE_EXHAUSTED and OVERLOADED share the OVERLOADED status.
+    EXPECT_EQ(call("exhausted"), ErrorCode::OVERLOADED);
+    EXPECT_EQ(call("unsupported"), ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(call("cancelled"), ErrorCode::RPC_CANCELLED);
+    // Anything without a dedicated status collapses into INTERNAL_ERROR.
+    EXPECT_EQ(call("broken"), ErrorCode::INTERNAL_ERROR);
+    // A service that reports a missing method is passed through unchanged.
+    EXPECT_EQ(call("notfound"), ErrorCode::METHOD_NOT_FOUND);
+}
+
+TEST_F(RpcStatusMatrixTest, UnknownServiceMapsToServiceNotFound) {
+    RpcChannel channel("127.0.0.1", server_.port(), 2000);
+    const Buffer request;
+    EXPECT_EQ(channel.call("Missing", "Echo", request.view()).error(),
+              ErrorCode::SERVICE_NOT_FOUND);
+}
+
+TEST_F(RpcStatusMatrixTest, LabelsEveryStatusInTheMetricsRegistry) {
+    EXPECT_EQ(call("ok"), ErrorCode::OK);
+    EXPECT_EQ(call("invalid"), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(call("deadline"), ErrorCode::DEADLINE_EXCEEDED);
+    EXPECT_EQ(call("exhausted"), ErrorCode::OVERLOADED);
+    EXPECT_EQ(call("unsupported"), ErrorCode::NOT_SUPPORTED);
+    EXPECT_EQ(call("cancelled"), ErrorCode::RPC_CANCELLED);
+    EXPECT_EQ(call("broken"), ErrorCode::INTERNAL_ERROR);
+
+    const std::string endpoint = "127.0.0.1:" + std::to_string(server_.port());
+    const std::string rendered = registry_.render();
+    for (const std::string_view label : {"ok", "invalid_request", "deadline_exceeded", "overloaded",
+                                         "not_supported", "cancelled", "internal_error"}) {
+        const std::string series = "tinyrpc_rpc_status_total{endpoint=\"" + endpoint +
+                                   "\",status=\"" + std::string(label) + "\"}";
+        EXPECT_NE(rendered.find(series), std::string::npos) << series;
+    }
+}
+
+TEST(RpcServerBindTest, ReportsAPortThatIsAlreadyInUse) {
+    auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
+    ASSERT_TRUE(listener.has_value());
+    const auto port = tinyrpc::bound_port(listener->get());
+    ASSERT_TRUE(port.has_value());
+
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    const auto started = server.start("127.0.0.1", port.value());
+    EXPECT_FALSE(started.has_value());
+    EXPECT_EQ(started.error(), ErrorCode::SOCKET_ERROR);
+    EXPECT_EQ(server.port(), 0U);
+}
+
+TEST(RpcServerBindTest, RejectsAnAddressThatIsNotALiteral) {
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    const auto started = server.start("localhost", 0);
+    EXPECT_FALSE(started.has_value());
+}
+
+}  // namespace rpc_status_matrix_test

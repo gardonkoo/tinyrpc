@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -86,7 +87,7 @@ public:
                 ++index;
             }
             buckets_[index].fetch_add(1, std::memory_order_relaxed);
-            sum_ns_.fetch_add(static_cast<std::uint64_t>(seconds * 1e9 + 0.5),
+            sum_ns_.fetch_add(static_cast<std::uint64_t>(std::llround(seconds * 1e9)),
                               std::memory_order_relaxed);
             count_.fetch_add(1, std::memory_order_relaxed);
         }

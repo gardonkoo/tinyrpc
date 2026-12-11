@@ -1,19 +1,20 @@
-#include "tinyrpc/idl/binary_codec.hpp"
-
-#include <cstddef>
-#include <cstdint>
-#include <string>
-
-#include <gtest/gtest.h>
-
 #include "tinyrpc/codec/varint.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
+#include "tinyrpc/idl/binary_codec.hpp"
 #include "tinyrpc/idl/descriptor.hpp"
 #include "tinyrpc/idl/dynamic_message.hpp"
 #include "tinyrpc/idl/field_type.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
+
+#include <gtest/gtest.h>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace {
 
@@ -398,3 +399,579 @@ TEST(IdlCodecTest, RejectsExcessiveNesting) {
 }
 
 }  // namespace
+
+// ---- merged from tests/idl_codec_edge_test.cpp ----
+
+namespace idl_codec_edge_test {
+
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
+using tinyrpc::ErrorCode;
+using tinyrpc::idl::decode_message;
+using tinyrpc::idl::DynamicMessage;
+using tinyrpc::idl::encode_message;
+using tinyrpc::idl::FieldDescriptor;
+using tinyrpc::idl::FieldLabel;
+using tinyrpc::idl::FieldType;
+using tinyrpc::idl::FieldValue;
+using tinyrpc::idl::MessageDescriptor;
+using tinyrpc::idl::detail::encode_message_internal;
+using tinyrpc::idl::detail::map_key_equal;
+using tinyrpc::idl::detail::read_value;
+using tinyrpc::idl::detail::upsert_map_entry;
+using tinyrpc::idl::detail::validate_required_internal;
+
+const MessageDescriptor& empty_descriptor() {
+    static const MessageDescriptor descriptor{"Empty", nullptr, 0};
+    return descriptor;
+}
+
+const MessageDescriptor& entry_descriptor() {
+    static const FieldDescriptor fields[] = {
+        {"key", 1, FieldType::INT32, FieldLabel::OPTIONAL, false, nullptr},
+        {"value", 2, FieldType::INT32, FieldLabel::OPTIONAL, false, nullptr},
+    };
+    static const MessageDescriptor descriptor{"Entry", fields, 2};
+    return descriptor;
+}
+
+const MessageDescriptor& required_descriptor() {
+    static const FieldDescriptor fields[] = {
+        {"name", 1, FieldType::STRING, FieldLabel::REQUIRED, false, nullptr},
+    };
+    static const MessageDescriptor descriptor{"Required", fields, 1};
+    return descriptor;
+}
+
+// One field named "value" at number 1, of the requested scalar type.
+template <FieldType Type, FieldLabel Label = FieldLabel::OPTIONAL, bool Packed = false>
+const MessageDescriptor& scalar_descriptor() {
+    static const FieldDescriptor fields[] = {{"value", 1, Type, Label, Packed, nullptr}};
+    static const MessageDescriptor descriptor{"Scalar", fields, 1};
+    return descriptor;
+}
+
+const MessageDescriptor& dangling_message_descriptor() {
+    static const FieldDescriptor fields[] = {
+        {"nested", 1, FieldType::MESSAGE, FieldLabel::OPTIONAL, false, nullptr},
+    };
+    static const MessageDescriptor descriptor{"DanglingMessage", fields, 1};
+    return descriptor;
+}
+
+const MessageDescriptor& nested_message_descriptor() {
+    static const FieldDescriptor fields[] = {
+        {"nested", 1, FieldType::MESSAGE, FieldLabel::OPTIONAL, false, &empty_descriptor()},
+    };
+    static const MessageDescriptor descriptor{"NestedMessage", fields, 1};
+    return descriptor;
+}
+
+const MessageDescriptor& nested_required_descriptor() {
+    static const FieldDescriptor fields[] = {
+        {"nested", 1, FieldType::MESSAGE, FieldLabel::OPTIONAL, false, &required_descriptor()},
+    };
+    static const MessageDescriptor descriptor{"NestedRequired", fields, 1};
+    return descriptor;
+}
+
+const MessageDescriptor& repeated_required_descriptor() {
+    static const FieldDescriptor fields[] = {
+        {"nested", 1, FieldType::MESSAGE, FieldLabel::REPEATED, false, &required_descriptor()},
+    };
+    static const MessageDescriptor descriptor{"RepeatedRequired", fields, 1};
+    return descriptor;
+}
+
+const MessageDescriptor& map_descriptor() {
+    static const FieldDescriptor fields[] = {
+        {"labels", 1, FieldType::MAP, FieldLabel::OPTIONAL, false, &entry_descriptor(), nullptr,
+         FieldType::STRING, FieldType::STRING},
+    };
+    static const MessageDescriptor descriptor{"WithMap", fields, 1};
+    return descriptor;
+}
+
+const MessageDescriptor& dangling_map_descriptor() {
+    static const FieldDescriptor fields[] = {
+        {"labels", 1, FieldType::MAP, FieldLabel::OPTIONAL, false, nullptr, nullptr,
+         FieldType::STRING, FieldType::STRING},
+    };
+    static const MessageDescriptor descriptor{"DanglingMap", fields, 1};
+    return descriptor;
+}
+
+const MessageDescriptor& bad_number_descriptor() {
+    static const FieldDescriptor fields[] = {
+        {"zero", 0, FieldType::INT32, FieldLabel::OPTIONAL, false, nullptr},
+    };
+    static const MessageDescriptor descriptor{"BadNumber", fields, 1};
+    return descriptor;
+}
+
+void put_varint(std::string& out, std::uint64_t value) {
+    while (value >= 0x80U) {
+        out.push_back(static_cast<char>((value & 0x7FU) | 0x80U));
+        value >>= 7U;
+    }
+    out.push_back(static_cast<char>(value));
+}
+
+void put_tag(std::string& out, std::uint32_t number, std::uint32_t wire) {
+    put_varint(out, (static_cast<std::uint64_t>(number) << 3U) | wire);
+}
+
+BufferView view_of(const std::string& bytes) {
+    return BufferView{std::string_view(bytes)};
+}
+
+TEST(IdlCodecEdgeTest, RejectsScalarsBeyondTheirRange) {
+    {
+        Buffer out;
+        DynamicMessage message(&scalar_descriptor<FieldType::INT32>());
+        message.mutable_field(1)->set_int64(std::int64_t{1} << 31U);
+        EXPECT_EQ(encode_message(message, out).error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+    }
+    {
+        Buffer out;
+        DynamicMessage message(&scalar_descriptor<FieldType::UINT32>());
+        message.mutable_field(1)->set_uint64(std::uint64_t{1} << 32U);
+        EXPECT_EQ(encode_message(message, out).error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+    }
+    {
+        Buffer out;
+        DynamicMessage message(&scalar_descriptor<FieldType::SINT32>());
+        message.mutable_field(1)->set_int64(-(std::int64_t{1} << 31U) - 1);
+        EXPECT_EQ(encode_message(message, out).error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+    }
+    {
+        Buffer out;
+        DynamicMessage message(&scalar_descriptor<FieldType::FIXED32>());
+        message.mutable_field(1)->set_uint64(std::uint64_t{1} << 32U);
+        EXPECT_EQ(encode_message(message, out).error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+    }
+    {
+        Buffer out;
+        DynamicMessage message(&scalar_descriptor<FieldType::SFIXED32>());
+        message.mutable_field(1)->set_int64(std::int64_t{1} << 31U);
+        EXPECT_EQ(encode_message(message, out).error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+    }
+}
+
+TEST(IdlCodecEdgeTest, RejectsAStringBeyondTheFieldLimit) {
+    Buffer out;
+    DynamicMessage message(&scalar_descriptor<FieldType::STRING>());
+    message.mutable_field(1)->set_string(std::string(tinyrpc::MESSAGE_MAX_STRING_BYTES + 1, 'x'));
+    EXPECT_EQ(encode_message(message, out).error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlCodecEdgeTest, RejectsAMessageFieldWithoutAPayload) {
+    Buffer out;
+    DynamicMessage message(&nested_message_descriptor());
+    message.mutable_field(1)->set_int64(1);
+    EXPECT_EQ(encode_message(message, out).error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+}
+
+TEST(IdlCodecEdgeTest, ReportsADescriptorThatCannotBeEncoded) {
+    Buffer out;
+    DynamicMessage dangling(&dangling_message_descriptor());
+    EXPECT_EQ(encode_message(dangling, out).error(), ErrorCode::INVALID_ARGUMENT);
+
+    DynamicMessage numbered(&bad_number_descriptor());
+    numbered.mutable_field(0)->set_int64(1);
+    EXPECT_EQ(encode_message_internal(numbered, out, 0).error(), ErrorCode::INVALID_ARGUMENT);
+
+    DynamicMessage untyped;
+    EXPECT_EQ(encode_message_internal(untyped, out, 0).error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(IdlCodecEdgeTest, EnforcesTheEncodeLimits) {
+    Buffer out;
+    DynamicMessage message(&empty_descriptor());
+    EXPECT_EQ(encode_message_internal(message, out, tinyrpc::MESSAGE_MAX_NESTING_DEPTH + 1).error(),
+              ErrorCode::LIMIT_EXCEEDED);
+    EXPECT_EQ(validate_required_internal(message, tinyrpc::MESSAGE_MAX_NESTING_DEPTH + 1).error(),
+              ErrorCode::LIMIT_EXCEEDED);
+
+    DynamicMessage repeated(&scalar_descriptor<FieldType::INT32, FieldLabel::REPEATED>());
+    FieldValue element;
+    element.set_int64(1);
+    for (std::size_t index = 0; index <= tinyrpc::MESSAGE_MAX_REPEATED_ELEMENTS; ++index) {
+        repeated.mutable_field(1)->add_element(element);
+    }
+    EXPECT_EQ(encode_message_internal(repeated, out, 0).error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(IdlCodecEdgeTest, PropagatesAFailedRepeatedElement) {
+    FieldValue narrow;
+    narrow.set_int64(std::int64_t{1} << 31U);
+
+    Buffer packed_out;
+    DynamicMessage packed(&scalar_descriptor<FieldType::INT32, FieldLabel::REPEATED, true>());
+    packed.mutable_field(1)->add_element(narrow);
+    EXPECT_EQ(encode_message_internal(packed, packed_out, 0).error(),
+              ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+
+    Buffer plain_out;
+    DynamicMessage plain(&scalar_descriptor<FieldType::INT32, FieldLabel::REPEATED>());
+    plain.mutable_field(1)->add_element(narrow);
+    EXPECT_EQ(encode_message_internal(plain, plain_out, 0).error(),
+              ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+}
+
+TEST(IdlCodecEdgeTest, RejectsAMapEntryWithoutAMessage) {
+    Buffer out;
+    DynamicMessage message(&map_descriptor());
+    message.mutable_field(1)->add_element();
+    EXPECT_EQ(encode_message_internal(message, out, 0).error(),
+              ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+}
+
+TEST(IdlCodecEdgeTest, PropagatesAFailedNestedEncode) {
+    Buffer out;
+    DynamicMessage singular(&nested_message_descriptor());
+    auto nested = std::make_unique<DynamicMessage>(&scalar_descriptor<FieldType::INT32>());
+    nested->mutable_field(1)->set_int64(std::int64_t{1} << 31U);
+    singular.mutable_field(1)->set_message(std::move(nested));
+    EXPECT_EQ(encode_message_internal(singular, out, 0).error(),
+              ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+}
+
+TEST(IdlCodecEdgeTest, ReportsValidationGaps) {
+    {
+        DynamicMessage message(&dangling_map_descriptor());
+        FieldValue entry;
+        entry.set_message(std::make_unique<DynamicMessage>(&entry_descriptor()));
+        message.mutable_field(1)->add_element(std::move(entry));
+        EXPECT_EQ(validate_required_internal(message, 0).error(), ErrorCode::INVALID_ARGUMENT);
+    }
+    {
+        DynamicMessage message(&dangling_message_descriptor());
+        EXPECT_EQ(validate_required_internal(message, 0).error(), ErrorCode::INVALID_ARGUMENT);
+    }
+    {
+        DynamicMessage message(&repeated_required_descriptor());
+        message.mutable_field(1)->add_element();
+        EXPECT_EQ(validate_required_internal(message, 0).error(),
+                  ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+    }
+    {
+        DynamicMessage message(&map_descriptor());
+        FieldValue entry;
+        entry.set_message(std::make_unique<DynamicMessage>(&required_descriptor()));
+        message.mutable_field(1)->add_element(std::move(entry));
+        EXPECT_EQ(validate_required_internal(message, 0).error(),
+                  ErrorCode::MESSAGE_MISSING_REQUIRED_FIELD);
+    }
+    {
+        DynamicMessage message(&repeated_required_descriptor());
+        FieldValue entry;
+        entry.set_message(std::make_unique<DynamicMessage>(&required_descriptor()));
+        message.mutable_field(1)->add_element(std::move(entry));
+        EXPECT_EQ(validate_required_internal(message, 0).error(),
+                  ErrorCode::MESSAGE_MISSING_REQUIRED_FIELD);
+    }
+    {
+        DynamicMessage message(&nested_required_descriptor());
+        message.mutable_field(1)->set_message(
+            std::make_unique<DynamicMessage>(&required_descriptor()));
+        EXPECT_EQ(validate_required_internal(message, 0).error(),
+                  ErrorCode::MESSAGE_MISSING_REQUIRED_FIELD);
+    }
+}
+
+TEST(IdlCodecEdgeTest, RejectsMalformedTags) {
+    {
+        std::string bytes;
+        bytes.push_back(static_cast<char>(0x80));
+        DynamicMessage message(&empty_descriptor());
+        EXPECT_FALSE(decode_message(view_of(bytes), message).has_value());
+    }
+    {
+        std::string bytes;
+        put_tag(bytes, 0, 0);
+        DynamicMessage message(&empty_descriptor());
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(), ErrorCode::MESSAGE_INVALID_TAG);
+    }
+    {
+        std::string bytes;
+        put_tag(bytes, 1, 3);
+        put_varint(bytes, 1);
+        DynamicMessage message(&empty_descriptor());
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(),
+                  ErrorCode::MESSAGE_INVALID_WIRE_TYPE);
+    }
+}
+
+TEST(IdlCodecEdgeTest, SkipsUnknownFields) {
+    {
+        std::string bytes;
+        put_tag(bytes, 99, 0);
+        put_varint(bytes, 7);
+        DynamicMessage message(&empty_descriptor());
+        EXPECT_TRUE(decode_message(view_of(bytes), message).has_value());
+    }
+    {
+        std::string bytes;
+        put_tag(bytes, 99, 1);
+        bytes.append(8, 'a');
+        DynamicMessage message(&empty_descriptor());
+        EXPECT_TRUE(decode_message(view_of(bytes), message).has_value());
+    }
+    {
+        std::string bytes;
+        put_tag(bytes, 99, 5);
+        bytes.append(4, 'a');
+        DynamicMessage message(&empty_descriptor());
+        EXPECT_TRUE(decode_message(view_of(bytes), message).has_value());
+    }
+    {
+        std::string bytes;
+        put_tag(bytes, 99, 2);
+        put_varint(bytes, 2);
+        bytes.append("ab");
+        DynamicMessage message(&empty_descriptor());
+        EXPECT_TRUE(decode_message(view_of(bytes), message).has_value());
+    }
+}
+
+TEST(IdlCodecEdgeTest, RejectsATruncatedSkippedField) {
+    {
+        std::string bytes;
+        put_tag(bytes, 99, 1);
+        bytes.append(3, 'a');
+        DynamicMessage message(&empty_descriptor());
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(), ErrorCode::TRUNCATED);
+    }
+    {
+        std::string bytes;
+        put_tag(bytes, 99, 5);
+        bytes.append(2, 'a');
+        DynamicMessage message(&empty_descriptor());
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(), ErrorCode::TRUNCATED);
+    }
+    {
+        std::string bytes;
+        put_tag(bytes, 99, 2);
+        put_varint(bytes, 5);
+        bytes.append("ab");
+        DynamicMessage message(&empty_descriptor());
+        EXPECT_FALSE(decode_message(view_of(bytes), message).has_value());
+    }
+}
+
+TEST(IdlCodecEdgeTest, RejectsADanglingNestedOrMapDescriptor) {
+    {
+        std::string bytes;
+        put_tag(bytes, 1, 2);
+        put_varint(bytes, 0);
+        DynamicMessage message(&dangling_message_descriptor());
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(), ErrorCode::INVALID_ARGUMENT);
+    }
+    {
+        std::string bytes;
+        put_tag(bytes, 1, 2);
+        put_varint(bytes, 0);
+        DynamicMessage message(&dangling_map_descriptor());
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(), ErrorCode::INVALID_ARGUMENT);
+    }
+}
+
+TEST(IdlCodecEdgeTest, RejectsABrokenMapEntry) {
+    {
+        std::string bytes;
+        put_tag(bytes, 1, 2);
+        put_varint(bytes, 5);
+        bytes.append("a");
+        DynamicMessage message(&map_descriptor());
+        EXPECT_FALSE(decode_message(view_of(bytes), message).has_value());
+    }
+    {
+        std::string entry;
+        put_tag(entry, 0, 0);
+        std::string bytes;
+        put_tag(bytes, 1, 2);
+        put_varint(bytes, entry.size());
+        bytes.append(entry);
+        DynamicMessage message(&map_descriptor());
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(), ErrorCode::MESSAGE_INVALID_TAG);
+    }
+}
+
+TEST(IdlCodecEdgeTest, RejectsAMapEntryWithoutAKey) {
+    const FieldDescriptor& field = map_descriptor().fields[0];
+    FieldValue map_value;
+    auto keyless = std::make_unique<DynamicMessage>(&bad_number_descriptor());
+    EXPECT_EQ(upsert_map_entry(map_value, field, std::move(keyless)).error(),
+              ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+    EXPECT_EQ(map_value.element_count(), 0U);
+}
+
+TEST(IdlCodecEdgeTest, RejectsAMapEntryThatIsNotAMessage) {
+    const FieldDescriptor& field = map_descriptor().fields[0];
+    FieldValue map_value;
+    map_value.add_element();
+    auto entry = std::make_unique<DynamicMessage>(&entry_descriptor());
+    entry->mutable_field(1)->set_int64(1);
+    EXPECT_EQ(upsert_map_entry(map_value, field, std::move(entry)).error(),
+              ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+}
+
+TEST(IdlCodecEdgeTest, ReplacesAMapEntryWithTheSameKey) {
+    const FieldDescriptor& field = map_descriptor().fields[0];
+    FieldValue map_value;
+    auto first = std::make_unique<DynamicMessage>(&entry_descriptor());
+    first->mutable_field(1)->set_int64(1);
+    first->mutable_field(2)->set_int64(10);
+    ASSERT_TRUE(upsert_map_entry(map_value, field, std::move(first)).has_value());
+
+    auto second = std::make_unique<DynamicMessage>(&entry_descriptor());
+    second->mutable_field(1)->set_int64(1);
+    second->mutable_field(2)->set_int64(20);
+    ASSERT_TRUE(upsert_map_entry(map_value, field, std::move(second)).has_value());
+    ASSERT_EQ(map_value.element_count(), 1U);
+    EXPECT_EQ(map_value.element(0).message()->field_at(1).as_int64(), 20);
+}
+
+TEST(IdlCodecEdgeTest, ComparesMapKeysByTheirType) {
+    FieldValue left;
+    FieldValue right;
+    left.set_bool(true);
+    right.set_bool(true);
+    EXPECT_TRUE(map_key_equal(left, right, FieldType::BOOL));
+
+    FieldValue wide_left;
+    FieldValue wide_right;
+    wide_left.set_uint64(7);
+    wide_right.set_uint64(7);
+    EXPECT_TRUE(map_key_equal(wide_left, wide_right, FieldType::UINT32));
+    EXPECT_TRUE(map_key_equal(wide_left, wide_right, FieldType::FIXED64));
+
+    FieldValue text_left;
+    FieldValue text_right;
+    text_left.set_string("k");
+    text_right.set_string("k");
+    EXPECT_TRUE(map_key_equal(text_left, text_right, FieldType::STRING));
+
+    FieldValue zero_left;
+    FieldValue zero_right;
+    EXPECT_FALSE(map_key_equal(zero_left, zero_right, FieldType::DOUBLE));
+}
+
+TEST(IdlCodecEdgeTest, RejectsAMismatchedWireType) {
+    std::string bytes;
+    put_tag(bytes, 1, 1);
+    bytes.append(8, 'a');
+    DynamicMessage message(&scalar_descriptor<FieldType::INT32>());
+    EXPECT_EQ(decode_message(view_of(bytes), message).error(),
+              ErrorCode::MESSAGE_WIRE_TYPE_MISMATCH);
+}
+
+TEST(IdlCodecEdgeTest, RejectsTruncatedScalars) {
+    auto truncated_varint = [](const MessageDescriptor& descriptor) {
+        std::string bytes;
+        put_tag(bytes, 1, 0);
+        bytes.push_back(static_cast<char>(0x80));
+        DynamicMessage message(&descriptor);
+        return decode_message(view_of(bytes), message).has_value();
+    };
+    EXPECT_FALSE(truncated_varint(scalar_descriptor<FieldType::INT32>()));
+    EXPECT_FALSE(truncated_varint(scalar_descriptor<FieldType::INT64>()));
+    EXPECT_FALSE(truncated_varint(scalar_descriptor<FieldType::UINT32>()));
+    EXPECT_FALSE(truncated_varint(scalar_descriptor<FieldType::UINT64>()));
+    EXPECT_FALSE(truncated_varint(scalar_descriptor<FieldType::SINT32>()));
+    EXPECT_FALSE(truncated_varint(scalar_descriptor<FieldType::SINT64>()));
+
+    auto truncated_fixed32 = [](const MessageDescriptor& descriptor) {
+        std::string bytes;
+        put_tag(bytes, 1, 5);
+        bytes.append(2, 'a');
+        DynamicMessage message(&descriptor);
+        return decode_message(view_of(bytes), message).error();
+    };
+    EXPECT_EQ(truncated_fixed32(scalar_descriptor<FieldType::FIXED32>()), ErrorCode::TRUNCATED);
+    EXPECT_EQ(truncated_fixed32(scalar_descriptor<FieldType::SFIXED32>()), ErrorCode::TRUNCATED);
+    EXPECT_EQ(truncated_fixed32(scalar_descriptor<FieldType::FLOAT>()), ErrorCode::TRUNCATED);
+
+    auto truncated_fixed64 = [](const MessageDescriptor& descriptor) {
+        std::string bytes;
+        put_tag(bytes, 1, 1);
+        bytes.append(4, 'a');
+        DynamicMessage message(&descriptor);
+        return decode_message(view_of(bytes), message).error();
+    };
+    EXPECT_EQ(truncated_fixed64(scalar_descriptor<FieldType::FIXED64>()), ErrorCode::TRUNCATED);
+    EXPECT_EQ(truncated_fixed64(scalar_descriptor<FieldType::SFIXED64>()), ErrorCode::TRUNCATED);
+    EXPECT_EQ(truncated_fixed64(scalar_descriptor<FieldType::DOUBLE>()), ErrorCode::TRUNCATED);
+
+    std::string text;
+    put_tag(text, 1, 2);
+    put_varint(text, 5);
+    text.append("a");
+    DynamicMessage text_message(&scalar_descriptor<FieldType::STRING>());
+    EXPECT_FALSE(decode_message(view_of(text), text_message).has_value());
+}
+
+TEST(IdlCodecEdgeTest, RejectsNestedValuesThatCannotBeRead) {
+    {
+        std::string inner;
+        put_tag(inner, 0, 0);
+        std::string bytes;
+        put_tag(bytes, 1, 2);
+        put_varint(bytes, inner.size());
+        bytes.append(inner);
+        DynamicMessage message(&nested_message_descriptor());
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(), ErrorCode::MESSAGE_INVALID_TAG);
+    }
+    {
+        const FieldDescriptor& field = nested_message_descriptor().fields[0];
+        std::string bytes;
+        put_varint(bytes, 0);
+        FieldValue value;
+        BufferView input = view_of(bytes);
+        EXPECT_EQ(read_value(field, input, value, tinyrpc::MESSAGE_MAX_NESTING_DEPTH).error(),
+                  ErrorCode::LIMIT_EXCEEDED);
+    }
+    {
+        const FieldDescriptor& field = dangling_message_descriptor().fields[0];
+        std::string bytes;
+        put_varint(bytes, 0);
+        FieldValue value;
+        BufferView input = view_of(bytes);
+        EXPECT_EQ(read_value(field, input, value, 0).error(), ErrorCode::INVALID_ARGUMENT);
+    }
+}
+
+TEST(IdlCodecEdgeTest, EnforcesTheDecodeLimits) {
+    {
+        std::string packed;
+        packed.append(static_cast<std::size_t>(tinyrpc::MESSAGE_MAX_REPEATED_ELEMENTS) + 1, '\x01');
+        std::string bytes;
+        put_tag(bytes, 1, 2);
+        put_varint(bytes, packed.size());
+        bytes.append(packed);
+        DynamicMessage message(&scalar_descriptor<FieldType::INT32, FieldLabel::REPEATED>());
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(), ErrorCode::LIMIT_EXCEEDED);
+    }
+    {
+        std::string bytes;
+        for (std::size_t index = 0; index <= tinyrpc::MESSAGE_MAX_REPEATED_ELEMENTS; ++index) {
+            put_tag(bytes, 1, 0);
+            put_varint(bytes, 1);
+        }
+        DynamicMessage message(&scalar_descriptor<FieldType::INT32, FieldLabel::REPEATED>());
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(), ErrorCode::LIMIT_EXCEEDED);
+    }
+    {
+        std::string packed;
+        packed.push_back(static_cast<char>(0x80));
+        std::string bytes;
+        put_tag(bytes, 1, 2);
+        put_varint(bytes, packed.size());
+        bytes.append(packed);
+        DynamicMessage message(&scalar_descriptor<FieldType::INT32, FieldLabel::REPEATED>());
+        EXPECT_FALSE(decode_message(view_of(bytes), message).has_value());
+    }
+}
+
+}  // namespace idl_codec_edge_test

@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <vector>
 
-extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size);
+extern "C" int tinyrpc_fuzz_one_input(const std::uint8_t* data, std::size_t size);
 
 namespace {
 
@@ -22,14 +22,15 @@ bool run_file(const char* path) {
     }
     std::fclose(file);
 
-    LLVMFuzzerTestOneInput(bytes.data(), bytes.size());
+    tinyrpc_fuzz_one_input(bytes.data(), bytes.size());
     return true;
 }
 
 }  // namespace
 
-// Standalone replacement for the libFuzzer main(): replays the given files so
-// the same entry points can run in CI without the clang fuzzing runtime.
+// The driver behind every fuzz target: replays the files it is handed. That is
+// how honggfuzz feeds one input per run through its file placeholder, and how a
+// saved crash is reproduced without the engine installed.
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s <input-file> [input-file...]\n", argv[0]);

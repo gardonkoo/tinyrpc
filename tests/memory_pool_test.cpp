@@ -84,7 +84,7 @@ TEST(MemoryPoolTest, MovesOwnershipBetweenHandles) {
 
     MemoryBlock assigned;
     assigned = std::move(moved);
-    EXPECT_FALSE(static_cast<bool>(moved));
+    EXPECT_FALSE(static_cast<bool>(moved));  // NOLINT(bugprone-use-after-move)
     EXPECT_TRUE(static_cast<bool>(assigned));
     EXPECT_EQ(pool.in_use_block_count(), 1U);
 

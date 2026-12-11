@@ -1,20 +1,56 @@
 cmake_minimum_required(VERSION 3.20)
 
+# ---------------------------------------------------------------------------
+# Toolchain selection
+# ---------------------------------------------------------------------------
+# The library is header-only, so what it has to compile under is the consumer's
+# choice, not ours: GCC and Clang both have to accept every header. One configure
+# builds with one compiler — mixing them inside a tree is how a translation unit
+# ends up with one toolchain's standard headers and the other's intrinsics.
+#
+#   TINYRPC_CXX_COMPILER  gcc | clang | a compiler path; empty keeps the default
+#   TINYRPC_TOOLCHAIN     the short name derived from the compiler actually used,
+#                         which is what names the build tree and the CI job
+set(TINYRPC_CXX_COMPILER "" CACHE STRING
+    "C++ compiler for this configure (gcc | clang | path; empty keeps the default)")
+
+if(TINYRPC_CXX_COMPILER)
+    if(TINYRPC_CXX_COMPILER STREQUAL "gcc")
+        set(_tinyrpc_cxx_compiler g++)
+    elseif(TINYRPC_CXX_COMPILER STREQUAL "clang")
+        set(_tinyrpc_cxx_compiler clang++)
+    else()
+        set(_tinyrpc_cxx_compiler "${TINYRPC_CXX_COMPILER}")
+    endif()
+    set(CMAKE_CXX_COMPILER "${_tinyrpc_cxx_compiler}" CACHE FILEPATH "C++ compiler" FORCE)
+endif()
+
 project(tinyrpc
     VERSION 0.1.0
     DESCRIPTION "Lightweight header-only C++17 RPC framework"
     LANGUAGES CXX)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(_tinyrpc_toolchain gcc)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(_tinyrpc_toolchain clang)
+else()
+    set(_tinyrpc_toolchain "${CMAKE_CXX_COMPILER_ID}")
+endif()
+set(TINYRPC_TOOLCHAIN "${_tinyrpc_toolchain}" CACHE STRING
+    "Toolchain name used by the build scripts (gcc | clang)")
 
 # ---------------------------------------------------------------------------
 # Build options (see proj.rules section 12)
 # ---------------------------------------------------------------------------
 option(TINYRPC_BUILD_TESTS "Build unit tests" OFF)
 option(TINYRPC_BUILD_BENCHMARK "Build performance benchmarks" OFF)
-option(TINYRPC_BUILD_FUZZ "Build libFuzzer targets (clang only)" OFF)
+option(TINYRPC_BUILD_FUZZ "Build the honggfuzz targets (either compiler)" OFF)
 option(TINYRPC_BUILD_IDLC "Build the IDL compiler" ON)
-option(TINYRPC_BUILD_EXAMPLES "Build example programs" ON)
 option(TINYRPC_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(TINYRPC_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(TINYRPC_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
+option(TINYRPC_ENABLE_COVERAGE "Instrument for gcov coverage (gcc/clang --coverage)" OFF)
 option(TINYRPC_ENABLE_DEBUG "Enable debug symbols (-g)" OFF)
 option(TINYRPC_ENABLE_WERROR "Treat warnings as errors" ON)
 option(TINYRPC_LOG_DISABLE "Disable the async logger globally" OFF)
@@ -36,6 +72,12 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# The install directories have to be known before the targets are declared:
+# `$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>` is evaluated when the target
+# is defined, and with GNUInstallDirs included further down it expanded to an
+# empty path, so an installed copy propagated no include directory at all.
+include(GNUInstallDirs)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -165,12 +207,35 @@ function(tinyrpc_apply_build_options target)
         target_compile_options(${target} PRIVATE -g)
     endif()
 
+    # ASAN and TSAN own the whole address space and stay exclusive (enforced at the
+    # top). UBSan only instruments individual operations, so it stacks on either and
+    # also runs on its own. `-fno-sanitize-recover` turns a report into a failure:
+    # the runtime's default is to print and continue, which in a test process means
+    # a UB report that still counts as a pass.
     if(TINYRPC_ENABLE_ASAN)
         target_compile_options(${target} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
         target_link_options(${target} PRIVATE -fsanitize=address)
     elseif(TINYRPC_ENABLE_TSAN)
         target_compile_options(${target} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
         target_link_options(${target} PRIVATE -fsanitize=thread)
+    endif()
+
+    if(TINYRPC_ENABLE_UBSAN)
+        target_compile_options(${target} PRIVATE
+            -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+        target_link_options(${target} PRIVATE -fsanitize=undefined)
+    endif()
+
+    # Coverage is a property of the test executables: the headers are compiled
+    # into them, so instrumenting a target is enough for the report to see the
+    # library. The link flag is what pulls in the gcov runtime.
+    if(TINYRPC_ENABLE_COVERAGE)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(${target} PRIVATE --coverage -O0 -g)
+            target_link_options(${target} PRIVATE --coverage)
+        else()
+            message(WARNING "TINYRPC_ENABLE_COVERAGE is only implemented for GCC and Clang")
+        endif()
     endif()
 
     if(TINYRPC_ENABLE_IWYU)
@@ -203,19 +268,40 @@ if(TINYRPC_BUILD_FUZZ)
     add_subdirectory(fuzz)
 endif()
 
-if(TINYRPC_BUILD_EXAMPLES AND EXISTS "${PROJECT_SOURCE_DIR}/examples/CMakeLists.txt")
-    add_subdirectory(examples)
-endif()
+# examples/ holds sample configuration files, not programs: they are read by
+# examples_config_test and quoted in README. There is deliberately no
+# TINYRPC_BUILD_EXAMPLES switch until there is something to build, because a
+# switch whose guard can never be satisfied is a promise the build does not keep.
 
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
-include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(TARGETS tinyrpc EXPORT tinyrpcTargets)
+
+# The targets file alone is not consumable: `find_package(tinyrpc)` looks for a
+# config file next to it, and the version file is what makes
+# `find_package(tinyrpc 0.1 REQUIRED)` mean something. The config file re-finds
+# Threads, because the exported target links it and a targets file cannot declare
+# a dependency it does not own.
+set(TINYRPC_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/tinyrpc")
+configure_package_config_file(
+    "${PROJECT_SOURCE_DIR}/cmake/tinyrpcConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/tinyrpcConfig.cmake"
+    INSTALL_DESTINATION "${TINYRPC_CMAKE_DIR}")
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/tinyrpcConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion)
+
 install(EXPORT tinyrpcTargets
     NAMESPACE tinyrpc::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/tinyrpc)
+    DESTINATION "${TINYRPC_CMAKE_DIR}")
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/tinyrpcConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/tinyrpcConfigVersion.cmake"
+    DESTINATION "${TINYRPC_CMAKE_DIR}")
 
-message(STATUS "tinyrpc ${PROJECT_VERSION} | build type: ${CMAKE_BUILD_TYPE} | ASAN: ${TINYRPC_ENABLE_ASAN} | TSAN: ${TINYRPC_ENABLE_TSAN} | iwyu: ${TINYRPC_ENABLE_IWYU}")
+message(STATUS "tinyrpc ${PROJECT_VERSION} | build type: ${CMAKE_BUILD_TYPE} | ASAN: ${TINYRPC_ENABLE_ASAN} | TSAN: ${TINYRPC_ENABLE_TSAN} | UBSAN: ${TINYRPC_ENABLE_UBSAN} | iwyu: ${TINYRPC_ENABLE_IWYU}")

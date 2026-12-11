@@ -95,7 +95,7 @@ inline std::string cpp_value_type(const FieldDescriptor& field) {
     if (field.type == FieldType::MAP) {
         return cpp_map_value_type(field);
     }
-    const std::string inner = cpp_inner_type(field.type, field.enum_type, field.message_type);
+    std::string inner = cpp_inner_type(field.type, field.enum_type, field.message_type);
     switch (field.label) {
         case FieldLabel::OPTIONAL:
             return "std::optional<" + inner + ">";
@@ -140,7 +140,7 @@ inline const char* field_setter(FieldType type) noexcept {
 
 // Expression that converts a C++ field value into the setter argument.
 inline std::string setter_argument(FieldType type, std::string_view expression) {
-    const std::string source(expression);
+    std::string source(expression);
     switch (type) {
         case FieldType::BOOL:
         case FieldType::STRING:
@@ -172,7 +172,7 @@ inline std::string setter_argument(FieldType type, std::string_view expression) 
 // Expression that reads a scalar field value from `source`, a FieldValue
 // expression. Enum fields are handled separately because they need a cast.
 inline std::string reader_expression(FieldType type, std::string_view source) {
-    const std::string value(source);
+    std::string value(source);
     switch (type) {
         case FieldType::BOOL:
             return value + ".as_bool()";

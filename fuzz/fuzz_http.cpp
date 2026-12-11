@@ -7,7 +7,7 @@
 // Fuzz entry point for the HTTP/1.0 request parser used by the admin server.
 // A successful parse is also round-tripped through the response serializer so
 // the header writer sees hostile but accepted values.
-extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
+extern "C" int tinyrpc_fuzz_one_input(const std::uint8_t* data, std::size_t size) {
     const tinyrpc::BufferView input(data, size);
     const auto request = tinyrpc::http::parse_http_request(input);
     if (!request) {

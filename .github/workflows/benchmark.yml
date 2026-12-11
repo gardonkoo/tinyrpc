@@ -41,13 +41,19 @@ jobs:
 
       - name: Install toolchain
         run: |
-          sudo apt-get update
+          # Neither of these repositories is needed here, and one of them answers
+          # 403 often enough that apt-get update exits 100 before a package is
+          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
+          # lists arrive first, so an install still works, and a genuinely broken
+          # index fails loudly at the install instead of here.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
           sudo apt-get install -y --no-install-recommends g++ cmake make
 
       - name: Cache fetched dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: build/bench/_deps
+          path: build/gcc/bench/_deps
           key: deps-${{ runner.os }}-bench-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
           restore-keys: |
             deps-${{ runner.os }}-bench-

@@ -1,17 +1,16 @@
 #include "tinyrpc/codec/frame.hpp"
-
-#include <cstdint>
-#include <string>
-#include <string_view>
-#include <vector>
-
-#include <gtest/gtest.h>
-
 #include "tinyrpc/codec/endian.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
+
+#include <gtest/gtest.h>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -333,12 +332,9 @@ TEST(FrameTest, RoundTripsMetadataBlock) {
     const auto decoded = decode_frame(buffer.view());
     ASSERT_TRUE(decoded.has_value()) << std::string(tinyrpc::to_string(decoded.error()));
     EXPECT_NE(decoded->header.flags & static_cast<std::uint8_t>(FrameFlags::HAS_METADATA), 0U);
-    ASSERT_TRUE(decoded->metadata.deadline_unix_ms.has_value());
-    EXPECT_EQ(*decoded->metadata.deadline_unix_ms, 1'700'000'000'123ULL);
-    ASSERT_TRUE(decoded->metadata.span_id.has_value());
-    EXPECT_EQ(*decoded->metadata.span_id, 0x1122'3344'5566'7788ULL);
-    ASSERT_TRUE(decoded->metadata.trace_id.has_value());
-    EXPECT_EQ(*decoded->metadata.trace_id, trace_id);
+    EXPECT_EQ(decoded->metadata.deadline_unix_ms, 1'700'000'000'123ULL);
+    EXPECT_EQ(decoded->metadata.span_id, 0x1122'3344'5566'7788ULL);
+    EXPECT_EQ(decoded->metadata.trace_id, trace_id);
     EXPECT_EQ(decoded->payload.as_string_view(), std::string_view("body"));
     EXPECT_EQ(decoded->header.frame_size, buffer.size());
 }
@@ -385,8 +381,7 @@ TEST(FrameTest, SkipsUnknownMetadataTags) {
                             0x01, 8, 1, 0, 0, 0, 0, 0, 0, 0};  // deadline = 1
     const auto decoded = decode_metadata(BufferView(block, sizeof(block)));
     ASSERT_TRUE(decoded.has_value()) << std::string(tinyrpc::to_string(decoded.error()));
-    ASSERT_TRUE(decoded->deadline_unix_ms.has_value());
-    EXPECT_EQ(*decoded->deadline_unix_ms, 1U);
+    EXPECT_EQ(decoded->deadline_unix_ms, 1U);
     EXPECT_FALSE(decoded->trace_id.has_value());
 }
 
@@ -464,11 +459,244 @@ TEST(FrameTest, ChildMetadataKeepsTheTraceAndReplacesTheSpan) {
     parent.deadline_unix_ms = 123;
 
     const FrameMetadata child = tinyrpc::codec::child_metadata(parent, 9);
-    ASSERT_TRUE(child.trace_id.has_value());
-    EXPECT_EQ(*child.trace_id, trace);
-    ASSERT_TRUE(child.span_id.has_value());
-    EXPECT_EQ(*child.span_id, 9U);
+    EXPECT_EQ(child.trace_id, trace);
+    EXPECT_EQ(child.span_id, 9U);
     EXPECT_FALSE(child.deadline_unix_ms.has_value());
 }
 
 }  // namespace
+
+// ---- merged from tests/frame_error_test.cpp ----
+
+namespace frame_error_test {
+
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
+using tinyrpc::ErrorCode;
+using tinyrpc::codec::decode_frame;
+using tinyrpc::codec::decode_frame_header;
+using tinyrpc::codec::decode_metadata;
+using tinyrpc::codec::encode_frame;
+using tinyrpc::codec::encode_frame_header;
+using tinyrpc::codec::FrameFlags;
+using tinyrpc::codec::FrameHeader;
+using tinyrpc::codec::FrameMetadata;
+using tinyrpc::codec::MessageType;
+using tinyrpc::codec::RpcStatus;
+using tinyrpc::codec::to_rpc_status;
+
+struct StatusPair {
+    ErrorCode error;
+    RpcStatus status;
+};
+
+// The mapping the whole framework answers peers with. A code added without a
+// decided status would otherwise reach a caller as INTERNAL_ERROR by default.
+constexpr StatusPair kStatusTable[] = {
+    {ErrorCode::OK, RpcStatus::OK},
+    {ErrorCode::SERVICE_NOT_FOUND, RpcStatus::SERVICE_NOT_FOUND},
+    {ErrorCode::METHOD_NOT_FOUND, RpcStatus::METHOD_NOT_FOUND},
+    {ErrorCode::DEADLINE_EXCEEDED, RpcStatus::DEADLINE_EXCEEDED},
+    {ErrorCode::CONNECTION_TIMEOUT, RpcStatus::DEADLINE_EXCEEDED},
+    {ErrorCode::OVERLOADED, RpcStatus::OVERLOADED},
+    {ErrorCode::RESOURCE_EXHAUSTED, RpcStatus::OVERLOADED},
+    {ErrorCode::RPC_CANCELLED, RpcStatus::CANCELLED},
+    {ErrorCode::INVALID_ARGUMENT, RpcStatus::INVALID_REQUEST},
+    {ErrorCode::MALFORMED_FRAME, RpcStatus::INVALID_REQUEST},
+    {ErrorCode::LIMIT_EXCEEDED, RpcStatus::INVALID_REQUEST},
+    {ErrorCode::NOT_SUPPORTED, RpcStatus::NOT_SUPPORTED},
+    {ErrorCode::UNSUPPORTED_FRAME_TYPE, RpcStatus::NOT_SUPPORTED},
+    {ErrorCode::UNSUPPORTED_VERSION, RpcStatus::NOT_SUPPORTED},
+};
+
+Buffer make_request(const FrameHeader& header, std::string_view service_name,
+                    std::string_view method_name, std::string_view payload) {
+    Buffer buffer;
+    const auto encoded = encode_frame(header, BufferView(service_name), BufferView(method_name),
+                                      BufferView(payload), buffer);
+    EXPECT_TRUE(encoded.has_value()) << std::string(tinyrpc::to_string(encoded.error()));
+    return buffer;
+}
+
+FrameHeader request_header(std::uint64_t request_id) {
+    FrameHeader header;
+    header.type = MessageType::UNARY_REQUEST;
+    header.request_id = request_id;
+    return header;
+}
+
+// A frame the header check accepts and the body check has to reject: two length
+// prefixes and the payload between them are what the decoder walks.
+Buffer hand_built_frame(const FrameHeader& header, const std::vector<std::uint8_t>& body) {
+    Buffer buffer;
+    const std::size_t total = tinyrpc::RPC_FRAME_HEADER_SIZE + body.size();
+    FrameHeader announced = header;
+    announced.frame_size = static_cast<std::uint32_t>(total);
+    const auto room = buffer.writable(total);
+    encode_frame_header(announced, room.data());
+    std::uint8_t* cursor = room.data() + tinyrpc::RPC_FRAME_HEADER_SIZE;
+    for (const std::uint8_t byte : body) {
+        *cursor++ = byte;
+    }
+    buffer.commit(total);
+    return buffer;
+}
+
+TEST(FrameErrorTest, MapsErrorsToPeerStatuses) {
+    for (const StatusPair& pair : kStatusTable) {
+        SCOPED_TRACE(static_cast<int>(pair.error));
+        EXPECT_EQ(to_rpc_status(pair.error), pair.status);
+    }
+}
+
+TEST(FrameErrorTest, FallsBackToInternalErrorForUnmappedCodes) {
+    EXPECT_EQ(to_rpc_status(ErrorCode::PARSE_ERROR), RpcStatus::INTERNAL_ERROR);
+    EXPECT_EQ(to_rpc_status(ErrorCode::IO_ERROR), RpcStatus::INTERNAL_ERROR);
+}
+
+TEST(FrameErrorTest, RejectsEveryHeaderFieldTheVersionDoesNotDefine) {
+    const Buffer valid = make_request(request_header(1), "svc", "method", "body");
+
+    std::string wrong_version = valid.to_string();
+    wrong_version[2] = 2;
+    EXPECT_EQ(decode_frame_header(BufferView(wrong_version)).error(),
+              ErrorCode::UNSUPPORTED_VERSION);
+
+    std::string unknown_type = valid.to_string();
+    unknown_type[3] = 99;
+    EXPECT_EQ(decode_frame_header(BufferView(unknown_type)).error(), ErrorCode::MALFORMED_FRAME);
+
+    std::string reserved_flag = valid.to_string();
+    reserved_flag[4] = 0x04;
+    EXPECT_EQ(decode_frame_header(BufferView(reserved_flag)).error(), ErrorCode::MALFORMED_FRAME);
+
+    std::string unknown_status = valid.to_string();
+    unknown_status[5] = 99;
+    EXPECT_EQ(decode_frame_header(BufferView(unknown_status)).error(), ErrorCode::MALFORMED_FRAME);
+
+    std::string reserved_field = valid.to_string();
+    reserved_field[6] = 1;
+    EXPECT_EQ(decode_frame_header(BufferView(reserved_field)).error(), ErrorCode::MALFORMED_FRAME);
+
+    std::string short_frame = valid.to_string();
+    tinyrpc::codec::store_u32_le(reinterpret_cast<std::uint8_t*>(short_frame.data()) + 16,
+                                 static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_HEADER_SIZE - 1));
+    EXPECT_EQ(decode_frame_header(BufferView(short_frame)).error(), ErrorCode::MALFORMED_FRAME);
+
+    std::string huge_frame = valid.to_string();
+    tinyrpc::codec::store_u32_le(reinterpret_cast<std::uint8_t*>(huge_frame.data()) + 16,
+                                 static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_MAX_TOTAL_SIZE) + 1);
+    EXPECT_EQ(decode_frame_header(BufferView(huge_frame)).error(), ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(FrameErrorTest, RejectsStreamingAndEndStreamAtTheBodyLayer) {
+    std::string streaming = make_request(request_header(2), "svc", "method", "body").to_string();
+    streaming[3] = static_cast<char>(MessageType::STREAM_START);
+    EXPECT_EQ(decode_frame(BufferView(streaming)).error(), ErrorCode::UNSUPPORTED_FRAME_TYPE);
+
+    std::string end_stream = make_request(request_header(3), "svc", "method", "body").to_string();
+    end_stream[4] = static_cast<char>(FrameFlags::END_STREAM);
+    EXPECT_EQ(decode_frame(BufferView(end_stream)).error(), ErrorCode::UNSUPPORTED_FRAME_TYPE);
+}
+
+TEST(FrameErrorTest, ReportsATruncatedBody) {
+    const std::string whole = make_request(request_header(4), "svc", "method", "body").to_string();
+    const std::string prefix = whole.substr(0, whole.size() - 1);
+    EXPECT_EQ(decode_frame(BufferView(prefix)).error(), ErrorCode::TRUNCATED);
+}
+
+TEST(FrameErrorTest, RejectsARequestWithoutRouting) {
+    // service name empty, method name one byte.
+    const Buffer frame = hand_built_frame(request_header(5), {0x00, 0x01, 'm'});
+    EXPECT_EQ(decode_frame(frame.view()).error(), ErrorCode::MALFORMED_FRAME);
+}
+
+TEST(FrameErrorTest, RejectsMetadataTheVersionCannotCarry) {
+    const Buffer encoded = make_request(request_header(6), "svc", "method", "body");
+    std::string with_flag = encoded.to_string();
+    with_flag[4] = static_cast<char>(FrameFlags::HAS_METADATA);
+    // The flag claims a metadata block the body does not have: the first varint
+    // is the service name length, so the block parses as garbage.
+    EXPECT_FALSE(decode_frame(BufferView(with_flag)).has_value());
+}
+
+TEST(FrameErrorTest, RejectsMetadataBlocksThatBreakTheirShape) {
+    const std::vector<std::uint8_t> too_big(tinyrpc::RPC_METADATA_MAX_SIZE + 1, 0);
+    EXPECT_EQ(decode_metadata(BufferView(too_big.data(), too_big.size())).error(),
+              ErrorCode::LIMIT_EXCEEDED);
+
+    const std::uint8_t one_byte[] = {0x01};
+    EXPECT_EQ(decode_metadata(BufferView(one_byte, 1)).error(), ErrorCode::MALFORMED_FRAME);
+
+    const std::uint8_t cut_value[] = {0x01, 0x08, 0x00};
+    EXPECT_EQ(decode_metadata(BufferView(cut_value, 3)).error(), ErrorCode::TRUNCATED);
+
+    const std::uint8_t duplicate[] = {0x01, 0x08, 1, 2, 3, 4, 5, 6, 7, 8,
+                                      0x01, 0x08, 1, 2, 3, 4, 5, 6, 7, 8};
+    EXPECT_EQ(decode_metadata(BufferView(duplicate, sizeof(duplicate))).error(),
+              ErrorCode::MALFORMED_FRAME);
+
+    const std::uint8_t short_trace[] = {0x02, 0x08, 1, 2, 3, 4, 5, 6, 7, 8};
+    EXPECT_EQ(decode_metadata(BufferView(short_trace, sizeof(short_trace))).error(),
+              ErrorCode::MALFORMED_FRAME);
+
+    const std::uint8_t short_span[] = {0x03, 0x02, 1, 2};
+    EXPECT_EQ(decode_metadata(BufferView(short_span, sizeof(short_span))).error(),
+              ErrorCode::MALFORMED_FRAME);
+}
+
+TEST(FrameErrorTest, SkipsTagsThisBuildDoesNotKnow) {
+    const std::uint8_t unknown[] = {0x63, 0x02, 0xAA, 0xBB};
+    const auto parsed = decode_metadata(BufferView(unknown, sizeof(unknown)));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_TRUE(parsed->empty());
+}
+
+TEST(FrameErrorTest, RejectsWhatTheEncoderCannotExpress) {
+    Buffer buffer;
+    const BufferView payload("body");
+
+    FrameHeader streaming = request_header(7);
+    streaming.type = MessageType::STREAM_MESSAGE;
+    EXPECT_EQ(
+        encode_frame(streaming, BufferView("svc"), BufferView("method"), payload, buffer).error(),
+        ErrorCode::UNSUPPORTED_FRAME_TYPE);
+
+    FrameHeader reserved_flags = request_header(8);
+    reserved_flags.flags = 0x04;
+    EXPECT_EQ(encode_frame(reserved_flags, BufferView("svc"), BufferView("method"), payload, buffer)
+                  .error(),
+              ErrorCode::INVALID_ARGUMENT);
+
+    FrameHeader unknown_status = request_header(9);
+    unknown_status.status = static_cast<RpcStatus>(99);
+    EXPECT_EQ(encode_frame(unknown_status, BufferView("svc"), BufferView("method"), payload, buffer)
+                  .error(),
+              ErrorCode::INVALID_ARGUMENT);
+
+    FrameHeader without_routing = request_header(10);
+    EXPECT_EQ(
+        encode_frame(without_routing, BufferView(""), BufferView(""), payload, buffer).error(),
+        ErrorCode::INVALID_ARGUMENT);
+
+    FrameHeader ping;
+    ping.type = MessageType::PING;
+    EXPECT_EQ(encode_frame(ping, BufferView("svc"), BufferView(""), payload, buffer).error(),
+              ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(FrameErrorTest, RejectsAMetadataFlagTheEncoderHasToInvent) {
+    Buffer buffer;
+    FrameHeader header = request_header(11);
+    header.flags = static_cast<std::uint8_t>(FrameFlags::HAS_METADATA);
+    const auto encoded = encode_frame(header, FrameMetadata{}, BufferView("svc"),
+                                      BufferView("method"), BufferView("body"), buffer);
+    ASSERT_TRUE(encoded.has_value());
+    // The flag follows the block: empty metadata clears it rather than shipping
+    // a wasted varint.
+    EXPECT_EQ(static_cast<std::uint8_t>(buffer.view()[4]) &
+                  static_cast<std::uint8_t>(FrameFlags::HAS_METADATA),
+              0);
+}
+
+}  // namespace frame_error_test

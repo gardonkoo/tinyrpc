@@ -260,7 +260,12 @@ TEST(OtlpExporterTest, WorksAsTheSinkOfABatchExporter) {
 
     {
         std::lock_guard<std::mutex> lock(mutex);
-        EXPECT_EQ(requests, 1U);
+        // How many requests the two spans arrive in is a property of the flush
+        // timer, not of the pairing: a 5 ms tick can lift the first span before
+        // the second is queued, and that is two well formed requests rather than
+        // one. What has to hold is that each span arrives exactly once.
+        EXPECT_GE(requests, 1U);
+        EXPECT_LE(requests, 2U);
         EXPECT_EQ(spans, 2U);
     }
     EXPECT_EQ(sink->exported_span_count(), 2U);

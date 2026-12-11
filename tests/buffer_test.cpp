@@ -190,13 +190,13 @@ TEST(BufferTest, MoveTransfersStorageAndEmptiesTheSource) {
     Buffer moved(std::move(source));
 
     EXPECT_EQ(as_string(moved), "payload");
-    EXPECT_TRUE(source.empty());
+    EXPECT_TRUE(source.empty());  // NOLINT(bugprone-use-after-move)
 
     Buffer assigned;
     assigned.append(std::string_view("drop"));
     assigned = std::move(moved);
     EXPECT_EQ(as_string(assigned), "payload");
-    EXPECT_TRUE(moved.empty());
+    EXPECT_TRUE(moved.empty());  // NOLINT(bugprone-use-after-move)
 }
 
 TEST(BufferTest, InterleavedAppendAndConsumeKeepsTheData) {

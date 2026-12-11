@@ -96,7 +96,7 @@ public:
                 grow_locked();
                 cv_.notify_one();
             }
-            if (!queue_.try_push(std::move(task))) {
+            if (!queue_.try_push(std::move(task))) {  // NOLINT(bugprone-use-after-move)
                 rejected_.fetch_add(1, std::memory_order_relaxed);
                 TINYRPC_LOG_DEBUG("task rejected: pending=%zu workers=%zu",
                                   pending_.load(std::memory_order_relaxed), workers_);

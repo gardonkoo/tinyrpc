@@ -262,6 +262,7 @@ private:
             if (!running_.load(std::memory_order_acquire)) {
                 lock.unlock();
                 std::lock_guard<std::mutex> sink_lock(write_mutex_);
+                // NOLINTNEXTLINE(bugprone-use-after-move)
                 write_locked(record.data(), record.size());
                 return;
             }

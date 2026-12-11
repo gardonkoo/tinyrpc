@@ -2,7 +2,10 @@
 #define TINYRPC_CONFIG_JSON_HPP
 
 #include <charconv>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <string_view>
@@ -54,11 +57,21 @@ public:
             return int_;
         }
         if (is_double()) {
-            const auto value = static_cast<std::int64_t>(double_);
-            if (static_cast<double>(value) == double_) {
-                return value;
+            // -2^63 is exact in a double and 2^63 is the first value past the
+            // positive range, so the range is decided before the cast: converting
+            // a double that does not fit to an integer is undefined behaviour,
+            // which UBSan reports on 1e26.
+            constexpr double kInt64Min =
+                static_cast<double>(std::numeric_limits<std::int64_t>::min());
+            constexpr double kInt64MaxExclusive = 9223372036854775808.0;
+            if (!std::isfinite(double_) || double_ < kInt64Min || double_ >= kInt64MaxExclusive) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
             }
-            return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            const auto value = static_cast<std::int64_t>(double_);
+            if (static_cast<double>(value) != double_) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            return value;
         }
         return ErrorCode::CONFIG_TYPE_MISMATCH;
     }

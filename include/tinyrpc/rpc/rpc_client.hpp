@@ -107,7 +107,7 @@ public:
                             std::uint32_t weight = 1) {
         std::lock_guard<std::mutex> lock(mutex_);
         const std::size_t index = balancer_->node_count();
-        const Expected<void> added =
+        Expected<void> added =
             balancer_->add_node(BackendNode(std::move(name), std::move(host), port, weight));
         if (!added) {
             return added;
@@ -148,9 +148,7 @@ public:
         // stays alive because superseded ones are retired rather than freed.
         const TracePipeline* pipeline = pipeline_.load(std::memory_order_acquire);
         const bool traced = pipeline != nullptr && pipeline->exporter != nullptr;
-        const codec::TraceId trace_id = trace_id_.has_value()
-                                            ? *trace_id_
-                                            : (traced ? trace::new_trace_id() : codec::TraceId{});
+        const codec::TraceId trace_id = call_trace_id(traced);
         // A fresh span id per attempt, never taken from the context: a caller that retries
         // a failed call then shows up as several attempts under one trace instead of one
         // span that hides where the time went.
@@ -246,6 +244,13 @@ private:
         std::shared_ptr<trace::Sampler> sampler;
         std::shared_ptr<trace::Exporter> exporter;
     };
+
+    codec::TraceId call_trace_id(bool traced) const {
+        if (trace_id_.has_value()) {
+            return *trace_id_;
+        }
+        return traced ? trace::new_trace_id() : codec::TraceId{};
+    }
 
     // One attempt: everything from the bucket to the answer. The node it settled on is
     // written back through `node_out` so the caller's span can name it.

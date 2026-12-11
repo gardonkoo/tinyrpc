@@ -322,6 +322,21 @@ private:
         void handle_error() override { finish(); }
 
     private:
+        static int status_for_error(ErrorCode error) noexcept {
+            if (error == ErrorCode::HTTP_METHOD_NOT_ALLOWED) {
+                return 405;
+            }
+            if (error == ErrorCode::HTTP_BODY_TOO_LARGE) {
+                return 413;
+            }
+            const bool header_overflow = error == ErrorCode::HTTP_HEADER_TOO_LARGE ||
+                                         error == ErrorCode::HTTP_TOO_MANY_HEADERS;
+            if (header_overflow) {
+                return 431;
+            }
+            return 400;
+        }
+
         bool process_incoming() {
             while (!closed_ && !incoming_.empty()) {
                 const Expected<HttpRequest> parsed = parse_http_request(incoming_.view());
@@ -371,12 +386,7 @@ private:
 
         void respond_error(ErrorCode error) {
             HttpResponse response;
-            response.status = error == ErrorCode::HTTP_METHOD_NOT_ALLOWED ? 405
-                              : error == ErrorCode::HTTP_BODY_TOO_LARGE   ? 413
-                              : error == ErrorCode::HTTP_HEADER_TOO_LARGE ||
-                                      error == ErrorCode::HTTP_TOO_MANY_HEADERS
-                                  ? 431
-                                  : 400;
+            response.status = status_for_error(error);
             response.body = std::string(HttpResponse::reason_phrase(response.status));
             outgoing_ = response.serialize(false);
             out_offset_ = 0;
