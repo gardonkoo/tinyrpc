@@ -87,10 +87,11 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          # clang provides the resource headers IWYU parses against; the IWYU
-          # binary itself is fetched and checksum verified by the build.
+          # Both come from the distribution, the way clang-format does: the gate is
+          # the 0.21 release Ubuntu packages, and clang provides the resource
+          # headers IWYU parses against. Nothing is downloaded by the build itself.
           sudo apt-get install -y --no-install-recommends \
-            g++ cmake make clang
+            g++ cmake make clang iwyu
 
       - name: Check for unused includes
         run: bash scripts/build.sh iwyu

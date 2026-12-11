@@ -19,9 +19,10 @@ option(TINYRPC_ENABLE_DEBUG "Enable debug symbols (-g)" OFF)
 option(TINYRPC_ENABLE_WERROR "Treat warnings as errors" ON)
 option(TINYRPC_LOG_DISABLE "Disable the async logger globally" OFF)
 option(TINYRPC_ENABLE_IWYU "Fail the build on an unused include (include-what-you-use)" OFF)
-option(TINYRPC_IWYU_FETCH "Download include-what-you-use when it is not installed" ON)
 set(TINYRPC_IWYU_RESOURCE_DIR "" CACHE PATH
     "clang resource directory for include-what-you-use (auto-detected when empty)")
+set(TINYRPC_IWYU_MAPPING_DIR "" CACHE PATH
+    "include-what-you-use mapping directory (auto-detected when empty)")
 
 if(TINYRPC_ENABLE_ASAN AND TINYRPC_ENABLE_TSAN)
     message(FATAL_ERROR "TINYRPC_ENABLE_ASAN and TINYRPC_ENABLE_TSAN are mutually exclusive")
@@ -46,41 +47,45 @@ endif()
 # Off by default: it roughly doubles compile time.
 # ---------------------------------------------------------------------------
 if(TINYRPC_ENABLE_IWYU)
-    # The tool is a build dependency like any other. When it is not installed,
-    # scripts/fetch_iwyu.sh downloads the pinned Ubuntu packages, verifies their
-    # checksums and unpacks them under the build tree, so no root is needed and
-    # nothing leaks into the host. A download or checksum failure is a configure
-    # error: the gate never degrades into a silent no-op.
+    # The tool comes from the platform, the way clang-format does: apt, dnf, pacman
+    # or brew install it, and CMake never downloads it. That keeps the version the
+    # gate judges with a property of the machine instead of a pinned artifact of one
+    # distribution, which is what lets the same checkout be checked anywhere — and
+    # the release is what upstream builds against, rather than a repackaged name.
+    # `-DTINYRPC_IWYU_EXE=/path` points at a private prefix, and a missing tool is a
+    # configure error: the gate never degrades into a silent no-op.
     find_program(TINYRPC_IWYU_EXE NAMES include-what-you-use)
     if(NOT TINYRPC_IWYU_EXE)
-        if(NOT TINYRPC_IWYU_FETCH)
-            message(FATAL_ERROR
-                "TINYRPC_ENABLE_IWYU=ON but include-what-you-use was not found in "
-                "PATH and TINYRPC_IWYU_FETCH=OFF")
-        endif()
-        set(_iwyu_root "${CMAKE_BINARY_DIR}/_deps/iwyu")
-        message(STATUS "include-what-you-use not in PATH, fetching into ${_iwyu_root}")
-        execute_process(
-            COMMAND bash "${PROJECT_SOURCE_DIR}/scripts/fetch_iwyu.sh" --dest "${_iwyu_root}"
-            RESULT_VARIABLE _iwyu_fetch_status
-            OUTPUT_VARIABLE _iwyu_fetch_stdout
-            ERROR_VARIABLE _iwyu_fetch_stderr)
-        if(NOT _iwyu_fetch_status EQUAL 0)
-            message(FATAL_ERROR
-                "cannot fetch include-what-you-use, scripts/fetch_iwyu.sh exited "
-                "${_iwyu_fetch_status}:\n${_iwyu_fetch_stderr}")
-        endif()
-        set(TINYRPC_IWYU_EXE "${_iwyu_root}/usr/bin/include-what-you-use")
-        set(TINYRPC_IWYU_MAPPING_DIR "${_iwyu_root}/usr/share/include-what-you-use")
-        if(NOT EXISTS "${TINYRPC_IWYU_EXE}")
-            message(FATAL_ERROR
-                "scripts/fetch_iwyu.sh succeeded but ${TINYRPC_IWYU_EXE} is missing")
-        endif()
+        message(FATAL_ERROR
+            "TINYRPC_ENABLE_IWYU=ON but include-what-you-use is not on PATH. Install it "
+            "with the platform package manager:\n"
+            "  Debian/Ubuntu: sudo apt install iwyu clang\n"
+            "  Fedora:        sudo dnf install include-what-you-use clang\n"
+            "  Arch:          sudo pacman -S include-what-you-use clang\n"
+            "  macOS:         brew install include-what-you-use\n"
+            "or configure with -DTINYRPC_IWYU_EXE=/path/to/include-what-you-use. The "
+            "tool is built against clang 17 upstream (0.21), which is what CI uses.")
     endif()
 
-    # IWYU parses with clang, so it needs clang's own headers (stddef.h & co).
+    # IWYU parses with clang, so it needs clang's own headers (stddef.h & co). Ask
+    # clang for its resource directory rather than guessing a distribution layout;
+    # the glob stays as the fallback for a box where only LLVM packages are present.
     if(NOT TINYRPC_IWYU_RESOURCE_DIR)
-        file(GLOB _clang_resource_dirs "/usr/lib/llvm-*/lib/clang/*")
+        find_program(TINYRPC_CLANG_EXE NAMES clang clang-18 clang-17)
+        if(TINYRPC_CLANG_EXE)
+            execute_process(
+                COMMAND "${TINYRPC_CLANG_EXE}" -print-resource-dir
+                RESULT_VARIABLE _clang_resource_status
+                OUTPUT_VARIABLE _clang_resource_stdout
+                OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if(_clang_resource_status EQUAL 0)
+                set(TINYRPC_IWYU_RESOURCE_DIR "${_clang_resource_stdout}")
+            endif()
+        endif()
+    endif()
+    if(NOT TINYRPC_IWYU_RESOURCE_DIR)
+        file(GLOB _clang_resource_dirs "/usr/lib/llvm-*/lib/clang/*"
+             "/usr/lib/clang/*" "/usr/local/opt/llvm/lib/clang/*")
         foreach(_clang_dir IN LISTS _clang_resource_dirs)
             if(EXISTS "${_clang_dir}/include/stddef.h")
                 set(TINYRPC_IWYU_RESOURCE_DIR "${_clang_dir}")
@@ -94,16 +99,31 @@ if(TINYRPC_ENABLE_IWYU)
             "install clang or set TINYRPC_IWYU_RESOURCE_DIR")
     endif()
 
+    # The gcc mapping set is what makes a clang based tool judge a libstdc++ build
+    # correctly, and pinning it is also what keeps the verdict identical across IWYU
+    # releases. Without it the launcher refuses to run, so configure checks it here
+    # rather than letting the first compile fail after a long build.
+    if(NOT TINYRPC_IWYU_MAPPING_DIR)
+        set(TINYRPC_IWYU_MAPPING_DIR "/usr/share/include-what-you-use")
+    endif()
+    foreach(_iwyu_mapping gcc.stl.headers.imp gcc.symbols.imp)
+        if(NOT EXISTS "${TINYRPC_IWYU_MAPPING_DIR}/${_iwyu_mapping}")
+            message(FATAL_ERROR
+                "include-what-you-use mapping file ${TINYRPC_IWYU_MAPPING_DIR}/"
+                "${_iwyu_mapping} is missing. This gate needs the mapping set shipped "
+                "by include-what-you-use 0.21 (clang 17); install that release or point "
+                "-DTINYRPC_IWYU_MAPPING_DIR at its share/include-what-you-use directory.")
+        endif()
+    endforeach()
+
     # The wrapper adds the mapping files, the resource directory and the
     # fail-on-unused-include policy. Applied per target in
     # tinyrpc_apply_build_options(), never globally, so the fetched dependencies
     # (googletest, google-benchmark) are not analysed.
     set(TINYRPC_IWYU_ENV
         "IWYU_BIN=${TINYRPC_IWYU_EXE}"
-        "IWYU_RESOURCE_DIR=${TINYRPC_IWYU_RESOURCE_DIR}")
-    if(TINYRPC_IWYU_MAPPING_DIR AND EXISTS "${TINYRPC_IWYU_MAPPING_DIR}")
-        list(APPEND TINYRPC_IWYU_ENV "IWYU_MAPPING_DIR=${TINYRPC_IWYU_MAPPING_DIR}")
-    endif()
+        "IWYU_RESOURCE_DIR=${TINYRPC_IWYU_RESOURCE_DIR}"
+        "IWYU_MAPPING_DIR=${TINYRPC_IWYU_MAPPING_DIR}")
     set(TINYRPC_IWYU_CMD
         "${CMAKE_COMMAND}" -E env ${TINYRPC_IWYU_ENV}
         "${PROJECT_SOURCE_DIR}/scripts/iwyu_check.sh")
