@@ -414,6 +414,21 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   An untraced channel mints nothing and puts nothing new on the wire. Both sides
   record one hop under one span id and are told apart by `SpanKind` (`client` /
   `server`): the ids say where the call was, not that there are two nested spans.
+- `RpcClient` records one span per attempt, and that is the unit the governance
+  chain works in: a call the bucket, the balancer or the breaker refuses never
+  reaches a channel, so without a facade level span it would be missing from the
+  trace while the metrics counted it. The span therefore carries the outcome of the
+  whole chain, plus the node it settled on in `peer`, which is what makes an
+  isolation readable — a client span that cannot name the backend cannot explain a
+  `CIRCUIT_OPEN`. The pooled channels get no pipeline of their own, or every call
+  would be recorded twice.
+- Each attempt mints a fresh span id under the trace, so a caller that retries a
+  failed call shows up as several attempts instead of one span that hides where the
+  time went. Because of that the facade's context carries a trace id only: a span id
+  set by the caller would make a retry indistinguishable from the attempt it
+  retried. The facade stamps the ids it recorded with onto the leased channel, which
+  means a pooled channel has to be told when an attempt is *not* traced: it clears
+  the context instead of inheriting the ids of its previous call.
 
 ## 5. Backpressure and upper bounds
 
