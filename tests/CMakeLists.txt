@@ -24,6 +24,7 @@ add_executable(tinyrpc_tests
     trace_test.cpp
     batch_exporter_test.cpp
     otlp_exporter_test.cpp
+    trace_config_test.cpp
     ini_test.cpp
     json_test.cpp
     load_balancer_test.cpp

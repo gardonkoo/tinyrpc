@@ -128,6 +128,48 @@ TEST(IniTest, RejectsInvalidNumbers) {
     EXPECT_EQ(flag.error(), ErrorCode::CONFIG_PARSE_ERROR);
 }
 
+TEST(IniTest, ParsesDoublesAndRejectsBadOnes) {
+    const auto document = IniDocument::parse(
+        "[trace]\n"
+        "ratio = 0.25\n"
+        "whole = 1\n"
+        "exponent = 1e-3\n"
+        "junk = 0.25x\n"
+        "huge = 1e400\n"
+        "empty =\n");
+    ASSERT_TRUE(document.has_value());
+
+    const auto ratio = document->get_double("trace", "ratio");
+    ASSERT_TRUE(ratio.has_value());
+    EXPECT_DOUBLE_EQ(ratio.value(), 0.25);
+
+    // An integer spelling is a double as well: the accessor parses the value, not the
+    // typography an operator happened to use.
+    const auto whole = document->get_double("trace", "whole");
+    ASSERT_TRUE(whole.has_value());
+    EXPECT_DOUBLE_EQ(whole.value(), 1.0);
+
+    const auto exponent = document->get_double("trace", "exponent");
+    ASSERT_TRUE(exponent.has_value());
+    EXPECT_DOUBLE_EQ(exponent.value(), 0.001);
+
+    const auto junk = document->get_double("trace", "junk");
+    ASSERT_FALSE(junk.has_value());
+    EXPECT_EQ(junk.error(), ErrorCode::CONFIG_PARSE_ERROR);
+
+    const auto huge = document->get_double("trace", "huge");
+    ASSERT_FALSE(huge.has_value());
+    EXPECT_EQ(huge.error(), ErrorCode::CONFIG_VALUE_OUT_OF_RANGE);
+
+    const auto empty = document->get_double("trace", "empty");
+    ASSERT_FALSE(empty.has_value());
+    EXPECT_EQ(empty.error(), ErrorCode::CONFIG_PARSE_ERROR);
+
+    const auto missing = document->get_double("trace", "absent");
+    ASSERT_FALSE(missing.has_value());
+    EXPECT_EQ(missing.error(), ErrorCode::CONFIG_KEY_NOT_FOUND);
+}
+
 TEST(IniTest, ReturnsKeyNotFoundForMissingEntries) {
     const auto document = IniDocument::parse("[server]\nport = 1\n");
     ASSERT_TRUE(document.has_value());
