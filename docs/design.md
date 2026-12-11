@@ -416,6 +416,19 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   turn a slow collector into a stalled server. Drain-on-destruction exists for the
   opposite reason: the spans accepted just before shutdown are usually the interesting
   ones.
+- `trace::OtlpHttpExporter` is the network sink: it encodes a batch as an OTLP/JSON
+  `ExportTraceServiceRequest` and POSTs it to `/v1/traces` through the synchronous
+  `http::HttpClient`, which is why it belongs behind `BatchExporter` and nowhere
+  else — its request blocks for the duration of a round trip. The encoder is a free
+  function (`encode_otlp_json`) instead of a protobuf dependency: four levels of
+  nesting and a handful of fields, following the OTLP JSON mapping's rules (camelCase
+  names, ids as lowercase hex, int64 timestamps as strings, `kind` 2/3 for
+  server/client, `status.code` 1/2 for ok/error) because a collector parses the same
+  protobuf message from it.
+- A failed delivery is counted, never retried: `failed_batch_count()` and
+  `last_status()` separate "collector rejected us" from "collector was not there", and
+  the queue above already bounds the backlog. Retrying inside the sink would only add
+  a second, unbounded retry policy on top of a bounded queue.
 - The client records its half. `RpcChannel::set_trace_pipeline` attaches a sampler
   and an exporter to the channel, `call()` wraps the whole call — connection,
   negotiation, send, wait — in one span, and the export happens on the calling
