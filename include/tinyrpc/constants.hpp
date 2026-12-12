@@ -31,15 +31,15 @@ inline constexpr std::size_t RPC_FRAME_HEADER_SIZE = 20;
 inline constexpr std::size_t RPC_FRAME_MAX_TOTAL_SIZE = 8U * 1024U * 1024U;
 inline constexpr std::size_t RPC_FRAME_MAX_PAYLOAD_SIZE =
     RPC_FRAME_MAX_TOTAL_SIZE - RPC_FRAME_HEADER_SIZE;
-// Payload of a PING frame: the version range the sender speaks, see
-// codec::ProtocolVersionRange. A PING carries no service name, no method name
-// and nothing else.
-inline constexpr std::size_t RPC_PING_PAYLOAD_SIZE = 4;
-// The protocol version this build speaks, advertised in the PING that opens a
-// connection. There is one, and it names the whole feature set: unary request/response,
-// the metadata block, several requests in flight on one connection, and a cancel for a
-// request its caller stopped waiting for.
+// Payload of a PING frame: the version range the sender speaks followed by the
+// feature bits it can afford, see codec::Negotiation. A PING carries no service name,
+// no method name and nothing else.
 //
+// The range alone was the whole payload until features existed, so a reader still
+// accepts those four bytes and reads them as "no features": the shape grew at the tail,
+// which is the one direction a peer that predates it cannot notice.
+inline constexpr std::size_t RPC_PING_PAYLOAD_SIZE = 8;
+inline constexpr std::size_t RPC_PING_LEGACY_PAYLOAD_SIZE = 4;
 // The protocol version this build speaks, advertised in the PING that opens a
 // connection. There is one, and it names the whole feature set: unary request/response,
 // the metadata block, several requests in flight on one connection, and a cancel for a
@@ -64,6 +64,62 @@ inline constexpr std::size_t RPC_TRACE_ID_SIZE = 16;
 inline constexpr std::size_t RPC_MAX_SERVICE_NAME_LENGTH = 128;
 inline constexpr std::size_t RPC_MAX_METHOD_NAME_LENGTH = 128;
 inline constexpr std::size_t VARINT_MAX_ENCODED_BYTES = 10;
+
+// ---------------------------------------------------------------------------
+// Server side limits
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Payload compression
+// ---------------------------------------------------------------------------
+// Optional features, negotiated per connection rather than per frame: a PING answer
+// carries the bits the answering side can handle, so the sender knows before it writes
+// whether the receiver will be able to read a compressed payload.
+//
+// One bit per algorithm, so a deployment picks one by configuration and two peers that
+// share only one of them still find a common one. Both are shipped by the compression
+// component: enabling compression means both exist, and a build that carries only one
+// would be a different component.
+inline constexpr std::uint32_t RPC_FEATURE_ZSTD_COMPRESSION = 0x0000'0001U;
+inline constexpr std::uint32_t RPC_FEATURE_GZIP_COMPRESSION = 0x0000'0002U;
+inline constexpr std::uint32_t RPC_FEATURE_LZ4_COMPRESSION = 0x0000'0004U;
+// Below this size a compressed payload is usually larger than the plain one: the block
+// header and the frame of the compressor cost more than the run of bytes it removes.
+inline constexpr std::size_t RPC_COMPRESSION_MIN_PAYLOAD_SIZE = 512;
+// Ceiling on what one decompressed payload may become. A receiver enforces its own
+// bound before it allocates, so a peer cannot turn one frame into an arbitrary
+// allocation; it is the frame payload bound because that is what a plain payload could
+// have been.
+inline constexpr std::size_t RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE = RPC_FRAME_MAX_PAYLOAD_SIZE;
+// Levels are read on the algorithm's own scale, not on a normalized one: an operator who
+// writes 9 for zstd and 9 for gzip means two different efforts, and pretending otherwise
+// would make the configured number lie. The widest range any provider accepts is the one
+// the configuration parser checks; the provider checks its own before a compressor is
+// built.
+inline constexpr int RPC_COMPRESSION_LEVEL_MIN = 1;
+inline constexpr int RPC_COMPRESSION_LEVEL_MAX = 19;
+
+// zstd levels: 1 is the fast end, 19 the small end. Default 1 because these payloads sit
+// on a request path, not in an archive.
+inline constexpr int RPC_ZSTD_LEVEL = RPC_COMPRESSION_LEVEL_MIN;
+inline constexpr int RPC_ZSTD_LEVEL_MIN = RPC_COMPRESSION_LEVEL_MIN;
+inline constexpr int RPC_ZSTD_LEVEL_MAX = RPC_COMPRESSION_LEVEL_MAX;
+
+// gzip (zlib) levels: 1 the fast end, 9 the small end, and 15 window bits, which is both
+// the format's maximum and what the wrapper expects.
+inline constexpr int RPC_GZIP_LEVEL = 1;
+inline constexpr int RPC_GZIP_LEVEL_MIN = 1;
+inline constexpr int RPC_GZIP_LEVEL_MAX = 9;
+inline constexpr int RPC_GZIP_WINDOW_BITS = 15;
+
+// lz4 levels are its acceleration factor: 1 is the default balance, 9 is the fastest and
+// least thorough. The number means the same thing to no other provider, which is why each
+// one validates its own range instead of the configuration normalizing them.
+inline constexpr int RPC_LZ4_LEVEL = RPC_COMPRESSION_LEVEL_MIN;
+inline constexpr int RPC_LZ4_LEVEL_MIN = RPC_COMPRESSION_LEVEL_MIN;
+inline constexpr int RPC_LZ4_LEVEL_MAX = 9;
+// lz4's block format carries no length and no magic, so the block this protocol writes is
+// four little endian bytes of original size followed by the block itself.
+inline constexpr std::size_t RPC_LZ4_SIZE_PREFIX = 4;
 
 // ---------------------------------------------------------------------------
 // Server side limits

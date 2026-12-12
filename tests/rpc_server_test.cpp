@@ -603,9 +603,15 @@ bool read_frame(int fd, Buffer& incoming, tinyrpc::codec::FrameHeader& header,
     return false;
 }
 
-Buffer encode_ping(std::uint64_t request_id, tinyrpc::codec::ProtocolVersionRange range) {
+// A PING as this build writes it: the range plus the feature bits, zero unless a case is
+// exercising them.
+Buffer encode_ping(std::uint64_t request_id, tinyrpc::codec::ProtocolVersionRange range,
+                   std::uint32_t features = 0) {
+    tinyrpc::codec::Negotiation negotiation;
+    negotiation.range = range;
+    negotiation.features = features;
     std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
-    tinyrpc::codec::encode_version_range(range, payload);
+    tinyrpc::codec::encode_negotiation(negotiation, payload);
     tinyrpc::codec::FrameHeader header;
     header.type = tinyrpc::codec::MessageType::PING;
     header.request_id = request_id;
@@ -662,10 +668,12 @@ TEST(RpcServerPingTest, AnswersWithItsOwnRange) {
     EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OK);
     EXPECT_EQ(header.request_id, 7U);
 
-    const auto remote = tinyrpc::codec::decode_version_range(BufferView(payload));
+    const auto remote = tinyrpc::codec::decode_negotiation(BufferView(payload));
     ASSERT_TRUE(remote.has_value()) << std::string(tinyrpc::to_string(remote.error()));
-    EXPECT_EQ(remote->min, tinyrpc::RPC_PROTOCOL_VERSION_MIN);
-    EXPECT_EQ(remote->max, tinyrpc::RPC_PROTOCOL_VERSION_MAX);
+    EXPECT_EQ(remote->range.min, tinyrpc::RPC_PROTOCOL_VERSION_MIN);
+    EXPECT_EQ(remote->range.max, tinyrpc::RPC_PROTOCOL_VERSION_MAX);
+    // Nothing installed on this server, so it promises nothing on top of the version.
+    EXPECT_EQ(remote->features, 0U);
     // A PING is not a request: it must not move the request counters.
     EXPECT_EQ(server.request_count(), 0U);
 
@@ -700,9 +708,9 @@ TEST(RpcServerPingTest, RejectsAnIncompatibleRange) {
     EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::NOT_SUPPORTED);
     EXPECT_EQ(header.request_id, 11U);
 
-    const auto remote = tinyrpc::codec::decode_version_range(BufferView(payload));
+    const auto remote = tinyrpc::codec::decode_negotiation(BufferView(payload));
     ASSERT_TRUE(remote.has_value()) << std::string(tinyrpc::to_string(remote.error()));
-    EXPECT_EQ(remote->max, tinyrpc::RPC_PROTOCOL_VERSION_MAX);
+    EXPECT_EQ(remote->range.max, tinyrpc::RPC_PROTOCOL_VERSION_MAX);
 
     client->reset();
     reactor.stop();

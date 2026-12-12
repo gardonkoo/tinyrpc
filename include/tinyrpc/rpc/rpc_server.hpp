@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/constants.hpp"
@@ -161,6 +162,13 @@ public:
         // auth, audit, per method capacity. Empty by default, and an empty chain costs
         // one branch on the request path.
         InterceptorChain interceptors;
+
+        // Payload compression, null when this server sends and accepts plain payloads
+        // only. The switch is the pointer: installed, its feature bit is what the PING
+        // advertises, and a peer that answers nothing then sends nothing compressed. A
+        // process keeps one instance for all its endpoints, because the compressor holds
+        // no per-connection state.
+        std::shared_ptr<const codec::Compressor> compressor;
     };
 
     explicit RpcServer(EpollReactor& reactor,
@@ -894,20 +902,27 @@ private:
         constexpr codec::ProtocolVersionRange local{RPC_PROTOCOL_VERSION_MIN,
                                                     RPC_PROTOCOL_VERSION_MAX};
         codec::RpcStatus status = codec::RpcStatus::OK;
-        const Expected<codec::ProtocolVersionRange> offer =
-            codec::decode_version_range(frame.payload);
+        const Expected<codec::Negotiation> offer = codec::decode_negotiation(frame.payload);
         if (!offer) {
             status = codec::RpcStatus::INVALID_REQUEST;
             TINYRPC_LOG_WARN("connection id=%llu sent a ping without a usable version range",
                              connection.id());
-        } else if (!codec::ranges_overlap(*offer, local)) {
+        } else if (!codec::ranges_overlap(offer->range, local)) {
             status = codec::RpcStatus::NOT_SUPPORTED;
             TINYRPC_LOG_WARN("connection id=%llu speaks protocol %u..%u, this server %u..%u",
-                             connection.id(), offer->min, offer->max, local.min, local.max);
+                             connection.id(), offer->range.min, offer->range.max, local.min,
+                             local.max);
         }
 
+        // The answer's feature bits are this build's own, not a copy of the offer: the
+        // client learns what it may send from them, and a server without a compressor
+        // advertises none, so the client keeps sending plain payloads.
+        codec::Negotiation answer_negotiation;
+        answer_negotiation.range = local;
+        answer_negotiation.features =
+            options_.compressor == nullptr ? 0U : options_.compressor->feature();
         std::uint8_t answer[RPC_PING_PAYLOAD_SIZE];
-        codec::encode_version_range(local, answer);
+        codec::encode_negotiation(answer_negotiation, answer);
         codec::FrameHeader header;
         header.type = codec::MessageType::PING;
         header.status = status;
@@ -920,7 +935,10 @@ private:
             return false;
         }
         if (status == codec::RpcStatus::OK) {
-            connection.set_negotiated_version(codec::negotiated_version(*offer, local));
+            connection.set_negotiated_version(codec::negotiated_version(offer->range, local));
+            // Kept even when this server has no compressor: the bits describe the peer,
+            // and a later renegotiation replaces them.
+            connection.set_peer_features(offer->features);
         }
         return true;
     }
@@ -977,7 +995,69 @@ private:
         return true;
     }
 
-    bool handle_frame(Connection& connection, const codec::Frame& frame, Endpoint& endpoint) {
+    static bool is_compressed(const codec::FrameHeader& header) noexcept {
+        return (header.flags & static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED)) != 0U;
+    }
+
+    // Compresses a reply payload when the connection agreed on it and the payload is big
+    // enough for the block to pay for itself. Returns true when `scratch` holds the bytes
+    // to send instead, so the caller only has to set the flag.
+    bool compress_reply(const Connection& connection, BufferView payload, Buffer& scratch) const {
+        if (options_.compressor == nullptr || payload.size() < RPC_COMPRESSION_MIN_PAYLOAD_SIZE) {
+            return false;
+        }
+        if ((connection.peer_features() & options_.compressor->feature()) == 0U) {
+            return false;
+        }
+        if (!options_.compressor->compress(payload, scratch)) {
+            return false;
+        }
+        return scratch.size() < payload.size();
+    }
+
+    bool handle_frame(Connection& connection, const codec::Frame& encoded, Endpoint& endpoint) {
+        // A compressed payload is expanded here, once, before anything reads it: routing,
+        // the chain and the handler then see the bytes the caller wrote and none of them
+        // needs to know compression exists. The frame is copied rather than edited because
+        // its views point into the decoder's read buffer.
+        Buffer expanded;
+        codec::Frame plain;
+        const codec::Frame* source = &encoded;
+        if (is_compressed(encoded.header)) {
+            if (encoded.header.type != codec::MessageType::UNARY_REQUEST) {
+                // Only a request payload may travel compressed. A control frame that
+                // claims to would be answered from bytes nobody compressed, so it is
+                // refused instead of guessed at.
+                TINYRPC_LOG_WARN("connection id=%llu sent a compressed control frame type=%u",
+                                 connection.id(), static_cast<unsigned>(encoded.header.type));
+                note_failure(*endpoint.counters);
+                return false;
+            }
+            if (options_.compressor == nullptr) {
+                // The peer compressed without this server ever advertising the feature.
+                TINYRPC_LOG_WARN(
+                    "connection id=%llu compressed a payload that was never "
+                    "negotiated",
+                    connection.id());
+                note_failure(*endpoint.counters);
+                return false;
+            }
+            const Expected<void> unpacked = options_.compressor->decompress(
+                encoded.payload, RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE, expanded);
+            if (!unpacked) {
+                TINYRPC_LOG_WARN("connection id=%llu sent an unreadable compressed payload: %s",
+                                 connection.id(),
+                                 std::string(tinyrpc::to_string(unpacked.error())).c_str());
+                note_failure(*endpoint.counters);
+                return false;
+            }
+            plain = encoded;
+            plain.payload = expanded.view();
+            plain.header.flags = static_cast<std::uint8_t>(
+                plain.header.flags & ~static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED));
+            source = &plain;
+        }
+        const codec::Frame& frame = *source;
         EndpointCounters& counters = *endpoint.counters;
         if (frame.header.type == codec::MessageType::PING) {
             return handle_ping(connection, frame);
@@ -1068,7 +1148,7 @@ private:
             // not completion: the answer itself leaves from the worker through reply().
             const Expected<Buffer> admitted = interceptors_.invoke(call, [&]() -> Expected<Buffer> {
                 if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame,
-                                    metadata, span)) {
+                                    metadata, connection.peer_features(), span)) {
                     // The queue is full. The request never reached a handler, so the
                     // caller is told so right away instead of waiting for the pool.
                     return ErrorCode::OVERLOADED;
@@ -1128,7 +1208,8 @@ private:
     // refcounted read buffer and is left for a later change.
     bool dispatch_async(Endpoint& endpoint, const std::shared_ptr<AsyncHandler>& handler,
                         std::uint64_t connection_id, const codec::Frame& frame,
-                        const codec::FrameMetadata& metadata, const trace::Span& span) {
+                        const codec::FrameMetadata& metadata, std::uint32_t peer_features,
+                        const trace::Span& span) {
         auto state = std::make_shared<RequestContext::State>();
         state->service = std::string(frame.service_name.as_string_view());
         state->method = std::string(frame.method_name.as_string_view());
@@ -1165,10 +1246,10 @@ private:
                            reactor = endpoint.reactor, connection_id,
                            request_id = state->request_id, service = state->service,
                            method = state->method, dispatched, timed, queue_micros, deadline_timer,
-                           trace_fields, span](Expected<Buffer>&& result) {
+                           trace_fields, span, peer_features](Expected<Buffer>&& result) {
             reactor->post([this, counters, manager, connection_id, request_id, service, method,
                            dispatched, timed, queue_micros, deadline_timer, trace_fields, span,
-                           result = std::move(result)]() mutable {
+                           peer_features, result = std::move(result)]() mutable {
                 // The request is answering, so its deadline no longer applies.
                 if (*deadline_timer != 0) {
                     if (const std::shared_ptr<ConnectionManager> owner = manager.lock();
@@ -1179,7 +1260,8 @@ private:
                 }
                 complete_async(counters, manager, connection_id, request_id, service, method,
                                std::move(result), dispatched, timed,
-                               queue_micros->load(std::memory_order_relaxed), trace_fields, span);
+                               queue_micros->load(std::memory_order_relaxed), trace_fields, span,
+                               peer_features);
             });
         };
 
@@ -1234,7 +1316,7 @@ private:
                         const std::string& service, const std::string& method,
                         Expected<Buffer> result, Clock::time_point dispatched, bool timed,
                         std::uint64_t queue_micros, const std::string& trace_fields,
-                        const trace::Span& span) {
+                        const trace::Span& span, std::uint32_t peer_features) {
         // The request is leaving whether it was answered, cancelled or timed out, so it
         // stops being a cancel target here and not at any of those three exits.
         drop_inflight(connection_id, request_id);
@@ -1260,6 +1342,18 @@ private:
         header.type = codec::MessageType::UNARY_RESPONSE;
         header.status = status;
         header.request_id = request_id;
+        // The connection is not reachable from here (this runs on the reactor, but the
+        // peer's features were read when the request was dispatched), so the bits travel
+        // with the completion.
+        Buffer squeezed;
+        BufferView payload = response.view();
+        if (options_.compressor != nullptr && response.size() >= RPC_COMPRESSION_MIN_PAYLOAD_SIZE &&
+            (peer_features & options_.compressor->feature()) != 0U &&
+            options_.compressor->compress(response.view(), squeezed) &&
+            squeezed.size() < response.size()) {
+            header.flags |= static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED);
+            payload = squeezed.view();
+        }
         const std::shared_ptr<ConnectionManager> owner = manager.lock();
         if (owner == nullptr) {
             TINYRPC_LOG_WARN("dropping the reply to request id=%llu: the server is gone",
@@ -1267,7 +1361,7 @@ private:
         } else {
             const Expected<void> sent = owner->send_response(
                 connection_id, header, BufferView(service.data(), service.size()),
-                BufferView(method.data(), method.size()), response.view());
+                BufferView(method.data(), method.size()), payload);
             if (!sent && sent.error() != ErrorCode::NOT_FOUND) {
                 TINYRPC_LOG_WARN("reply to request id=%llu failed: %s%s", request_id,
                                  std::string(tinyrpc::to_string(sent.error())).c_str(),
@@ -1338,8 +1432,14 @@ private:
         header.type = codec::MessageType::UNARY_RESPONSE;
         header.status = status;
         header.request_id = frame.header.request_id;
+        Buffer squeezed;
+        BufferView payload = response.view();
+        if (compress_reply(connection, response.view(), squeezed)) {
+            header.flags |= static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED);
+            payload = squeezed.view();
+        }
         const Expected<void> sent =
-            connection.send_frame(header, frame.service_name, frame.method_name, response.view());
+            connection.send_frame(header, frame.service_name, frame.method_name, payload);
         EndpointCounters& counters = *endpoint.counters;
         counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) - 1,
                                 std::memory_order_relaxed);

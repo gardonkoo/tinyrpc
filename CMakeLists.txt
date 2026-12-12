@@ -1,16 +1,16 @@
 cmake_minimum_required(VERSION 3.20)
 
-# ---------------------------------------------------------------------------
-# Toolchain selection
-# ---------------------------------------------------------------------------
-# The library is header-only, so what it has to compile under is the consumer's
-# choice, not ours: GCC and Clang both have to accept every header. One configure
-# builds with one compiler — mixing them inside a tree is how a translation unit
-# ends up with one toolchain's standard headers and the other's intrinsics.
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+#Toolchain selection
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+#The library is header - only, so what it has to compile under is the consumer's
+#choice, not ours : GCC and Clang both have to accept every header.One configure
+#builds with one compiler — mixing them inside a tree is how a translation unit
+#ends up with one toolchain 's standard headers and the other' s intrinsics.
 #
-#   TINYRPC_CXX_COMPILER  gcc | clang | a compiler path; empty keeps the default
-#   TINYRPC_TOOLCHAIN     the short name derived from the compiler actually used,
-#                         which is what names the build tree and the CI job
+#TINYRPC_CXX_COMPILER gcc | clang | a compiler path; empty keeps the default
+#TINYRPC_TOOLCHAIN the short name derived from the compiler actually used,
+#which is what names the build tree and the CI job
 set(TINYRPC_CXX_COMPILER "" CACHE STRING
     "C++ compiler for this configure (gcc | clang | path; empty keeps the default)")
 
@@ -25,10 +25,13 @@ if(TINYRPC_CXX_COMPILER)
     set(CMAKE_CXX_COMPILER "${_tinyrpc_cxx_compiler}" CACHE FILEPATH "C++ compiler" FORCE)
 endif()
 
+# C is enabled for the optional compression component only: zlib and lz4 are C, and the
+# archive built from their sources cannot be declared before the language is on. The core
+# stays header-only C++, so a build that leaves compression off never compiles a C file.
 project(tinyrpc
     VERSION 0.1.0
     DESCRIPTION "Lightweight header-only C++17 RPC framework"
-    LANGUAGES CXX)
+    LANGUAGES C CXX)
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     set(_tinyrpc_toolchain gcc)
@@ -40,9 +43,9 @@ endif()
 set(TINYRPC_TOOLCHAIN "${_tinyrpc_toolchain}" CACHE STRING
     "Toolchain name used by the build scripts (gcc | clang)")
 
-# ---------------------------------------------------------------------------
-# Build options (see proj.rules section 12)
-# ---------------------------------------------------------------------------
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+#Build options(see proj.rules section 12)
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
 option(TINYRPC_BUILD_TESTS "Build unit tests" OFF)
 option(TINYRPC_BUILD_BENCHMARK "Build performance benchmarks" OFF)
 option(TINYRPC_BUILD_FUZZ "Build the honggfuzz targets (either compiler)" OFF)
@@ -55,6 +58,7 @@ option(TINYRPC_ENABLE_DEBUG "Enable debug symbols (-g)" OFF)
 option(TINYRPC_ENABLE_WERROR "Treat warnings as errors" ON)
 option(TINYRPC_LOG_DISABLE "Disable the async logger globally" OFF)
 option(TINYRPC_ENABLE_IWYU "Fail the build on an unused include (include-what-you-use)" OFF)
+option(TINYRPC_ENABLE_COMPRESSION "Build the optional payload compression component" ON)
 set(TINYRPC_IWYU_RESOURCE_DIR "" CACHE PATH
     "clang resource directory for include-what-you-use (auto-detected when empty)")
 set(TINYRPC_IWYU_MAPPING_DIR "" CACHE PATH
@@ -73,29 +77,29 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# The install directories have to be known before the targets are declared:
-# `$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>` is evaluated when the target
-# is defined, and with GNUInstallDirs included further down it expanded to an
-# empty path, so an installed copy propagated no include directory at all.
+#The install directories have to be known before the targets are declared:
+# `$<INSTALL_INTERFACE : ${CMAKE_INSTALL_INCLUDEDIR }>` is evaluated when the target
+#is defined, and with GNUInstallDirs included further down it expanded to an
+#empty path, so an installed copy propagated no include directory at all.
 include(GNUInstallDirs)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# ---------------------------------------------------------------------------
-# Optional include hygiene pass: include-what-you-use runs inside the compile
-# step and fails it when a translation unit includes a header it never uses.
-# Off by default: it roughly doubles compile time.
-# ---------------------------------------------------------------------------
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+#Optional include hygiene pass : include - what - you - use runs inside the compile
+#step and fails it when a translation unit includes a header it never uses.
+#Off by default : it roughly doubles compile time.
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
 if(TINYRPC_ENABLE_IWYU)
-    # The tool comes from the platform, the way clang-format does: apt, dnf, pacman
-    # or brew install it, and CMake never downloads it. That keeps the version the
-    # gate judges with a property of the machine instead of a pinned artifact of one
-    # distribution, which is what lets the same checkout be checked anywhere — and
-    # the release is what upstream builds against, rather than a repackaged name.
-    # `-DTINYRPC_IWYU_EXE=/path` points at a private prefix, and a missing tool is a
-    # configure error: the gate never degrades into a silent no-op.
+#The tool comes from the platform, the way clang - format does : apt, dnf, pacman
+# or brew install it, and CMake never downloads it.That keeps the version the
+#gate judges with a property of the machine instead of a pinned artifact of one
+#distribution, which is what lets the same checkout be checked anywhere — and
+#the release is what upstream builds against, rather than a repackaged name.
+# `- DTINYRPC_IWYU_EXE = / path` points at a private prefix, and a missing tool is a
+#configure error : the gate never degrades into a silent no - op.
     find_program(TINYRPC_IWYU_EXE NAMES include-what-you-use)
     if(NOT TINYRPC_IWYU_EXE)
         message(FATAL_ERROR
@@ -109,9 +113,9 @@ if(TINYRPC_ENABLE_IWYU)
             "tool is built against clang 17 upstream (0.21), which is what CI uses.")
     endif()
 
-    # IWYU parses with clang, so it needs clang's own headers (stddef.h & co). Ask
-    # clang for its resource directory rather than guessing a distribution layout;
-    # the glob stays as the fallback for a box where only LLVM packages are present.
+#IWYU parses with clang, so it needs clang's own headers (stddef.h & co). Ask
+#clang for its resource directory rather than guessing a distribution layout;
+#the glob stays as the fallback for a box where only LLVM packages are present.
     if(NOT TINYRPC_IWYU_RESOURCE_DIR)
         find_program(TINYRPC_CLANG_EXE NAMES clang clang-18 clang-17)
         if(TINYRPC_CLANG_EXE)
@@ -141,10 +145,10 @@ if(TINYRPC_ENABLE_IWYU)
             "install clang or set TINYRPC_IWYU_RESOURCE_DIR")
     endif()
 
-    # The gcc mapping set is what makes a clang based tool judge a libstdc++ build
-    # correctly, and pinning it is also what keeps the verdict identical across IWYU
-    # releases. Without it the launcher refuses to run, so configure checks it here
-    # rather than letting the first compile fail after a long build.
+#The gcc mapping set is what makes a clang based tool judge a libstdc++ build
+#correctly, and pinning it is also what keeps the verdict identical across IWYU
+#releases.Without it the launcher refuses to run, so configure checks it here
+#rather than letting the first compile fail after a long build.
     if(NOT TINYRPC_IWYU_MAPPING_DIR)
         set(TINYRPC_IWYU_MAPPING_DIR "/usr/share/include-what-you-use")
     endif()
@@ -158,10 +162,10 @@ if(TINYRPC_ENABLE_IWYU)
         endif()
     endforeach()
 
-    # The wrapper adds the mapping files, the resource directory and the
-    # fail-on-unused-include policy. Applied per target in
-    # tinyrpc_apply_build_options(), never globally, so the fetched dependencies
-    # (googletest, google-benchmark) are not analysed.
+#The wrapper adds the mapping files, the resource directory and the
+#fail - on - unused - include policy.Applied per target in
+#tinyrpc_apply_build_options(), never globally, so the fetched dependencies
+#(googletest, google - benchmark) are not analysed.
     set(TINYRPC_IWYU_ENV
         "IWYU_BIN=${TINYRPC_IWYU_EXE}"
         "IWYU_RESOURCE_DIR=${TINYRPC_IWYU_RESOURCE_DIR}"
@@ -172,9 +176,9 @@ if(TINYRPC_ENABLE_IWYU)
     message(STATUS "include-what-you-use: ${TINYRPC_IWYU_EXE}")
 endif()
 
-# ---------------------------------------------------------------------------
-# Core library: header only
-# ---------------------------------------------------------------------------
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+#Core library : header only
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
 add_library(tinyrpc INTERFACE)
 add_library(tinyrpc::tinyrpc ALIAS tinyrpc)
 
@@ -185,17 +189,17 @@ target_include_directories(tinyrpc
 
 target_compile_features(tinyrpc INTERFACE cxx_std_17)
 
-# The async logger owns a background thread, so consumers need the thread
-# library on every platform where it is a separate link target.
+#The async logger owns a background thread, so consumers need the thread
+#library on every platform where it is a separate link target.
 target_link_libraries(tinyrpc INTERFACE Threads::Threads)
 
 if(TINYRPC_LOG_DISABLE)
     target_compile_definitions(tinyrpc INTERFACE TINYRPC_LOG_DISABLE=1)
 endif()
 
-# ---------------------------------------------------------------------------
-# Build options applied to non-header targets only (examples, tools, tests)
-# ---------------------------------------------------------------------------
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+#Build options applied to non - header targets only(examples, tools, tests)
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
 function(tinyrpc_apply_build_options target)
     if(TINYRPC_ENABLE_WERROR)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -207,11 +211,11 @@ function(tinyrpc_apply_build_options target)
         target_compile_options(${target} PRIVATE -g)
     endif()
 
-    # ASAN and TSAN own the whole address space and stay exclusive (enforced at the
-    # top). UBSan only instruments individual operations, so it stacks on either and
-    # also runs on its own. `-fno-sanitize-recover` turns a report into a failure:
-    # the runtime's default is to print and continue, which in a test process means
-    # a UB report that still counts as a pass.
+#ASAN and TSAN own the whole address space and stay exclusive(enforced at the
+#top).UBSan only instruments individual operations, so it stacks on either and
+#also runs on its own. `- fno - sanitize - recover` turns a report into a failure:
+#the runtime's default is to print and continue, which in a test process means
+#a UB report that still counts as a pass.
     if(TINYRPC_ENABLE_ASAN)
         target_compile_options(${target} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
         target_link_options(${target} PRIVATE -fsanitize=address)
@@ -226,9 +230,9 @@ function(tinyrpc_apply_build_options target)
         target_link_options(${target} PRIVATE -fsanitize=undefined)
     endif()
 
-    # Coverage is a property of the test executables: the headers are compiled
-    # into them, so instrumenting a target is enough for the report to see the
-    # library. The link flag is what pulls in the gcov runtime.
+#Coverage is a property of the test executables : the headers are compiled
+#into them, so instrumenting a target is enough for the report to see the
+#library.The link flag is what pulls in the gcov runtime.
     if(TINYRPC_ENABLE_COVERAGE)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(${target} PRIVATE --coverage -O0 -g)
@@ -239,8 +243,8 @@ function(tinyrpc_apply_build_options target)
     endif()
 
     if(TINYRPC_ENABLE_IWYU)
-        # A compiler launcher, not CXX_INCLUDE_WHAT_YOU_USE: CMake's own hook
-        # only reports, while this one fails the compile. Link steps pass through.
+#A compiler launcher, not CXX_INCLUDE_WHAT_YOU_USE : CMake's own hook
+#only reports, while this one fails the compile.Link steps pass through.
         set_target_properties(${target} PROPERTIES
             CXX_COMPILER_LAUNCHER "${TINYRPC_IWYU_CMD}")
     endif()
@@ -248,9 +252,40 @@ function(tinyrpc_apply_build_options target)
     target_link_libraries(${target} PRIVATE tinyrpc::tinyrpc)
 endfunction()
 
-# ---------------------------------------------------------------------------
-# Subprojects
-# ---------------------------------------------------------------------------
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+#Optional payload compression component
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+#Kept out of `tinyrpc` on purpose.The core stays header only and dependency free, and a
+#consumer that never compresses never obtains zstd.This is the same seam a TLS component
+#would use, which is why the factory returns an interface rather than a zstd type.
+#
+#Not installed yet : a static library whose private dependency is a fetched target needs
+#that target exported for `find_package` to work, and exporting somebody else 's build tree
+#is a packaging decision of its own.In - tree consumers(tests, benchmarks, fuzz) link it
+#directly, and the installed package keeps its zero - dependency promise until then.
+if(TINYRPC_ENABLE_COMPRESSION)
+#Both providers, always."Compression is enabled" is one decision : a build that offered
+#only one algorithm would make the feature bit depend on how the tree happened to be
+#configured, and a deployment could not choose the other without a rebuild.Which one
+#runs is the runtime configuration 's business, not the build' s.
+    tinyrpc_fetch_zstd()
+    tinyrpc_fetch_zlib()
+    tinyrpc_fetch_lz4()
+    add_library(tinyrpc_compress STATIC
+        src/compressor_registry.cpp
+        src/gzip_compressor.cpp
+        src/lz4_compressor.cpp
+        src/zstd_compressor.cpp)
+    add_library(tinyrpc::compress ALIAS tinyrpc_compress)
+    tinyrpc_apply_build_options(tinyrpc_compress)
+    target_link_libraries(tinyrpc_compress PRIVATE tinyrpc::zstd_static tinyrpc::zlib_static
+                                                 tinyrpc::lz4_static)
+    set_target_properties(tinyrpc_compress PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+#Subprojects
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
 if(TINYRPC_BUILD_IDLC AND EXISTS "${PROJECT_SOURCE_DIR}/tools/idlc/CMakeLists.txt")
     add_subdirectory(tools/idlc)
 endif()
@@ -268,24 +303,24 @@ if(TINYRPC_BUILD_FUZZ)
     add_subdirectory(fuzz)
 endif()
 
-# examples/ holds sample configuration files, not programs: they are read by
-# examples_config_test and quoted in README. There is deliberately no
-# TINYRPC_BUILD_EXAMPLES switch until there is something to build, because a
-# switch whose guard can never be satisfied is a promise the build does not keep.
+#examples / holds sample configuration files, not programs : they are read by
+#examples_config_test and quoted in README.There is deliberately no
+#TINYRPC_BUILD_EXAMPLES switch until there is something to build, because a
+#switch whose guard can never be satisfied is a promise the build does not keep.
 
-# ---------------------------------------------------------------------------
-# Install
-# ---------------------------------------------------------------------------
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
+#Install
+#-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
 include(CMakePackageConfigHelpers)
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(TARGETS tinyrpc EXPORT tinyrpcTargets)
 
-# The targets file alone is not consumable: `find_package(tinyrpc)` looks for a
-# config file next to it, and the version file is what makes
-# `find_package(tinyrpc 0.1 REQUIRED)` mean something. The config file re-finds
-# Threads, because the exported target links it and a targets file cannot declare
-# a dependency it does not own.
+#The targets file alone is not consumable : `find_package(tinyrpc)` looks for a
+#config file next to it, and the version file is what makes
+# `find_package(tinyrpc 0.1 REQUIRED)` mean something.The config file re - finds
+#Threads, because the exported target links it and a targets file cannot declare
+#a dependency it does not own.
 set(TINYRPC_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/tinyrpc")
 configure_package_config_file(
     "${PROJECT_SOURCE_DIR}/cmake/tinyrpcConfig.cmake.in"

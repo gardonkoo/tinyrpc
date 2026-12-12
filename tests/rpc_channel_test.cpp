@@ -94,8 +94,12 @@ bool answer_ping(int fd, std::uint16_t min_version, std::uint16_t max_version) {
     if (!read_frame(fd, incoming, frame) || frame.header.type != MessageType::PING) {
         return false;
     }
+    // The answer shape is the eight byte one: a peer that reads it learns both the range
+    // and that this stub refuses to compress anything.
+    tinyrpc::codec::Negotiation negotiation;
+    negotiation.range = ProtocolVersionRange{min_version, max_version};
     std::uint8_t range[tinyrpc::RPC_PING_PAYLOAD_SIZE];
-    tinyrpc::codec::encode_version_range(ProtocolVersionRange{min_version, max_version}, range);
+    tinyrpc::codec::encode_negotiation(negotiation, range);
 
     FrameHeader header{};
     header.type = MessageType::PING;

@@ -43,3 +43,26 @@ encoding rules for the subset of types it supports, independently and from
 scratch; it is not affiliated with, endorsed by, or derived from Google's
 implementation. GoogleTest and Google Benchmark are trademarks of Google LLC;
 they are used here only as build-time test dependencies.
+
+## zstd (optional)
+
+`facebook/zstd` v1.5.6, BSD-3-Clause, fetched from source by
+`cmake/Dependencies.cmake` and linked **statically** (`libzstd_static`) by the
+optional `tinyrpc_compress` component. The library is only obtained when
+`TINYRPC_ENABLE_COMPRESSION=ON`; a build that leaves it off links nothing beyond
+the standard library, which is the core's zero-dependency default.
+
+## zlib (optional)
+
+`madler/zlib` v1.3.1, zlib license, fetched from source by `cmake/Dependencies.cmake`
+and linked **statically** (`zlibstatic`) by the optional `tinyrpc_compress` component —
+see the zstd entry above for the component's terms. Upstream's own CMake builds a shared
+library as well; its install destinations are redirected into the build tree so the
+installed package never grows a `libz.so`.
+
+## lz4 (optional)
+
+`lz4/lz4` v1.9.4, BSD-2-Clause, fetched from source and compiled into
+`tinyrpc_lz4_static` by `cmake/Dependencies.cmake` for the optional compression
+component. The library is four C files with no generated header, and building them here
+keeps upstream's install rules out of the consumer's prefix.

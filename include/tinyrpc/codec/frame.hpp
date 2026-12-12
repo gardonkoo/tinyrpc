@@ -44,9 +44,17 @@ enum class FrameFlags : std::uint8_t {
     // understands it; a peer that does not rejects the flag as reserved, which is
     // the intended failure mode (loud, not silent).
     HAS_METADATA = 0x02,
+    // The payload is a compressed block; the metadata block, the service name and the
+    // method name stay plain, because routing, deadlines and credentials are read
+    // before anybody would want to pay for a decompression. The algorithm is the one
+    // the connection negotiated, and a peer that never advertised it rejects the frame
+    // rather than guessing: a wrong guess turns a bug into a corrupted request.
+    COMPRESSED = 0x04,
 };
 
-inline constexpr std::uint8_t RPC_FRAME_RESERVED_FLAGS_MASK = 0xFC;
+// Every bit above the three in use. A frame that sets one of them is refused, so a
+// future flag reaches an old peer as an error instead of as a silently ignored field.
+inline constexpr std::uint8_t RPC_FRAME_RESERVED_FLAGS_MASK = 0xF8;
 
 // Tags of the metadata block. One entry is tag u8, length u8, value[length], with
 // multi byte values little endian. A reader skips tags it does not know, so a
@@ -434,7 +442,7 @@ inline void encode_version_range(const ProtocolVersionRange& range, std::uint8_t
 // Requires exactly one PING payload and a well formed range, so a peer cannot
 // send a short range and have the tail read as zero.
 inline Expected<ProtocolVersionRange> decode_version_range(BufferView payload) noexcept {
-    if (payload.size() != RPC_PING_PAYLOAD_SIZE) {
+    if (payload.size() != RPC_PING_LEGACY_PAYLOAD_SIZE) {
         return ErrorCode::MALFORMED_FRAME;
     }
     ProtocolVersionRange range;
@@ -444,6 +452,48 @@ inline Expected<ProtocolVersionRange> decode_version_range(BufferView payload) n
         return ErrorCode::MALFORMED_FRAME;
     }
     return range;
+}
+
+// What a PING carries: the version range above, plus the optional features the sender
+// can handle. The range is a promise about the frames both sides must understand; the
+// bits are about the ones they may choose to use, so a peer that speaks the same version
+// but has no compressor still negotiates cleanly.
+struct Negotiation {
+    ProtocolVersionRange range;
+    std::uint32_t features = 0;
+};
+
+inline constexpr std::size_t RPC_NEGOTIATION_FEATURE_OFFSET = 4;
+
+inline void encode_negotiation(const Negotiation& negotiation, std::uint8_t* output) noexcept {
+    encode_version_range(negotiation.range, output);
+    store_u32_le(output + RPC_NEGOTIATION_FEATURE_OFFSET, negotiation.features);
+}
+
+// Accepts both shapes the payload has had: the four byte range and the eight byte one
+// with features. The short form reads as "no features", which is exactly what a peer
+// that predates them can do.
+inline Expected<Negotiation> decode_negotiation(BufferView payload) noexcept {
+    Negotiation negotiation;
+    if (payload.size() == RPC_PING_LEGACY_PAYLOAD_SIZE) {
+        const Expected<ProtocolVersionRange> range = decode_version_range(payload);
+        if (!range) {
+            return range.error();
+        }
+        negotiation.range = range.value();
+        return negotiation;
+    }
+    if (payload.size() != RPC_PING_PAYLOAD_SIZE) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
+    const Expected<ProtocolVersionRange> range =
+        decode_version_range(payload.first(RPC_PING_LEGACY_PAYLOAD_SIZE));
+    if (!range) {
+        return range.error();
+    }
+    negotiation.range = range.value();
+    negotiation.features = load_u32_le(payload.data() + RPC_NEGOTIATION_FEATURE_OFFSET);
+    return negotiation;
 }
 
 // Total size of a frame that carries a metadata block of `metadata_size` bytes.
@@ -673,9 +723,10 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
     }
     // A PING is answered before any dispatch, so a metadata block on one would
     // have no reader, and the negotiation stays a fixed shape frame.
-    if (header.type == MessageType::PING &&
-        (!service_name.empty() || !method_name.empty() || payload.size() != RPC_PING_PAYLOAD_SIZE ||
-         has_metadata_flag(header) || !metadata.empty())) {
+    if (header.type == MessageType::PING && (!service_name.empty() || !method_name.empty() ||
+                                             (payload.size() != RPC_PING_PAYLOAD_SIZE &&
+                                              payload.size() != RPC_PING_LEGACY_PAYLOAD_SIZE) ||
+                                             has_metadata_flag(header) || !metadata.empty())) {
         return ErrorCode::INVALID_ARGUMENT;
     }
     // A cancel is a whole message: an id, and nothing else.

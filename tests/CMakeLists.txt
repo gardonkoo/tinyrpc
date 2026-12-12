@@ -55,9 +55,18 @@ add_executable(tinyrpc_tests
     examples_config_test.cpp
     graceful_shutdown_test.cpp)
 
+# Payload compression is an optional component, so its tests come with it: a build that
+# does not carry zstd would otherwise fail to link a test that exercises it.
+if(TARGET tinyrpc_compress)
+    target_sources(tinyrpc_tests PRIVATE compression_test.cpp)
+endif()
+
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(tinyrpc_tests PRIVATE GTest::gmock_main Threads::Threads)
+if(TARGET tinyrpc_compress)
+    target_link_libraries(tinyrpc_tests PRIVATE tinyrpc_compress)
+endif()
 
 include(GoogleTest)
 gtest_discover_tests(tinyrpc_tests DISCOVERY_TIMEOUT 30)

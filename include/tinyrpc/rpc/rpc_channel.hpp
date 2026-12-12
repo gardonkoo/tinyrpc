@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -98,6 +99,8 @@ public:
         socket_.reset();
         incoming_.clear();
         negotiated_version_.reset();
+        // The features were negotiated with the socket that just went away.
+        peer_features_ = 0;
         // Everyone still waiting is waiting on a socket that no longer exists, so they
         // are failed here rather than each discovering it at its own deadline.
         fail_all(ErrorCode::CONNECTION_CLOSED);
@@ -153,6 +156,18 @@ public:
         std::lock_guard<std::mutex> lock(interceptors_mutex_);
         return interceptors_;
     }
+
+    // Payload compression for this channel. With none installed the channel offers and
+    // accepts nothing, which is the wire shape every earlier build has; with one
+    // installed its feature bit joins the PING, and payloads of at least
+    // RPC_COMPRESSION_MIN_PAYLOAD_SIZE travel compressed once the server answers with the
+    // same bit. Install before the first call: the bit is part of the negotiation that
+    // opens the connection.
+    void set_compressor(std::shared_ptr<const codec::Compressor> compressor) noexcept {
+        compressor_ = std::move(compressor);
+    }
+
+    bool compression_active() const noexcept { return compression_agreed(); }
 
 private:
     codec::TraceId call_trace_id() const {
@@ -244,9 +259,24 @@ private:
             codec::FrameHeader header;
             header.type = codec::MessageType::UNARY_REQUEST;
             header.request_id = request_id;
+            // Compressed only when both sides agreed and the payload is big enough for the
+            // block to pay for itself. The uncompressed frame is what a peer without the
+            // feature has always received, so this is invisible on the wire for it.
+            Buffer squeezed;
+            BufferView payload = request;
+            if (compression_agreed() && request.size() >= RPC_COMPRESSION_MIN_PAYLOAD_SIZE) {
+                const Expected<void> compressed = compressor_->compress(request, squeezed);
+                if (!compressed) {
+                    return compressed.error();
+                }
+                if (squeezed.size() < request.size()) {
+                    payload = squeezed.view();
+                    header.flags |= static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED);
+                }
+            }
             Buffer encoded;
             const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
-                                                              BufferView(method), request, encoded);
+                                                              BufferView(method), payload, encoded);
             if (!framed) {
                 return framed.error();
             }
@@ -365,6 +395,30 @@ private:
         }
     }
 
+    bool compression_agreed() const noexcept {
+        return compressor_ != nullptr && (peer_features_ & compressor_->feature()) != 0U;
+    }
+
+    // Unpacks one compressed payload into `output`. A frame that arrives compressed from a
+    // server that never advertised the feature is not a compression failure but a protocol
+    // one: the peer did something it said it would not, and the connection is not worth
+    // keeping.
+    Expected<void> expand(const codec::Frame& frame, Buffer& output) const {
+        if (!compression_agreed()) {
+            TINYRPC_LOG_WARN("connection compressed request id=%llu without negotiating it",
+                             frame.header.request_id);
+            return ErrorCode::UNSUPPORTED_FRAME_TYPE;
+        }
+        const Expected<void> decompressed =
+            compressor_->decompress(frame.payload, RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE, output);
+        if (!decompressed) {
+            TINYRPC_LOG_WARN("connection sent an unreadable compressed payload for request id=%llu",
+                             frame.header.request_id);
+            return decompressed.error();
+        }
+        return make_ok();
+    }
+
     ErrorCode dispatch(const codec::Frame& frame) {
         if (frame.header.type != codec::MessageType::UNARY_RESPONSE) {
             TINYRPC_LOG_WARN("connection answered with frame type=%u while calls were in flight",
@@ -390,11 +444,35 @@ private:
                              frame.header.request_id);
             return ErrorCode::MALFORMED_FRAME;
         }
+        // The answer is expanded here rather than in the waiter, so a waiter that wakes up
+        // already owns plain bytes and the decompression cost lands on the reader thread
+        // that already has the frame in hand.
+        Buffer plain;
+        if ((frame.header.flags & static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED)) != 0U) {
+            const Expected<void> expanded = expand(frame, plain);
+            if (!expanded) {
+                {
+                    std::lock_guard<std::mutex> lock(slot->mutex);
+                    slot->done = true;
+                    slot->error = expanded.error();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(pending_mutex_);
+                    ++progress_generation_;
+                }
+                progress_.notify_all();
+                return expanded.error();
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(slot->mutex);
             slot->done = true;
             slot->status = frame.header.status;
-            slot->payload.append(frame.payload);
+            if (plain.size() != 0) {
+                slot->payload.append(plain.view());
+            } else {
+                slot->payload.append(frame.payload);
+            }
         }
         {
             std::lock_guard<std::mutex> lock(pending_mutex_);
@@ -674,8 +752,14 @@ private:
         }
         constexpr codec::ProtocolVersionRange local{RPC_PROTOCOL_VERSION_MIN,
                                                     RPC_PROTOCOL_VERSION_MAX};
+        // The offer carries the feature bits this channel can handle, so the server knows
+        // before it writes an answer which payloads will be readable. A channel with no
+        // compressor advertises nothing and receives plain payloads.
+        codec::Negotiation proposal;
+        proposal.range = local;
+        proposal.features = compressor_ != nullptr ? compressor_->feature() : 0U;
         std::uint8_t offer[RPC_PING_PAYLOAD_SIZE];
-        codec::encode_version_range(local, offer);
+        codec::encode_negotiation(proposal, offer);
 
         const std::uint64_t request_id = next_request_id_++;
         codec::FrameHeader header;
@@ -705,17 +789,20 @@ private:
             close();
             return ErrorCode::UNSUPPORTED_VERSION;
         }
-        const Expected<codec::ProtocolVersionRange> remote =
-            codec::decode_version_range(answer->payload.view());
+        const Expected<codec::Negotiation> remote =
+            codec::decode_negotiation(answer->payload.view());
         if (!remote) {
             close();
             return remote.error();
         }
-        if (!codec::ranges_overlap(*remote, local)) {
+        if (!codec::ranges_overlap(remote->range, local)) {
             close();
             return ErrorCode::UNSUPPORTED_VERSION;
         }
-        negotiated_version_ = codec::negotiated_version(*remote, local);
+        negotiated_version_ = codec::negotiated_version(remote->range, local);
+        // Kept even when this channel has no compressor: the bits describe the peer, and
+        // a later set_compressor() on a reconnect reads them again from a fresh answer.
+        peer_features_ = remote->features;
         TINYRPC_LOG_DEBUG("channel negotiated protocol version %u with %s:%u", *negotiated_version_,
                           host_.c_str(), port_);
         return *negotiated_version_;
@@ -774,6 +861,11 @@ private:
     Buffer incoming_;
     std::uint64_t next_request_id_ = 1;
     std::optional<std::uint16_t> negotiated_version_;
+    // Feature bits the server advertised in the same answer.
+    std::uint32_t peer_features_ = 0;
+    // Payload compressor, null when this channel travels plain. Shared because a process
+    // keeps one for every channel it opens.
+    std::shared_ptr<const codec::Compressor> compressor_;
     std::optional<codec::TraceId> trace_id_;
     std::optional<std::uint64_t> span_id_;
     std::shared_ptr<trace::Sampler> sampler_;

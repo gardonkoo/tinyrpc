@@ -16,7 +16,7 @@ serialized **little-endian**.
 | 0 | 2 | `magic` | `u16`, LE | Must be `RPC_FRAME_MAGIC = 0x5452` (ASCII `'T'`, `'R'`). |
 | 2 | 1 | `version` | `u8` | Must be `RPC_FRAME_VERSION = 1`. |
 | 3 | 1 | `type` | `u8` | Message type discriminator, see 1.1. |
-| 4 | 1 | `flags` | `u8` | Frame flags: bit `0x01` (`END_STREAM`), bit `0x02` (`HAS_METADATA`, see 1.5). Reserved bits `0xFC` must be zero. |
+| 4 | 1 | `flags` | `u8` | Frame flags: bit `0x01` (`END_STREAM`), bit `0x02` (`HAS_METADATA`, see 1.5), bit `0x04` (`COMPRESSED`, see 1.6). Reserved bits `0xF8` must be zero. |
 | 5 | 1 | `status` | `u8` | Application status carried by response frames, see 1.2. |
 | 6 | 2 | `reserved` | `u16`, LE | Must be zero. |
 | 8 | 8 | `request_id` | `u64`, LE | Client-generated correlation id; echoed back on the response frame. |
@@ -71,9 +71,32 @@ After the header, a unary frame body is:
 ### 1.4 PING payload
 
 A `PING` carries no service name and no method name — both length prefixes are
-zero — and its payload is exactly four bytes, `{min u16, max u16}` little
-endian: the protocol version range the sender speaks. The answer uses the same
-shape for the responder's own range, so one codec serves both directions.
+zero. Its payload is the negotiation: `{min u16, max u16}` little endian, the
+protocol version range the sender speaks, followed by `features u32` little
+endian, the optional capabilities it can handle. Eight bytes.
+
+The answer has the same shape and carries the responder's own range and its own
+features, so one codec serves both directions. Two rules make the features safe:
+
+1. A compressed payload may only be sent to a peer that advertised the matching
+   bit, and a peer that advertised a bit must be able to read it. The bit is the
+   promise, and a frame that breaks it is refused rather than guessed at.
+2. A reader still accepts the **four byte** legacy payload, `{min, max}` only, and
+   interprets it as "no features". The payload grew at the tail, which is the one
+   direction a peer that predates features cannot notice.
+
+Feature bits currently defined:
+
+| Bit | Name | Algorithm |
+| --- | --- | --- |
+| `0x1` | `RPC_FEATURE_ZSTD_COMPRESSION` | zstd, block with a declared decompressed size |
+| `0x2` | `RPC_FEATURE_GZIP_COMPRESSION` | gzip (RFC 1952) |
+| `0x4` | `RPC_FEATURE_LZ4_COMPRESSION` | lz4 block, prefixed with the original size |
+
+One bit per algorithm, so a peer that only carries zstd still talks to one that only
+carries lz4: they agree on the version, fail to agree on a bit, and both send plain
+payloads. Which algorithm a process runs is its own configuration, and the bit it
+advertises follows that choice — never a build-wide default.
 
 `RPC_PROTOCOL_VERSION_MIN` and `RPC_PROTOCOL_VERSION_MAX` in `constants.hpp` are
 the range a build speaks — one number today, `1..1`, because there is one
@@ -86,6 +109,33 @@ A `PING` is a control frame: it takes no in-flight slot, allocates no worker
 task and is not counted as a request. It carries no metadata block: the flag is
 refused on a `PING` at both ends, because a `PING` is answered before anything is
 dispatched and the block would have no reader.
+
+### 1.6 Payload compression
+
+`flags` bit `0x04` (`COMPRESSED`) means the **payload** is a compressed block. The
+metadata block, the service name and the method name stay plain: routing,
+deadlines and credentials are read before anybody would want to pay for a
+decompression, and a compressed method name would make the frame unrouteable
+without a decompression step on the receive path.
+
+Rules:
+
+- The algorithm is the one both sides advertised a bit for; the frame carries no algorithm
+  id, because the negotiation already chose exactly one per connection.
+- Compression is negotiated per connection (1.4). A frame with `COMPRESSED` from a
+  peer that never advertised the feature is refused and the connection is closed:
+  it is a protocol error, not a decoding accident.
+- Only a payload of at least `RPC_COMPRESSION_MIN_PAYLOAD_SIZE` (512) bytes is
+  worth a block; below that the block header costs more than the run it removes.
+  An implementation that compresses and does not shrink the payload sends it
+  plain instead, without the flag.
+- The receiver bounds the expansion to
+  `RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE` and reads the block's declared size
+  **before** allocating, so a peer cannot turn one frame into an arbitrary
+  allocation. A block that claims more is `LIMIT_EXCEEDED`; a block that does not
+  decode is `MALFORMED_FRAME`.
+- A control frame (`PING`, `STREAM_CANCEL`) never carries the flag; one that does
+  is refused.
 
 ### 1.5 Metadata block
 
@@ -300,7 +350,7 @@ encode leaves the output buffer untouched.
 | 3 | Unknown `status` value | `INVALID_ARGUMENT` |
 | 4 | Service or method name longer than 128 bytes | `LIMIT_EXCEEDED` |
 | 5 | `UNARY_REQUEST` with empty service or method name | `INVALID_ARGUMENT` |
-| 6 | `PING` with a name or a payload that is not `RPC_PING_PAYLOAD_SIZE` bytes | `INVALID_ARGUMENT` |
+| 6 | `PING` with a name, or a payload that is neither `RPC_PING_PAYLOAD_SIZE` nor `RPC_PING_LEGACY_PAYLOAD_SIZE` bytes | `INVALID_ARGUMENT` |
 | 7 | Computed total frame size > 8 MiB | `LIMIT_EXCEEDED` |
 
 On success the header's `frame_size` is filled in with the computed total
