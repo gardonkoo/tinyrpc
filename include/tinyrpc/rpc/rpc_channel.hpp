@@ -23,6 +23,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/trace/span.hpp"
@@ -136,6 +137,23 @@ public:
 
     std::uint16_t port() const noexcept { return port_; }
 
+    // Links that see every call before its frame is written: attaching a credential,
+    // stamping an idempotency key, counting attempts. Installed before the first call in
+    // practice; a channel that is already in use picks the next chain up on its next
+    // call, which is what makes a credential refresh visible without reconnecting.
+    void set_interceptors(InterceptorChain chain) {
+        auto next = std::make_shared<const InterceptorChain>(std::move(chain));
+        std::lock_guard<std::mutex> lock(interceptors_mutex_);
+        interceptors_ = std::move(next);
+    }
+
+    // The identity the chain resolved, or an empty string when there is no chain or the
+    // call did not present one. Kept for a caller that wants to log what it proved.
+    std::shared_ptr<const InterceptorChain> interceptors() const {
+        std::lock_guard<std::mutex> lock(interceptors_mutex_);
+        return interceptors_;
+    }
+
 private:
     codec::TraceId call_trace_id() const {
         if (trace_id_.has_value()) {
@@ -173,7 +191,24 @@ private:
             }
         }
 
-        return call_multiplexed(service, method, request, budget, trace_id, span_id, deadline);
+        // Version 3 is what lets several calls share the connection; below it the calls
+        // take turns, because a peer that reads one answer per write would otherwise
+        // receive answers belonging to calls it is not serving yet.
+        //
+        // The metadata block is built before the chain rather than inside the transport,
+        // so a link can add a tag to it; the block is what a token or a dedup key
+        // travels in, and the transport only sizes and frames it.
+        codec::FrameMetadata metadata = call_metadata(budget, trace_id, span_id);
+        const std::shared_ptr<const InterceptorChain> chain = interceptors();
+        const auto transmit = [&](const codec::FrameMetadata& framed) -> Expected<Buffer> {
+            return call_multiplexed(service, method, request, framed, deadline);
+        };
+        if (chain == nullptr || chain->empty()) {
+            return transmit(metadata);
+        }
+        CallContext context(service, method, metadata, request);
+        return chain->invoke(context,
+                             [&transmit, &context]() { return transmit(context.metadata); });
     }
 
     // One call the connection is waiting on. The answer is copied in under the slot's
@@ -191,8 +226,7 @@ private:
     // Several calls share the connection: each registers its id, writes its frame and
     // then waits for its own slot to be filled by whoever is reading.
     Expected<Buffer> call_multiplexed(std::string_view service, std::string_view method,
-                                      BufferView request, std::uint32_t budget,
-                                      const codec::TraceId& trace_id, std::uint64_t span_id,
+                                      BufferView request, const codec::FrameMetadata& metadata,
                                       Clock::time_point deadline) {
         auto slot = std::make_shared<Pending>();
         slot->deadline = deadline;
@@ -210,11 +244,6 @@ private:
             codec::FrameHeader header;
             header.type = codec::MessageType::UNARY_REQUEST;
             header.request_id = request_id;
-            // The deadline and the trace context travel in the metadata block. There is
-            // one protocol version and the block is part of it, so this is not a
-            // downgrade path: a peer that refuses the flag could not have served the
-            // deadline either, and failing loudly is the point.
-            const codec::FrameMetadata metadata = call_metadata(budget, trace_id, span_id);
             Buffer encoded;
             const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
                                                               BufferView(method), request, encoded);
@@ -554,6 +583,8 @@ private:
                 return ErrorCode::NOT_SUPPORTED;
             case codec::RpcStatus::CANCELLED:
                 return ErrorCode::RPC_CANCELLED;
+            case codec::RpcStatus::UNAUTHENTICATED:
+                return ErrorCode::UNAUTHENTICATED;
         }
         return ErrorCode::INTERNAL_ERROR;
     }
@@ -767,6 +798,10 @@ private:
     // Keeps one thread in connect and negotiation, so a burst of first calls on a fresh
     // channel does not send one PING per caller.
     std::mutex connect_mutex_;
+    // The links every call runs through, replaced whole rather than edited in place so a
+    // call reads one consistent chain.
+    mutable std::mutex interceptors_mutex_;
+    std::shared_ptr<const InterceptorChain> interceptors_;
 };
 
 }  // namespace tinyrpc::rpc

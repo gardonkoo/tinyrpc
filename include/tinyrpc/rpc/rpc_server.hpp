@@ -28,6 +28,7 @@
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/trace/span.hpp"
@@ -155,6 +156,11 @@ public:
         // agrees. Empty keeps everything, which is the sensible default while a
         // deployment brings tracing up before deciding on a rate.
         std::shared_ptr<trace::Sampler> sampler;
+
+        // Policy links that see every routed request before it reaches a handler:
+        // auth, audit, per method capacity. Empty by default, and an empty chain costs
+        // one branch on the request path.
+        InterceptorChain interceptors;
     };
 
     explicit RpcServer(EpollReactor& reactor,
@@ -163,6 +169,7 @@ public:
 
     // External reactor mode with an async handler pool.
     explicit RpcServer(EpollReactor& reactor, Options options) : options_(std::move(options)) {
+        interceptors_ = options_.interceptors;
         Endpoint endpoint;
         endpoint.reactor = &reactor;
         endpoint.counters = std::make_unique<EndpointCounters>();
@@ -187,6 +194,7 @@ public:
 
     explicit RpcServer(std::size_t reactor_count, Options options)
         : options_(std::move(options)), owns_reactors_(true) {
+        interceptors_ = options_.interceptors;
         if (reactor_count == 0 || reactor_count > SERVER_MAX_ENDPOINT_COUNT) {
             failed_ = true;
             return;
@@ -519,7 +527,7 @@ private:
         MetricSeries* failures = nullptr;
         MetricSeries* latency = nullptr;
         MetricSeries* queue = nullptr;
-        std::array<MetricSeries*, static_cast<std::size_t>(codec::RpcStatus::CANCELLED) + 1>
+        std::array<MetricSeries*, static_cast<std::size_t>(codec::RpcStatus::UNAUTHENTICATED) + 1>
             status{};
         std::vector<MethodHandles> methods;
     };
@@ -719,6 +727,8 @@ private:
                 return "not_supported";
             case codec::RpcStatus::CANCELLED:
                 return "cancelled";
+            case codec::RpcStatus::UNAUTHENTICATED:
+                return "unauthenticated";
         }
         return "unknown";
     }
@@ -1044,27 +1054,47 @@ private:
                               Buffer{}, false, 0.0, span);
         }
 
+        // The chain works on a copy of the metadata, so a link may resolve an identity
+        // or attach something of its own without deciding what the handler sees: the
+        // credential that proved the caller never reaches a service that could log it.
+        codec::FrameMetadata chain_metadata = metadata;
+        CallContext call(service_name, method_name, chain_metadata, frame.payload);
+        call.connection_id = connection.id();
+        call.request_id = frame.header.request_id;
+
         if (entry->async_handler != nullptr) {
-            if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame, metadata,
-                                span)) {
-                // The queue is full. The request never reached a handler, so the
-                // caller is told so right away instead of waiting for the pool.
+            // The links run here, on the reactor, so auth and capacity decide before a
+            // worker slot is spent. Their view of the outcome is therefore admission,
+            // not completion: the answer itself leaves from the worker through reply().
+            const Expected<Buffer> admitted = interceptors_.invoke(call, [&]() -> Expected<Buffer> {
+                if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame,
+                                    metadata, span)) {
+                    // The queue is full. The request never reached a handler, so the
+                    // caller is told so right away instead of waiting for the pool.
+                    return ErrorCode::OVERLOADED;
+                }
+                // Fills one slot of the per connection window. The decode loop stops
+                // reading once it is full; the answering completion reopens it.
+                connection.note_request_started();
+                return Buffer{};
+            });
+            if (!admitted) {
                 note_failure(counters);
-                return send_reply(connection, endpoint, frame, codec::RpcStatus::OVERLOADED,
-                                  Buffer{}, false, 0.0, span);
+                return send_reply(connection, endpoint, frame,
+                                  codec::to_rpc_status(admitted.error()), Buffer{}, false, 0.0,
+                                  span);
             }
-            // Fills one slot of the per connection window. The decode loop stops
-            // reading once it is full; the answering completion reopens it.
-            connection.note_request_started();
             return true;
         }
 
-        // Only the handler call is timed. Framing, socket work and queueing are
-        // deliberately outside the histogram, because operator capacity and
+        // Only the chain and the handler are timed. Framing, socket work and queueing
+        // are deliberately outside the histogram, because operator capacity and
         // timeout decisions are about service time, not about transport cost.
         const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
         const auto started = Clock::now();
-        Expected<Buffer> handled = (*entry->handler)(method_name, frame.payload);
+        Expected<Buffer> handled = interceptors_.invoke(call, [&]() -> Expected<Buffer> {
+            return (*entry->handler)(method_name, frame.payload);
+        });
         const double handler_seconds =
             timed ? std::chrono::duration<double>(Clock::now() - started).count() : 0.0;
 
@@ -1394,6 +1424,9 @@ private:
     std::unordered_map<std::uint64_t,
                        std::unordered_map<std::uint64_t, std::weak_ptr<RequestContext::State>>>
         inflight_;
+    // Copied out of Options at construction: the chain is read on every request and
+    // never mutated afterwards, so a request pays a vector walk and no lock.
+    InterceptorChain interceptors_;
 };
 
 }  // namespace tinyrpc::rpc

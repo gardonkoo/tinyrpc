@@ -502,6 +502,7 @@ constexpr StatusPair kStatusTable[] = {
     {ErrorCode::OVERLOADED, RpcStatus::OVERLOADED},
     {ErrorCode::RESOURCE_EXHAUSTED, RpcStatus::OVERLOADED},
     {ErrorCode::RPC_CANCELLED, RpcStatus::CANCELLED},
+    {ErrorCode::UNAUTHENTICATED, RpcStatus::UNAUTHENTICATED},
     {ErrorCode::INVALID_ARGUMENT, RpcStatus::INVALID_REQUEST},
     {ErrorCode::MALFORMED_FRAME, RpcStatus::INVALID_REQUEST},
     {ErrorCode::LIMIT_EXCEEDED, RpcStatus::INVALID_REQUEST},
@@ -926,3 +927,165 @@ TEST(FrameCancelTest, RefusesACancelThatCarriesMetadata) {
 }
 
 }  // namespace frame_cancel_test
+
+// The three tags an interceptor link needs: a credential, a dedup key and the
+// identity the server resolved. They travel in the same block as the deadline, which
+// is why the block had to grow a tag at all rather than a second header field.
+namespace frame_credential_tags_test {
+
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
+using tinyrpc::ErrorCode;
+using tinyrpc::codec::decode_frame;
+using tinyrpc::codec::decode_metadata;
+using tinyrpc::codec::encode_frame;
+using tinyrpc::codec::FrameHeader;
+using tinyrpc::codec::FrameMetadata;
+using tinyrpc::codec::MessageType;
+using tinyrpc::codec::RPC_METADATA_IDEMPOTENCY_KEY_SIZE;
+using tinyrpc::codec::RPC_METADATA_MAX_IDENTITY_SIZE;
+using tinyrpc::codec::RPC_METADATA_MAX_TOKEN_SIZE;
+
+FrameHeader request_header(std::uint64_t request_id) {
+    FrameHeader header;
+    header.type = MessageType::UNARY_REQUEST;
+    header.request_id = request_id;
+    return header;
+}
+
+std::string bytes_of(std::size_t size, char fill) {
+    return std::string(size, fill);
+}
+
+TEST(FrameCredentialTagsTest, RoundTripsCredentialKeyAndIdentity) {
+    FrameMetadata metadata;
+    metadata.auth_token = bytes_of(40, 't');
+    metadata.idempotency_key = bytes_of(RPC_METADATA_IDEMPOTENCY_KEY_SIZE, 'k');
+    metadata.caller_identity = "svc-a";
+
+    Buffer buffer;
+    const auto encoded = encode_frame(request_header(1), metadata, BufferView("svc"),
+                                      BufferView("method"), BufferView("body"), buffer);
+    ASSERT_TRUE(encoded.has_value()) << std::string(tinyrpc::to_string(encoded.error()));
+
+    const auto decoded = decode_frame(buffer.view());
+    ASSERT_TRUE(decoded.has_value()) << std::string(tinyrpc::to_string(decoded.error()));
+    EXPECT_EQ(decoded->metadata.auth_token, metadata.auth_token);
+    EXPECT_EQ(decoded->metadata.idempotency_key, metadata.idempotency_key);
+    EXPECT_EQ(decoded->metadata.caller_identity, metadata.caller_identity);
+}
+
+// A 323 byte block fits the library bound and not a receiver that caps the block at a
+// quarter of it: the bound is a parameter precisely so one build can accept the large one
+// and refuse the small one without a second encoder.
+TEST(FrameCredentialTagsTest, LetsAReceiverCapTheBlockTighterThanTheLibraryDoes) {
+    FrameMetadata metadata;
+    metadata.auth_token = bytes_of(RPC_METADATA_MAX_TOKEN_SIZE, 't');
+    metadata.caller_identity = bytes_of(RPC_METADATA_MAX_IDENTITY_SIZE, 'i');
+    const std::size_t block_size = tinyrpc::codec::metadata_encoded_size(metadata);
+    ASSERT_GT(block_size, 256U);
+    ASSERT_LT(block_size, tinyrpc::RPC_METADATA_MAX_SIZE);
+
+    // The encoder takes the same bound, so it refuses to write what the receiver would
+    // refuse to read instead of leaving the mismatch to the wire.
+    Buffer refused;
+    const auto too_wide = encode_frame(request_header(1), metadata, BufferView("svc"),
+                                       BufferView("method"), BufferView(), refused, 256);
+    ASSERT_FALSE(too_wide.has_value());
+    EXPECT_EQ(too_wide.error(), ErrorCode::LIMIT_EXCEEDED);
+    EXPECT_EQ(refused.size(), 0U);
+
+    Buffer accepted;
+    const auto wide = encode_frame(request_header(1), metadata, BufferView("svc"),
+                                   BufferView("method"), BufferView(), accepted);
+    ASSERT_TRUE(wide.has_value()) << std::string(tinyrpc::to_string(wide.error()));
+
+    // The same bytes under the two bounds: a receiver that capped the block refuses the
+    // frame instead of walking a block it never promised to accept.
+    const auto header = tinyrpc::codec::decode_frame_header(accepted.view());
+    ASSERT_TRUE(header.has_value());
+    EXPECT_EQ(decode_frame(header.value(), accepted.view(), 256).error(),
+              ErrorCode::LIMIT_EXCEEDED);
+    const auto under_the_library_bound = decode_frame(accepted.view());
+    ASSERT_TRUE(under_the_library_bound.has_value())
+        << std::string(tinyrpc::to_string(under_the_library_bound.error()));
+    EXPECT_EQ(under_the_library_bound->metadata.auth_token, metadata.auth_token);
+}
+
+// Each field has a width of its own: a one byte length cannot describe a 256 byte
+// token, and a truncated dedup key would dedup two different calls together.
+TEST(FrameCredentialTagsTest, RejectsAFieldWiderThanItsOwnLimit) {
+    FrameMetadata long_token;
+    long_token.auth_token = bytes_of(RPC_METADATA_MAX_TOKEN_SIZE + 1, 't');
+    Buffer buffer;
+    EXPECT_EQ(encode_frame(request_header(1), long_token, BufferView("svc"), BufferView("method"),
+                           BufferView(), buffer)
+                  .error(),
+              ErrorCode::INVALID_ARGUMENT);
+
+    FrameMetadata empty_token;
+    empty_token.auth_token = std::string();
+    EXPECT_EQ(encode_frame(request_header(1), empty_token, BufferView("svc"), BufferView("method"),
+                           BufferView(), buffer)
+                  .error(),
+              ErrorCode::INVALID_ARGUMENT);
+
+    FrameMetadata short_key;
+    short_key.idempotency_key = bytes_of(RPC_METADATA_IDEMPOTENCY_KEY_SIZE - 1, 'k');
+    EXPECT_EQ(encode_frame(request_header(1), short_key, BufferView("svc"), BufferView("method"),
+                           BufferView(), buffer)
+                  .error(),
+              ErrorCode::INVALID_ARGUMENT);
+
+    FrameMetadata long_identity;
+    long_identity.caller_identity = bytes_of(RPC_METADATA_MAX_IDENTITY_SIZE + 1, 'i');
+    EXPECT_EQ(encode_frame(request_header(1), long_identity, BufferView("svc"),
+                           BufferView("method"), BufferView(), buffer)
+                  .error(),
+              ErrorCode::INVALID_ARGUMENT);
+}
+
+// The decoder is the side that has to reject what a hostile peer writes: an empty
+// credential, a dedup key of the wrong width and the same identity twice.
+TEST(FrameCredentialTagsTest, RejectsMalformedCredentialTags) {
+    const std::uint8_t empty_token[] = {0x04, 0};
+    EXPECT_EQ(decode_metadata(BufferView(empty_token, sizeof(empty_token))).error(),
+              ErrorCode::MALFORMED_FRAME);
+
+    const std::uint8_t short_key[] = {0x05, 4, 'k', 'e', 'y', '1'};
+    EXPECT_EQ(decode_metadata(BufferView(short_key, sizeof(short_key))).error(),
+              ErrorCode::MALFORMED_FRAME);
+
+    const std::uint8_t repeated_token[] = {0x04, 1, 'a', 0x04, 1, 'b'};
+    EXPECT_EQ(decode_metadata(BufferView(repeated_token, sizeof(repeated_token))).error(),
+              ErrorCode::MALFORMED_FRAME);
+
+    // 65 bytes of identity: the tag width allows it, the field limit does not.
+    std::vector<std::uint8_t> long_identity = {0x06, 65};
+    long_identity.resize(2 + 65, 'i');
+    EXPECT_EQ(decode_metadata(BufferView(long_identity.data(), long_identity.size())).error(),
+              ErrorCode::MALFORMED_FRAME);
+}
+
+// The size the encoder budgets for and the size it writes have to be the same number;
+// a block that disagrees is a frame the peer reads one byte short.
+TEST(FrameCredentialTagsTest, SizesTheBlockItWrites) {
+    FrameMetadata metadata;
+    metadata.deadline_unix_ms = 7;
+    metadata.auth_token = bytes_of(10, 't');
+    metadata.idempotency_key = bytes_of(RPC_METADATA_IDEMPOTENCY_KEY_SIZE, 'k');
+    metadata.caller_identity = "svc-a";
+
+    const std::size_t expected = 2 + 8 + 2 + 10 + 2 + RPC_METADATA_IDEMPOTENCY_KEY_SIZE + 2 + 5;
+    EXPECT_EQ(tinyrpc::codec::metadata_encoded_size(metadata), expected);
+
+    Buffer buffer;
+    const auto encoded = encode_frame(request_header(1), metadata, BufferView("svc"),
+                                      BufferView("method"), BufferView(), buffer);
+    ASSERT_TRUE(encoded.has_value());
+    const auto header = tinyrpc::codec::decode_frame_header(buffer.view());
+    ASSERT_TRUE(header.has_value());
+    EXPECT_EQ(buffer.size(), header->frame_size);
+}
+
+}  // namespace frame_credential_tags_test

@@ -1,6 +1,7 @@
 #ifndef TINYRPC_CODEC_FRAME_HPP
 #define TINYRPC_CODEC_FRAME_HPP
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
@@ -56,6 +57,17 @@ enum class MetadataTag : std::uint8_t {
     DEADLINE_UNIX_MS = 1,
     TRACE_ID = 2,
     SPAN_ID = 3,
+    // Credential of the caller, verified by the server's auth link. Opaque to the
+    // codec: a bearer token of any shape fits as long as it is at most
+    // RPC_METADATA_MAX_TOKEN_SIZE bytes. Never reaches a handler, because a secret
+    // that a service can log is a secret that ends up in a log.
+    AUTH_TOKEN = 4,
+    // Dedup key of a mutating call. Fixed width so a retry that re-sends it is
+    // byte identical, which is what a dedup table keys on.
+    IDEMPOTENCY_KEY = 5,
+    // Who the server decided the caller is, written by the auth link. Bounded by
+    // RPC_METADATA_MAX_IDENTITY_SIZE so an identity fits an audit line.
+    CALLER_IDENTITY = 6,
 };
 
 // A trace id is a 16 byte binary id, the same width as a W3C traceparent trace
@@ -72,9 +84,21 @@ struct FrameMetadata {
     std::optional<std::uint64_t> deadline_unix_ms;
     std::optional<TraceId> trace_id;
     std::optional<std::uint64_t> span_id;
+    // Opaque credential, at most RPC_METADATA_MAX_TOKEN_SIZE bytes. Only travels
+    // upwards: a client link attaches it, a server link consumes it.
+    std::optional<std::string> auth_token;
+    // Exactly RPC_METADATA_IDEMPOTENCY_KEY_SIZE bytes. A value of the wrong width
+    // is rejected rather than truncated, because a truncated key dedups the wrong
+    // calls together.
+    std::optional<std::string> idempotency_key;
+    // Set by the server's auth link, never by a peer: an inbound tag of this name
+    // is dropped rather than trusted.
+    std::optional<std::string> caller_identity;
 
     bool empty() const noexcept {
-        return !deadline_unix_ms.has_value() && !trace_id.has_value() && !span_id.has_value();
+        return !deadline_unix_ms.has_value() && !trace_id.has_value() && !span_id.has_value() &&
+               !auth_token.has_value() && !idempotency_key.has_value() &&
+               !caller_identity.has_value();
     }
 };
 
@@ -83,6 +107,9 @@ struct FrameMetadata {
 inline constexpr std::size_t RPC_METADATA_ENTRY_HEADER_SIZE = 2;
 inline constexpr std::size_t RPC_METADATA_DEADLINE_SIZE = 8;
 inline constexpr std::size_t RPC_METADATA_SPAN_SIZE = 8;
+inline constexpr std::size_t RPC_METADATA_MAX_TOKEN_SIZE = 255;
+inline constexpr std::size_t RPC_METADATA_MAX_IDENTITY_SIZE = 64;
+inline constexpr std::size_t RPC_METADATA_IDEMPOTENCY_KEY_SIZE = 16;
 
 inline constexpr std::size_t metadata_encoded_size(const FrameMetadata& metadata) noexcept {
     std::size_t size = 0;
@@ -95,7 +122,37 @@ inline constexpr std::size_t metadata_encoded_size(const FrameMetadata& metadata
     if (metadata.span_id.has_value()) {
         size += RPC_METADATA_ENTRY_HEADER_SIZE + RPC_METADATA_SPAN_SIZE;
     }
+    if (metadata.auth_token.has_value()) {
+        size += RPC_METADATA_ENTRY_HEADER_SIZE + metadata.auth_token->size();
+    }
+    if (metadata.idempotency_key.has_value()) {
+        size += RPC_METADATA_ENTRY_HEADER_SIZE + metadata.idempotency_key->size();
+    }
+    if (metadata.caller_identity.has_value()) {
+        size += RPC_METADATA_ENTRY_HEADER_SIZE + metadata.caller_identity->size();
+    }
     return size;
+}
+
+// Whether every variable width field fits its own limit. The block bound is a
+// separate check, because a caller can be inside 1 KiB and still carry a 300 byte
+// token that no entry header can describe.
+inline Expected<void> validate_metadata(const FrameMetadata& metadata) noexcept {
+    if (metadata.auth_token.has_value() &&
+        (metadata.auth_token->empty() ||
+         metadata.auth_token->size() > RPC_METADATA_MAX_TOKEN_SIZE)) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    if (metadata.idempotency_key.has_value() &&
+        metadata.idempotency_key->size() != RPC_METADATA_IDEMPOTENCY_KEY_SIZE) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    if (metadata.caller_identity.has_value() &&
+        (metadata.caller_identity->empty() ||
+         metadata.caller_identity->size() > RPC_METADATA_MAX_IDENTITY_SIZE)) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    return make_ok();
 }
 
 // Writes the entries without the varint length prefix that precedes the block;
@@ -120,6 +177,24 @@ inline void encode_metadata(const FrameMetadata& metadata, std::uint8_t* output)
         *cursor++ = static_cast<std::uint8_t>(RPC_METADATA_SPAN_SIZE);
         store_u64_le(cursor, *metadata.span_id);
         cursor += RPC_METADATA_SPAN_SIZE;
+    }
+    if (metadata.auth_token.has_value()) {
+        *cursor++ = static_cast<std::uint8_t>(MetadataTag::AUTH_TOKEN);
+        *cursor++ = static_cast<std::uint8_t>(metadata.auth_token->size());
+        std::copy_n(metadata.auth_token->begin(), metadata.auth_token->size(), cursor);
+        cursor += metadata.auth_token->size();
+    }
+    if (metadata.idempotency_key.has_value()) {
+        *cursor++ = static_cast<std::uint8_t>(MetadataTag::IDEMPOTENCY_KEY);
+        *cursor++ = static_cast<std::uint8_t>(metadata.idempotency_key->size());
+        std::copy_n(metadata.idempotency_key->begin(), metadata.idempotency_key->size(), cursor);
+        cursor += metadata.idempotency_key->size();
+    }
+    if (metadata.caller_identity.has_value()) {
+        *cursor++ = static_cast<std::uint8_t>(MetadataTag::CALLER_IDENTITY);
+        *cursor++ = static_cast<std::uint8_t>(metadata.caller_identity->size());
+        std::copy_n(metadata.caller_identity->begin(), metadata.caller_identity->size(), cursor);
+        cursor += metadata.caller_identity->size();
     }
 }
 
@@ -172,6 +247,31 @@ inline Expected<FrameMetadata> decode_metadata(
                 }
                 metadata.span_id = load_u64_le(value.data());
                 break;
+            case MetadataTag::AUTH_TOKEN:
+                // An empty credential is not a credential, and a repeat would leave two
+                // answers to "who is calling"; both are malformed rather than last-wins.
+                if (length == 0 || metadata.auth_token.has_value()) {
+                    return ErrorCode::MALFORMED_FRAME;
+                }
+                metadata.auth_token =
+                    std::string(reinterpret_cast<const char*>(value.data()), length);
+                break;
+            case MetadataTag::IDEMPOTENCY_KEY:
+                if (length != RPC_METADATA_IDEMPOTENCY_KEY_SIZE ||
+                    metadata.idempotency_key.has_value()) {
+                    return ErrorCode::MALFORMED_FRAME;
+                }
+                metadata.idempotency_key =
+                    std::string(reinterpret_cast<const char*>(value.data()), length);
+                break;
+            case MetadataTag::CALLER_IDENTITY:
+                if (length == 0 || length > RPC_METADATA_MAX_IDENTITY_SIZE ||
+                    metadata.caller_identity.has_value()) {
+                    return ErrorCode::MALFORMED_FRAME;
+                }
+                metadata.caller_identity =
+                    std::string(reinterpret_cast<const char*>(value.data()), length);
+                break;
             default:
                 // Unknown tag: skip the value, that is what the TLV is for.
                 break;
@@ -191,6 +291,7 @@ enum class RpcStatus : std::uint8_t {
     INTERNAL_ERROR = 6,
     NOT_SUPPORTED = 7,
     CANCELLED = 8,
+    UNAUTHENTICATED = 9,
 };
 
 // Maps a local error to the status a peer is told. Lives here rather than in the
@@ -213,6 +314,8 @@ inline constexpr RpcStatus to_rpc_status(ErrorCode error) noexcept {
             return RpcStatus::OVERLOADED;
         case ErrorCode::RPC_CANCELLED:
             return RpcStatus::CANCELLED;
+        case ErrorCode::UNAUTHENTICATED:
+            return RpcStatus::UNAUTHENTICATED;
         case ErrorCode::INVALID_ARGUMENT:
         case ErrorCode::MALFORMED_FRAME:
         case ErrorCode::LIMIT_EXCEEDED:
@@ -299,7 +402,7 @@ inline constexpr bool is_known_message_type(std::uint8_t raw) noexcept {
 }
 
 inline constexpr bool is_known_rpc_status(std::uint8_t raw) noexcept {
-    return raw <= static_cast<std::uint8_t>(RpcStatus::CANCELLED);
+    return raw <= static_cast<std::uint8_t>(RpcStatus::UNAUTHENTICATED);
 }
 
 // Protocol version range exchanged in a PING frame. Both directions use the same
@@ -549,7 +652,8 @@ inline Expected<Frame> decode_frame(BufferView input) noexcept {
 #endif
 inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadata& metadata,
                                    BufferView service_name, BufferView method_name,
-                                   BufferView payload, Buffer& output) {
+                                   BufferView payload, Buffer& output,
+                                   std::size_t metadata_bound = RPC_METADATA_MAX_SIZE) {
     if (is_stream_message_type(header.type) && header.type != MessageType::STREAM_CANCEL) {
         return ErrorCode::UNSUPPORTED_FRAME_TYPE;
     }
@@ -582,7 +686,14 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
     }
 
     const std::size_t metadata_size = metadata_encoded_size(metadata);
-    if (metadata_size > RPC_METADATA_MAX_SIZE) {
+    // Two checks, because they fail for different reasons: a field wider than its
+    // own limit cannot be described by a one byte length at all, while a block over
+    // the bound is a peer that would reject the frame it is about to be sent.
+    const Expected<void> valid = validate_metadata(metadata);
+    if (!valid) {
+        return valid.error();
+    }
+    if (metadata_size > metadata_bound) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
 

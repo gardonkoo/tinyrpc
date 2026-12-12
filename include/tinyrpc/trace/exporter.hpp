@@ -128,6 +128,8 @@ private:
                 return "not_supported";
             case codec::RpcStatus::CANCELLED:
                 return "cancelled";
+            case codec::RpcStatus::UNAUTHENTICATED:
+                return "unauthenticated";
         }
         return "unknown";
     }

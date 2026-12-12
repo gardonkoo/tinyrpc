@@ -6,6 +6,7 @@
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/trace/span.hpp"
@@ -20,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1708,3 +1710,119 @@ TEST(RpcServerBindTest, RejectsAnAddressThatIsNotALiteral) {
 }
 
 }  // namespace rpc_status_matrix_test
+
+namespace {
+
+// The audit sink runs on the reactor thread, so the capture needs its own lock: the
+// test thread reads it after the call it is auditing has already returned.
+struct AuditCapture {
+    std::mutex mutex;
+    std::vector<tinyrpc::rpc::AuditRecord> records;
+
+    std::vector<tinyrpc::rpc::AuditRecord> snapshot() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return records;
+    }
+};
+
+void serve_echo(RpcServer& server) {
+    const Expected<void> echo = server.register_service(
+        "Echo", [](std::string_view method, BufferView request) -> Expected<Buffer> {
+            if (method != "Echo") {
+                return ErrorCode::METHOD_NOT_FOUND;
+            }
+            Buffer response;
+            response.append(std::string_view("pong:"));
+            response.append(request);
+            return response;
+        });
+    ASSERT_TRUE(echo.has_value());
+}
+
+}  // namespace
+
+// The chain is what makes auth a link instead of an edit to the request path: the same
+// server refuses a call with no credential, accepts one with a known credential, and
+// names the caller, all without a handler knowing that any of it happened.
+TEST(RpcServerInterceptorTest, RefusesWithoutACredentialAndAcceptsWithOne) {
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+
+    auto capture = std::make_shared<AuditCapture>();
+    tinyrpc::rpc::AuthOptions auth;
+    auth.credentials.push_back(tinyrpc::rpc::Credential{"s3cret", "svc-a"});
+
+    RpcServer::Options options;
+    // Audit first, so it is outermost and sees the refusals the auth link issues.
+    options.interceptors.add(
+        tinyrpc::rpc::make_audit_interceptor([capture](const tinyrpc::rpc::AuditRecord& record) {
+            std::lock_guard<std::mutex> lock(capture->mutex);
+            capture->records.push_back(record);
+        }));
+    options.interceptors.add(tinyrpc::rpc::make_auth_interceptor(std::move(auth)));
+
+    RpcServer server(reactor, std::move(options));
+    serve_echo(server);
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+
+    const auto refused = channel.call("Echo", "Echo", request.view());
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::UNAUTHENTICATED);
+
+    // A client link attaches the credential; the channel picks the chain up on its next
+    // call, which is the whole point of the metadata block being built before the frame.
+    tinyrpc::rpc::InterceptorChain links;
+    links.add([](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) {
+        context.metadata.auth_token = std::string("s3cret");
+        return next();
+    });
+    channel.set_interceptors(std::move(links));
+
+    const auto served = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "pong:ping");
+
+    const std::vector<tinyrpc::rpc::AuditRecord> records = capture->snapshot();
+    ASSERT_EQ(records.size(), 2U);
+    EXPECT_EQ(records[0].outcome, ErrorCode::UNAUTHENTICATED);
+    EXPECT_EQ(records[0].caller, "");
+    EXPECT_EQ(records[1].outcome, ErrorCode::OK);
+    EXPECT_EQ(records[1].caller, "svc-a");
+    EXPECT_EQ(records[1].service, "Echo");
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+// Capacity of zero is the smallest case of "the link refuses before the handler runs",
+// and it is deterministic: no thread scheduling can make it pass by accident.
+TEST(RpcServerInterceptorTest, RefusesACallTheLimitLinkHasNoCapacityFor) {
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+
+    RpcServer::Options options;
+    options.interceptors.add(tinyrpc::rpc::make_limit_interceptor(
+        std::make_shared<tinyrpc::rpc::ConcurrencyLimiter>(0)));
+
+    RpcServer server(reactor, std::move(options));
+    serve_echo(server);
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+    const auto refused = channel.call("Echo", "Echo", request.view());
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
