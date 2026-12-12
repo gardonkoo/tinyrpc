@@ -40,6 +40,7 @@ scripts/build.sh        build helper
 | [docs/config_spec.md](docs/config_spec.md) | Static INI keys and HTTP dynamic config keys, defaults, ranges and read-only parameters |
 | [docs/security.md](docs/security.md) | Boundary checkpoints, enforced upper bounds, DoS surface and mitigations, known gaps |
 | [docs/http_admin_api.md](docs/http_admin_api.md) | Admin HTTP routes, metrics and status codes |
+| [docs/multiplexing_and_interceptors.md](docs/multiplexing_and_interceptors.md) | Protocol version 1 (multiplexing, cancellation), interceptor chain, compatibility matrix |
 
 ## Third-party dependencies
 
@@ -549,12 +550,14 @@ little endian:
 
 Both sides derive the version they will use as the top of the overlap, so a
 client and a server that each speak several versions agree on the newest one
-they share. The framing byte stays `1` while the header layout is unchanged: a
-later revision turns optional payload features on by raising the negotiated
-range, not by changing the header.
+they share. Today both ranges are `1..1`: there is one protocol version, so
+nothing is negotiated down and no code path branches on the result. The
+mechanism stays because it is the part that cannot be added after the fact, and
+because a later revision turns an optional payload feature on by widening the
+range rather than by changing the header.
 
-Version 2 adds the metadata block, which carries the context of one request
-outside the payload: an absolute deadline, a trace id and a span id.
+Protocol version 1 carries the metadata block, which is the context of one
+request outside the payload: an absolute deadline, a trace id and a span id.
 
 ```cpp
 tinyrpc::codec::TraceId trace_id{};  // 16 bytes, W3C traceparent width

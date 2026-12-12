@@ -328,11 +328,12 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   two ranges, so neither has to trust a number the other picked. Disjoint ranges
   are answered `NOT_SUPPORTED` with the server's range still in the payload, so
   the caller can report what the server speaks.
-- The framing byte stays `1` while the header layout is unchanged. A later
-  revision turns optional payload features on by raising
-  `RPC_PROTOCOL_VERSION_MAX`, which keeps an old peer usable at the version it
-  knows instead of forking the header. Version 2 is the metadata block
-  (`HAS_METADATA`): the deadline, trace id and span id of one request.
+- The framing byte stays `1` while the header layout is unchanged. The range
+  carries one number today, `1..1`, because there is one protocol version: the
+  metadata block (`HAS_METADATA`), multiplexing and cancellation all live in it.
+  The range is still the thing a later revision widens to turn an optional
+  payload feature on, which keeps an old peer usable at the version it knows
+  instead of forking the header.
 - A `PING` never enters the request path: it allocates no worker task, takes no
   in-flight slot, does not touch `inflight` and is not counted in
   `tinyrpc_rpc_requests_total` or the latency histograms.
@@ -349,8 +350,8 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   PING has declared nothing, so it is served either way; requiring a PING first
   would break every raw client that speaks one version only. PING stays
   unnegotiated on purpose: it is the frame that establishes the version, so it
-  cannot be subject to it. The client needs no new state, it already refuses to
-  put the block on the wire below version 2.
+  cannot be subject to it. The client needs no version state either, because the
+  block belongs to the one version every peer speaks.
 - The metadata block is where request scoped context lives, because the payload
   is the caller's: `deadline_unix_ms`, `trace_id` and `span_id` travel outside
   it, so a handler can act on them without the service schema knowing about

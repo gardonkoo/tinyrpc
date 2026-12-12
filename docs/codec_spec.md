@@ -74,10 +74,11 @@ endian: the protocol version range the sender speaks. The answer uses the same
 shape for the responder's own range, so one codec serves both directions.
 
 `RPC_PROTOCOL_VERSION_MIN` and `RPC_PROTOCOL_VERSION_MAX` in `constants.hpp` are
-the range a build speaks; the version two peers use is the top of the overlap.
-The framing byte stays `1` while the header layout does not change, so a later
-revision can turn optional payload features on by raising the range instead of
-changing the header.
+the range a build speaks — one number today, `1..1`, because there is one
+version — and the version two peers use is the top of the overlap. The framing
+byte stays `1` while the header layout does not change, so a later revision can
+turn an optional payload feature on by widening the range instead of changing the
+header.
 
 A `PING` is a control frame: it takes no in-flight slot, allocates no worker
 task and is not counted as a request. It carries no metadata block: the flag is
@@ -97,24 +98,25 @@ add one without a flag day.
 | 2 | `TRACE_ID` | 16 | Binary trace id, same width as a W3C `traceparent` trace id. |
 | 3 | `SPAN_ID` | 8 | Span id, `u64`. |
 
-The block is capped at `RPC_METADATA_MAX_SIZE` (256 bytes), which holds the
-three entries above with room for a dozen future tags.
+The block is capped at `RPC_METADATA_MAX_SIZE` (1 KiB), which holds the three
+entries above in 44 bytes with room for a dozen future tags and for the credential
+and dedup key that a later change adds.
 
 A deadline is absolute rather than a relative timeout on purpose: a request that
 waited in a queue still carries the instant its caller gives up, so the server
 can tell a stale request from a live one instead of granting it a fresh budget on
 arrival.
 
-Metadata is a **version 2** feature (`RPC_PROTOCOL_VERSION_METADATA`). Both sides
-still speak version 1, so:
+Metadata is part of protocol version 1, the only version this build speaks, so
+there is no gate around it:
 
-- the client only sets the flag once the negotiated version reaches 2, and sends
-  the plain version 1 frame otherwise — an old server keeps working;
-- a version 1 server sees bit `0x02` as reserved and rejects the frame with
-  `MALFORMED_FRAME`, which is a loud failure rather than a silently dropped
-  deadline;
-- the server accepts the block from any peer that sends it, because it keeps no
-  per-connection version state (see `design.md` 4.4).
+- the client always sets `HAS_METADATA` on a request, because the block always
+  carries the deadline;
+- a receiver that does not know the block sees bit `0x02` as a reserved flag and
+  refuses the frame with `MALFORMED_FRAME`, which is a loud failure rather than a
+  silently dropped deadline;
+- the length is checked against `RPC_METADATA_MAX_SIZE` before a single tag is
+  read, so a hostile length cannot make the decoder walk past the block.
 
 ## 2. Varint encoding
 

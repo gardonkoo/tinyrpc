@@ -35,23 +35,23 @@ inline constexpr std::size_t RPC_FRAME_MAX_PAYLOAD_SIZE =
 // codec::ProtocolVersionRange. A PING carries no service name, no method name
 // and nothing else.
 inline constexpr std::size_t RPC_PING_PAYLOAD_SIZE = 4;
-// Protocol versions this build speaks, negotiated once per connection with a
-// PING frame. The framing byte above stays 1 while the header layout is
-// unchanged: a new revision keeps this header and turns optional features on by
-// raising this range, so a peer can still talk to it at the version it knows.
+// The protocol version this build speaks, advertised in the PING that opens a
+// connection. There is one, and it names the whole feature set: unary request/response,
+// the metadata block, several requests in flight on one connection, and a cancel for a
+// request its caller stopped waiting for.
 //
-// version 1: unary request/response plus PING.
-// version 2: adds the metadata block (HAS_METADATA flag), which carries the
-//            deadline, trace id and span id of one request. A peer that only
-//            speaks 1 never sees the flag, because the client only sets it once
-//            the overlap reaches 2.
-inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_MIN = 1;
-inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_METADATA = 2;
-inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_MAX = RPC_PROTOCOL_VERSION_METADATA;
-// Upper bound on the whole metadata block: three fixed size entries need 44
-// bytes, so this leaves room for a dozen future tags without letting a peer
-// reserve megabytes of header room for nothing.
-inline constexpr std::size_t RPC_METADATA_MAX_SIZE = 256;
+// The PING still carries a range rather than a single number, because a second version is
+// added by widening the range and not by a flag day. Nothing is widened today: a version
+// is a promise about every frame it names, made to a peer somebody else runs, and this
+// build has no such peer yet. Code that would need a version gate lives in one version
+// instead, where it is a branch that has been run rather than a branch to test.
+inline constexpr std::uint16_t RPC_PROTOCOL_VERSION = 1;
+inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_MIN = RPC_PROTOCOL_VERSION;
+inline constexpr std::uint16_t RPC_PROTOCOL_VERSION_MAX = RPC_PROTOCOL_VERSION;
+// Upper bound on the whole metadata block. Three fixed size entries need 44 bytes and a
+// credential or a dedup key needs a couple of hundred, so the cap is 1 KiB with room for
+// a dozen future tags; the receiver checks the number before it reads a single tag.
+inline constexpr std::size_t RPC_METADATA_MAX_SIZE = 1024;
 // A trace id is a 16 byte binary id (W3C traceparent compatible width), a span id
 // is 8 bytes carried as a u64. Both travel raw rather than hex encoded so the
 // metadata block stays small.
