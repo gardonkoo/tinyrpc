@@ -361,8 +361,11 @@ jobs:
             -DTINYRPC_BUILD_BENCHMARK=OFF \
             -DTINYRPC_BUILD_FUZZ=OFF
 
+      # The default target, not just the test binary: the idl codegen registers its
+      # generated test binaries at configure time, and a build that skips them leaves
+      # placeholder entries ctest counts as failures.
       - name: Build
-        run: cmake --build build/tls --target tinyrpc_tests -j "$(nproc)"
+        run: cmake --build build/tls -j "$(nproc)"
 
       # The full suite, not a filter: a record layer that breaks an unrelated test is a
       # defect in the record layer, and the plain tests are the cheapest way to notice.
