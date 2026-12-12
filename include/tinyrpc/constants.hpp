@@ -148,6 +148,24 @@ inline constexpr std::uint32_t RPC_STREAM_DEFAULT_DEADLINE_MS = 30'000;
 inline constexpr std::size_t RPC_LZ4_SIZE_PREFIX = 4;
 
 // ---------------------------------------------------------------------------
+// TLS
+// ---------------------------------------------------------------------------
+// A handshake that has not finished by this deadline is abandoned and the connection is
+// dropped: an unauthenticated peer that can hold a worker by sending half a ClientHello is
+// a denial of service with a friendly name. It is generous because the client may be
+// behind a slow link, and short enough that a scan of the port costs the scanner more than
+// it costs us.
+inline constexpr std::uint32_t RPC_TLS_HANDSHAKE_TIMEOUT_MS = 10'000;
+// One plaintext record this layer asks the backend to produce. The value is the read
+// buffer the connection already uses, so a record never has to be re-chunked on the way in;
+// TLS 1.3 allows up to 16 KiB of plaintext per record, which is what 16384 means here.
+inline constexpr std::size_t RPC_TLS_MAX_PLAINTEXT_RECORD = 16'384;
+// Bytes of a peer certificate identity this layer keeps for the interceptor chain. A
+// subject longer than this is truncated rather than rejected: it is an audit field, not a
+// trust decision.
+inline constexpr std::size_t RPC_TLS_MAX_PEER_IDENTITY = 256;
+
+// ---------------------------------------------------------------------------
 // Server side limits
 // ---------------------------------------------------------------------------
 inline constexpr std::size_t SERVER_MAX_ENDPOINT_COUNT = 64;
