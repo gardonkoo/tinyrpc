@@ -183,6 +183,10 @@ TEST(TlsRegistryTest, ListsTheProvidersTheBinaryCarries) {
     const std::vector<std::string_view> providers = tinyrpc::tls::available_providers();
     ASSERT_FALSE(providers.empty());
     for (std::string_view name : providers) {
+        // Printed as well as asserted: the CI job greps these lines to tell "both backends
+        // are in this binary" from "one of them was silently dropped by the linker", and a
+        // bare assertion cannot say which one went missing.
+        std::printf("tls provider: %.*s\n", static_cast<int>(name.size()), name.data());
         EXPECT_NE(tinyrpc::tls::find_capabilities(name), nullptr);
     }
 }
