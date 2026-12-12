@@ -115,8 +115,8 @@ public:
             failed_ = true;
             return;
         }
-        mbedtls_ssl_set_bio(&ssl_, this, &MbedTlsSession::buffer_send,
-                            &MbedTlsSession::buffer_recv, nullptr);
+        mbedtls_ssl_set_bio(&ssl_, this, &MbedTlsSession::buffer_send, &MbedTlsSession::buffer_recv,
+                            nullptr);
         if (options_->role == Role::Client && !options_->server_name.empty()) {
             // Both SNI and the name the certificate is checked against come from this one
             // call, which is why there is no separate "verify this name" option to get
@@ -163,7 +163,8 @@ public:
                 }
                 continue;  // new bytes: let the handshake consume them
             }
-            TINYRPC_LOG_WARN("tls: mbedtls handshake failed: %s", mbedtls_error_text(result).c_str());
+            TINYRPC_LOG_WARN("tls: mbedtls handshake failed: %s",
+                             mbedtls_error_text(result).c_str());
             return fail();
         }
     }
@@ -174,8 +175,7 @@ public:
             return -1;
         }
         for (;;) {
-            const int result =
-                mbedtls_ssl_read(&ssl_, destination.data(), destination.size());
+            const int result = mbedtls_ssl_read(&ssl_, destination.data(), destination.size());
             if (result > 0) {
                 if (!drain()) {
                     return -1;
@@ -418,8 +418,8 @@ private:
         mbedtls_ssl_conf_rng(&config_, mbedtls_ctr_drbg_random, &drbg_);
 
         if (!options_.certificate_chain.empty()) {
-            if (mbedtls_x509_crt_parse_file(&certificate_,
-                                            options_.certificate_chain.c_str()) != 0) {
+            if (mbedtls_x509_crt_parse_file(&certificate_, options_.certificate_chain.c_str()) !=
+                0) {
                 TINYRPC_LOG_WARN("tls: cannot load certificate chain %s",
                                  options_.certificate_chain.c_str());
                 return;
@@ -437,8 +437,7 @@ private:
         }
         if (!options_.trusted_ca.empty()) {
             if (mbedtls_x509_crt_parse_file(&trusted_ca_, options_.trusted_ca.c_str()) != 0) {
-                TINYRPC_LOG_WARN("tls: cannot load trust anchors %s",
-                                 options_.trusted_ca.c_str());
+                TINYRPC_LOG_WARN("tls: cannot load trust anchors %s", options_.trusted_ca.c_str());
                 return;
             }
             mbedtls_ssl_conf_ca_chain(&config_, &trusted_ca_, nullptr);
@@ -450,15 +449,16 @@ private:
             }
         }
 
-        const bool demands_peer_certificate =
-            options_.role == Role::Server ? options_.require_client_certificate : options_.verify_peer;
+        const bool demands_peer_certificate = options_.role == Role::Server
+                                                  ? options_.require_client_certificate
+                                                  : options_.verify_peer;
         mbedtls_ssl_conf_authmode(&config_, demands_peer_certificate ? MBEDTLS_SSL_VERIFY_REQUIRED
-                                                                    : MBEDTLS_SSL_VERIFY_NONE);
+                                                                     : MBEDTLS_SSL_VERIFY_NONE);
 
 #if defined(MBEDTLS_SSL_PROTO_TLS1_3)
-        mbedtls_ssl_conf_min_tls_version(
-            &config_, options_.min_version == Version::Tls13 ? MBEDTLS_SSL_VERSION_TLS1_3
-                                                             : MBEDTLS_SSL_VERSION_TLS1_2);
+        mbedtls_ssl_conf_min_tls_version(&config_, options_.min_version == Version::Tls13
+                                                       ? MBEDTLS_SSL_VERSION_TLS1_3
+                                                       : MBEDTLS_SSL_VERSION_TLS1_2);
 #else
         if (options_.min_version == Version::Tls13) {
             return;  // the gate in build_context already refused this; belt and braces
@@ -564,15 +564,17 @@ void* abi_context_new(const tinyrpc_tls_config_v1* config, char* error, size_t e
     }
     auto built = build_context(options_from(*config));
     if (!built) {
-        set_error(error, error_len,
-                  "mbedtls refused the configuration: " +
-                      std::string(tinyrpc::to_string(built.error())));
+        set_error(
+            error, error_len,
+            "mbedtls refused the configuration: " + std::string(tinyrpc::to_string(built.error())));
         return nullptr;
     }
     return new ContextHandle(std::move(built.value()));
 }
 
-void abi_context_free(void* context) { delete static_cast<ContextHandle*>(context); }
+void abi_context_free(void* context) {
+    delete static_cast<ContextHandle*>(context);
+}
 
 void* abi_session_new(void* context, int fd, char* error, size_t error_len) {
     if (context == nullptr) {
@@ -587,7 +589,9 @@ void* abi_session_new(void* context, int fd, char* error, size_t error_len) {
     return session.release();
 }
 
-void abi_session_free(void* session) { delete static_cast<Session*>(session); }
+void abi_session_free(void* session) {
+    delete static_cast<Session*>(session);
+}
 
 int abi_handshake(void* session) {
     switch (static_cast<Session*>(session)->handshake()) {
@@ -607,8 +611,7 @@ long abi_read(void* session, unsigned char* destination, size_t length) {
 }
 
 long abi_write(void* session, const unsigned char* source, size_t length) {
-    return static_cast<long>(
-        static_cast<Session*>(session)->write(BufferView(source, length)));
+    return static_cast<long>(static_cast<Session*>(session)->write(BufferView(source, length)));
 }
 
 long abi_flush_pending(void* session) {
@@ -630,7 +633,9 @@ size_t abi_peer_identity(void* session, char* out, size_t length) {
     return copied;
 }
 
-void abi_shutdown(void* session) { static_cast<Session*>(session)->shutdown(); }
+void abi_shutdown(void* session) {
+    static_cast<Session*>(session)->shutdown();
+}
 
 }  // namespace
 }  // namespace tinyrpc::tls

@@ -429,7 +429,8 @@ private:
 };
 
 int alpn_select(SSL* /*ssl*/, const unsigned char** out, unsigned char* out_length,
-                const unsigned char* in, unsigned int in_length, void* argument) {    const auto* options = static_cast<const Options*>(argument);
+                const unsigned char* in, unsigned int in_length, void* argument) {
+    const auto* options = static_cast<const Options*>(argument);
     for (const std::string& wanted : options->alpn) {
         unsigned int offset = 0;
         while (offset < in_length) {
@@ -510,8 +511,8 @@ Expected<std::shared_ptr<Context>> build_context(const Options& options) {
     (void)SSL_CTX_set_mode(context.get(), SSL_MODE_RELEASE_BUFFERS);
 
     if (!options.certificate_chain.empty()) {
-        if (SSL_CTX_use_certificate_chain_file(context.get(),
-                                               options.certificate_chain.c_str()) != 1) {
+        if (SSL_CTX_use_certificate_chain_file(context.get(), options.certificate_chain.c_str()) !=
+            1) {
             TINYRPC_LOG_WARN("tls: cannot load certificate chain %s: %s",
                              options.certificate_chain.c_str(), last_error_text().c_str());
             return ErrorCode::INVALID_ARGUMENT;
@@ -595,15 +596,17 @@ void* abi_context_new(const tinyrpc_tls_config_v1* config, char* error, size_t e
     }
     auto built = build_context(options_from(*config));
     if (!built) {
-        set_error(error, error_len,
-                  "openssl refused the configuration: " +
-                      std::string(tinyrpc::to_string(built.error())));
+        set_error(
+            error, error_len,
+            "openssl refused the configuration: " + std::string(tinyrpc::to_string(built.error())));
         return nullptr;
     }
     return new ContextHandle(std::move(built.value()));
 }
 
-void abi_context_free(void* context) { delete static_cast<ContextHandle*>(context); }
+void abi_context_free(void* context) {
+    delete static_cast<ContextHandle*>(context);
+}
 
 void* abi_session_new(void* context, int fd, char* error, size_t error_len) {
     if (context == nullptr) {
@@ -618,7 +621,9 @@ void* abi_session_new(void* context, int fd, char* error, size_t error_len) {
     return session.release();
 }
 
-void abi_session_free(void* session) { delete static_cast<Session*>(session); }
+void abi_session_free(void* session) {
+    delete static_cast<Session*>(session);
+}
 
 int abi_handshake(void* session) {
     switch (static_cast<Session*>(session)->handshake()) {
@@ -638,8 +643,7 @@ long abi_read(void* session, unsigned char* destination, size_t length) {
 }
 
 long abi_write(void* session, const unsigned char* source, size_t length) {
-    return static_cast<long>(
-        static_cast<Session*>(session)->write(BufferView(source, length)));
+    return static_cast<long>(static_cast<Session*>(session)->write(BufferView(source, length)));
 }
 
 long abi_flush_pending(void* session) {
@@ -661,7 +665,9 @@ size_t abi_peer_identity(void* session, char* out, size_t length) {
     return copied;
 }
 
-void abi_shutdown(void* session) { static_cast<Session*>(session)->shutdown(); }
+void abi_shutdown(void* session) {
+    static_cast<Session*>(session)->shutdown();
+}
 
 }  // namespace
 }  // namespace tinyrpc::tls

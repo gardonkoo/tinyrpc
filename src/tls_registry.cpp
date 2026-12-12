@@ -88,8 +88,8 @@ tinyrpc_tls_config_v1 to_abi(const Options& options, std::vector<const char*>& a
     config.trusted_ca = options.trusted_ca.c_str();
     config.require_client_certificate = options.require_client_certificate ? 1 : 0;
     config.verify_peer = options.verify_peer ? 1 : 0;
-    config.min_version = options.min_version == Version::Tls13 ? TINYRPC_TLS_VERSION_13
-                                                              : TINYRPC_TLS_VERSION_12;
+    config.min_version =
+        options.min_version == Version::Tls13 ? TINYRPC_TLS_VERSION_13 : TINYRPC_TLS_VERSION_12;
     config.server_name = options.server_name.c_str();
     config.handshake_timeout_ms = options.handshake_timeout_ms;
     alpn.clear();

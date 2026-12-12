@@ -11,13 +11,13 @@
 
 #include <gtest/gtest.h>
 
+#include <unistd.h>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 #include "tinyrpc/error_code.hpp"
@@ -140,7 +140,8 @@ Expected<Buffer> echo(std::string_view method, BufferView request) {
     return response;
 }
 
-tinyrpc::tls::TlsSettings server_settings(std::string_view provider, const CertificateFiles& files) {
+tinyrpc::tls::TlsSettings server_settings(std::string_view provider,
+                                          const CertificateFiles& files) {
     tinyrpc::tls::TlsSettings settings;
     settings.enabled = true;
     settings.provider = std::string(provider);
@@ -213,8 +214,7 @@ TEST(TlsEndToEndTest, CarriesAUnaryCallOverEveryProvider) {
         server.start_background();
 
         RpcChannel channel("127.0.0.1", server.port());
-        channel.set_transport_factory(
-            tinyrpc::tls::make_transport_factory(client_context.value()));
+        channel.set_transport_factory(tinyrpc::tls::make_transport_factory(client_context.value()));
 
         const auto answer =
             channel.call("Echo", "Call", BufferView(std::string_view("ping")), 5000);

@@ -55,8 +55,7 @@ public:
     }
 
     std::ptrdiff_t write(BufferView source) override {
-        return static_cast<std::ptrdiff_t>(
-            provider_->write(handle_, source.data(), source.size()));
+        return static_cast<std::ptrdiff_t>(provider_->write(handle_, source.data(), source.size()));
     }
 
     std::ptrdiff_t flush_pending() override {
@@ -67,8 +66,7 @@ public:
 
     std::string peer_identity() const override {
         char buffer[RPC_TLS_MAX_PEER_IDENTITY + 1] = {0};
-        const std::size_t written =
-            provider_->peer_identity(handle_, buffer, sizeof(buffer));
+        const std::size_t written = provider_->peer_identity(handle_, buffer, sizeof(buffer));
         return std::string(buffer, written);
     }
 

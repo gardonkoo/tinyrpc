@@ -68,7 +68,8 @@ inline Expected<TlsSettings> tls_settings_from_environment() {
     };
 
     if (!read_flag("TINYRPC_TLS", settings.enabled) ||
-        !read_flag("TINYRPC_TLS_REQUIRE_CLIENT_CERT", settings.options.require_client_certificate) ||
+        !read_flag("TINYRPC_TLS_REQUIRE_CLIENT_CERT",
+                   settings.options.require_client_certificate) ||
         !read_flag("TINYRPC_TLS_VERIFY_PEER", settings.options.verify_peer)) {
         return ErrorCode::CONFIG_PARSE_ERROR;
     }

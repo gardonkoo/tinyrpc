@@ -1123,7 +1123,8 @@ private:
                 continue;
             }
             if (sent == 0 && transport_ == nullptr) {
-                return ErrorCode::IO_ERROR;  // send() returning 0 on a socket means the peer is gone
+                return ErrorCode::IO_ERROR;  // send() returning 0 on a socket means the peer is
+                                             // gone
             }
             if (sent < 0 && errno == EINTR) {
                 continue;
