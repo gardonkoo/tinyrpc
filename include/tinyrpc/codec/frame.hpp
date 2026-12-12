@@ -432,7 +432,10 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
 // is re-applied here, plus the routing a PING must not carry.
 inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
                                     std::size_t metadata_bound = RPC_METADATA_MAX_SIZE) noexcept {
-    if (is_stream_message_type(header.type) ||
+    // Version 3 reuses one of the reserved streaming types as a control frame: a cancel
+    // names an id and carries nothing else, so it is a whole message rather than the
+    // first frame of a stream. The rest of the reserved set stays unsupported.
+    if ((is_stream_message_type(header.type) && header.type != MessageType::STREAM_CANCEL) ||
         (header.flags & static_cast<std::uint8_t>(FrameFlags::END_STREAM)) != 0U) {
         return ErrorCode::UNSUPPORTED_FRAME_TYPE;
     }
@@ -489,6 +492,14 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
         (!service_name.empty() || !method_name.empty() || has_metadata_flag(header))) {
         return ErrorCode::MALFORMED_FRAME;
     }
+    // The other control frame. A cancel names a request and carries nothing else: the
+    // caller that sent it has already stopped waiting, so there is nobody left to read a
+    // name, a body or a deadline.
+    if (header.type == MessageType::STREAM_CANCEL &&
+        (!service_name.empty() || !method_name.empty() || has_metadata_flag(header) ||
+         !body.empty())) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
     if (body.size() > RPC_FRAME_MAX_PAYLOAD_SIZE) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
@@ -539,7 +550,7 @@ inline Expected<Frame> decode_frame(BufferView input) noexcept {
 inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadata& metadata,
                                    BufferView service_name, BufferView method_name,
                                    BufferView payload, Buffer& output) {
-    if (is_stream_message_type(header.type)) {
+    if (is_stream_message_type(header.type) && header.type != MessageType::STREAM_CANCEL) {
         return ErrorCode::UNSUPPORTED_FRAME_TYPE;
     }
     if ((header.flags & RPC_FRAME_RESERVED_FLAGS_MASK) != 0U) {
@@ -560,6 +571,12 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
     // have no reader, and the negotiation stays a fixed shape frame.
     if (header.type == MessageType::PING &&
         (!service_name.empty() || !method_name.empty() || payload.size() != RPC_PING_PAYLOAD_SIZE ||
+         has_metadata_flag(header) || !metadata.empty())) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    // A cancel is a whole message: an id, and nothing else.
+    if (header.type == MessageType::STREAM_CANCEL &&
+        (!service_name.empty() || !method_name.empty() || !payload.empty() ||
          has_metadata_flag(header) || !metadata.empty())) {
         return ErrorCode::INVALID_ARGUMENT;
     }

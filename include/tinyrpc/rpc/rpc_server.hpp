@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -94,6 +95,17 @@ public:
             state_->complete(std::move(response));
         }
 
+        // True once the caller has cancelled this request. A cancel asks a handler to
+        // stop, it does not make one stop: a handler that is already past its last check
+        // simply finishes, and its answer is dropped by the caller.
+        //
+        // Only a handler that runs off the reactor thread can ever see this turn true. A
+        // handler on the reactor thread holds that thread for the whole call, so the next
+        // frame — the cancel — is not read until the answer has already gone out.
+        bool cancelled() const noexcept {
+            return state_ != nullptr && state_->cancelled.load(std::memory_order_acquire);
+        }
+
     private:
         friend class RpcServer;
 
@@ -104,6 +116,9 @@ public:
             std::uint64_t request_id = 0;
             codec::FrameMetadata metadata;
             std::atomic<bool> replied{false};
+            // Set by a cancel frame on the reactor thread and read by the handler on a
+            // worker thread, which is the only pair that can race here.
+            std::atomic<bool> cancelled{false};
         };
 
         explicit RequestContext(std::shared_ptr<State> state) : state_(std::move(state)) {}
@@ -900,10 +915,65 @@ private:
         return true;
     }
 
+    // A cancel names a request the caller stopped waiting for, and is answered with
+    // silence: the reply it asks us not to send is the entire point, and the connection
+    // stays open for the calls that are still waiting on it.
+    bool handle_cancel(Connection& connection, const codec::Frame& frame) {
+        if (mark_cancelled(connection.id(), frame.header.request_id)) {
+            TINYRPC_LOG_DEBUG("connection id=%llu cancelled request id=%llu", connection.id(),
+                              frame.header.request_id);
+        }
+        return true;
+    }
+
+    // Requests running off the reactor, so a cancel can reach the handler that is running
+    // them. Keyed by connection because a request id is only unique on the connection
+    // that minted it, and held weakly because the task owns its state: a cancel for a
+    // request that already finished finds nothing, which is the right answer.
+    void note_inflight(std::uint64_t connection_id, std::uint64_t request_id,
+                       const std::shared_ptr<RequestContext::State>& state) {
+        std::lock_guard<std::mutex> lock(inflight_mutex_);
+        inflight_[connection_id][request_id] = state;
+    }
+
+    void drop_inflight(std::uint64_t connection_id, std::uint64_t request_id) {
+        std::lock_guard<std::mutex> lock(inflight_mutex_);
+        const auto connection = inflight_.find(connection_id);
+        if (connection == inflight_.end()) {
+            return;
+        }
+        connection->second.erase(request_id);
+        if (connection->second.empty()) {
+            inflight_.erase(connection);
+        }
+    }
+
+    bool mark_cancelled(std::uint64_t connection_id, std::uint64_t request_id) {
+        std::lock_guard<std::mutex> lock(inflight_mutex_);
+        const auto connection = inflight_.find(connection_id);
+        if (connection == inflight_.end()) {
+            return false;
+        }
+        const auto request = connection->second.find(request_id);
+        if (request == connection->second.end()) {
+            return false;
+        }
+        const std::shared_ptr<RequestContext::State> state = request->second.lock();
+        if (state == nullptr) {
+            connection->second.erase(request);
+            return false;
+        }
+        state->cancelled.store(true, std::memory_order_release);
+        return true;
+    }
+
     bool handle_frame(Connection& connection, const codec::Frame& frame, Endpoint& endpoint) {
         EndpointCounters& counters = *endpoint.counters;
         if (frame.header.type == codec::MessageType::PING) {
             return handle_ping(connection, frame);
+        }
+        if (frame.header.type == codec::MessageType::STREAM_CANCEL) {
+            return handle_cancel(connection, frame);
         }
         if (frame.header.type != codec::MessageType::UNARY_REQUEST) {
             TINYRPC_LOG_WARN("connection id=%llu sent a non unary request frame", connection.id());
@@ -1101,6 +1171,9 @@ private:
                 });
         }
 
+        // Registered before the task reaches the pool, so a cancel cannot arrive for a
+        // request that is running but not yet findable.
+        note_inflight(connection_id, state->request_id, state);
         const Expected<void> queued = workers_->submit(
             [handler, state, queue_micros, dispatched, request = Buffer(frame.payload)]() mutable {
                 const auto picked = Clock::now();
@@ -1112,6 +1185,7 @@ private:
                 (*handler)(RequestContext(state), std::move(request));
             });
         if (!queued) {
+            drop_inflight(connection_id, state->request_id);
             TINYRPC_LOG_WARN("worker pool rejected request id=%llu: %s%s", frame.header.request_id,
                              std::string(tinyrpc::to_string(queued.error())).c_str(),
                              trace_fields.c_str());
@@ -1131,6 +1205,9 @@ private:
                         Expected<Buffer> result, Clock::time_point dispatched, bool timed,
                         std::uint64_t queue_micros, const std::string& trace_fields,
                         const trace::Span& span) {
+        // The request is leaving whether it was answered, cancelled or timed out, so it
+        // stops being a cancel target here and not at any of those three exits.
+        drop_inflight(connection_id, request_id);
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
         if (!result) {
@@ -1310,6 +1387,13 @@ private:
     std::atomic<metrics::Registry*> metrics_{nullptr};
     std::atomic<bool> draining_{false};
     std::atomic<bool> shutdown_started_{false};
+    // Async requests in flight, per connection. Written by the reactor that dispatched
+    // them and by the worker completion, so the map has a mutex of its own rather than
+    // riding on the handler table's.
+    mutable std::mutex inflight_mutex_;
+    std::unordered_map<std::uint64_t,
+                       std::unordered_map<std::uint64_t, std::weak_ptr<RequestContext::State>>>
+        inflight_;
 };
 
 }  // namespace tinyrpc::rpc

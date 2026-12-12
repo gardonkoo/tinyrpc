@@ -31,12 +31,14 @@ serialized **little-endian**.
 | 3 | `STREAM_START` | Reserved: server streaming start. |
 | 4 | `STREAM_MESSAGE` | Reserved: streamed message. |
 | 5 | `STREAM_END` | Reserved: stream end. |
-| 6 | `STREAM_CANCEL` | Reserved: stream cancel. |
+| 6 | `STREAM_CANCEL` | Control frame at version 3: cancel request `<request_id>`. |
 | 7 | `PING` | Control frame: protocol version negotiation, see 1.4. |
 
 The base revision produces and consumes `UNARY_REQUEST`, `UNARY_RESPONSE` and
-`PING`. Stream types are recognized but rejected with `UNSUPPORTED_FRAME_TYPE`,
-so a v1 peer never misinterprets a future message.
+`PING`. Version 3 adds `STREAM_CANCEL`, which is a whole message rather than the
+first frame of a stream: an id and nothing else, legal only once a connection has
+negotiated 3. The remaining stream types are recognized but rejected with
+`UNSUPPORTED_FRAME_TYPE`, so a lower peer never misinterprets a future message.
 
 ### 1.2 Wire status (`status`)
 
@@ -276,7 +278,7 @@ passes section 6.
 
 | # | Check | Failure error code |
 | --- | --- | --- |
-| 1 | Stream message type (`STREAM_START` / `STREAM_MESSAGE` / `STREAM_END` / `STREAM_CANCEL`) | `UNSUPPORTED_FRAME_TYPE` |
+| 1 | Stream message type (`STREAM_START` / `STREAM_MESSAGE` / `STREAM_END`) | `UNSUPPORTED_FRAME_TYPE` |
 | 2 | `END_STREAM` flag set | `UNSUPPORTED_FRAME_TYPE` |
 | 3 | `frame_size` > bytes available in the input | `TRUNCATED` |
 | 4 | Service name length prefix > 128 bytes | `LIMIT_EXCEEDED` |

@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -274,6 +275,105 @@ protected:
     std::thread loop_;
 };
 
+bool read_frame(int fd, Buffer& incoming, tinyrpc::codec::FrameHeader& header,
+                std::string& payload);
+bool read_frame(int fd, tinyrpc::codec::FrameHeader& header, std::string& payload);
+
+// A cancel names a request the caller stopped waiting for, and the worker sees it at its
+// next checkpoint. The frame comes from a raw peer rather than from the channel, because
+// a channel giving up and a server enforcing the same deadline fire at the same instant:
+// this way the cancel is the only thing that can end the call early.
+TEST_F(RpcServerAsyncTest, TellsTheWorkerThatTheCallerCancelled) {
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto cancelled_seen = std::make_shared<std::atomic<bool>>(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(
+        server_
+            ->register_async_service("Slow",
+                                     [started, cancelled_seen, finished](
+                                         RpcServer::RequestContext context, Buffer request) {
+                                         (void)request;
+                                         started->store(true, std::memory_order_release);
+                                         for (int attempt = 0;
+                                              attempt < 8000 && !context.cancelled(); ++attempt) {
+                                             ::usleep(1000);
+                                         }
+                                         cancelled_seen->store(context.cancelled());
+                                         finished->store(true, std::memory_order_release);
+                                         context.reply(Buffer{});
+                                     })
+            .has_value());
+    ASSERT_TRUE(server_
+                    ->register_async_service("Fast",
+                                             [](RpcServer::RequestContext context, Buffer request) {
+                                                 (void)request;
+                                                 Buffer response;
+                                                 response.append(std::string_view("done"));
+                                                 context.reply(std::move(response));
+                                             })
+                    .has_value());
+    run();
+
+    const auto peer = tinyrpc::connect_tcp("127.0.0.1", server_->port());
+    ASSERT_TRUE(peer.has_value());
+
+    // No metadata block, so no deadline: the server has nothing to answer before the
+    // handler does, and the cancel is what ends the call early.
+    const auto encode_request = [](const char* service, std::uint64_t request_id,
+                                   const char* body) {
+        tinyrpc::codec::FrameHeader header;
+        header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+        header.request_id = request_id;
+        Buffer encoded;
+        const auto framed = tinyrpc::codec::encode_frame(
+            header, BufferView(service), BufferView("Work"), BufferView(body), encoded);
+        (void)framed;
+        return encoded;
+    };
+
+    const Buffer request = encode_request("Slow", 700, "work");
+    ASSERT_EQ(::send(peer->get(), request.data(), request.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(request.size()));
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
+        ::usleep(1000);
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+
+    tinyrpc::codec::FrameHeader cancel_header;
+    cancel_header.type = tinyrpc::codec::MessageType::STREAM_CANCEL;
+    cancel_header.request_id = 700;
+    Buffer cancel;
+    ASSERT_TRUE(tinyrpc::codec::encode_frame(cancel_header, BufferView{}, BufferView{},
+                                             BufferView{}, cancel)
+                    .has_value());
+    ASSERT_EQ(::send(peer->get(), cancel.data(), cancel.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(cancel.size()));
+
+    for (int attempt = 0; attempt < 8000 && !finished->load(std::memory_order_acquire); ++attempt) {
+        ::usleep(1000);
+    }
+    EXPECT_TRUE(finished->load(std::memory_order_acquire));
+    EXPECT_TRUE(cancelled_seen->load(std::memory_order_acquire));
+
+    // The connection is still usable: the next request on the same socket is served, and
+    // whatever the cancelled handler produced is gone rather than mistaken for its answer.
+    const Buffer next = encode_request("Fast", 701, "after");
+    ASSERT_EQ(::send(peer->get(), next.data(), next.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(next.size()));
+    tinyrpc::codec::FrameHeader reply_header;
+    std::string payload;
+    bool served = false;
+    Buffer rest;
+    for (int attempt = 0; attempt < 2 && !served; ++attempt) {
+        if (!read_frame(peer->get(), rest, reply_header, payload)) {
+            break;
+        }
+        served = reply_header.request_id == 701;
+    }
+    EXPECT_TRUE(served);
+    EXPECT_EQ(payload, "done");
+}
+
 TEST_F(RpcServerAsyncTest, AnswersFromAWorkerThread) {
     std::atomic<bool> ran_off_the_calling_thread{false};
     const auto loop_thread = std::this_thread::get_id();
@@ -466,6 +566,15 @@ TEST(RpcServerAsyncRegistrationTest, RequiresWorkerThreads) {
 // the deadline instead of distinguishing errno values.
 bool read_frame(int fd, tinyrpc::codec::FrameHeader& header, std::string& payload) {
     Buffer incoming;
+    return read_frame(fd, incoming, header, payload);
+}
+
+// The variant that owns the buffer across calls. Two answers can share one segment,
+// so the bytes a read brought in beyond the frame it returns belong to the next
+// frame; the frame that is returned is consumed from that buffer, which is what
+// makes a second call see the second answer instead of the first one again.
+bool read_frame(int fd, Buffer& incoming, tinyrpc::codec::FrameHeader& header,
+                std::string& payload) {
     std::uint8_t chunk[1024];
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -473,6 +582,7 @@ bool read_frame(int fd, tinyrpc::codec::FrameHeader& header, std::string& payloa
         if (decoded.has_value()) {
             header = decoded->header;
             payload = std::string(decoded->payload.as_string_view());
+            incoming.consume(decoded->header.frame_size);
             return true;
         }
         if (decoded.error() != ErrorCode::TRUNCATED) {

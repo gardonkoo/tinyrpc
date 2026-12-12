@@ -40,6 +40,11 @@ inline constexpr std::size_t RPC_PING_PAYLOAD_SIZE = 4;
 // the metadata block, several requests in flight on one connection, and a cancel for a
 // request its caller stopped waiting for.
 //
+// The protocol version this build speaks, advertised in the PING that opens a
+// connection. There is one, and it names the whole feature set: unary request/response,
+// the metadata block, several requests in flight on one connection, and a cancel for a
+// request its caller stopped waiting for.
+//
 // The PING still carries a range rather than a single number, because a second version is
 // added by widening the range and not by a flag day. Nothing is widened today: a version
 // is a promise about every frame it names, made to a peer somebody else runs, and this

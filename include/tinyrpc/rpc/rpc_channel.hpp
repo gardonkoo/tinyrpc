@@ -278,6 +278,9 @@ private:
 
     Expected<Buffer> take(const std::shared_ptr<Pending>& slot) {
         std::lock_guard<std::mutex> lock(slot->mutex);
+        // Copied out from under the slot's lock first: the transport failure is written by
+        // another thread, and the local copy is what makes the check and the read the same
+        // value.
         const std::optional<ErrorCode> failure = slot->error;
         if (failure.has_value()) {
             return *failure;
@@ -395,7 +398,35 @@ private:
             // stream is then broken rather than merely late.
             cancelled_[request_id] = now + std::chrono::milliseconds(2 * timeout_ms_);
         }
+        cancel(request_id);
         return true;
+    }
+
+    // Tells the peer to stop working on a request nobody is waiting for. Best effort on
+    // the writing side, fatal on the failing side: a cancel that half fits into the
+    // socket leaves the stream unusable for everyone else, and a silently corrupted
+    // connection is worse than a closed one the pool can replace.
+    void cancel(std::uint64_t request_id) noexcept {
+        std::lock_guard<std::mutex> send(send_mutex_);
+        if (!socket_.valid()) {
+            return;
+        }
+        codec::FrameHeader header;
+        header.type = codec::MessageType::STREAM_CANCEL;
+        header.request_id = request_id;
+        Buffer encoded;
+        const Expected<void> framed =
+            codec::encode_frame(header, BufferView{}, BufferView{}, BufferView{}, encoded);
+        if (!framed) {
+            return;
+        }
+        const Expected<void> sent =
+            send_all(encoded.view(), Clock::now() + std::chrono::milliseconds(timeout_ms_));
+        if (!sent) {
+            TINYRPC_LOG_WARN("cannot cancel request id=%llu: %s", request_id,
+                             std::string(tinyrpc::to_string(sent.error())).c_str());
+            close();
+        }
     }
 
     std::size_t inflight() {
