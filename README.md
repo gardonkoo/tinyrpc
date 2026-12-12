@@ -883,6 +883,43 @@ exposed for metrics. The rate limiter is a token bucket that starts full,
 refills at `rate_per_second` from the caller's millisecond clock, clamps at the
 burst capacity, accepts fractional costs and reports rejected acquisitions.
 
+## Interceptors, retries and deduplication
+
+```cpp
+#include "tinyrpc/rpc/idempotency.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
+#include "tinyrpc/rpc/retry.hpp"
+
+// Server: auth, audit and per-method capacity as links around every routed call.
+tinyrpc::rpc::AuthOptions auth;
+auth.credentials.push_back({"token-for-svc-a", "svc-a"});
+options.interceptors.add(tinyrpc::rpc::make_audit_interceptor(sink));
+options.interceptors.add(tinyrpc::rpc::make_auth_interceptor(std::move(auth)));
+options.interceptors.add(tinyrpc::rpc::make_limit_interceptor(limiter));
+
+// Client: attach a credential, then let the retry link repeat a safe call.
+channel.set_interceptors(std::move(links));
+```
+
+A link is `Expected<Buffer>(CallContext&, const Next&)`: it may answer instead of calling
+`next`, it may edit a copy of the metadata block before handing over, and it may inspect
+the outcome afterwards. Links run in the order they were added, so the first one added is
+outermost; the handler never sees the chain's copy of the metadata, which is what keeps a
+credential out of a service that would log it.
+
+`make_retry_interceptor` repeats only `OVERLOADED`, `CONNECTION_CLOSED` and
+`CONNECTION_TIMEOUT`, only up to `RetryPolicy::max_attempts`, and only for a call that
+carries an idempotency key or was marked repeatable with `make_idempotent_marker()`.
+The backoff is full jitter over `50 ms x 2^n` capped at 500 ms, and both the jitter and the
+sleep are injectable through `RetryHooks` so a test asserts the schedule instead of
+waiting it out.
+
+`make_idempotency_interceptor` replays the first successful answer for a repeated
+`(service, method, key)` within `IdempotencyStore::Options::ttl`, keeping at most
+`capacity` entries with least-recently-used eviction. Failures are never remembered.
+The dedup is bounded by the TTL and by the process: it removes the common duplicate, a
+retry whose answer was lost, and does not claim exactly-once execution.
+
 ## Timers
 
 ```cpp
