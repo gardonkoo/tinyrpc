@@ -316,3 +316,69 @@ jobs:
       # This installs into a throwaway prefix and consumes it from another project.
       - name: Install and consume the package
         run: bash scripts/check_package.sh
+
+  # TLS is an optional component, and the default matrix builds with it off. That
+  # leaves the whole record layer, the provider registry and the two seams it plugs
+  # into untested on every other job, which is exactly how an optional feature rots.
+  #
+  # Both backends are built here, always: the promise is that turning the switch on
+  # makes every backend available at run time and lets the configuration pick, so a
+  # job carrying only one of them would test a configuration nobody ships. OpenSSL is
+  # built from source into libssl.a (no libssl.so on the host) and mbedTLS is fetched
+  # at a pinned tag; the tests then drive a real unary call through each.
+  tls:
+    name: tls (both backends)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install toolchain
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+          # perl is not decoration here: OpenSSL has no CMake build of its own, so it
+          # is configured through a perl script.
+          sudo apt-get install -y --no-install-recommends g++ cmake make perl util-linux
+
+      # A whole OpenSSL and a whole mbedTLS are the expensive part of this job, so a
+      # re-run should not pay for both again.
+      - name: Cache fetched dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/tls/_deps
+          key: deps-${{ runner.os }}-tls-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-tls-
+
+      - name: Configure
+        run: |
+          cmake -S . -B build/tls \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_ENABLE_TLS=ON \
+            -DTINYRPC_TLS_BACKENDS=both \
+            -DTINYRPC_BUILD_TESTS=ON \
+            -DTINYRPC_BUILD_BENCHMARK=OFF \
+            -DTINYRPC_BUILD_FUZZ=OFF
+
+      - name: Build
+        run: cmake --build build/tls --target tinyrpc_tests -j "$(nproc)"
+
+      # The full suite, not a filter: a record layer that breaks an unrelated test is a
+      # defect in the record layer, and the plain tests are the cheapest way to notice.
+      - name: Test
+        run: ctest --test-dir build/tls --output-on-failure -j "$(nproc)"
+
+      # A provider that quietly failed to link would turn the end to end test into one
+      # that runs once instead of twice, and nothing else would say so.
+      - name: Check both providers are in the binary
+        run: |
+          output=$(./build/tls/tests/tinyrpc_tests \
+            --gtest_filter='TlsRegistryTest.ListsTheProvidersTheBinaryCarries' 2>&1)
+          echo "$output"
+          for provider in openssl mbedtls; do
+            if ! echo "$output" | grep -q "$provider"; then
+              echo "::error::$provider is not linked into the test binary"
+              exit 1
+            fi
+          done
