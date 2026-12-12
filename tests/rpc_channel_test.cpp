@@ -1,0 +1,414 @@
+#include "tinyrpc/rpc/rpc_channel.hpp"
+
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+#include <gtest/gtest.h>
+
+#include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
+
+namespace {
+
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
+using tinyrpc::ErrorCode;
+using tinyrpc::Expected;
+using tinyrpc::codec::FrameHeader;
+using tinyrpc::codec::MessageType;
+using tinyrpc::codec::ProtocolVersionRange;
+using tinyrpc::codec::RpcStatus;
+using tinyrpc::rpc::RpcChannel;
+
+// One frame the peer read, with its bytes copied out of the read buffer so the next
+// frame can be parsed without invalidating it.
+struct PeerFrame {
+    FrameHeader header{};
+    Buffer payload;
+};
+
+std::string text(const Buffer& buffer) {
+    const BufferView view = buffer.view();
+    return std::string(reinterpret_cast<const char*>(view.data()), view.size());
+}
+
+bool write_all(int fd, BufferView data) {
+    std::size_t offset = 0;
+    while (offset < data.size()) {
+        const ssize_t sent = ::send(fd, data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
+        if (sent <= 0) {
+            return false;
+        }
+        offset += static_cast<std::size_t>(sent);
+    }
+    return true;
+}
+
+// Blocking read of exactly one frame. The bound is a poll budget rather than a clock
+// reading, so a case that deadlocks fails instead of hanging the suite.
+bool read_frame(int fd, Buffer& incoming, PeerFrame& out) {
+    std::uint8_t chunk[4096];
+    out.payload.clear();
+    for (;;) {
+        const auto decoded = tinyrpc::codec::decode_frame(incoming.view());
+        if (decoded.has_value()) {
+            const tinyrpc::codec::Frame& frame = decoded.value();
+            out.header = frame.header;
+            out.payload.append(frame.payload);
+            incoming.consume(frame.encoded.size());
+            return true;
+        }
+        pollfd pending{};
+        pending.fd = fd;
+        pending.events = POLLIN;
+        if (::poll(&pending, 1, 2000) <= 0) {
+            return false;
+        }
+        const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+        if (received <= 0) {
+            return false;
+        }
+        incoming.append(chunk, static_cast<std::size_t>(received));
+    }
+}
+
+bool answer_ping(int fd, std::uint16_t min_version, std::uint16_t max_version) {
+    Buffer incoming;
+    PeerFrame frame;
+    if (!read_frame(fd, incoming, frame) || frame.header.type != MessageType::PING) {
+        return false;
+    }
+    std::uint8_t range[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_version_range(ProtocolVersionRange{min_version, max_version}, range);
+
+    FrameHeader header{};
+    header.type = MessageType::PING;
+    header.request_id = frame.header.request_id;
+    Buffer encoded;
+    const Expected<void> framed = tinyrpc::codec::encode_frame(
+        header, BufferView{}, BufferView{}, BufferView(range, sizeof(range)), encoded);
+    return framed.has_value() && write_all(fd, encoded.view());
+}
+
+bool answer(int fd, std::uint64_t request_id, std::string_view payload) {
+    FrameHeader header{};
+    header.type = MessageType::UNARY_RESPONSE;
+    header.status = RpcStatus::OK;
+    header.request_id = request_id;
+    Buffer encoded;
+    const Expected<void> framed = tinyrpc::codec::encode_frame(header, BufferView{}, BufferView{},
+                                                               BufferView(payload), encoded);
+    return framed.has_value() && write_all(fd, encoded.view());
+}
+
+// A peer that speaks only the frames a case needs. It is a real socket rather than a
+// transport double, because what is under test is the channel's own reader, its locks
+// and its deadline arithmetic, none of which a substituted socket would exercise.
+class ScriptedPeer {
+public:
+    explicit ScriptedPeer(std::function<void(int fd)> script) : script_(std::move(script)) {
+        auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
+        if (!listener.has_value()) {
+            return;
+        }
+        listener_ = std::move(listener.value());
+        const auto port = tinyrpc::bound_port(listener_.get());
+        port_ = port.has_value() ? port.value() : 0;
+        thread_ = std::thread([this] { serve(); });
+    }
+
+    ~ScriptedPeer() {
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    ScriptedPeer(const ScriptedPeer&) = delete;
+    ScriptedPeer& operator=(const ScriptedPeer&) = delete;
+
+    std::uint16_t port() const noexcept { return port_; }
+
+private:
+    // The listener is non-blocking, so accept goes through poll and only the transient
+    // errors are retried.
+    int accept_client() {
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            pollfd pending{};
+            pending.fd = listener_.get();
+            pending.events = POLLIN;
+            if (::poll(&pending, 1, 20) <= 0) {
+                continue;
+            }
+            const int fd = ::accept(listener_.get(), nullptr, nullptr);
+            if (fd >= 0) {
+                return fd;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    void serve() {
+        const int fd = accept_client();
+        if (fd < 0) {
+            return;
+        }
+        script_(fd);
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
+    }
+
+    std::function<void(int fd)> script_;
+    tinyrpc::FdGuard listener_;
+    std::uint16_t port_ = 0;
+    std::thread thread_;
+};
+
+// Releases every caller at the same moment, so both frames reach the peer before
+// either answer is written. Without that the case would pass on a channel that still
+// sends one call at a time.
+class StartGate {
+public:
+    void arrive_and_wait(std::size_t total) {
+        arrived_.fetch_add(1, std::memory_order_acq_rel);
+        while (arrived_.load(std::memory_order_acquire) < total) {
+            std::this_thread::yield();
+        }
+    }
+
+private:
+    std::atomic<std::size_t> arrived_{0};
+};
+
+// Both answers arrive after both requests are on the wire, and in the opposite order,
+// which is only survivable if the channel routes by request id instead of by arrival.
+TEST(RpcChannelMultiplexTest, AnswersEveryCallWhenThePeerRepliesOutOfOrder) {
+    ScriptedPeer peer([](int fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame first;
+        PeerFrame second;
+        if (!read_frame(fd, incoming, first) || !read_frame(fd, incoming, second)) {
+            return;
+        }
+        if (!answer(fd, second.header.request_id, text(second.payload))) {
+            return;
+        }
+        if (!answer(fd, first.header.request_id, text(first.payload))) {
+            return;
+        }
+        // Hold the connection open until the channel goes away, so the
+        // callers never see a close that was not part of the case.
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+
+    StartGate gate;
+    std::string alpha_text;
+    std::string beta_text;
+    ErrorCode alpha_error = ErrorCode::OK;
+    ErrorCode beta_error = ErrorCode::OK;
+
+    std::thread alpha([&] {
+        gate.arrive_and_wait(2);
+        const auto got = channel.call("Echo", "Call", BufferView(std::string_view("alpha")), 5000);
+        if (got.has_value()) {
+            alpha_text = text(got.value());
+        } else {
+            alpha_error = got.error();
+        }
+    });
+    std::thread beta([&] {
+        gate.arrive_and_wait(2);
+        const auto got = channel.call("Echo", "Call", BufferView(std::string_view("beta")), 5000);
+        if (got.has_value()) {
+            beta_text = text(got.value());
+        } else {
+            beta_error = got.error();
+        }
+    });
+    alpha.join();
+    beta.join();
+
+    EXPECT_EQ(alpha_error, ErrorCode::OK);
+    EXPECT_EQ(beta_error, ErrorCode::OK);
+    EXPECT_EQ(alpha_text, "alpha");
+    EXPECT_EQ(beta_text, "beta");
+    EXPECT_EQ(channel.negotiated_version().value_or(0), tinyrpc::RPC_PROTOCOL_VERSION);
+}
+
+// A call that timed out leaves the connection in use. Its answer still shows up, and is
+// dropped rather than being mistaken for an id the peer invented.
+TEST(RpcChannelMultiplexTest, DropsTheAnswerToACallThatAlreadyGaveUp) {
+    ScriptedPeer peer([](int fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame stale;
+        PeerFrame next;
+        if (!read_frame(fd, incoming, stale) || !read_frame(fd, incoming, next)) {
+            return;
+        }
+        if (!answer(fd, stale.header.request_id, "late")) {
+            return;
+        }
+        if (!answer(fd, next.header.request_id, text(next.payload))) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 4000);
+
+    const auto abandoned = channel.call("Echo", "Call", BufferView(std::string_view("slow")), 300);
+    EXPECT_FALSE(abandoned.has_value());
+    if (!abandoned.has_value()) {
+        EXPECT_EQ(abandoned.error(), ErrorCode::CONNECTION_TIMEOUT);
+    }
+
+    const auto served = channel.call("Echo", "Call", BufferView(std::string_view("after")), 4000);
+    ASSERT_TRUE(served.has_value());
+    EXPECT_EQ(text(served.value()), "after");
+    EXPECT_TRUE(channel.connected());
+}
+
+// An answer for an id the channel never issued is a peer that lost track of the
+// conversation, so every call on the connection fails instead of waiting out its own
+// deadline against a stream that can no longer be trusted.
+TEST(RpcChannelMultiplexTest, FailsEveryCallWhenAnAnswerNamesNoRequestInFlight) {
+    ScriptedPeer peer([](int fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame first;
+        PeerFrame second;
+        if (!read_frame(fd, incoming, first) || !read_frame(fd, incoming, second)) {
+            return;
+        }
+        if (!answer(fd, 999999, "orphan")) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 4000);
+
+    StartGate gate;
+    ErrorCode first_error = ErrorCode::OK;
+    ErrorCode second_error = ErrorCode::OK;
+    std::thread first([&] {
+        gate.arrive_and_wait(2);
+        const auto got = channel.call("Echo", "Call", BufferView(std::string_view("one")), 4000);
+        first_error = got.has_value() ? ErrorCode::OK : got.error();
+    });
+    std::thread second([&] {
+        gate.arrive_and_wait(2);
+        const auto got = channel.call("Echo", "Call", BufferView(std::string_view("two")), 4000);
+        second_error = got.has_value() ? ErrorCode::OK : got.error();
+    });
+    first.join();
+    second.join();
+
+    EXPECT_NE(first_error, ErrorCode::OK);
+    EXPECT_NE(second_error, ErrorCode::OK);
+    EXPECT_TRUE(first_error == ErrorCode::MALFORMED_FRAME ||
+                second_error == ErrorCode::MALFORMED_FRAME);
+    EXPECT_FALSE(channel.connected());
+}
+
+// A peer that reads slowly does not stop a second request from going out: the pending
+// table routes the answers by id, so one reader per connection is what turns two callers
+// into one stream rather than a lock around the call.
+TEST(RpcChannelMultiplexTest, SendsTheSecondCallBeforeTheFirstAnswerIsIn) {
+    auto overlapped = std::make_shared<std::atomic<bool>>(false);
+    ScriptedPeer peer([overlapped](int fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame frame;
+        if (!read_frame(fd, incoming, frame)) {
+            return;
+        }
+        // The second request can already be in the buffer the first one was read into:
+        // TCP promises no segment boundary, so bytes left over prove the overlap as well
+        // as a readable socket does. Only an empty buffer means nothing has arrived yet,
+        // and then the poll is what decides.
+        bool second_arrived = incoming.size() > 0;
+        if (!second_arrived) {
+            pollfd pending{};
+            pending.fd = fd;
+            pending.events = POLLIN;
+            second_arrived = ::poll(&pending, 1, 2000) > 0;
+        }
+        if (second_arrived) {
+            overlapped->store(true, std::memory_order_release);
+        }
+        if (!answer(fd, frame.header.request_id, text(frame.payload))) {
+            return;
+        }
+        if (!read_frame(fd, incoming, frame)) {
+            return;
+        }
+        if (!answer(fd, frame.header.request_id, text(frame.payload))) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 4000);
+
+    StartGate gate;
+    std::string first_text;
+    std::string second_text;
+    std::thread first([&] {
+        gate.arrive_and_wait(2);
+        const auto got = channel.call("Echo", "Call", BufferView(std::string_view("one")), 4000);
+        if (got.has_value()) {
+            first_text = text(got.value());
+        }
+    });
+    std::thread second([&] {
+        gate.arrive_and_wait(2);
+        const auto got = channel.call("Echo", "Call", BufferView(std::string_view("two")), 4000);
+        if (got.has_value()) {
+            second_text = text(got.value());
+        }
+    });
+    first.join();
+    second.join();
+
+    EXPECT_TRUE(overlapped->load(std::memory_order_acquire));
+    EXPECT_TRUE(first_text == "one" || second_text == "one");
+    EXPECT_TRUE(first_text == "two" || second_text == "two");
+    EXPECT_EQ(channel.negotiated_version().value_or(0), tinyrpc::RPC_PROTOCOL_VERSION);
+}
+
+}  // namespace

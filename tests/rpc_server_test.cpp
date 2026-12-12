@@ -15,7 +15,6 @@
 #include <gtest/gtest.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
-#include <sys/types.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>

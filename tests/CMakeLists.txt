@@ -41,6 +41,7 @@ add_executable(tinyrpc_tests
     rate_limiter_test.cpp
     rpc_server_test.cpp
     rpc_client_test.cpp
+    rpc_channel_test.cpp
     connection_pool_test.cpp
     multi_reactor_test.cpp
     accept_dispatcher_test.cpp
