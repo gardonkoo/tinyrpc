@@ -282,3 +282,10 @@ they are not mistaken for existing protection:
 10. **No audit trail for admin changes.** The config version increments and
     the change callback fires, but there is no persistent audit log of who
     changed which key.
+11. **Deduplication is bounded, and not exactly-once.** The idempotency store
+    replays the first answer for a repeated key within its TTL on the process
+    that answered it: an evicted entry, a retry that arrives after the TTL, or a
+    retry that lands on another replica runs the handler again. It removes the
+    common duplicate — a client retrying a call whose answer was lost — and does
+    not make a non-idempotent handler safe to repeat; that stays a property of
+    the handler.
