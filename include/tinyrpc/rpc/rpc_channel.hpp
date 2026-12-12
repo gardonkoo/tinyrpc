@@ -163,11 +163,11 @@ private:
         header.type = codec::MessageType::UNARY_REQUEST;
         header.request_id = request_id;
 
-        // The deadline and the trace context travel in the metadata block, which
-        // only goes out when the peer speaks version 2: a version 1 server would
-        // reject the flag, so the channel downgrades to the bare payload instead
-        // of failing the call.
-        const codec::FrameMetadata metadata = call_metadata(*negotiated, budget, trace_id, span_id);
+        // The deadline and the trace context travel in the metadata block. There is
+        // one protocol version and the block is part of it, so this is not a
+        // downgrade path: a peer that refuses the flag could not have served the
+        // deadline either, and failing loudly is the point.
+        const codec::FrameMetadata metadata = call_metadata(budget, trace_id, span_id);
 
         Buffer encoded;
         const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
@@ -226,13 +226,9 @@ private:
     // Metadata for one request. The deadline is the absolute end of this call's
     // budget, so a request that sat in a queue on the way is recognized as stale
     // instead of getting a fresh full timeout on arrival.
-    codec::FrameMetadata call_metadata(std::uint16_t negotiated, std::uint32_t budget,
-                                       const codec::TraceId& trace_id,
+    codec::FrameMetadata call_metadata(std::uint32_t budget, const codec::TraceId& trace_id,
                                        std::uint64_t span_id) const {
         codec::FrameMetadata metadata;
-        if (negotiated < RPC_PROTOCOL_VERSION_METADATA) {
-            return metadata;
-        }
         const auto now = std::chrono::system_clock::now().time_since_epoch();
         const auto now_ms = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(now).count());

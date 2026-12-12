@@ -947,21 +947,6 @@ private:
                                 std::memory_order_relaxed);
         note_request(counters);
 
-        // A peer that negotiated below the metadata version has declared it will not
-        // send that block. A frame which carries one contradicts its own PING, so the
-        // frame is refused; the stream is still parseable, which is why the
-        // connection stays open for the shape it did promise to send.
-        const codec::RpcStatus shape_verdict = metadata_verdict(connection, frame);
-        if (shape_verdict != codec::RpcStatus::OK) {
-            note_failure(counters);
-            TINYRPC_LOG_WARN(
-                "request id=%llu carries metadata on a connection that negotiated %u%s",
-                frame.header.request_id, connection.negotiated_version(),
-                codec::trace_log_fields(metadata).c_str());
-            return send_reply(connection, endpoint, frame, shape_verdict, Buffer{}, false, 0.0,
-                              span);
-        }
-
         // A request whose deadline has already passed is answered instead of
         // dispatched: the caller stopped waiting before the frame arrived, so
         // running the handler would only take a slot from a live call. Deadlines
@@ -1295,23 +1280,6 @@ private:
         }
         options_.exporter->export_span(
             span.record(service, method, status, trace::SpanKind::SERVER));
-    }
-
-    // A connection remembers the version its PING settled, so a peer that promised
-    // version 1 is held to it: the metadata block is what version 2 added, and a
-    // frame carrying one contradicts the range that peer offered.
-    //
-    // A peer that never negotiated has no declared shape and is served either way.
-    // Requiring a PING first would break every raw client that speaks one version
-    // only, and the negotiation is an offer, not a fee.
-    static codec::RpcStatus metadata_verdict(const Connection& connection,
-                                             const codec::Frame& frame) noexcept {
-        const std::uint16_t negotiated = connection.negotiated_version();
-        if (negotiated == 0 || !codec::has_metadata_flag(frame.header)) {
-            return codec::RpcStatus::OK;
-        }
-        return negotiated >= RPC_PROTOCOL_VERSION_METADATA ? codec::RpcStatus::OK
-                                                           : codec::RpcStatus::INVALID_REQUEST;
     }
 
     // Keeps the pre-Options constructors source compatible: they carry

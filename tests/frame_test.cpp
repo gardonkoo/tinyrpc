@@ -6,6 +6,7 @@
 #include "tinyrpc/util/buffer_view.hpp"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -700,3 +701,156 @@ TEST(FrameErrorTest, RejectsAMetadataFlagTheEncoderHasToInvent) {
 }
 
 }  // namespace frame_error_test
+
+// The wire format is the one thing a header-only library cannot fix after a release:
+// a peer that reads different bytes is a different protocol. These cases pin the bytes
+// of the two shapes every existing deployment already speaks, so a refactor of the
+// encoder fails here instead of in the field, and they pin the metadata bound the
+// receiver enforces.
+namespace frame_wire_golden_test {
+
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
+using tinyrpc::ErrorCode;
+using tinyrpc::RPC_FRAME_HEADER_SIZE;
+using tinyrpc::RPC_METADATA_MAX_SIZE;
+using tinyrpc::codec::decode_frame;
+using tinyrpc::codec::decode_frame_header;
+using tinyrpc::codec::decode_metadata;
+using tinyrpc::codec::encode_frame;
+using tinyrpc::codec::encode_frame_header;
+using tinyrpc::codec::FrameFlags;
+using tinyrpc::codec::FrameHeader;
+using tinyrpc::codec::FrameMetadata;
+using tinyrpc::codec::MessageType;
+using tinyrpc::codec::RpcStatus;
+
+FrameHeader request_header(std::uint64_t request_id) {
+    FrameHeader header;
+    header.type = MessageType::UNARY_REQUEST;
+    header.request_id = request_id;
+    return header;
+}
+
+// A metadata block of exactly `size` bytes made of entries this build does not know:
+// a tag byte, a u8 length and that many value bytes. The reader skips them, so what the
+// case measures is the bound and nothing else. `size` must be reachable with entries of
+// two plus at most 255 bytes.
+std::vector<std::uint8_t> unknown_block(std::size_t size) {
+    std::vector<std::uint8_t> block;
+    block.reserve(size);
+    while (block.size() < size) {
+        const std::size_t remaining = size - block.size();
+        const std::size_t value = remaining - 2 < 255 ? remaining - 2 : 255;
+        block.push_back(200);
+        block.push_back(static_cast<std::uint8_t>(value));
+        block.insert(block.end(), value, 0x00);
+    }
+    return block;
+}
+
+TEST(FrameWireGoldenTest, KeepsTheBareRequestBytesUnchanged) {
+    Buffer buffer;
+    ASSERT_TRUE(encode_frame(request_header(42), BufferView("a.b"), BufferView("c"),
+                             BufferView("hi"), buffer)
+                    .has_value());
+    const std::vector<std::uint8_t> expected{
+        0x52, 0x54,                                      // magic, 'T' | 'R' << 8
+        0x01,                                            // header layout version
+        0x01,                                            // UNARY_REQUEST
+        0x00,                                            // no flags
+        0x00,                                            // OK
+        0x00, 0x00,                                      // reserved, must stay zero
+        0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // request id 42
+        0x1C, 0x00, 0x00, 0x00,                          // frame size, 28
+        0x03, 'a',  '.',  'b',                           // service name
+        0x01, 'c',                                       // method name
+        'h',  'i',                                       // payload
+    };
+    ASSERT_EQ(buffer.size(), expected.size());
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), buffer.view().data()));
+}
+
+TEST(FrameWireGoldenTest, KeepsTheMetadataBlockBytesUnchanged) {
+    Buffer buffer;
+    FrameMetadata metadata;
+    metadata.deadline_unix_ms = 0x0102030405060708ULL;
+    ASSERT_TRUE(encode_frame(request_header(42), metadata, BufferView("a.b"), BufferView("c"),
+                             BufferView("hi"), buffer)
+                    .has_value());
+    const std::vector<std::uint8_t> expected{
+        0x52, 0x54,                                      // magic
+        0x01,                                            // header layout version
+        0x01,                                            // UNARY_REQUEST
+        0x02,                                            // HAS_METADATA
+        0x00,                                            // OK
+        0x00, 0x00,                                      // reserved
+        0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // request id 42
+        0x27, 0x00, 0x00, 0x00,                          // frame size, 39
+        0x0A,                                            // metadata block size, 10
+        0x01, 0x08,                                      // DEADLINE_UNIX_MS, eight bytes
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,  // deadline, little endian
+        0x03, 'a',  '.',  'b',                           // service name
+        0x01, 'c',                                       // method name
+        'h',  'i',                                       // payload
+    };
+    ASSERT_EQ(buffer.size(), expected.size());
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), buffer.view().data()));
+}
+
+TEST(FrameWireGoldenTest, AcceptsABlockAtTheLibraryBoundAndRefusesOneByteOver) {
+    const std::vector<std::uint8_t> block = unknown_block(RPC_METADATA_MAX_SIZE);
+    ASSERT_EQ(block.size(), RPC_METADATA_MAX_SIZE);
+    const auto accepted = decode_metadata(BufferView(block.data(), block.size()));
+    ASSERT_TRUE(accepted.has_value()) << std::string(tinyrpc::to_string(accepted.error()));
+    EXPECT_TRUE(accepted.value().empty());
+
+    const std::vector<std::uint8_t> over = unknown_block(RPC_METADATA_MAX_SIZE + 1);
+    ASSERT_EQ(over.size(), RPC_METADATA_MAX_SIZE + 1);
+    EXPECT_EQ(decode_metadata(BufferView(over.data(), over.size())).error(),
+              ErrorCode::LIMIT_EXCEEDED);
+}
+
+// The bound is a parameter because a receiver may cap the block tighter than the library
+// does: the same bytes are accepted at one bound and refused at the other.
+TEST(FrameWireGoldenTest, LetsAReceiverTightenTheBound) {
+    const std::vector<std::uint8_t> block = unknown_block(300);
+    ASSERT_TRUE(decode_metadata(BufferView(block.data(), block.size())).has_value());
+    EXPECT_EQ(decode_metadata(BufferView(block.data(), block.size()), 128).error(),
+              ErrorCode::LIMIT_EXCEEDED);
+}
+
+TEST(FrameWireGoldenTest, AppliesTheBoundWhileDecodingAWholeFrame) {
+    // Hand assembled, because the encoder rejects a block this large at encode time:
+    // this is the frame a peer may legally send, and the one a receiver with a tighter
+    // bound has to refuse. Block of 300 bytes, varint 0xAC 0x02.
+    const std::vector<std::uint8_t> block = unknown_block(300);
+    FrameHeader header = request_header(7);
+    header.flags = static_cast<std::uint8_t>(FrameFlags::HAS_METADATA);
+
+    std::vector<std::uint8_t> body{0xAC, 0x02};
+    body.insert(body.end(), block.begin(), block.end());
+    body.push_back(0x01);
+    body.push_back('s');
+    body.push_back(0x01);
+    body.push_back('m');
+    header.frame_size = static_cast<std::uint32_t>(RPC_FRAME_HEADER_SIZE + body.size());
+
+    std::vector<std::uint8_t> wire(RPC_FRAME_HEADER_SIZE);
+    encode_frame_header(header, wire.data());
+    wire.insert(wire.end(), body.begin(), body.end());
+
+    const auto parsed_header = decode_frame_header(BufferView(wire.data(), wire.size()));
+    ASSERT_TRUE(parsed_header.has_value());
+
+    const auto accepted = decode_frame(parsed_header.value(), BufferView(wire.data(), wire.size()));
+    ASSERT_TRUE(accepted.has_value()) << std::string(tinyrpc::to_string(accepted.error()));
+    EXPECT_EQ(accepted.value().service_name.as_string_view(), "s");
+    EXPECT_EQ(accepted.value().method_name.as_string_view(), "m");
+
+    EXPECT_EQ(
+        decode_frame(parsed_header.value(), BufferView(wire.data(), wire.size()), 128).error(),
+        ErrorCode::LIMIT_EXCEEDED);
+}
+
+}  // namespace frame_wire_golden_test

@@ -315,14 +315,17 @@ TEST_F(RpcServerAsyncTest, AnswersFromAWorkerThread) {
 // two frames on the wire for one request, otherwise the next call on the same
 // connection reads a reply that belongs to the previous one.
 TEST_F(RpcServerAsyncTest, IgnoresASecondReply) {
-    std::atomic<int> replies{0};
+    // Shared rather than a local: the handler runs on a worker and can still be walking
+    // its body after this function returns, and a reference to a dead stack frame is the
+    // kind of bug a release build hides.
+    const auto replies = std::make_shared<std::atomic<int>>(0);
     ASSERT_TRUE(server_
                     ->register_async_service("Twice",
-                                             [&replies](RpcServer::RequestContext context, Buffer) {
+                                             [replies](RpcServer::RequestContext context, Buffer) {
                                                  Buffer first;
                                                  first.append(std::string_view("first"));
                                                  context.reply(std::move(first));
-                                                 replies.fetch_add(1, std::memory_order_relaxed);
+                                                 replies->fetch_add(1, std::memory_order_relaxed);
                                                  Buffer second;
                                                  second.append(std::string_view("second"));
                                                  context.reply(std::move(second));
@@ -339,10 +342,10 @@ TEST_F(RpcServerAsyncTest, IgnoresASecondReply) {
     // before the handler has walked on to this counter. Wait for it with a bound
     // instead of assuming the handler thread is ahead of the socket; the second
     // reply is dropped by the reply-once gate and never adds to the count.
-    for (int spin = 0; spin < 2000 && replies.load(std::memory_order_relaxed) == 0; ++spin) {
+    for (int spin = 0; spin < 2000 && replies->load(std::memory_order_relaxed) == 0; ++spin) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    EXPECT_EQ(replies.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(replies->load(std::memory_order_relaxed), 1);
 
     const auto second = channel.call("Twice", "Any", request.view());
     ASSERT_TRUE(second.has_value()) << std::string(tinyrpc::to_string(second.error()));
@@ -698,7 +701,7 @@ TEST(RpcServerMetadataTest, ChannelSendsMetadataOnlyAtVersionTwo) {
     const auto response = channel.call("Echo", "Echo", request.view());
     ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
     EXPECT_EQ(response->to_string(), "with trace");
-    EXPECT_EQ(channel.negotiated_version(), tinyrpc::RPC_PROTOCOL_VERSION_METADATA);
+    EXPECT_EQ(channel.negotiated_version(), tinyrpc::RPC_PROTOCOL_VERSION);
 
     channel.clear_trace_context();
     const auto untraced = channel.call("Echo", "Echo", request.view());
@@ -877,7 +880,7 @@ Expected<Buffer> echo_service(std::string_view, BufferView request) {
 // A peer that negotiated version 1 has declared it will not send the metadata block.
 // A frame carrying one is refused, and the same socket keeps serving the shape the
 // peer did promise: the verdict is per connection and per frame, not a hang up.
-TEST(RpcServerNegotiationStateTest, RefusesMetadataOnAVersionOneConnection) {
+TEST(RpcServerNegotiationStateTest, ServesMetadataOnTheOnlyVersion) {
     EpollReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     RpcServer server(reactor);
@@ -902,12 +905,14 @@ TEST(RpcServerNegotiationStateTest, RefusesMetadataOnAVersionOneConnection) {
     const Buffer traced = encode_traced_request("Echo", 52, trace_id, 0x53);
     ASSERT_EQ(::send(client->get(), traced.data(), traced.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(traced.size()));
+    // The block is part of the version that PING just settled, so the frame is served
+    // rather than refused for contradicting its own handshake.
     ASSERT_TRUE(read_frame(client->get(), header, payload));
     EXPECT_EQ(header.type, tinyrpc::codec::MessageType::UNARY_RESPONSE);
-    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::INVALID_REQUEST);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OK);
     EXPECT_EQ(header.request_id, 52U);
 
-    // The frame the connection did negotiate is still served on the same socket.
+    // A frame without the block takes the same path on the same socket.
     const Buffer plain = encode_plain_request("Echo", 53, "still here");
     ASSERT_EQ(::send(client->get(), plain.data(), plain.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(plain.size()));
@@ -924,7 +929,7 @@ TEST(RpcServerNegotiationStateTest, RefusesMetadataOnAVersionOneConnection) {
 
 // The other half of the same rule: once the overlap reaches the metadata version, the
 // block is exactly what the peer promised to send and it is served.
-TEST(RpcServerNegotiationStateTest, AcceptsMetadataAfterNegotiatingTwo) {
+TEST(RpcServerNegotiationStateTest, AcceptsMetadataAfterNegotiating) {
     EpollReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     RpcServer server(reactor);
@@ -935,7 +940,8 @@ TEST(RpcServerNegotiationStateTest, AcceptsMetadataAfterNegotiatingTwo) {
     auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
     ASSERT_TRUE(client.has_value());
 
-    const Buffer ping = encode_ping(61, {1, tinyrpc::RPC_PROTOCOL_VERSION_METADATA});
+    const Buffer ping =
+        encode_ping(61, {tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION});
     ASSERT_EQ(::send(client->get(), ping.data(), ping.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(ping.size()));
     tinyrpc::codec::FrameHeader header;

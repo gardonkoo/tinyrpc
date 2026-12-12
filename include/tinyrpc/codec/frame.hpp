@@ -39,9 +39,9 @@ enum class FrameFlags : std::uint8_t {
     NONE = 0,
     END_STREAM = 0x01,
     // The frame body starts with a metadata block: a varint size followed by TLV
-    // entries. Protocol version 2, negotiated per connection; a peer that only
-    // speaks version 1 rejects the flag as reserved, which is the intended
-    // failure mode (loud, not silent).
+    // entries. Part of the one protocol version, so every peer this build talks to
+    // understands it; a peer that does not rejects the flag as reserved, which is
+    // the intended failure mode (loud, not silent).
     HAS_METADATA = 0x02,
 };
 
@@ -79,7 +79,7 @@ struct FrameMetadata {
 };
 
 // tag + length, one byte each: the values here are fixed size, and the whole
-// block is capped by RPC_METADATA_MAX_SIZE.
+// block is capped by RPC_METADATA_MAX_SIZE unless the receiver says otherwise.
 inline constexpr std::size_t RPC_METADATA_ENTRY_HEADER_SIZE = 2;
 inline constexpr std::size_t RPC_METADATA_DEADLINE_SIZE = 8;
 inline constexpr std::size_t RPC_METADATA_SPAN_SIZE = 8;
@@ -126,8 +126,14 @@ inline void encode_metadata(const FrameMetadata& metadata, std::uint8_t* output)
 // Parses one metadata block. An empty block is valid and yields empty metadata:
 // that is what a peer sending only tags this build does not know looks like, and
 // dropping such a frame would break forward compatibility.
-inline Expected<FrameMetadata> decode_metadata(BufferView block) noexcept {
-    if (block.size() > RPC_METADATA_MAX_SIZE) {
+//
+// The bound is a parameter because it belongs to the receiver, not to the codec: the
+// default is the library bound, and a receiver that wants a tighter cap for a confined
+// peer passes its own. Nothing here depends on a protocol version, because there is
+// only one.
+inline Expected<FrameMetadata> decode_metadata(
+    BufferView block, std::size_t max_size = RPC_METADATA_MAX_SIZE) noexcept {
+    if (block.size() > max_size) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
     FrameMetadata metadata;
@@ -416,11 +422,16 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
 // read path parses the header once to learn the frame size and then decodes the
 // body through this overload instead of re-parsing it.
 //
+// `metadata_bound` is the block bound the receiver enforces. It defaults to the library
+// bound so an ordinary caller passes nothing; it is a parameter so a receiver that caps
+// the block tighter than the library does not have to fork the decoder.
+//
 // The header is assumed to come from decode_frame_header(), so its message type,
 // reserved flags, status and frame_size bound are already validated; only the
 // streaming and END_STREAM rejection that the header check leaves to this layer
 // is re-applied here, plus the routing a PING must not carry.
-inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input) noexcept {
+inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
+                                    std::size_t metadata_bound = RPC_METADATA_MAX_SIZE) noexcept {
     if (is_stream_message_type(header.type) ||
         (header.flags & static_cast<std::uint8_t>(FrameFlags::END_STREAM)) != 0U) {
         return ErrorCode::UNSUPPORTED_FRAME_TYPE;
@@ -438,11 +449,11 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input)
     if (has_metadata_flag(header)) {
         BufferView block;
         const Expected<std::size_t> block_consumed =
-            decode_length_prefixed(body, RPC_METADATA_MAX_SIZE, block);
+            decode_length_prefixed(body, metadata_bound, block);
         if (!block_consumed) {
             return block_consumed.error();
         }
-        const Expected<FrameMetadata> parsed = decode_metadata(block);
+        const Expected<FrameMetadata> parsed = decode_metadata(block, metadata_bound);
         if (!parsed) {
             return parsed.error();
         }
