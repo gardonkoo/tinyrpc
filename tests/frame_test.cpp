@@ -220,7 +220,7 @@ TEST(FrameTest, RejectsReservedFlagsOnEncode) {
 
 TEST(FrameTest, RoundTripsVersionRange) {
     const tinyrpc::codec::ProtocolVersionRange range{1, 3};
-    std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    std::uint8_t payload[tinyrpc::RPC_PING_LEGACY_PAYLOAD_SIZE];
     tinyrpc::codec::encode_version_range(range, payload);
 
     const auto decoded = tinyrpc::codec::decode_version_range(BufferView(payload, sizeof(payload)));
@@ -242,18 +242,56 @@ TEST(FrameTest, RejectsMalformedVersionRange) {
     EXPECT_EQ(too_short.error(), ErrorCode::MALFORMED_FRAME);
 
     // Zero is not a version, and an inverted range describes nothing.
-    std::uint8_t zero_min[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    std::uint8_t zero_min[tinyrpc::RPC_PING_LEGACY_PAYLOAD_SIZE];
     tinyrpc::codec::encode_version_range({0, 1}, zero_min);
     const auto zero = tinyrpc::codec::decode_version_range(BufferView(zero_min, sizeof(zero_min)));
     ASSERT_FALSE(zero.has_value());
     EXPECT_EQ(zero.error(), ErrorCode::MALFORMED_FRAME);
 
-    std::uint8_t inverted[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    std::uint8_t inverted[tinyrpc::RPC_PING_LEGACY_PAYLOAD_SIZE];
     tinyrpc::codec::encode_version_range({3, 2}, inverted);
     const auto upside_down =
         tinyrpc::codec::decode_version_range(BufferView(inverted, sizeof(inverted)));
     ASSERT_FALSE(upside_down.has_value());
     EXPECT_EQ(upside_down.error(), ErrorCode::MALFORMED_FRAME);
+}
+
+TEST(FrameTest, RoundTripsNegotiationWithFeatures) {
+    tinyrpc::codec::Negotiation offer;
+    offer.range = {1, 1};
+    offer.features = tinyrpc::RPC_FEATURE_ZSTD_COMPRESSION;
+    std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_negotiation(offer, payload);
+
+    const auto decoded = tinyrpc::codec::decode_negotiation(BufferView(payload, sizeof(payload)));
+    ASSERT_TRUE(decoded.has_value()) << std::string(tinyrpc::to_string(decoded.error()));
+    EXPECT_EQ(decoded->range.min, 1U);
+    EXPECT_EQ(decoded->range.max, 1U);
+    EXPECT_EQ(decoded->features, tinyrpc::RPC_FEATURE_ZSTD_COMPRESSION);
+
+    // The range stays where it was on the wire, so a reader that only understands four
+    // bytes still reads the same numbers.
+    EXPECT_EQ(payload[0], 1U);
+    EXPECT_EQ(payload[2], 1U);
+    EXPECT_EQ(payload[4], 1U);
+}
+
+TEST(FrameTest, ReadsTheLegacyNegotiationShape) {
+    // A peer that predates the feature bits sends four bytes; the reader must take them
+    // as "no features" rather than reject the connection.
+    std::uint8_t legacy[tinyrpc::RPC_PING_LEGACY_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_version_range({1, 1}, legacy);
+
+    const auto decoded = tinyrpc::codec::decode_negotiation(BufferView(legacy, sizeof(legacy)));
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->range.min, 1U);
+    EXPECT_EQ(decoded->features, 0U);
+
+    const std::uint8_t truncated[3] = {1, 0, 1};
+    const auto too_short =
+        tinyrpc::codec::decode_negotiation(BufferView(truncated, sizeof(truncated)));
+    ASSERT_FALSE(too_short.has_value());
+    EXPECT_EQ(too_short.error(), ErrorCode::MALFORMED_FRAME);
 }
 
 TEST(FrameTest, NegotiatesTheTopOfTheOverlap) {
@@ -270,7 +308,7 @@ TEST(FrameTest, NegotiatesTheTopOfTheOverlap) {
 }
 
 TEST(FrameTest, RoundTripsPingFrame) {
-    std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    std::uint8_t payload[tinyrpc::RPC_PING_LEGACY_PAYLOAD_SIZE];
     tinyrpc::codec::encode_version_range({1, 1}, payload);
 
     Buffer buffer;
@@ -284,11 +322,32 @@ TEST(FrameTest, RoundTripsPingFrame) {
     EXPECT_EQ(decoded->header.request_id, 9U);
     EXPECT_TRUE(decoded->service_name.empty());
     EXPECT_TRUE(decoded->method_name.empty());
-    EXPECT_EQ(decoded->payload.size(), tinyrpc::RPC_PING_PAYLOAD_SIZE);
+    // The four byte shape is still a legal PING payload: it is what the frame layer must
+    // keep accepting, whether or not the peer knows about features.
+    EXPECT_EQ(decoded->payload.size(), tinyrpc::RPC_PING_LEGACY_PAYLOAD_SIZE);
+}
+
+TEST(FrameTest, RoundTripsAPingCarryingFeatures) {
+    tinyrpc::codec::Negotiation negotiation;
+    negotiation.range = {1, 1};
+    negotiation.features = tinyrpc::RPC_FEATURE_ZSTD_COMPRESSION;
+    std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_negotiation(negotiation, payload);
+
+    Buffer buffer;
+    const auto encoded = encode_frame(make_header(MessageType::PING, 11), BufferView(),
+                                      BufferView(), BufferView(payload, sizeof(payload)), buffer);
+    ASSERT_TRUE(encoded.has_value()) << std::string(tinyrpc::to_string(encoded.error()));
+
+    const auto decoded = decode_frame(buffer.view());
+    ASSERT_TRUE(decoded.has_value()) << std::string(tinyrpc::to_string(decoded.error()));
+    const auto parsed = tinyrpc::codec::decode_negotiation(decoded->payload);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->features, tinyrpc::RPC_FEATURE_ZSTD_COMPRESSION);
 }
 
 TEST(FrameTest, RejectsPingWithRoutingOrWrongPayload) {
-    std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    std::uint8_t payload[tinyrpc::RPC_PING_LEGACY_PAYLOAD_SIZE];
     tinyrpc::codec::encode_version_range({1, 1}, payload);
 
     Buffer buffer;
@@ -423,7 +482,7 @@ TEST(FrameTest, RejectsOversizedMetadataBlock) {
 // A PING is answered before any dispatch, so it cannot carry metadata: the frame
 // is refused at both ends instead of being answered with the block dropped.
 TEST(FrameTest, RejectsPingWithMetadata) {
-    std::uint8_t payload[tinyrpc::RPC_PING_PAYLOAD_SIZE];
+    std::uint8_t payload[tinyrpc::RPC_PING_LEGACY_PAYLOAD_SIZE];
     tinyrpc::codec::encode_version_range({1, 2}, payload);
 
     tinyrpc::codec::FrameMetadata metadata;
@@ -568,8 +627,14 @@ TEST(FrameErrorTest, RejectsEveryHeaderFieldTheVersionDoesNotDefine) {
     unknown_type[3] = 99;
     EXPECT_EQ(decode_frame_header(BufferView(unknown_type)).error(), ErrorCode::MALFORMED_FRAME);
 
+    // 0x04 is now the compressed-payload flag, so a header may carry it; the bits above it
+    // are still reserved and still rejected.
+    std::string compressed_flag = valid.to_string();
+    compressed_flag[4] = static_cast<char>(0x04);
+    EXPECT_TRUE(decode_frame_header(BufferView(compressed_flag)).has_value());
+
     std::string reserved_flag = valid.to_string();
-    reserved_flag[4] = 0x04;
+    reserved_flag[4] = static_cast<char>(0x08);
     EXPECT_EQ(decode_frame_header(BufferView(reserved_flag)).error(), ErrorCode::MALFORMED_FRAME);
 
     std::string unknown_status = valid.to_string();
@@ -665,7 +730,7 @@ TEST(FrameErrorTest, RejectsWhatTheEncoderCannotExpress) {
         ErrorCode::UNSUPPORTED_FRAME_TYPE);
 
     FrameHeader reserved_flags = request_header(8);
-    reserved_flags.flags = 0x04;
+    reserved_flags.flags = 0x08;
     EXPECT_EQ(encode_frame(reserved_flags, BufferView("svc"), BufferView("method"), payload, buffer)
                   .error(),
               ErrorCode::INVALID_ARGUMENT);
