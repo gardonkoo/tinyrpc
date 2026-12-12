@@ -259,19 +259,28 @@ TEST(RpcChannelMultiplexTest, AnswersEveryCallWhenThePeerRepliesOutOfOrder) {
     EXPECT_EQ(channel.negotiated_version().value_or(0), tinyrpc::RPC_PROTOCOL_VERSION);
 }
 
-// A call that timed out leaves the connection in use. Its answer still shows up, and is
-// dropped rather than being mistaken for an id the peer invented.
-TEST(RpcChannelMultiplexTest, DropsTheAnswerToACallThatAlreadyGaveUp) {
-    ScriptedPeer peer([](int fd) {
+// A call that timed out leaves the connection in use. The peer is told to stop, its
+// answer still shows up, and that answer is dropped rather than being mistaken for an id
+// the peer invented.
+TEST(RpcChannelMultiplexTest, CancelsAndDropsTheAnswerToACallThatAlreadyGaveUp) {
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    ScriptedPeer peer([cancelled](int fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
         Buffer incoming;
         PeerFrame stale;
+        PeerFrame cancel;
         PeerFrame next;
-        if (!read_frame(fd, incoming, stale) || !read_frame(fd, incoming, next)) {
+        if (!read_frame(fd, incoming, stale) || !read_frame(fd, incoming, cancel) ||
+            !read_frame(fd, incoming, next)) {
             return;
         }
+        if (cancel.header.type == MessageType::STREAM_CANCEL &&
+            cancel.header.request_id == stale.header.request_id && cancel.payload.size() == 0) {
+            cancelled->store(true, std::memory_order_release);
+        }
+        // Late, and about a request the caller already gave up on.
         if (!answer(fd, stale.header.request_id, "late")) {
             return;
         }
@@ -293,7 +302,7 @@ TEST(RpcChannelMultiplexTest, DropsTheAnswerToACallThatAlreadyGaveUp) {
     const auto served = channel.call("Echo", "Call", BufferView(std::string_view("after")), 4000);
     ASSERT_TRUE(served.has_value());
     EXPECT_EQ(text(served.value()), "after");
-    EXPECT_TRUE(channel.connected());
+    EXPECT_TRUE(cancelled->load(std::memory_order_acquire));
 }
 
 // An answer for an id the channel never issued is a peer that lost track of the

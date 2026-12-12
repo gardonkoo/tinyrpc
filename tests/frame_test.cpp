@@ -854,3 +854,75 @@ TEST(FrameWireGoldenTest, AppliesTheBoundWhileDecodingAWholeFrame) {
 }
 
 }  // namespace frame_wire_golden_test
+
+// Version 3 reuses one reserved streaming type as a control frame. These pin the shape
+// that makes a cancel a control frame instead of the first frame of a stream: an id, and
+// nothing else on it.
+namespace frame_cancel_test {
+
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
+using tinyrpc::ErrorCode;
+using tinyrpc::RPC_FRAME_HEADER_SIZE;
+using tinyrpc::codec::decode_frame;
+using tinyrpc::codec::encode_frame;
+using tinyrpc::codec::encode_frame_header;
+using tinyrpc::codec::FrameFlags;
+using tinyrpc::codec::FrameHeader;
+using tinyrpc::codec::MessageType;
+
+// Assembled by hand, because encode_frame refuses to produce the shapes these cases are
+// about. This is what a peer could put on the wire.
+std::vector<std::uint8_t> raw_cancel(std::uint8_t flags, const std::vector<std::uint8_t>& body) {
+    FrameHeader header{};
+    header.type = MessageType::STREAM_CANCEL;
+    header.request_id = 11;
+    header.flags = flags;
+    header.frame_size = static_cast<std::uint32_t>(RPC_FRAME_HEADER_SIZE + body.size());
+    std::vector<std::uint8_t> wire(RPC_FRAME_HEADER_SIZE);
+    encode_frame_header(header, wire.data());
+    wire.insert(wire.end(), body.begin(), body.end());
+    return wire;
+}
+
+TEST(FrameCancelTest, RoundTripsACancelThatCarriesOnlyAnId) {
+    FrameHeader header{};
+    header.type = MessageType::STREAM_CANCEL;
+    header.request_id = 4242;
+    Buffer encoded;
+    const auto framed = encode_frame(header, BufferView{}, BufferView{}, BufferView{}, encoded);
+    ASSERT_TRUE(framed.has_value()) << std::string(tinyrpc::to_string(framed.error()));
+
+    const auto decoded = decode_frame(encoded.view());
+    ASSERT_TRUE(decoded.has_value()) << std::string(tinyrpc::to_string(decoded.error()));
+    EXPECT_EQ(decoded.value().header.type, MessageType::STREAM_CANCEL);
+    EXPECT_EQ(decoded.value().header.request_id, 4242U);
+    EXPECT_EQ(decoded.value().payload.size(), 0U);
+    EXPECT_EQ(decoded.value().service_name.size(), 0U);
+}
+
+TEST(FrameCancelTest, RefusesToEncodeACancelThatCarriesABody) {
+    FrameHeader header{};
+    header.type = MessageType::STREAM_CANCEL;
+    header.request_id = 7;
+    Buffer encoded;
+    EXPECT_EQ(encode_frame(header, BufferView{}, BufferView{}, BufferView("x"), encoded).error(),
+              ErrorCode::INVALID_ARGUMENT);
+    // Nothing was written, so a rejected encode leaves the writer's buffer usable.
+    EXPECT_EQ(encoded.size(), 0U);
+}
+
+TEST(FrameCancelTest, RefusesACancelThatCarriesABody) {
+    const std::vector<std::uint8_t> wire = raw_cancel(0, {0x00, 0x00, 'x'});
+    EXPECT_EQ(decode_frame(BufferView(wire.data(), wire.size())).error(),
+              ErrorCode::MALFORMED_FRAME);
+}
+
+TEST(FrameCancelTest, RefusesACancelThatCarriesMetadata) {
+    const std::vector<std::uint8_t> wire =
+        raw_cancel(static_cast<std::uint8_t>(FrameFlags::HAS_METADATA), {0x00, 0x00, 0x00});
+    EXPECT_EQ(decode_frame(BufferView(wire.data(), wire.size())).error(),
+              ErrorCode::MALFORMED_FRAME);
+}
+
+}  // namespace frame_cancel_test
