@@ -326,9 +326,19 @@ private:
             }
             return ErrorCode::SOCKET_ERROR;
         }
-        // The backlog is empty, but a buffering transport may still owe bytes.
+        // The backlog is empty, but a buffering transport may still owe bytes. write(empty)
+        // is the seam's way of saying "flush what you already hold", and skipping it would
+        // spin: the reactor would arm write interest, the socket is writable immediately,
+        // and the write event would fire again without a byte of the held record moving.
         if (transport_->pending_output() != 0) {
-            return set_write_interest(true);
+            const std::ptrdiff_t flushed = transport_->write(BufferView{});
+            if (flushed < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                return ErrorCode::SOCKET_ERROR;
+            }
+            if (transport_->pending_output() != 0) {
+                // Still owed: the socket is full, and the next write event retries it.
+                return set_write_interest(true);
+            }
         }
         return set_write_interest(false);
     }
