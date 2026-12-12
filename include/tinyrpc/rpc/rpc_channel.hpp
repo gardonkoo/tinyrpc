@@ -1043,6 +1043,23 @@ private:
         return ::send(socket_.get(), data.data(), data.size(), MSG_NOSIGNAL);
     }
 
+    // Waits briefly for anything that could move a record layer: readable (a handshake
+    // flight or a record) or writable (room for a held record). False means the deadline
+    // ran out or the socket is broken.
+    bool wait_for_progress(Clock::time_point deadline) {
+        if (remaining_ms(deadline) == 0) {
+            return false;
+        }
+        pollfd pending{};
+        pending.fd = channel_fd();
+        pending.events = POLLIN | POLLOUT;
+        const int ready = ::poll(&pending, 1, 5);
+        if (ready < 0 && errno != EINTR) {
+            return false;
+        }
+        return remaining_ms(deadline) != 0;
+    }
+
     bool wait_for(short events, Clock::time_point deadline) {
         for (;;) {
             const int timeout = remaining_ms(deadline);
@@ -1112,6 +1129,17 @@ private:
                 continue;
             }
             if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+                if (transport_ != nullptr) {
+                    // A record layer accepts nothing until its handshake finished, and what
+                    // it needs then is the peer's flight, not writability. Waiting on
+                    // POLLOUT alone would return instantly every time and burn the whole
+                    // deadline spinning; waiting on both with a short cap keeps the loop
+                    // moving without turning it into a busy wait.
+                    if (!wait_for_progress(deadline)) {
+                        return ErrorCode::CONNECTION_TIMEOUT;
+                    }
+                    continue;
+                }
                 if (!wait_for(POLLOUT, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }

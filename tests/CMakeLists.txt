@@ -62,11 +62,20 @@ if(TARGET tinyrpc_compress)
     target_sources(tinyrpc_tests PRIVATE compression_test.cpp)
 endif()
 
+# TLS is an optional component too, and its end to end test is the only thing that proves
+# the transport seam carries a real call. It links whichever backends the build carries.
+if(TARGET tinyrpc_tls)
+    target_sources(tinyrpc_tests PRIVATE tls_test.cpp)
+endif()
+
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(tinyrpc_tests PRIVATE GTest::gmock_main Threads::Threads)
 if(TARGET tinyrpc_compress)
     target_link_libraries(tinyrpc_tests PRIVATE tinyrpc_compress)
+endif()
+if(TARGET tinyrpc_tls)
+    target_link_libraries(tinyrpc_tests PRIVATE tinyrpc::tls)
 endif()
 
 include(GoogleTest)

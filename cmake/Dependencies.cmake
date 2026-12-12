@@ -264,17 +264,28 @@ function(tinyrpc_fetch_openssl)
     if(TINYRPC_TLS_USE_SYSTEM)
         # Escape hatch for a consumer that already has static archives. The .a is required,
         # not preferred: linking the shared one would put libssl.so back on the host.
+        # find_package finds the shared object first on a normal Linux install, so the
+        # archive sitting next to it is the one to look for.
         find_package(OpenSSL REQUIRED)
-        if(NOT OPENSSL_SSL_LIBRARY MATCHES "\\${CMAKE_STATIC_LIBRARY_SUFFIX}$")
+        get_filename_component(_openssl_libdir "${OPENSSL_SSL_LIBRARY}" DIRECTORY)
+        set(_openssl_ssl "${_openssl_libdir}/libssl${CMAKE_STATIC_LIBRARY_SUFFIX}")
+        set(_openssl_crypto "${_openssl_libdir}/libcrypto${CMAKE_STATIC_LIBRARY_SUFFIX}")
+        if(OPENSSL_SSL_LIBRARY MATCHES "\\${CMAKE_STATIC_LIBRARY_SUFFIX}$")
+            set(_openssl_ssl "${OPENSSL_SSL_LIBRARY}")
+        endif()
+        if(OPENSSL_CRYPTO_LIBRARY MATCHES "\\${CMAKE_STATIC_LIBRARY_SUFFIX}$")
+            set(_openssl_crypto "${OPENSSL_CRYPTO_LIBRARY}")
+        endif()
+        if(NOT EXISTS "${_openssl_ssl}" OR NOT EXISTS "${_openssl_crypto}")
             message(FATAL_ERROR
-                "TINYRPC_TLS_USE_SYSTEM found ${OPENSSL_SSL_LIBRARY}; the TLS component "
-                "links statically and needs libssl${CMAKE_STATIC_LIBRARY_SUFFIX}.")
+                "TINYRPC_TLS_USE_SYSTEM needs static OpenSSL archives and found "
+                "${OPENSSL_SSL_LIBRARY}; looked for ${_openssl_ssl} and ${_openssl_crypto}.")
         endif()
         add_library(tinyrpc_openssl_static STATIC IMPORTED GLOBAL)
         set_target_properties(tinyrpc_openssl_static PROPERTIES
-            IMPORTED_LOCATION "${OPENSSL_SSL_LIBRARY}"
+            IMPORTED_LOCATION "${_openssl_ssl}"
             INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
-            INTERFACE_LINK_LIBRARIES "${OPENSSL_CRYPTO_LIBRARY}")
+            INTERFACE_LINK_LIBRARIES "${_openssl_crypto};dl")
         add_library(tinyrpc::openssl_static ALIAS tinyrpc_openssl_static)
         return()
     endif()
