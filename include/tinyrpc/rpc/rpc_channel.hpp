@@ -6,11 +6,15 @@
 
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include "tinyrpc/codec/frame.hpp"
@@ -30,14 +34,18 @@ namespace tinyrpc::rpc {
 
 // Synchronous unary client channel over one TCP connection.
 //
-// Frames are sent one at a time: a call writes its request, then reads until a
-// response frame with the matching request id arrives. The socket is
-// non-blocking and every wait is bounded by the call deadline, so a dead peer
-// turns into CONNECTION_TIMEOUT instead of a hung thread.
+// One call writes its request and reads until the response frame carrying the same
+// request id arrives. The socket is non-blocking and every wait is bounded by the call
+// deadline, so a dead peer turns into CONNECTION_TIMEOUT instead of a hung thread.
 //
-// The first call on a connection negotiates the protocol version with a PING
-// frame, so a peer that speaks no common version fails with UNSUPPORTED_VERSION
-// before any request is written.
+// The first call on a connection negotiates the protocol version with a PING frame, so
+// a peer that speaks no common version fails with UNSUPPORTED_VERSION before any
+// request is written. Once the peer answers version 3 or later, the connection carries
+// several calls at the same time instead of one: a call registers its id in a pending
+// table, writes its frame under the send lock and then waits on its own slot, while
+// whichever waiter wins the read lock reads for all of them and routes the frame by
+// request id. No read thread is added and no call is ever reordered in the socket —
+// what changes is only that a call no longer has to wait for its turn to write.
 class RpcChannel {
 public:
     using Clock = std::chrono::steady_clock;
@@ -89,6 +97,9 @@ public:
         socket_.reset();
         incoming_.clear();
         negotiated_version_.reset();
+        // Everyone still waiting is waiting on a socket that no longer exists, so they
+        // are failed here rather than each discovering it at its own deadline.
+        fail_all(ErrorCode::CONNECTION_CLOSED);
     }
 
     // Trace context attached to every request this channel sends. The ids travel
@@ -149,55 +160,294 @@ private:
         const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
         const auto deadline = Clock::now() + std::chrono::milliseconds(budget);
 
-        const Expected<void> connected = ensure_connected(deadline);
-        if (!connected) {
-            return connected.error();
-        }
-        const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
-        if (!negotiated) {
-            return negotiated.error();
-        }
-
-        const std::uint64_t request_id = next_request_id_++;
-        codec::FrameHeader header;
-        header.type = codec::MessageType::UNARY_REQUEST;
-        header.request_id = request_id;
-
-        // The deadline and the trace context travel in the metadata block. There is
-        // one protocol version and the block is part of it, so this is not a
-        // downgrade path: a peer that refuses the flag could not have served the
-        // deadline either, and failing loudly is the point.
-        const codec::FrameMetadata metadata = call_metadata(budget, trace_id, span_id);
-
-        Buffer encoded;
-        const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
-                                                          BufferView(method), request, encoded);
-        if (!framed) {
-            return framed.error();
-        }
-        const Expected<void> sent = send_all(encoded.view(), deadline);
-        if (!sent) {
-            close();
-            return sent.error();
-        }
-
-        Expected<Incoming> incoming =
-            receive_frame(codec::MessageType::UNARY_RESPONSE, request_id, deadline);
-        if (!incoming) {
-            // A framing or timeout failure leaves the stream unusable.
-            if (incoming.error() == ErrorCode::CONNECTION_TIMEOUT ||
-                incoming.error() == ErrorCode::MALFORMED_FRAME ||
-                incoming.error() == ErrorCode::TRUNCATED ||
-                incoming.error() == ErrorCode::CONNECTION_CLOSED) {
-                close();
+        {
+            // One thread connects and negotiates; the rest wait and find both done.
+            std::lock_guard<std::mutex> connect(connect_mutex_);
+            const Expected<void> connected = ensure_connected(deadline);
+            if (!connected) {
+                return connected.error();
             }
-            return incoming.error();
+            const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
+            if (!negotiated) {
+                return negotiated.error();
+            }
         }
-        const Expected<void> status = check_status(incoming->status);
+
+        return call_multiplexed(service, method, request, budget, trace_id, span_id, deadline);
+    }
+
+    // One call the connection is waiting on. The answer is copied in under the slot's
+    // own mutex, so a waiter that wakes up already owns its bytes and never looks at
+    // the receive buffer the reader is filling.
+    struct Pending {
+        std::mutex mutex;
+        bool done = false;
+        std::optional<ErrorCode> error;
+        codec::RpcStatus status = codec::RpcStatus::OK;
+        Buffer payload;
+        Clock::time_point deadline;
+    };
+
+    // Several calls share the connection: each registers its id, writes its frame and
+    // then waits for its own slot to be filled by whoever is reading.
+    Expected<Buffer> call_multiplexed(std::string_view service, std::string_view method,
+                                      BufferView request, std::uint32_t budget,
+                                      const codec::TraceId& trace_id, std::uint64_t span_id,
+                                      Clock::time_point deadline) {
+        auto slot = std::make_shared<Pending>();
+        slot->deadline = deadline;
+
+        // The id is minted and registered inside the send lock, so no answer can be
+        // read for an id the table does not know yet, and two calls never interleave
+        // their bytes on the socket.
+        std::uint64_t request_id = 0;
+        {
+            std::lock_guard<std::mutex> send(send_mutex_);
+            if (inflight() >= CLIENT_MAX_INFLIGHT_PER_CONNECTION) {
+                return ErrorCode::RESOURCE_EXHAUSTED;
+            }
+            request_id = next_request_id_++;
+            codec::FrameHeader header;
+            header.type = codec::MessageType::UNARY_REQUEST;
+            header.request_id = request_id;
+            // The deadline and the trace context travel in the metadata block. There is
+            // one protocol version and the block is part of it, so this is not a
+            // downgrade path: a peer that refuses the flag could not have served the
+            // deadline either, and failing loudly is the point.
+            const codec::FrameMetadata metadata = call_metadata(budget, trace_id, span_id);
+            Buffer encoded;
+            const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
+                                                              BufferView(method), request, encoded);
+            if (!framed) {
+                return framed.error();
+            }
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex_);
+                pending_.emplace(request_id, slot);
+            }
+            const Expected<void> sent = send_all(encoded.view(), deadline);
+            if (!sent) {
+                // A short write leaves a half frame on the wire: the stream is gone for
+                // every call on it, not just this one.
+                release(request_id);
+                close();
+                return sent.error();
+            }
+        }
+
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(slot->mutex);
+                if (slot->done) {
+                    break;
+                }
+            }
+            if (Clock::now() >= deadline) {
+                if (!abandon(request_id)) {
+                    // The answer was taken off the wire while this call was giving up,
+                    // so there is a result after all.
+                    continue;
+                }
+                return ErrorCode::CONNECTION_TIMEOUT;
+            }
+            // Whoever wins the read lock reads for everyone; the others wait on their
+            // own slot instead of polling the socket, which is what keeps a connection
+            // to one reader without a read thread of its own.
+            std::unique_lock<std::mutex> reader(read_mutex_, std::try_to_lock);
+            if (reader.owns_lock()) {
+                const ErrorCode outcome = pump_once();
+                reader.unlock();
+                if (outcome != ErrorCode::OK) {
+                    fail_all(outcome);
+                    close();
+                }
+                continue;
+            }
+            // Any progress on the connection wakes the waiters, not just the answer of
+            // this call: the caller that held the read lock may have finished and
+            // returned, and an answer already sitting in the socket then needs somebody
+            // to take the lock. Waiting on a generation counter is what keeps the reader
+            // role moving between callers instead of dying with the first one to finish.
+            std::unique_lock<std::mutex> lock(pending_mutex_);
+            const std::uint64_t observed = progress_generation_;
+            progress_.wait_until(lock, deadline,
+                                 [this, observed] { return progress_generation_ != observed; });
+        }
+        return take(slot);
+    }
+
+    Expected<Buffer> take(const std::shared_ptr<Pending>& slot) {
+        std::lock_guard<std::mutex> lock(slot->mutex);
+        const std::optional<ErrorCode> failure = slot->error;
+        if (failure.has_value()) {
+            return *failure;
+        }
+        const Expected<void> status = check_status(slot->status);
         if (!status) {
             return status.error();
         }
-        return std::move(incoming->payload);
+        return std::move(slot->payload);
+    }
+
+    // Reads at most one frame and hands it to its waiter. OK means there is nothing
+    // left to do here: a frame was dispatched, or nothing arrived before the earliest
+    // deadline of the calls in flight. Anything else ends the stream for all of them.
+    ErrorCode pump_once() {
+        std::uint8_t chunk[4096];
+        for (;;) {
+            if (incoming_.size() >= RPC_FRAME_HEADER_SIZE) {
+                const Expected<codec::FrameHeader> header =
+                    codec::decode_frame_header(incoming_.view());
+                if (!header.has_value()) {
+                    return header.error();
+                }
+                if (incoming_.size() >= header->frame_size) {
+                    const Expected<codec::Frame> frame =
+                        codec::decode_frame(*header, incoming_.view());
+                    if (!frame.has_value()) {
+                        return frame.error();
+                    }
+                    const ErrorCode delivered = dispatch(frame.value());
+                    incoming_.consume(frame.value().header.frame_size);
+                    return delivered;
+                }
+            }
+            const ssize_t received = ::recv(socket_.get(), chunk, sizeof(chunk), 0);
+            if (received > 0) {
+                incoming_.append(chunk, static_cast<std::size_t>(received));
+                continue;
+            }
+            if (received == 0) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (!wait_for(POLLIN, wakeup_deadline())) {
+                    return ErrorCode::OK;
+                }
+                continue;
+            }
+            return ErrorCode::IO_ERROR;
+        }
+    }
+
+    ErrorCode dispatch(const codec::Frame& frame) {
+        if (frame.header.type != codec::MessageType::UNARY_RESPONSE) {
+            TINYRPC_LOG_WARN("connection answered with frame type=%u while calls were in flight",
+                             static_cast<unsigned>(frame.header.type));
+            return ErrorCode::MALFORMED_FRAME;
+        }
+        std::shared_ptr<Pending> slot;
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            const auto found = pending_.find(frame.header.request_id);
+            if (found != pending_.end()) {
+                slot = std::move(found->second);
+                pending_.erase(found);
+            } else if (cancelled_.erase(frame.header.request_id) != 0) {
+                // The caller stopped waiting a moment ago, so this answer is late by
+                // construction: dropping it keeps the connection usable for the calls
+                // that are still waiting.
+                return ErrorCode::OK;
+            }
+        }
+        if (slot == nullptr) {
+            TINYRPC_LOG_WARN("connection answered request id=%llu, which was never in flight",
+                             frame.header.request_id);
+            return ErrorCode::MALFORMED_FRAME;
+        }
+        {
+            std::lock_guard<std::mutex> lock(slot->mutex);
+            slot->done = true;
+            slot->status = frame.header.status;
+            slot->payload.append(frame.payload);
+        }
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            ++progress_generation_;
+        }
+        progress_.notify_all();
+        return ErrorCode::OK;
+    }
+
+    // Gives up on one call. Returns false when the answer was already taken off the
+    // wire, which is the race between a deadline and a peer that answered just in time.
+    bool abandon(std::uint64_t request_id) {
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            const auto found = pending_.find(request_id);
+            if (found == pending_.end()) {
+                return false;
+            }
+            pending_.erase(found);
+            const auto now = Clock::now();
+            for (auto it = cancelled_.begin(); it != cancelled_.end();) {
+                if (it->second <= now) {
+                    it = cancelled_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            // The window covers twice the call budget: an answer that arrives later
+            // than that belongs to a peer that ignores the deadline altogether, and the
+            // stream is then broken rather than merely late.
+            cancelled_[request_id] = now + std::chrono::milliseconds(2 * timeout_ms_);
+        }
+        return true;
+    }
+
+    std::size_t inflight() {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        return pending_.size();
+    }
+
+    void release(std::uint64_t request_id) noexcept {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        pending_.erase(request_id);
+    }
+
+    void fail_all(ErrorCode error) noexcept {
+        std::unordered_map<std::uint64_t, std::shared_ptr<Pending>> failed;
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            failed.swap(pending_);
+        }
+        for (auto& entry : failed) {
+            {
+                std::lock_guard<std::mutex> lock(entry.second->mutex);
+                if (entry.second->done) {
+                    continue;
+                }
+                entry.second->done = true;
+                entry.second->error = error;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            ++progress_generation_;
+        }
+        progress_.notify_all();
+    }
+
+    // The latest moment the reader has to be back: the first deadline of the calls it
+    // is reading for, capped at the default budget so an idle connection still checks
+    // in. Deadlines already in the past are skipped, because the call they belong to is
+    // waking up to abandon itself and polling for it here would only spin.
+    Clock::time_point wakeup_deadline() {
+        const auto now = Clock::now();
+        Clock::time_point earliest = now + std::chrono::milliseconds(timeout_ms_);
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            for (const auto& entry : pending_) {
+                const Clock::time_point deadline = entry.second->deadline;
+                if (deadline > now && deadline < earliest) {
+                    earliest = deadline;
+                }
+            }
+        }
+        return earliest;
     }
 
     // Inactive unless an exporter is attached, and inactive when the sampler drops
@@ -466,6 +716,26 @@ private:
     std::optional<std::uint64_t> span_id_;
     std::shared_ptr<trace::Sampler> sampler_;
     std::shared_ptr<trace::Exporter> exporter_;
+
+    // Guards a whole frame on the socket together with the id it carries, so an id is
+    // never published before its bytes are written whole. Always taken before
+    // pending_mutex_, never after it.
+    std::mutex send_mutex_;
+    // The calls in flight, and the ids that were given up on recently enough that their
+    // answer is expected to arrive anyway.
+    std::mutex pending_mutex_;
+    // Bumped whenever the connection makes progress, so a waiter re-checks the read lock
+    // instead of sleeping until its deadline with an answer already in the socket.
+    std::condition_variable progress_;
+    std::uint64_t progress_generation_ = 0;
+    std::unordered_map<std::uint64_t, std::shared_ptr<Pending>> pending_;
+    std::unordered_map<std::uint64_t, Clock::time_point> cancelled_;
+    // Elects the single reader of incoming_ per frame. Held only while that reader is
+    // inside pump_once, so it is a turnstile rather than a gate on the connection.
+    std::mutex read_mutex_;
+    // Keeps one thread in connect and negotiation, so a burst of first calls on a fresh
+    // channel does not send one PING per caller.
+    std::mutex connect_mutex_;
 };
 
 }  // namespace tinyrpc::rpc

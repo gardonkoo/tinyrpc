@@ -111,6 +111,12 @@ inline constexpr std::uint32_t CLIENT_HEALTH_CHECK_INTERVAL_MS = 2000;
 inline constexpr std::uint32_t CLIENT_ISOLATION_WINDOW_MS = 5000;
 inline constexpr std::uint32_t CLIENT_FAILURE_THRESHOLD = 3;
 inline constexpr std::uint32_t CLIENT_MAX_REQUEST_ID = 0x7FFFFFFFU;
+// Calls one connection may keep in flight once its peer speaks version 3. One number
+// for both ends of the pipe: the client stops registering new calls at this size, and a
+// server that reaches the same size stops reading, so neither side is the only one
+// under pressure. Sized for a few hundred microseconds of pipelining, not for bulk
+// transfer, which is what streams are for.
+inline constexpr std::size_t CLIENT_MAX_INFLIGHT_PER_CONNECTION = 64;
 inline constexpr std::uint32_t CLIENT_CONNECTION_IDLE_TIMEOUT_MS = 30000;
 // Default process wide ceiling on pooled client channels. A per node cap alone
 // cannot bound the socket count of a client that fans out to many nodes.
