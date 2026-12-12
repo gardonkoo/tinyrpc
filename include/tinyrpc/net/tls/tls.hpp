@@ -1,0 +1,145 @@
+#ifndef TINYRPC_NET_TLS_TLS_HPP
+#define TINYRPC_NET_TLS_TLS_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
+
+namespace tinyrpc::tls {
+
+// An authenticated byte stream, as a seam rather than as a dependency.
+//
+// The core library is header only and links nothing, so the record layer lives behind
+// these two interfaces: `Context` is what one configuration produces and keeps for the
+// life of a process, `Session` is one connection's engine. A backend decides *how* a
+// handshake runs; this layer decides *when* it is driven, and it never assumes that one
+// read returns one record or that a write is a whole frame.
+//
+// Three rules hold for every implementation, because the reactor depends on them:
+//   * Nothing blocks. A handshake that needs more bytes says so and returns; the reactor
+//     calls again when the socket has something.
+//   * A read that has no plaintext to hand over reports "nothing right now" the way the
+//     plain transport does: -1 with errno EAGAIN. Zero means the peer closed the stream,
+//     which is what closes the connection.
+//   * Bytes the engine still owes the socket are visible through pending_output(), and
+//     write(empty) is how the connection asks the engine to flush them.
+
+enum class Role : std::uint8_t { Client, Server };
+
+// The protocol floor a configuration asks for. There is no "any": a deployment states what
+// it accepts, and a backend that cannot reach it fails at startup instead of quietly
+// negotiating something weaker.
+enum class Version : std::uint8_t { Tls12, Tls13 };
+
+enum class HandshakeStatus : std::uint8_t {
+    InProgress,
+    Done,
+    Failed,
+};
+
+// What a backend can actually do. A configuration is checked against this before the first
+// connection, because "the operator asked for TLS 1.3 and this build of mbedTLS predates
+// it" is a startup error, not a runtime surprise on the first peer.
+struct Capabilities {
+    bool tls12 = true;
+    bool tls13 = false;
+    bool client_certificate = false;  // can be demanded from the peer
+    bool alpn = false;
+    bool sni = false;
+    bool session_reuse = false;
+};
+
+// One process wide TLS configuration. Paths are PEM files; the empty string means "not
+// configured", and which combinations are legal depends on the role (a server needs a
+// certificate and a key, a client needs a CA unless it is told not to verify).
+struct Options {
+    Role role = Role::Server;
+    std::string certificate_chain;
+    std::string private_key;
+    // Client side: the trust anchors. Empty with `verify_peer` on is an error rather than a
+    // silent fallback to the system store: what a process trusts is a deployment decision.
+    std::string trusted_ca;
+    bool require_client_certificate = false;
+    bool verify_peer = true;
+    Version min_version = Version::Tls12;
+    // Preference order, most wanted first. Empty means no ALPN is offered.
+    std::vector<std::string> alpn;
+    // Client side only: the name sent in SNI and checked against the certificate.
+    std::string server_name;
+    std::uint32_t handshake_timeout_ms = RPC_TLS_HANDSHAKE_TIMEOUT_MS;
+};
+
+// One connection's record layer. The session owns the descriptor it was built from, the
+// same way the plain transport does, so the reactor watches what the engine reads.
+class Session {
+public:
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+    virtual ~Session() = default;
+
+    // The descriptor the reactor watches. Always the socket underneath, never a pipe.
+    virtual int fd() const noexcept = 0;
+
+    // Advances the handshake as far as the socket allows. Idempotent once Done or Failed.
+    // A backend that needs to write during the handshake leaves those bytes in
+    // pending_output(); the caller flushes them and calls again.
+    virtual HandshakeStatus handshake() = 0;
+
+    // Plaintext in, plaintext out, with the same contract as Transport::read/write:
+    // > 0 bytes moved. A read with nothing available reports -1 with errno EAGAIN, a write
+    // the engine buffered in full reports 0.
+    virtual std::ptrdiff_t read(MutableBufferView destination) = 0;
+    virtual std::ptrdiff_t write(BufferView source) = 0;
+
+    // Pushes the ciphertext the engine already holds towards the socket. > 0 bytes sent,
+    // 0 when nothing is owed or the socket is full, -1 with errno on a broken socket. This
+    // is separate from write() because the handshake owes bytes before any plaintext
+    // exists, and because a record that the socket took only half of has to be retried by
+    // the readiness event rather than by a new frame.
+    virtual std::ptrdiff_t flush_pending() = 0;
+
+    // Ciphertext the engine still owes the socket.
+    virtual std::size_t pending_output() const = 0;
+
+    // The peer's authenticated name (subject CN, or the SAN that matched), truncated to
+    // RPC_TLS_MAX_PEER_IDENTITY. Empty when the peer presented no certificate.
+    virtual std::string peer_identity() const = 0;
+
+    // Best effort close_notify. Never throws and never blocks; a failure here is not worth
+    // a log line, because the connection is being torn down anyway.
+    virtual void shutdown() noexcept = 0;
+
+protected:
+    Session() = default;
+};
+
+// A configuration resolved once and reused for every connection it accepts or starts.
+class Context {
+public:
+    Context(const Context&) = delete;
+    Context& operator=(const Context&) = delete;
+    virtual ~Context() = default;
+
+    // Takes ownership of the descriptor and builds the engine for it. The context must
+    // outlive every session it produced.
+    virtual std::unique_ptr<Session> create(FdGuard socket) = 0;
+
+    virtual const Capabilities& capabilities() const noexcept = 0;
+
+    // The provider name this context came from, for the startup log.
+    virtual std::string_view provider() const noexcept = 0;
+
+protected:
+    Context() = default;
+};
+
+}  // namespace tinyrpc::tls
+
+#endif  // TINYRPC_NET_TLS_TLS_HPP

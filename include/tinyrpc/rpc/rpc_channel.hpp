@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -25,6 +26,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/sampler.hpp"
@@ -97,6 +99,7 @@ public:
     bool tracing() const noexcept { return exporter_ != nullptr; }
 
     void close() noexcept {
+        transport_.reset();
         socket_.reset();
         incoming_.clear();
         negotiated_version_.reset();
@@ -131,7 +134,31 @@ public:
         span_id_ = metadata.span_id;
     }
 
-    bool connected() const noexcept { return socket_.valid(); }
+    // Installs the byte stream a call crosses.
+    //
+    // With no factory the channel writes to the socket itself, which is the plain TCP case
+    // and stays the default. With one, the freshly connected descriptor is handed to
+    // whatever the factory builds — `tls::make_transport_factory` is the intended argument
+    // — and every read and write below goes through it. The seam is deliberately a
+    // Transport factory rather than a TLS context: this header still knows nothing about
+    // certificates, providers or a record layer, and the client side of TLS is wired in the
+    // same shape as the server side.
+    //
+    // Install it before the first call. Changing it drops the current connection, because
+    // the stream it was carrying no longer matches the configuration.
+    void set_transport_factory(std::function<std::unique_ptr<Transport>(FdGuard)> factory) {
+        {
+            std::lock_guard<std::mutex> guard(connect_mutex_);
+            if (transport_factory_ != nullptr) {
+                close();
+            }
+            transport_factory_ = std::move(factory);
+        }
+    }
+
+    bool connected() const noexcept {
+        return transport_ != nullptr ? transport_->fd() >= 0 : socket_.valid();
+    }
 
     // Version agreed on the current connection; empty before the first
     // successful negotiation and after close().
@@ -575,7 +602,7 @@ private:
                     return delivered;
                 }
             }
-            const ssize_t received = ::recv(socket_.get(), chunk, sizeof(chunk), 0);
+            const std::ptrdiff_t received = read_some(chunk, sizeof(chunk));
             if (received > 0) {
                 incoming_.append(chunk, static_cast<std::size_t>(received));
                 continue;
@@ -722,7 +749,7 @@ private:
     // connection is worse than a closed one the pool can replace.
     void cancel(std::uint64_t request_id) noexcept {
         std::lock_guard<std::mutex> send(send_mutex_);
-        if (!socket_.valid()) {
+        if (!connected()) {
             return;
         }
         codec::FrameHeader header;
@@ -830,7 +857,7 @@ private:
             return framed.error();
         }
         std::lock_guard<std::mutex> send(send_mutex_);
-        if (!socket_.valid()) {
+        if (!connected()) {
             return ErrorCode::CONNECTION_CLOSED;
         }
         return send_all(encoded.view(), deadline);
@@ -997,6 +1024,42 @@ private:
         return remaining > 1000 ? 1000 : static_cast<int>(remaining);
     }
 
+    // The descriptor the stream reads from: the socket itself until a transport owns it.
+    int channel_fd() const noexcept {
+        return transport_ != nullptr ? transport_->fd() : socket_.get();
+    }
+
+    std::ptrdiff_t read_some(std::uint8_t* destination, std::size_t capacity) {
+        if (transport_ != nullptr) {
+            return transport_->read(MutableBufferView(destination, capacity));
+        }
+        return ::recv(socket_.get(), destination, capacity, 0);
+    }
+
+    std::ptrdiff_t write_some(BufferView data) {
+        if (transport_ != nullptr) {
+            return transport_->write(data);
+        }
+        return ::send(socket_.get(), data.data(), data.size(), MSG_NOSIGNAL);
+    }
+
+    // Waits briefly for anything that could move a record layer: readable (a handshake
+    // flight or a record) or writable (room for a held record). False means the deadline
+    // ran out or the socket is broken.
+    bool wait_for_progress(Clock::time_point deadline) {
+        if (remaining_ms(deadline) == 0) {
+            return false;
+        }
+        pollfd pending{};
+        pending.fd = channel_fd();
+        pending.events = POLLIN | POLLOUT;
+        const int ready = ::poll(&pending, 1, 5);
+        if (ready < 0 && errno != EINTR) {
+            return false;
+        }
+        return remaining_ms(deadline) != 0;
+    }
+
     bool wait_for(short events, Clock::time_point deadline) {
         for (;;) {
             const int timeout = remaining_ms(deadline);
@@ -1004,7 +1067,7 @@ private:
                 return false;
             }
             pollfd pending{};
-            pending.fd = socket_.get();
+            pending.fd = channel_fd();
             pending.events = events;
             const int ready = ::poll(&pending, 1, timeout);
             if (ready > 0) {
@@ -1020,21 +1083,33 @@ private:
     }
 
     Expected<void> ensure_connected(Clock::time_point deadline) {
-        if (socket_.valid()) {
+        if (connected()) {
             return make_ok();
         }
         const int timeout = remaining_ms(deadline);
         if (timeout == 0) {
             return ErrorCode::CONNECTION_TIMEOUT;
         }
-        auto connected = connect_tcp(host_, port_, static_cast<std::uint32_t>(timeout));
-        if (!connected) {
+        auto connected_socket = connect_tcp(host_, port_, static_cast<std::uint32_t>(timeout));
+        if (!connected_socket) {
             TINYRPC_LOG_WARN("cannot connect to %s:%u: %s", host_.c_str(), port_,
-                             std::string(tinyrpc::to_string(connected.error())).c_str());
-            return connected.error();
+                             std::string(tinyrpc::to_string(connected_socket.error())).c_str());
+            return connected_socket.error();
         }
-        socket_ = std::move(connected.value());
+        socket_ = std::move(connected_socket.value());
         incoming_.clear();
+        if (transport_factory_ != nullptr) {
+            // Ownership of the descriptor moves into the stream. A factory that cannot build
+            // one has already closed it, so the channel reports the connection as failed
+            // rather than retrying a socket that no longer exists.
+            transport_ = transport_factory_(std::move(socket_));
+            if (transport_ == nullptr || transport_->fd() < 0) {
+                transport_.reset();
+                TINYRPC_LOG_WARN("the transport factory returned no stream for %s:%u",
+                                 host_.c_str(), port_);
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+        }
         TINYRPC_LOG_DEBUG("channel connected to %s:%u", host_.c_str(), port_);
         return make_ok();
     }
@@ -1042,16 +1117,30 @@ private:
     Expected<void> send_all(BufferView data, Clock::time_point deadline) {
         std::size_t offset = 0;
         while (offset < data.size()) {
-            const ssize_t sent =
-                ::send(socket_.get(), data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
+            const std::ptrdiff_t sent = write_some(data.subview(offset));
             if (sent > 0) {
                 offset += static_cast<std::size_t>(sent);
                 continue;
             }
+            if (sent == 0 && transport_ == nullptr) {
+                return ErrorCode::IO_ERROR;  // send() returning 0 on a socket means the peer is
+                                             // gone
+            }
             if (sent < 0 && errno == EINTR) {
                 continue;
             }
-            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+                if (transport_ != nullptr) {
+                    // A record layer accepts nothing until its handshake finished, and what
+                    // it needs then is the peer's flight, not writability. Waiting on
+                    // POLLOUT alone would return instantly every time and burn the whole
+                    // deadline spinning; waiting on both with a short cap keeps the loop
+                    // moving without turning it into a busy wait.
+                    if (!wait_for_progress(deadline)) {
+                        return ErrorCode::CONNECTION_TIMEOUT;
+                    }
+                    continue;
+                }
                 if (!wait_for(POLLOUT, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
@@ -1059,7 +1148,27 @@ private:
             }
             return ErrorCode::IO_ERROR;
         }
-        return make_ok();
+        // The backlog is empty, but a record layer may still hold ciphertext. write(empty)
+        // is how the seam asks it to flush, and waiting on POLLOUT is what makes progress
+        // when the socket is full.
+        for (;;) {
+            if (transport_ == nullptr || transport_->pending_output() == 0) {
+                return make_ok();
+            }
+            const std::ptrdiff_t flushed = transport_->write(BufferView{});
+            if (flushed > 0) {
+                continue;
+            }
+            if (flushed < 0 && errno == EINTR) {
+                continue;
+            }
+            if (flushed < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                return ErrorCode::IO_ERROR;
+            }
+            if (!wait_for(POLLOUT, deadline)) {
+                return ErrorCode::CONNECTION_TIMEOUT;
+            }
+        }
     }
 
     // One PING per connection: the client offers the range it speaks and the
@@ -1154,7 +1263,7 @@ private:
                 return decoded.error();
             }
 
-            const ssize_t received = ::recv(socket_.get(), chunk, sizeof(chunk), 0);
+            const std::ptrdiff_t received = read_some(chunk, sizeof(chunk));
             if (received > 0) {
                 incoming_.append(chunk, static_cast<std::size_t>(received));
                 continue;
@@ -1179,6 +1288,10 @@ private:
     std::uint16_t port_ = 0;
     std::uint32_t timeout_ms_ = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
     FdGuard socket_;
+    // When a factory is installed it takes the descriptor at connect time and every read
+    // and write below goes through it; with none the socket itself is the stream.
+    std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory_;
+    std::unique_ptr<Transport> transport_;
     Buffer incoming_;
     std::uint64_t next_request_id_ = 1;
     std::optional<std::uint16_t> negotiated_version_;

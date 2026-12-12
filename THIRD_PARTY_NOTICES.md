@@ -66,3 +66,29 @@ installed package never grows a `libz.so`.
 `tinyrpc_lz4_static` by `cmake/Dependencies.cmake` for the optional compression
 component. The library is four C files with no generated header, and building them here
 keeps upstream's install rules out of the consumer's prefix.
+
+## OpenSSL (optional)
+
+`openssl/openssl` 3.5.4, Apache-2.0, built from source by `cmake/Dependencies.cmake` through
+an ExternalProject (`perl Configure no-shared`) and linked **statically** as
+`libssl.a`/`libcrypto.a` by the optional `tinyrpc_tls_openssl` backend. Only obtained when
+`TINYRPC_ENABLE_TLS=ON`; `no-shared` is what keeps a host from needing `libssl.so`, and
+`TINYRPC_TLS_USE_SYSTEM` is the way to reuse archives a distribution already ships.
+
+Nothing in the public include tree includes an OpenSSL header: the backend is reached
+through the C ABI in `include/tinyrpc/net/tls/provider_abi.h`, and the library is a private
+link dependency of `tinyrpc_tls_openssl`. Apache-2.0 section 4(d) asks that a `NOTICE` file
+be retained when upstream provides one; OpenSSL ships none, so the obligation here is the
+license text itself, which must accompany any redistribution of a binary that links these
+archives.
+
+## mbedTLS (optional)
+
+`Mbed-TLS/mbedtls` 3.5.2, Apache-2.0, fetched from source by `cmake/Dependencies.cmake` and
+linked **statically** as `libmbedtls`/`libmbedx509`/`libmbedcrypto` by the optional
+`tinyrpc_tls_mbedtls` backend, for the same `TINYRPC_ENABLE_TLS=ON` component as OpenSSL.
+
+The version is pinned deliberately: 3.6 moved the test framework and the PSA crypto provider
+into git submodules, so a plain source tarball cannot be configured, while 3.5 is the last
+line that builds from an archive alone and the first with TLS 1.3. As with OpenSSL, no
+`mbedtls/` header appears in the public include tree.

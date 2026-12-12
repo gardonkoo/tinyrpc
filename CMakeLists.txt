@@ -283,6 +283,51 @@ if(TINYRPC_ENABLE_COMPRESSION)
     set_target_properties(tinyrpc_compress PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
 
+#----------------------------------------------------------------------------
+#Optional TLS component
+#----------------------------------------------------------------------------
+#Same seam as compression, one step further: each backend is its own archive exporting one
+#C entry symbol, and `tinyrpc_tls` is the small archive that discovers them. Hiding the
+#library behind that ABI is what keeps OpenSSL's headers out of the public include tree —
+#a consumer of tinyrpc::tls never sees an SSL_CTX, and moving to a different library is a
+#matter of linking another archive with the same entry point.
+option(TINYRPC_ENABLE_TLS "Link TLS support into the build" OFF)
+set(TINYRPC_TLS_BACKENDS "both" CACHE STRING
+    "TLS backends to link: both | openssl | mbedtls")
+set_property(CACHE TINYRPC_TLS_BACKENDS PROPERTY STRINGS both openssl mbedtls)
+
+if(TINYRPC_ENABLE_TLS)
+#Every backend that this build compiles gets a strong declaration in the registry, so the
+#linker extracts its archive member and the provider is present in the binary. Turning the
+#switch on therefore means "both are available", and which one runs is decided at run time
+#by TINYRPC_TLS_PROVIDER — not by which archive the build happened to favour.
+    add_library(tinyrpc_tls STATIC src/tls_registry.cpp)
+    add_library(tinyrpc::tls ALIAS tinyrpc_tls)
+    tinyrpc_apply_build_options(tinyrpc_tls)
+    target_link_libraries(tinyrpc_tls PUBLIC tinyrpc::tinyrpc)
+    set_target_properties(tinyrpc_tls PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+    if(TINYRPC_TLS_BACKENDS STREQUAL "both" OR TINYRPC_TLS_BACKENDS STREQUAL "openssl")
+        tinyrpc_fetch_openssl()
+        add_library(tinyrpc_tls_openssl STATIC src/tls_openssl.cpp)
+        tinyrpc_apply_build_options(tinyrpc_tls_openssl)
+        target_link_libraries(tinyrpc_tls_openssl PRIVATE tinyrpc::openssl_static)
+        set_target_properties(tinyrpc_tls_openssl PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_compile_definitions(tinyrpc_tls PRIVATE TINYRPC_TLS_CARRIES_OPENSSL)
+        target_link_libraries(tinyrpc_tls PUBLIC tinyrpc_tls_openssl)
+    endif()
+
+    if(TINYRPC_TLS_BACKENDS STREQUAL "both" OR TINYRPC_TLS_BACKENDS STREQUAL "mbedtls")
+        tinyrpc_fetch_mbedtls()
+        add_library(tinyrpc_tls_mbedtls STATIC src/tls_mbedtls.cpp)
+        tinyrpc_apply_build_options(tinyrpc_tls_mbedtls)
+        target_link_libraries(tinyrpc_tls_mbedtls PRIVATE tinyrpc::mbedtls_static)
+        set_target_properties(tinyrpc_tls_mbedtls PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_compile_definitions(tinyrpc_tls PRIVATE TINYRPC_TLS_CARRIES_MBEDTLS)
+        target_link_libraries(tinyrpc_tls PUBLIC tinyrpc_tls_mbedtls)
+    endif()
+endif()
+
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
 #Subprojects
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
