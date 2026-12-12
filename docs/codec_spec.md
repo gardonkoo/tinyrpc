@@ -28,17 +28,18 @@ serialized **little-endian**.
 | --- | --- | --- |
 | 1 | `UNARY_REQUEST` | One request frame. |
 | 2 | `UNARY_RESPONSE` | One response frame. |
-| 3 | `STREAM_START` | Reserved: server streaming start. |
-| 4 | `STREAM_MESSAGE` | Reserved: streamed message. |
-| 5 | `STREAM_END` | Reserved: stream end. |
-| 6 | `STREAM_CANCEL` | Control frame at version 3: cancel request `<request_id>`. |
+| 3 | `STREAM_START` | Opens a stream: routing, optional metadata and an optional first message. |
+| 4 | `STREAM_MESSAGE` | One message of an open stream: the request id and a payload. |
+| 5 | `STREAM_END` | Ends a stream: the request id and a status, no payload. |
+| 6 | `STREAM_CANCEL` | Control frame: cancel request `<request_id>`. |
 | 7 | `PING` | Control frame: protocol version negotiation, see 1.4. |
 
-The base revision produces and consumes `UNARY_REQUEST`, `UNARY_RESPONSE` and
-`PING`. Version 3 adds `STREAM_CANCEL`, which is a whole message rather than the
-first frame of a stream: an id and nothing else, legal only once a connection has
-negotiated 3. The remaining stream types are recognized but rejected with
-`UNSUPPORTED_FRAME_TYPE`, so a lower peer never misinterprets a future message.
+A call is one `UNARY_REQUEST` answered by one `UNARY_RESPONSE`. A stream is one
+`STREAM_START`, any number of `STREAM_MESSAGE` in either direction, and one
+`STREAM_END`, all under the same request id: the id is the stream, so a stream
+costs one entry in the same id space as a call. `STREAM_CANCEL` is a whole message
+rather than the first frame of a stream — an id and nothing else — and it reaches
+either a call running off the reactor or a stream waiting in a handler.
 
 ### 1.2 Wire status (`status`)
 
@@ -169,6 +170,40 @@ there is no gate around it:
   silently dropped deadline;
 - the length is checked against `RPC_METADATA_MAX_SIZE` before a single tag is
   read, so a hostile length cannot make the decoder walk past the block.
+
+### 1.7 Streams
+
+A stream is one request id used for every frame of it:
+
+- `STREAM_START` carries the service and method names, the metadata block and, when the
+  caller already has something to say, the first message in the payload. The names
+  travel once, here, because the frames that follow would otherwise pay for routing on
+  every chunk.
+- `STREAM_MESSAGE` carries the request id and a payload. No routing, no metadata, no
+  compression: a compressed chunk would need a decompression budget per stream to keep
+  backpressure meaningful, and a chunk that small rarely shrinks. Later revisions can add
+  it behind a flag.
+- `STREAM_END` carries the request id and the status the writer ended with. The payload
+  must be empty: an END with data is a message the peer meant to send before closing, so
+  it is refused rather than read as a status frame.
+- `END_STREAM` flag `0x01` is refused. One way to say "done" is what keeps a half closed
+  peer unambiguous.
+- Either side may send `STREAM_END` first; that is a half close. The other direction stays
+  open until its own END. `STREAM_CANCEL` ends both directions at once.
+
+Limits, all per stream unless stated:
+
+- `RPC_STREAM_MAX_PER_CONNECTION` (32) open streams per connection. A START beyond it is
+  answered with `STREAM_END` and status `OVERLOADED`.
+- `RPC_STREAM_MAX_TOTAL_BYTES` (8 MiB) of payload in both directions together. Going over
+  ends the stream with `RESOURCE_EXHAUSTED`.
+- `RPC_STREAM_BUFFERED_MESSAGES` (64) messages a receiver buffers for a reader that has
+  not consumed them. This is this revision's whole backpressure: a reader this far behind
+  has its stream cancelled with `OVERLOADED` instead of the queue growing without a bound.
+  Credit based flow control, where a reader advertises the room it has, is a later change.
+- `RPC_STREAM_DEFAULT_DEADLINE_MS` (30 s) is the stream's deadline when the START frame
+  carries none. When it fires the stream is ended with `DEADLINE_EXCEEDED`; a stream does
+  not outlive it by staying quiet.
 
 ## 2. Varint encoding
 
@@ -328,15 +363,17 @@ passes section 6.
 
 | # | Check | Failure error code |
 | --- | --- | --- |
-| 1 | Stream message type (`STREAM_START` / `STREAM_MESSAGE` / `STREAM_END`) | `UNSUPPORTED_FRAME_TYPE` |
-| 2 | `END_STREAM` flag set | `UNSUPPORTED_FRAME_TYPE` |
-| 3 | `frame_size` > bytes available in the input | `TRUNCATED` |
-| 4 | Service name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
-| 5 | Method name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
-| 6 | Length prefix larger than remaining body | `TRUNCATED` |
-| 7 | `UNARY_REQUEST` with empty service or method name | `MALFORMED_FRAME` |
-| 8 | `PING` with a non-empty service or method name | `MALFORMED_FRAME` |
-| 9 | Body larger than `RPC_FRAME_MAX_PAYLOAD_SIZE` | `LIMIT_EXCEEDED` |
+| 1 | `END_STREAM` flag set | `UNSUPPORTED_FRAME_TYPE` |
+| 2 | `STREAM_START` with an empty service or method name | `MALFORMED_FRAME` |
+| 3 | `STREAM_MESSAGE` or `STREAM_END` with a service name, a method name or a metadata block | `MALFORMED_FRAME` |
+| 4 | `STREAM_END` with a non-empty payload | `MALFORMED_FRAME` |
+| 5 | `frame_size` > bytes available in the input | `TRUNCATED` |
+| 6 | Service name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
+| 7 | Method name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
+| 8 | Length prefix larger than remaining body | `TRUNCATED` |
+| 9 | `UNARY_REQUEST` with empty service or method name | `MALFORMED_FRAME` |
+| 10 | `PING` with a non-empty service or method name | `MALFORMED_FRAME` |
+| 11 | Body larger than `RPC_FRAME_MAX_PAYLOAD_SIZE` | `LIMIT_EXCEEDED` |
 
 ## 8. Encoding preconditions
 
@@ -345,13 +382,15 @@ encode leaves the output buffer untouched.
 
 | # | Precondition | Failure error code |
 | --- | --- | --- |
-| 1 | Stream type | `UNSUPPORTED_FRAME_TYPE` |
-| 2 | Reserved flag bits set | `INVALID_ARGUMENT` |
-| 3 | Unknown `status` value | `INVALID_ARGUMENT` |
-| 4 | Service or method name longer than 128 bytes | `LIMIT_EXCEEDED` |
-| 5 | `UNARY_REQUEST` with empty service or method name | `INVALID_ARGUMENT` |
-| 6 | `PING` with a name, or a payload that is neither `RPC_PING_PAYLOAD_SIZE` nor `RPC_PING_LEGACY_PAYLOAD_SIZE` bytes | `INVALID_ARGUMENT` |
-| 7 | Computed total frame size > 8 MiB | `LIMIT_EXCEEDED` |
+| 1 | `STREAM_START` with an empty service or method name | `INVALID_ARGUMENT` |
+| 2 | `STREAM_MESSAGE` or `STREAM_END` with a service or method name | `INVALID_ARGUMENT` |
+| 3 | `STREAM_END` with a payload | `INVALID_ARGUMENT` |
+| 4 | Reserved flag bits set | `INVALID_ARGUMENT` |
+| 5 | Unknown `status` value | `INVALID_ARGUMENT` |
+| 6 | Service or method name longer than 128 bytes | `LIMIT_EXCEEDED` |
+| 7 | `UNARY_REQUEST` with empty service or method name | `INVALID_ARGUMENT` |
+| 8 | `PING` with a name, or a payload that is neither `RPC_PING_PAYLOAD_SIZE` nor `RPC_PING_LEGACY_PAYLOAD_SIZE` bytes | `INVALID_ARGUMENT` |
+| 9 | Computed total frame size > 8 MiB | `LIMIT_EXCEEDED` |
 
 On success the header's `frame_size` is filled in with the computed total
 before serialization.
@@ -366,7 +405,10 @@ before serialization.
   and the connection is closed rather than desynchronized.
 - A declared size above the configured cap reports `LIMIT_EXCEEDED`; the
   peer is rejected and the connection closed.
-- A future stream frame reports `UNSUPPORTED_FRAME_TYPE`; the base revision
-  never interprets it as a unary call.
+- A well formed frame whose shape its type does not allow — routing on a message, a
+  payload on an END, a START without routing — reports `MALFORMED_FRAME`; the
+  connection is closed rather than guessed at.
+- `END_STREAM` on any frame reports `UNSUPPORTED_FRAME_TYPE`: a stream ends with a
+  `STREAM_END` frame, and the flag has no second meaning.
 - A malformed varint or overflowing integer reports `MALFORMED_VARINT` or
   `VALUE_OVERFLOW` respectively.

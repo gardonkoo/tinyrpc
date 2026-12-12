@@ -1195,7 +1195,8 @@ Two caveats worth knowing:
 - `ErrorCode`, `Expected<T, ErrorCode>`, `BufferView`, `Buffer`, `FdGuard`.
 - Codec primitives: little endian load/store, ZigZag, Varint with bounded
   decoding, length prefixed strings, RPC frame encode/decode with hard size
-  limits and streaming frames rejected as `UNSUPPORTED_FRAME_TYPE`.
+  limits, and streaming frames (`STREAM_START` / `STREAM_MESSAGE` /
+  `STREAM_END`) whose shape is checked per type.
 - Message codec (`include/tinyrpc/idl`): descriptor driven encoding and decoding
   for `bool`, `int32`, `int64`, `uint32`, `uint64`, `sint32`, `sint64`,
   `fixed32`, `fixed64`, `sfixed32`, `sfixed64`, `float`, `double`, `string`,
@@ -1280,6 +1281,13 @@ Two caveats worth knowing:
   dispatch with `RpcStatus` mapping and request id echo, request / failure /
   connection counters, plus a synchronous client channel with connect, request
   and response deadlines, status translation and reconnect on failure.
+- Streaming RPC (`include/tinyrpc/rpc/rpc_server.hpp`,
+  `rpc_channel.hpp`): `register_stream_service` on the server and
+  `open_stream` on the channel, a `ServerStream` / `Stream` handle on each side
+  with blocking `recv`, `send`, `finish`, `fail` and `cancel`, half close in
+  either direction, per connection and per stream byte caps, a bounded receive
+  queue, a deadline timer, and cancellation that wakes a handler parked in
+  `recv`.
 - Multi reactor server (`include/tinyrpc/rpc/rpc_server.hpp`): the server can own
   a reactor pool, accepts on one listener and hands each connection to the next
   reactor round-robin, runs one `run()` thread per reactor, shares one immutable

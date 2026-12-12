@@ -93,15 +93,39 @@ TEST(FrameTest, AcceptsEmptyPayload) {
     EXPECT_TRUE(decoded.value().payload.empty());
 }
 
-TEST(FrameTest, RejectsStreamingFramesWithoutCrashing) {
-    std::uint8_t raw[tinyrpc::RPC_FRAME_HEADER_SIZE] = {};
+TEST(FrameTest, DecodesAStreamStartWithItsRouting) {
+    Buffer buffer;
     FrameHeader header = make_header(MessageType::STREAM_START, 9);
-    header.frame_size = tinyrpc::RPC_FRAME_HEADER_SIZE;
-    encode_frame_header(header, raw);
+    ASSERT_TRUE(
+        encode_frame(header, BufferView("svc"), BufferView("method"), BufferView("first"), buffer)
+            .has_value());
 
-    const auto decoded = decode_frame(BufferView(raw, sizeof(raw)));
-    ASSERT_FALSE(decoded.has_value());
-    EXPECT_EQ(decoded.error(), ErrorCode::UNSUPPORTED_FRAME_TYPE);
+    const auto decoded = decode_frame(buffer.view());
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->service_name.as_string_view(), "svc");
+    EXPECT_EQ(decoded->method_name.as_string_view(), "method");
+    EXPECT_EQ(decoded->payload.as_string_view(), "first");
+}
+
+TEST(FrameTest, DecodesAStreamMessageAndEndWithoutRouting) {
+    Buffer message;
+    FrameHeader message_header = make_header(MessageType::STREAM_MESSAGE, 14);
+    ASSERT_TRUE(
+        encode_frame(message_header, BufferView(), BufferView(), BufferView("chunk"), message)
+            .has_value());
+    const auto decoded_message = decode_frame(message.view());
+    ASSERT_TRUE(decoded_message.has_value());
+    EXPECT_EQ(decoded_message->payload.as_string_view(), "chunk");
+
+    Buffer end;
+    FrameHeader end_header = make_header(MessageType::STREAM_END, 14);
+    end_header.status = RpcStatus::OK;
+    ASSERT_TRUE(
+        encode_frame(end_header, BufferView(), BufferView(), BufferView(), end).has_value());
+    const auto decoded_end = decode_frame(end.view());
+    ASSERT_TRUE(decoded_end.has_value());
+    EXPECT_EQ(decoded_end->header.status, RpcStatus::OK);
+    EXPECT_EQ(decoded_end->payload.size(), 0U);
 }
 
 TEST(FrameTest, RejectsEndStreamFlagOnUnaryFrame) {
@@ -656,11 +680,9 @@ TEST(FrameErrorTest, RejectsEveryHeaderFieldTheVersionDoesNotDefine) {
     EXPECT_EQ(decode_frame_header(BufferView(huge_frame)).error(), ErrorCode::LIMIT_EXCEEDED);
 }
 
-TEST(FrameErrorTest, RejectsStreamingAndEndStreamAtTheBodyLayer) {
-    std::string streaming = make_request(request_header(2), "svc", "method", "body").to_string();
-    streaming[3] = static_cast<char>(MessageType::STREAM_START);
-    EXPECT_EQ(decode_frame(BufferView(streaming)).error(), ErrorCode::UNSUPPORTED_FRAME_TYPE);
-
+TEST(FrameErrorTest, RejectsTheEndStreamFlagAtTheBodyLayer) {
+    // The flag stays refused now that streaming exists: a stream ends with a STREAM_END
+    // frame, and a second way to say "done" only makes a half closed peer ambiguous.
     std::string end_stream = make_request(request_header(3), "svc", "method", "body").to_string();
     end_stream[4] = static_cast<char>(FrameFlags::END_STREAM);
     EXPECT_EQ(decode_frame(BufferView(end_stream)).error(), ErrorCode::UNSUPPORTED_FRAME_TYPE);
@@ -719,15 +741,56 @@ TEST(FrameErrorTest, SkipsTagsThisBuildDoesNotKnow) {
     EXPECT_TRUE(parsed->empty());
 }
 
+// A START opens a stream, so it has to say which service it is for: there is no second
+// chance, because the frames that follow carry the id and nothing else. Built by hand
+// because the encoder refuses to produce what the decoder would reject.
+TEST(FrameErrorTest, RejectsAStreamStartWithoutRouting) {
+    FrameHeader header = request_header(20);
+    header.type = MessageType::STREAM_START;
+    const Buffer frame = hand_built_frame(header, {0x00, 0x00});
+    EXPECT_EQ(decode_frame(frame.view()).error(), ErrorCode::MALFORMED_FRAME);
+}
+
+// The names travelled with START. A message that repeats them is refused rather than
+// ignored: a peer that believed it could re-route a stream has a bug worth surfacing.
+TEST(FrameErrorTest, RejectsRoutingOnAStreamMessage) {
+    FrameHeader header = request_header(21);
+    header.type = MessageType::STREAM_MESSAGE;
+    const Buffer frame = hand_built_frame(header, {0x03, 's', 'v', 'c', 0x01, 'm', 'b', 'o', 'd'});
+    EXPECT_EQ(decode_frame(frame.view()).error(), ErrorCode::MALFORMED_FRAME);
+}
+
+// END is a verdict, not a message: a payload on it is data the peer meant to send before
+// closing, and reading it as a status-only frame would lose it silently.
+TEST(FrameErrorTest, RejectsAPayloadOnAStreamEnd) {
+    FrameHeader header = request_header(22);
+    header.type = MessageType::STREAM_END;
+    const Buffer frame = hand_built_frame(header, {0x00, 0x00, 'b'});
+    EXPECT_EQ(decode_frame(frame.view()).error(), ErrorCode::MALFORMED_FRAME);
+}
+
 TEST(FrameErrorTest, RejectsWhatTheEncoderCannotExpress) {
     Buffer buffer;
     const BufferView payload("body");
 
-    FrameHeader streaming = request_header(7);
-    streaming.type = MessageType::STREAM_MESSAGE;
+    // Streaming frames are encodable now, but only in the shapes the decoder accepts: a
+    // START with routing, a MESSAGE and an END with none, and an END without a payload.
+    FrameHeader routed_message = request_header(7);
+    routed_message.type = MessageType::STREAM_MESSAGE;
+    EXPECT_EQ(encode_frame(routed_message, BufferView("svc"), BufferView("method"), payload, buffer)
+                  .error(),
+              ErrorCode::INVALID_ARGUMENT);
+
+    FrameHeader unrouted_start = request_header(11);
+    unrouted_start.type = MessageType::STREAM_START;
+    EXPECT_EQ(encode_frame(unrouted_start, BufferView(""), BufferView(""), payload, buffer).error(),
+              ErrorCode::INVALID_ARGUMENT);
+
+    FrameHeader end_with_payload = request_header(12);
+    end_with_payload.type = MessageType::STREAM_END;
     EXPECT_EQ(
-        encode_frame(streaming, BufferView("svc"), BufferView("method"), payload, buffer).error(),
-        ErrorCode::UNSUPPORTED_FRAME_TYPE);
+        encode_frame(end_with_payload, BufferView(""), BufferView(""), payload, buffer).error(),
+        ErrorCode::INVALID_ARGUMENT);
 
     FrameHeader reserved_flags = request_header(8);
     reserved_flags.flags = 0x08;

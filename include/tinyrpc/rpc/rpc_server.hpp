@@ -4,8 +4,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -128,6 +130,166 @@ public:
         std::shared_ptr<State> state_;
     };
 
+    // One open stream, as the handler that serves it sees it. The handler runs on a worker
+    // thread and blocks in recv(), which is why this is a handle over shared state instead
+    // of the state itself: the reactor pushes messages into that state while the handler
+    // sleeps in it, and a cancel that arrives meanwhile has to be visible to both.
+    //
+    // The handler owns the stream for as long as it runs. Returning from it ends the
+    // stream with OK unless the handler already said how it ended, so a generator that
+    // simply runs out of items needs no closing call.
+    class ServerStream {
+    public:
+        // Waits for the next message. True when one arrived, false when the peer ended the
+        // stream, and an error when there is nothing more to read from it: cancelled by the
+        // peer, past its deadline, refused for going over a limit, or its connection died.
+        Expected<bool> recv(Buffer& out) {
+            std::unique_lock<std::mutex> lock(state_->mutex);
+            state_->ready.wait(lock, [this]() {
+                return !state_->incoming.empty() || state_->input_closed ||
+                       state_->failure != ErrorCode::OK;
+            });
+            if (!state_->incoming.empty()) {
+                out = std::move(state_->incoming.front());
+                state_->incoming.pop_front();
+                return true;
+            }
+            if (state_->input_closed) {
+                return false;
+            }
+            return state_->failure;
+        }
+
+        // Queues one message for the peer. Refused once the stream is over, in either
+        // direction, and once the stream has carried its whole byte budget.
+        Expected<void> send(BufferView payload) {
+            if (payload.size() > RPC_FRAME_MAX_PAYLOAD_SIZE) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            codec::FrameHeader header;
+            header.type = codec::MessageType::STREAM_MESSAGE;
+            std::shared_ptr<ConnectionManager> manager;
+            EpollReactor* reactor = nullptr;
+            std::uint64_t connection_id = 0;
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                if (state_->failure != ErrorCode::OK) {
+                    return state_->failure;
+                }
+                if (state_->finished) {
+                    return ErrorCode::INVALID_ARGUMENT;
+                }
+                if (state_->bytes_out + payload.size() > RPC_STREAM_MAX_TOTAL_BYTES) {
+                    return ErrorCode::RESOURCE_EXHAUSTED;
+                }
+                state_->bytes_out += payload.size();
+                manager = state_->manager.lock();
+                reactor = state_->reactor;
+                connection_id = state_->connection_id;
+                header.request_id = state_->request_id;
+            }
+            if (manager == nullptr || reactor == nullptr) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            // The socket belongs to the reactor that owns it, so a write from a worker is a
+            // post: the copy of the payload here is the price of not making the connection
+            // map thread safe for one caller.
+            reactor->post(
+                [manager = std::move(manager), connection_id, header, payload = Buffer(payload)]() {
+                    const Expected<void> sent = manager->send_response(
+                        connection_id, header, BufferView{}, BufferView{}, payload.view());
+                    if (!sent) {
+                        TINYRPC_LOG_DEBUG("stream id=%llu message dropped: %s", header.request_id,
+                                          std::string(tinyrpc::to_string(sent.error())).c_str());
+                    }
+                });
+            return make_ok();
+        }
+
+        // Ends the stream with OK. Idempotent: the dispatcher ends a stream with OK when the
+        // handler returns without saying how it ended, and a handler that does say it must
+        // not produce a second END.
+        Expected<void> finish() { return end(codec::RpcStatus::OK); }
+
+        // Ends the stream with the status the error maps to. A handler that failed tells the
+        // peer this way instead of leaving it to read the disconnection as the answer.
+        Expected<void> fail(ErrorCode error) { return end(codec::to_rpc_status(error)); }
+
+        bool cancelled() const {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            return state_->failure == ErrorCode::RPC_CANCELLED;
+        }
+
+        const std::string& service() const noexcept { return state_->service; }
+        const std::string& method() const noexcept { return state_->method; }
+        std::uint64_t request_id() const noexcept { return state_->request_id; }
+
+    private:
+        friend class RpcServer;
+
+        struct State {
+            std::mutex mutex;
+            std::condition_variable ready;
+            std::deque<Buffer> incoming;
+            std::string service;
+            std::string method;
+            std::uint64_t request_id = 0;
+            std::uint64_t connection_id = 0;
+            std::weak_ptr<ConnectionManager> manager;
+            EpollReactor* reactor = nullptr;
+            std::size_t bytes_in = 0;
+            std::size_t bytes_out = 0;
+            // The peer said END: no more messages will arrive, but the stream lives on
+            // until the handler has answered everything it already read.
+            bool input_closed = false;
+            // The END frame left here. One per stream, whichever side ends it.
+            bool finished = false;
+            // Why reading stopped, OK while the stream is still healthy. A cancel, a
+            // deadline and a limit breach all land here, so recv() never has to guess.
+            ErrorCode failure = ErrorCode::OK;
+        };
+
+        explicit ServerStream(std::shared_ptr<State> state) : state_(std::move(state)) {}
+
+        // Sends the END frame and closes the stream. The first caller wins, so the
+        // dispatcher's automatic OK can never follow a handler's own verdict.
+        Expected<void> end(codec::RpcStatus status) {
+            codec::FrameHeader header;
+            header.type = codec::MessageType::STREAM_END;
+            header.status = status;
+            std::shared_ptr<ConnectionManager> manager;
+            EpollReactor* reactor = nullptr;
+            std::uint64_t connection_id = 0;
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                if (state_->finished) {
+                    return make_ok();
+                }
+                state_->finished = true;
+                manager = state_->manager.lock();
+                reactor = state_->reactor;
+                connection_id = state_->connection_id;
+                header.request_id = state_->request_id;
+            }
+            state_->ready.notify_all();
+            if (manager == nullptr || reactor == nullptr) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            reactor->post([manager = std::move(manager), connection_id, header]() {
+                (void)manager->send_response(connection_id, header, BufferView{}, BufferView{},
+                                             BufferView{});
+            });
+            return make_ok();
+        }
+
+        std::shared_ptr<State> state_;
+    };
+
+    // Runs on a worker thread and owns the stream for the length of the call. The START
+    // frame's payload, when it carried one, is already in the queue, so a handler does not
+    // care whether the first message rode along with the open or came in its own frame.
+    using StreamHandler = std::function<void(ServerStream stream)>;
+
     // Runs on a worker thread with the request bytes handed over, and answers
     // through the context. Only services registered with register_async_service
     // take this path.
@@ -192,6 +354,8 @@ public:
                 return handle_frame(connection, frame, *handle);
             },
             options_.connections);
+        handle->manager->set_close_hook(
+            [this](std::uint64_t connection_id) { drop_connection_streams(connection_id); });
     }
 
     // One reactor thread per endpoint; a single listener dispatches accepted
@@ -227,6 +391,8 @@ public:
                     return handle_frame(connection, frame, *handle);
                 },
                 options_.connections);
+            handle->manager->set_close_hook(
+                [this](std::uint64_t connection_id) { drop_connection_streams(connection_id); });
         }
     }
 
@@ -257,6 +423,22 @@ public:
         }
         return publish_service(std::move(name), nullptr,
                                std::make_shared<AsyncHandler>(std::move(handler)), "async");
+    }
+
+    // Registers a service that speaks streams. Refused without workers for the same reason
+    // async services are: a stream handler blocks between messages, so on the reactor it
+    // would stall every connection that reactor owns.
+    Expected<void> register_stream_service(std::string name, StreamHandler handler) {
+        if (!handler) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        if (options_.worker_count == 0) {
+            TINYRPC_LOG_ERROR("service %s is streaming but the server has no worker threads",
+                              name.c_str());
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        return publish_service(std::move(name), nullptr, nullptr, "stream",
+                               std::make_shared<StreamHandler>(std::move(handler)));
     }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
@@ -373,6 +555,11 @@ public:
     // that drains. The pool goes first so the completions it produces land on a
     // reactor that is still running.
     void stop() {
+        // Stream handlers block between messages, so they have to be woken before the pool
+        // is joined: without this a stream with a live deadline would hold the shutdown for
+        // as long as the deadline, and one opened after draining started would never see a
+        // message at all.
+        cancel_all_streams();
         workers_.reset();
         if (!owns_reactors_) {
             acceptor_.reset();
@@ -764,6 +951,7 @@ private:
         std::string name;
         std::shared_ptr<Handler> handler;
         std::shared_ptr<AsyncHandler> async_handler;
+        std::shared_ptr<StreamHandler> stream_handler;
     };
     using ServiceTable = std::vector<ServiceEntry>;
 
@@ -785,7 +973,8 @@ private:
     // only after every check passed, so a rejected registration leaves the
     // visible service set untouched.
     Expected<void> publish_service(std::string name, std::shared_ptr<Handler> handler,
-                                   std::shared_ptr<AsyncHandler> async_handler, const char* kind) {
+                                   std::shared_ptr<AsyncHandler> async_handler, const char* kind,
+                                   std::shared_ptr<StreamHandler> stream_handler = nullptr) {
         if (name.empty() || name.size() > RPC_MAX_SERVICE_NAME_LENGTH) {
             return ErrorCode::INVALID_ARGUMENT;
         }
@@ -811,7 +1000,8 @@ private:
             *next = *current;
             retired_.push_back(handlers_owner_);
         }
-        next->push_back(ServiceEntry{name, std::move(handler), std::move(async_handler)});
+        next->push_back(ServiceEntry{name, std::move(handler), std::move(async_handler),
+                                     std::move(stream_handler)});
         TINYRPC_LOG_INFO("registered %s service %s", kind, name.c_str());
         handlers_owner_ = std::move(next);
         handlers_ptr_.store(handlers_owner_.get(), std::memory_order_release);
@@ -946,12 +1136,324 @@ private:
     // A cancel names a request the caller stopped waiting for, and is answered with
     // silence: the reply it asks us not to send is the entire point, and the connection
     // stays open for the calls that are still waiting on it.
+    // A cancel names an id and nothing else, so it reaches both kinds of work the id can
+    // belong to: a request running off the reactor, or a stream parked in a handler. The
+    // unary table is consulted first because that call is the shorter lived of the two.
     bool handle_cancel(Connection& connection, const codec::Frame& frame) {
         if (mark_cancelled(connection.id(), frame.header.request_id)) {
             TINYRPC_LOG_DEBUG("connection id=%llu cancelled request id=%llu", connection.id(),
                               frame.header.request_id);
+        } else if (drop_stream(connection.id(), frame.header.request_id,
+                               ErrorCode::RPC_CANCELLED)) {
+            TINYRPC_LOG_DEBUG("connection id=%llu cancelled stream id=%llu", connection.id(),
+                              frame.header.request_id);
         }
         return true;
+    }
+
+    // Reactor thread: opens a stream. What it does not do is run the handler, so a stream
+    // whose handler blocks costs a worker slot and not the reactor's attention.
+    bool handle_stream_start(Connection& connection, const Endpoint& endpoint,
+                             const codec::Frame& frame) {
+        EndpointCounters& counters = *endpoint.counters;
+        const std::uint64_t request_id = frame.header.request_id;
+        if (draining_.load(std::memory_order_acquire)) {
+            note_failure(counters);
+            return send_stream_end(connection, request_id, codec::RpcStatus::OVERLOADED);
+        }
+        // Same rule as a unary call: a stream whose deadline passed before it opened is
+        // closed instead of started, because nobody is left to read it.
+        const codec::RpcStatus deadline_verdict = expired_deadline(frame.metadata);
+        if (deadline_verdict != codec::RpcStatus::OK) {
+            note_failure(counters);
+            return send_stream_end(connection, request_id, deadline_verdict);
+        }
+        const std::string_view service_name = frame.service_name.as_string_view();
+        const ServiceEntry* entry = find_entry(service_name);
+        if (entry == nullptr) {
+            note_failure(counters);
+            TINYRPC_LOG_WARN("stream id=%llu references unknown service %.*s", request_id,
+                             static_cast<int>(service_name.size()), service_name.data());
+            return send_stream_end(connection, request_id, codec::RpcStatus::SERVICE_NOT_FOUND);
+        }
+        if (entry->stream_handler == nullptr) {
+            note_failure(counters);
+            TINYRPC_LOG_WARN("stream id=%llu names %.*s, which is not a streaming service",
+                             request_id, static_cast<int>(service_name.size()),
+                             service_name.data());
+            return send_stream_end(connection, request_id, codec::RpcStatus::METHOD_NOT_FOUND);
+        }
+        auto state = std::make_shared<ServerStream::State>();
+        state->service.assign(service_name);
+        state->method.assign(frame.method_name.as_string_view());
+        state->request_id = request_id;
+        state->connection_id = connection.id();
+        state->manager = endpoint.manager;
+        state->reactor = endpoint.reactor;
+        // A START may carry the first message, which saves a round trip for the common
+        // case of a request that streams its answer. It enters the queue like any other
+        // message so the handler never has to know where it came from.
+        if (frame.payload.size() > 0) {
+            state->bytes_in = frame.payload.size();
+            state->incoming.emplace_back(frame.payload);
+        }
+        if (!register_stream(state)) {
+            note_failure(counters);
+            TINYRPC_LOG_WARN("connection id=%llu is at its stream limit of %zu", connection.id(),
+                             RPC_STREAM_MAX_PER_CONNECTION);
+            return send_stream_end(connection, request_id, codec::RpcStatus::OVERLOADED);
+        }
+        note_request(counters);
+        const std::uint32_t delay_ms = frame.metadata.deadline_unix_ms.has_value()
+                                           ? deadline_delay_ms(*frame.metadata.deadline_unix_ms)
+                                           : RPC_STREAM_DEFAULT_DEADLINE_MS;
+        (void)endpoint.manager->schedule_timer(
+            delay_ms, [this, connection_id = connection.id(), request_id]() {
+                (void)drop_stream(connection_id, request_id, ErrorCode::DEADLINE_EXCEEDED);
+            });
+        dispatch_stream(state, entry->stream_handler);
+        return true;
+    }
+
+    // Reactor thread: one message of an open stream, queued for the handler that is
+    // waiting for it.
+    bool handle_stream_message(Connection& connection, const codec::Frame& frame) {
+        const std::shared_ptr<ServerStream::State> state =
+            find_stream(connection.id(), frame.header.request_id);
+        if (state == nullptr) {
+            // A message for a stream that is already over is what a peer that crossed with
+            // a cancel looks like. Dropped rather than treated as a protocol error: one
+            // stream's race must not take the other streams on that connection with it.
+            TINYRPC_LOG_DEBUG("connection id=%llu sent a message for unknown stream id=%llu",
+                              connection.id(), frame.header.request_id);
+            return true;
+        }
+        const std::size_t size = frame.payload.size();
+        bool over_budget = false;
+        bool over_queue = false;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->failure != ErrorCode::OK || state->finished || state->input_closed) {
+                return true;
+            }
+            over_budget = state->bytes_in + size > RPC_STREAM_MAX_TOTAL_BYTES;
+            over_queue = state->incoming.size() >= RPC_STREAM_BUFFERED_MESSAGES;
+            if (!over_budget && !over_queue) {
+                state->bytes_in += size;
+                state->incoming.emplace_back(frame.payload);
+            }
+        }
+        if (over_budget) {
+            TINYRPC_LOG_WARN("stream id=%llu went over its %zu byte budget",
+                             frame.header.request_id, RPC_STREAM_MAX_TOTAL_BYTES);
+            (void)drop_stream(connection.id(), frame.header.request_id,
+                              ErrorCode::RESOURCE_EXHAUSTED);
+            return true;
+        }
+        if (over_queue) {
+            // This is the whole of this version's backpressure: a reader this far behind
+            // has its stream cancelled instead of being allowed to grow a queue without a
+            // bound. Credit based flow control is a later change.
+            TINYRPC_LOG_WARN("stream id=%llu is more than %zu messages behind",
+                             frame.header.request_id, RPC_STREAM_BUFFERED_MESSAGES);
+            (void)drop_stream(connection.id(), frame.header.request_id, ErrorCode::OVERLOADED);
+            return true;
+        }
+        state->ready.notify_one();
+        return true;
+    }
+
+    // Reactor thread: the peer will send no more messages. The stream stays open, because
+    // the handler may still have answers to write for what it already read.
+    bool handle_stream_end(Connection& connection, const codec::Frame& frame) {
+        const std::shared_ptr<ServerStream::State> state =
+            find_stream(connection.id(), frame.header.request_id);
+        if (state == nullptr) {
+            TINYRPC_LOG_DEBUG("connection id=%llu ended unknown stream id=%llu", connection.id(),
+                              frame.header.request_id);
+            return true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->input_closed = true;
+        }
+        state->ready.notify_all();
+        return true;
+    }
+
+    // Writes a STREAM_END. Reactor thread only, and the only place that spells the frame
+    // out, so every exit from a stream looks the same to the peer.
+    bool send_stream_end(Connection& connection, std::uint64_t request_id,
+                         codec::RpcStatus status) {
+        codec::FrameHeader header;
+        header.type = codec::MessageType::STREAM_END;
+        header.status = status;
+        header.request_id = request_id;
+        const Buffer empty;
+        return connection.send_frame(header, BufferView{}, BufferView{}, empty.view()).has_value();
+    }
+
+    std::shared_ptr<ServerStream::State> find_stream(std::uint64_t connection_id,
+                                                     std::uint64_t request_id) const {
+        std::lock_guard<std::mutex> lock(streams_mutex_);
+        const auto connection = streams_.find(connection_id);
+        if (connection == streams_.end()) {
+            return nullptr;
+        }
+        const auto stream = connection->second.find(request_id);
+        return stream == connection->second.end() ? nullptr : stream->second;
+    }
+
+    // Adds a stream to the registry, unless the connection already holds its share. The
+    // cap is per connection, so one peer cannot fill the registry on its own.
+    bool register_stream(const std::shared_ptr<ServerStream::State>& state) {
+        std::lock_guard<std::mutex> lock(streams_mutex_);
+        auto& per_connection = streams_[state->connection_id];
+        if (per_connection.size() >= RPC_STREAM_MAX_PER_CONNECTION) {
+            if (per_connection.empty()) {
+                streams_.erase(state->connection_id);
+            }
+            return false;
+        }
+        per_connection[state->request_id] = state;
+        return true;
+    }
+
+    // Removes a stream from the registry and ends it, telling the peer `error`. Any thread:
+    // the state carries its own mutex and the END frame is posted to the reactor. Returns
+    // false when the stream was already gone, which is what a second cancel finds.
+    bool drop_stream(std::uint64_t connection_id, std::uint64_t request_id, ErrorCode error) {
+        std::shared_ptr<ServerStream::State> state;
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex_);
+            const auto connection = streams_.find(connection_id);
+            if (connection == streams_.end()) {
+                return false;
+            }
+            const auto stream = connection->second.find(request_id);
+            if (stream == connection->second.end()) {
+                return false;
+            }
+            state = stream->second;
+            connection->second.erase(stream);
+            if (connection->second.empty()) {
+                streams_.erase(connection);
+            }
+        }
+        fail_stream(state, error);
+        return true;
+    }
+
+    // Forgets a stream without ending it, for the case where the handler already wrote its
+    // own END. Kept apart from drop_stream so "the answer is written" and "the answer is
+    // this error" cannot be confused.
+    void forget_stream(std::uint64_t connection_id, std::uint64_t request_id) {
+        std::lock_guard<std::mutex> lock(streams_mutex_);
+        const auto connection = streams_.find(connection_id);
+        if (connection == streams_.end()) {
+            return;
+        }
+        connection->second.erase(request_id);
+        if (connection->second.empty()) {
+            streams_.erase(connection);
+        }
+    }
+
+    // Ends every stream, which is what shutdown needs: a handler parked in recv() would
+    // otherwise keep the worker pool from being joined until the stream's own deadline.
+    void cancel_all_streams() {
+        std::vector<std::shared_ptr<ServerStream::State>> doomed;
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex_);
+            for (auto& connection : streams_) {
+                for (auto& entry : connection.second) {
+                    doomed.push_back(std::move(entry.second));
+                }
+            }
+            streams_.clear();
+        }
+        for (const std::shared_ptr<ServerStream::State>& state : doomed) {
+            fail_stream(state, ErrorCode::RPC_CANCELLED);
+        }
+    }
+
+    // Releases everything a vanished connection held. Wired as the connection manager's
+    // close hook: without it a stream whose peer dropped would keep its slot until the
+    // deadline, and a client that reconnects in a loop could pile them up.
+    void drop_connection_streams(std::uint64_t connection_id) {
+        std::vector<std::shared_ptr<ServerStream::State>> doomed;
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex_);
+            const auto connection = streams_.find(connection_id);
+            if (connection == streams_.end()) {
+                return;
+            }
+            for (auto& entry : connection->second) {
+                doomed.push_back(std::move(entry.second));
+            }
+            streams_.erase(connection);
+        }
+        for (const std::shared_ptr<ServerStream::State>& state : doomed) {
+            fail_stream(state, ErrorCode::CONNECTION_CLOSED);
+        }
+    }
+
+    // Marks a stream unusable and tells the peer why, exactly once. Both halves matter: the
+    // flag wakes a handler parked in recv(), and the END is the only way the peer learns
+    // that its stream is over rather than merely quiet.
+    void fail_stream(const std::shared_ptr<ServerStream::State>& state, ErrorCode error) {
+        codec::FrameHeader header;
+        header.type = codec::MessageType::STREAM_END;
+        header.status = codec::to_rpc_status(error);
+        std::shared_ptr<ConnectionManager> manager;
+        EpollReactor* reactor = nullptr;
+        std::uint64_t connection_id = 0;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->failure != ErrorCode::OK || state->finished) {
+                return;
+            }
+            state->failure = error;
+            // This END is the stream's exit, so the handler's own end() must not add a
+            // second one when it notices the failure and returns.
+            state->finished = true;
+            manager = state->manager.lock();
+            reactor = state->reactor;
+            connection_id = state->connection_id;
+            header.request_id = state->request_id;
+        }
+        state->ready.notify_all();
+        if (manager == nullptr || reactor == nullptr) {
+            return;
+        }
+        reactor->post([manager = std::move(manager), connection_id, header]() {
+            (void)manager->send_response(connection_id, header, BufferView{}, BufferView{},
+                                         BufferView{});
+        });
+    }
+
+    // Hands the stream to a worker. The task owns the handler for the length of the call
+    // and ends the stream with OK when the handler returns without a verdict, which makes
+    // "the handler ran out of items" and "the handler called finish()" the same thing to
+    // the peer.
+    void dispatch_stream(const std::shared_ptr<ServerStream::State>& state,
+                         const std::shared_ptr<StreamHandler>& handler) {
+        const std::uint64_t connection_id = state->connection_id;
+        const std::uint64_t request_id = state->request_id;
+        if (workers_ == nullptr) {
+            (void)drop_stream(connection_id, request_id, ErrorCode::OVERLOADED);
+            return;
+        }
+        const Expected<void> queued = workers_->submit([this, handler, state]() {
+            ServerStream stream(state);
+            (*handler)(stream);
+            (void)stream.finish();
+            forget_stream(state->connection_id, state->request_id);
+        });
+        if (!queued) {
+            TINYRPC_LOG_WARN("worker pool rejected stream id=%llu", request_id);
+            (void)drop_stream(connection_id, request_id, ErrorCode::OVERLOADED);
+        }
     }
 
     // Requests running off the reactor, so a cancel can reach the handler that is running
@@ -1064,6 +1566,15 @@ private:
         }
         if (frame.header.type == codec::MessageType::STREAM_CANCEL) {
             return handle_cancel(connection, frame);
+        }
+        if (frame.header.type == codec::MessageType::STREAM_START) {
+            return handle_stream_start(connection, endpoint, frame);
+        }
+        if (frame.header.type == codec::MessageType::STREAM_MESSAGE) {
+            return handle_stream_message(connection, frame);
+        }
+        if (frame.header.type == codec::MessageType::STREAM_END) {
+            return handle_stream_end(connection, frame);
         }
         if (frame.header.type != codec::MessageType::UNARY_REQUEST) {
             TINYRPC_LOG_WARN("connection id=%llu sent a non unary request frame", connection.id());
@@ -1524,6 +2035,14 @@ private:
     std::unordered_map<std::uint64_t,
                        std::unordered_map<std::uint64_t, std::weak_ptr<RequestContext::State>>>
         inflight_;
+    // Open streams, per connection, held strongly because the registry is what keeps a
+    // stream alive while its handler is parked between messages. Guarded separately from
+    // the inflight table: a stream lives for as long as its handler runs, and the two are
+    // updated from different places.
+    mutable std::mutex streams_mutex_;
+    std::unordered_map<std::uint64_t,
+                       std::unordered_map<std::uint64_t, std::shared_ptr<ServerStream::State>>>
+        streams_;
     // Copied out of Options at construction: the chain is read on every request and
     // never mutated afterwards, so a request pays a vector walk and no lock.
     InterceptorChain interceptors_;
