@@ -324,6 +324,14 @@ public:
     // cancelling from the completion of the very request it guards is safe.
     bool cancel_timer(std::uint64_t id) { return id != 0 && wheel_.cancel(id); }
 
+    // Called once for every connection that goes away, with the id it had. The server uses
+    // it to release the streams that connection owned: without it a stream whose peer
+    // vanished would sit in the registry until its deadline.
+    //
+    // Reactor thread only: it is what erases the connection, so a hook that walks the
+    // reactor's own structures runs where they cannot change under it.
+    void set_close_hook(std::function<void(std::uint64_t)> hook) { close_hook_ = std::move(hook); }
+
 private:
     static Options normalize(Options options) {
         if (options.max_connections == 0) {
@@ -433,8 +441,15 @@ private:
 
     std::unordered_map<std::uint64_t, std::unique_ptr<Connection>>::iterator erase_connection(
         std::unordered_map<std::uint64_t, std::unique_ptr<Connection>>::iterator iterator) {
+        const std::uint64_t id = iterator->first;
         auto next = connections_.erase(iterator);
         live_.fetch_sub(1, std::memory_order_relaxed);
+        // Whoever keeps per connection state is told here, before anything else can
+        // recycle the id. The hook runs on the reactor thread, the one place a connection
+        // is created and destroyed, so an implementation may walk its own structures.
+        if (close_hook_) {
+            close_hook_(id);
+        }
         return next;
     }
 
@@ -457,6 +472,7 @@ private:
 
     EpollReactor& reactor_;
     Connection::FrameHandler handler_;
+    std::function<void(std::uint64_t)> close_hook_;
     Options options_;
     std::unique_ptr<detail::AcceptHandler> acceptor_;
     std::unique_ptr<detail::PeriodicTimer> clock_;

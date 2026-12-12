@@ -580,16 +580,14 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
 // the block tighter than the library does not have to fork the decoder.
 //
 // The header is assumed to come from decode_frame_header(), so its message type,
-// reserved flags, status and frame_size bound are already validated; only the
-// streaming and END_STREAM rejection that the header check leaves to this layer
-// is re-applied here, plus the routing a PING must not carry.
+// reserved flags, status and frame_size bound are already validated; the END_STREAM
+// rejection and the per type shape rules of the body are what this layer decides.
 inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
                                     std::size_t metadata_bound = RPC_METADATA_MAX_SIZE) noexcept {
-    // Version 3 reuses one of the reserved streaming types as a control frame: a cancel
-    // names an id and carries nothing else, so it is a whole message rather than the
-    // first frame of a stream. The rest of the reserved set stays unsupported.
-    if ((is_stream_message_type(header.type) && header.type != MessageType::STREAM_CANCEL) ||
-        (header.flags & static_cast<std::uint8_t>(FrameFlags::END_STREAM)) != 0U) {
+    // A stream ends with a STREAM_END frame, not with this flag. One way to say "done" is
+    // what keeps a half-closed peer unambiguous, so the bit stays refused rather than
+    // becoming a second, weaker spelling of the same thing.
+    if ((header.flags & static_cast<std::uint8_t>(FrameFlags::END_STREAM)) != 0U) {
         return ErrorCode::UNSUPPORTED_FRAME_TYPE;
     }
     if (header.frame_size > input.size()) {
@@ -657,6 +655,23 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
         return ErrorCode::LIMIT_EXCEEDED;
     }
 
+    // Streaming frames. START opens a stream, so it carries the routing a unary request
+    // carries. MESSAGE and END name the stream only by request id: the names already
+    // travelled with START, and repeating them on every chunk would tax exactly the small
+    // frames that make streaming worth doing.
+    if (header.type == MessageType::STREAM_START && (service_name.empty() || method_name.empty())) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
+    if ((header.type == MessageType::STREAM_MESSAGE || header.type == MessageType::STREAM_END) &&
+        (!service_name.empty() || !method_name.empty() || has_metadata_flag(header))) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
+    // END is a state change and nothing else. A payload on it would be a message the peer
+    // meant to send before closing, so it is refused instead of being read as data.
+    if (header.type == MessageType::STREAM_END && !body.empty()) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
+
     Frame frame;
     frame.header = header;
     frame.encoded = input.first(header.frame_size);
@@ -669,8 +684,8 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
 
 // Decodes and validates one complete frame.
 //
-// Streaming frames are recognized but rejected with UNSUPPORTED_FRAME_TYPE so a
-// v1 server never misinterprets a future peer and never crashes.
+// Streaming frames are decoded like any other: what a stream means across frames is the
+// connection's business, not the decoder's.
 inline Expected<Frame> decode_frame(BufferView input) noexcept {
     const Expected<FrameHeader> parsed_header = decode_frame_header(input);
     if (!parsed_header) {
@@ -704,8 +719,20 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
                                    BufferView service_name, BufferView method_name,
                                    BufferView payload, Buffer& output,
                                    std::size_t metadata_bound = RPC_METADATA_MAX_SIZE) {
-    if (is_stream_message_type(header.type) && header.type != MessageType::STREAM_CANCEL) {
-        return ErrorCode::UNSUPPORTED_FRAME_TYPE;
+    // Streaming frames are encodable, under the same shape rules the decoder enforces: a
+    // START carries the routing, a MESSAGE carries only the id, and an END carries a status
+    // and nothing else. Checked here as well so a sender cannot write a frame its own
+    // decoder would refuse.
+    if (header.type == MessageType::STREAM_START &&
+        (service_name.size() == 0 || method_name.size() == 0)) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    if ((header.type == MessageType::STREAM_MESSAGE || header.type == MessageType::STREAM_END) &&
+        (service_name.size() != 0 || method_name.size() != 0)) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    if (header.type == MessageType::STREAM_END && payload.size() != 0) {
+        return ErrorCode::INVALID_ARGUMENT;
     }
     if ((header.flags & RPC_FRAME_RESERVED_FLAGS_MASK) != 0U) {
         return ErrorCode::INVALID_ARGUMENT;

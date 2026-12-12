@@ -117,6 +117,32 @@ inline constexpr int RPC_GZIP_WINDOW_BITS = 15;
 inline constexpr int RPC_LZ4_LEVEL = RPC_COMPRESSION_LEVEL_MIN;
 inline constexpr int RPC_LZ4_LEVEL_MIN = RPC_COMPRESSION_LEVEL_MIN;
 inline constexpr int RPC_LZ4_LEVEL_MAX = 9;
+
+// ---------------------------------------------------------------------------
+// Streaming limits
+// ---------------------------------------------------------------------------
+// One stream is one request id reused for every frame of the stream, so the id space is
+// shared with unary calls: a stream is not a separate connection, it is a long-lived call.
+//
+// The per connection cap is what keeps a peer from turning one socket into thousands of
+// streams; it is deliberately far below the request id space and above what a fan-out
+// handler needs.
+inline constexpr std::size_t RPC_STREAM_MAX_PER_CONNECTION = 32;
+// Total payload bytes both directions of one stream may carry. A stream is bounded work,
+// so a peer that keeps sending is refused instead of being allowed to hold memory for as
+// long as it likes.
+inline constexpr std::size_t RPC_STREAM_MAX_TOTAL_BYTES = 8U * 1024U * 1024U;
+// How many messages a receiver buffers before it stops accepting more. This is the whole
+// of this version's backpressure: a reader that falls this far behind has its stream
+// cancelled with OVERLOADED rather than the queue growing without a bound. Credit based
+// flow control, where the reader tells the writer how much room it has, is a later change.
+inline constexpr std::size_t RPC_STREAM_BUFFERED_MESSAGES = 64;
+// How long a stream may live when its START frame carried no deadline. A stream is one
+// call, so one deadline covers it: the reactor arms a timer when the stream opens, and
+// when it fires the stream is ended with DEADLINE_EXCEEDED instead of pinning a worker
+// and a registry slot for as long as the peer stays quiet.
+inline constexpr std::uint32_t RPC_STREAM_DEFAULT_DEADLINE_MS = 30'000;
+
 // lz4's block format carries no length and no magic, so the block this protocol writes is
 // four little endian bytes of original size followed by the block itself.
 inline constexpr std::size_t RPC_LZ4_SIZE_PREFIX = 4;

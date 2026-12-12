@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -168,6 +169,206 @@ public:
     }
 
     bool compression_active() const noexcept { return compression_agreed(); }
+
+    // One open stream, as the caller sees it. The same shape as the server's handle: shared
+    // state plus the channel that fills it, because the thread that receives a message is
+    // not the thread that waits for it in recv().
+    //
+    // A stream borrows its channel: it must not outlive it. Closing the channel fails every
+    // stream on it, so the only way to get a dangling one is to destroy the channel with a
+    // stream still in scope.
+    class Stream {
+    public:
+        Stream(Stream&& other) noexcept
+            : channel_(other.channel_), state_(std::move(other.state_)) {
+            other.channel_ = nullptr;
+        }
+
+        Stream& operator=(Stream&& other) noexcept {
+            if (this != &other) {
+                cancel();
+                channel_ = other.channel_;
+                state_ = std::move(other.state_);
+                other.channel_ = nullptr;
+            }
+            return *this;
+        }
+
+        Stream(const Stream&) = delete;
+        Stream& operator=(const Stream&) = delete;
+
+        // Cancels what is still open. gRPC's rule, kept here: a stream that goes out of
+        // scope without being finished is a stream nobody is reading, and leaving it open
+        // would hold a server handler slot until its deadline.
+        ~Stream() { cancel(); }
+
+        // Sends one message. Refused once the stream is over in either direction.
+        Expected<void> send(BufferView payload) {
+            return push(codec::MessageType::STREAM_MESSAGE, payload);
+        }
+
+        // Says the caller is done sending. The stream stays readable, because a half close
+        // is exactly what a caller that streams its request and reads one answer wants.
+        Expected<void> finish() { return push(codec::MessageType::STREAM_END, BufferView{}); }
+
+        // Waits for the next message. True when one arrived, false when the server ended the
+        // stream cleanly, and an error when it ended with one: the status travels on the END
+        // frame, so a failed stream reads like a failed call.
+        Expected<bool> recv(Buffer& out) {
+            if (channel_ == nullptr || state_ == nullptr) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> lock(state_->mutex);
+                    if (!state_->incoming.empty()) {
+                        out = std::move(state_->incoming.front());
+                        state_->incoming.pop_front();
+                        return true;
+                    }
+                    // Copied out from under the lock so the check and the read are the same
+                    // value, the way the blocking calls already do it.
+                    const std::optional<ErrorCode> failure = state_->failure;
+                    if (failure.has_value()) {
+                        return *failure;
+                    }
+                    if (state_->input_closed) {
+                        return false;
+                    }
+                }
+                if (Clock::now() >= state_->deadline) {
+                    return ErrorCode::DEADLINE_EXCEEDED;
+                }
+                channel_->pump_or_wait(state_->deadline);
+            }
+        }
+
+        // Ends the stream now, telling the server to stop. Best effort by design: the caller
+        // that cancels has nobody left to report a write error to.
+        void cancel() {
+            if (channel_ == nullptr || state_ == nullptr) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                if (state_->failure.has_value() ||
+                    (state_->input_closed && state_->output_closed)) {
+                    return;
+                }
+                state_->failure = ErrorCode::RPC_CANCELLED;
+            }
+            channel_->cancel_stream(state_->request_id);
+        }
+
+        std::uint64_t request_id() const noexcept {
+            return state_ == nullptr ? 0 : state_->request_id;
+        }
+
+    private:
+        friend class RpcChannel;
+
+        struct State {
+            std::mutex mutex;
+            std::deque<Buffer> incoming;
+            // Why the stream stopped being readable, empty while it is healthy. The peer's
+            // END status lands here too, so a failed stream and a failed call answer alike.
+            std::optional<ErrorCode> failure;
+            // The peer sent END: no more messages, but sending is still allowed.
+            bool input_closed = false;
+            // This side sent END, so send() has nothing more to carry.
+            bool output_closed = false;
+            std::uint64_t request_id = 0;
+            Clock::time_point deadline;
+        };
+
+        Stream(RpcChannel* channel, std::shared_ptr<State> state)
+            : channel_(channel), state_(std::move(state)) {}
+
+        Expected<void> push(codec::MessageType type, BufferView payload) {
+            if (channel_ == nullptr || state_ == nullptr) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            if (payload.size() > RPC_FRAME_MAX_PAYLOAD_SIZE) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            std::uint64_t request_id = 0;
+            Clock::time_point deadline;
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                const std::optional<ErrorCode> failure = state_->failure;
+                if (failure.has_value()) {
+                    return *failure;
+                }
+                if (state_->output_closed) {
+                    return ErrorCode::INVALID_ARGUMENT;
+                }
+                request_id = state_->request_id;
+                deadline = state_->deadline;
+                if (type == codec::MessageType::STREAM_END) {
+                    state_->output_closed = true;
+                }
+            }
+            return channel_->send_stream_frame(type, request_id, payload, deadline);
+        }
+
+        RpcChannel* channel_ = nullptr;
+        std::shared_ptr<State> state_;
+    };
+
+    // Opens a stream. `first`, when it carries bytes, rides along with the START frame so a
+    // caller that opens with a request needs one round trip instead of two. `timeout_ms` of
+    // zero means the channel's default, and it bounds the whole stream: the server arms its
+    // own timer from the same value, so both sides give up at the same moment.
+    Expected<Stream> open_stream(std::string_view service, std::string_view method,
+                                 BufferView first = BufferView{}, std::uint32_t timeout_ms = 0) {
+        const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
+        const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget);
+        {
+            std::lock_guard<std::mutex> connect(connect_mutex_);
+            const Expected<void> connected = ensure_connected(deadline);
+            if (!connected) {
+                return connected.error();
+            }
+            const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
+            if (!negotiated) {
+                return negotiated.error();
+            }
+        }
+
+        auto state = std::make_shared<Stream::State>();
+        state->deadline = deadline;
+        codec::FrameHeader header;
+        header.type = codec::MessageType::STREAM_START;
+        const codec::FrameMetadata metadata = call_metadata(budget, codec::TraceId{}, 0);
+        Buffer encoded;
+        {
+            std::lock_guard<std::mutex> send(send_mutex_);
+            if (stream_count() >= RPC_STREAM_MAX_PER_CONNECTION) {
+                return ErrorCode::OVERLOADED;
+            }
+            const std::uint64_t request_id = next_request_id_++;
+            header.request_id = request_id;
+            const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
+                                                              BufferView(method), first, encoded);
+            if (!framed) {
+                return framed.error();
+            }
+            state->request_id = request_id;
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex_);
+                streams_.emplace(request_id, state);
+            }
+            const Expected<void> sent = send_all(encoded.view(), deadline);
+            if (!sent) {
+                // A half written START leaves the connection unusable for everyone, which
+                // is what close() says: not just this stream is lost.
+                forget_stream(request_id);
+                close();
+                return sent.error();
+            }
+        }
+        return Stream(this, std::move(state));
+    }
 
 private:
     codec::TraceId call_trace_id() const {
@@ -420,6 +621,12 @@ private:
     }
 
     ErrorCode dispatch(const codec::Frame& frame) {
+        // Streaming frames belong to the streams on this connection, not to the request
+        // slots: the id space is shared, the tables are not.
+        if (frame.header.type == codec::MessageType::STREAM_MESSAGE ||
+            frame.header.type == codec::MessageType::STREAM_END) {
+            return dispatch_stream_frame(frame);
+        }
         if (frame.header.type != codec::MessageType::UNARY_RESPONSE) {
             TINYRPC_LOG_WARN("connection answered with frame type=%u while calls were in flight",
                              static_cast<unsigned>(frame.header.type));
@@ -546,11 +753,116 @@ private:
         pending_.erase(request_id);
     }
 
+    // One frame of an open stream: a message for its queue, or the END that says how the
+    // stream finished. A frame for an id that is no longer in the table is dropped, which
+    // is what a peer that raced a local cancel produces.
+    ErrorCode dispatch_stream_frame(const codec::Frame& frame) {
+        std::shared_ptr<Stream::State> state;
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            const auto found = streams_.find(frame.header.request_id);
+            if (found == streams_.end()) {
+                TINYRPC_LOG_DEBUG("connection sent a stream frame for id=%llu, which is not open",
+                                  frame.header.request_id);
+                return ErrorCode::OK;
+            }
+            state = found->second;
+            if (frame.header.type == codec::MessageType::STREAM_END) {
+                streams_.erase(found);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->failure.has_value() || state->input_closed) {
+                return ErrorCode::OK;
+            }
+            if (frame.header.type == codec::MessageType::STREAM_END) {
+                state->input_closed = true;
+                const Expected<void> status = check_status(frame.header.status);
+                if (!status) {
+                    state->failure = status.error();
+                }
+            } else if (frame.payload.size() > 0) {
+                // Stream messages travel plain in this version: a compressed one would need
+                // a decompression budget per stream to keep backpressure meaningful, and the
+                // frame that carries it is usually the small one compression cannot help.
+                state->incoming.emplace_back(frame.payload);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            ++progress_generation_;
+        }
+        progress_.notify_all();
+        return ErrorCode::OK;
+    }
+
+    // Counts the open streams without taking the table lock twice.
+    std::size_t stream_count() {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        return streams_.size();
+    }
+
+    void forget_stream(std::uint64_t request_id) {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        streams_.erase(request_id);
+    }
+
+    // Drops a stream from the table and tells the server to stop working on it. The local
+    // state is marked first, so a frame that arrives in the meantime is ignored instead of
+    // resurrecting a stream nobody reads.
+    void cancel_stream(std::uint64_t request_id) {
+        forget_stream(request_id);
+        cancel(request_id);
+    }
+
+    // Sends one frame of a stream: a message or the END that half closes it. Same rule as
+    // every other write on this channel: one frame at a time, under the send lock.
+    Expected<void> send_stream_frame(codec::MessageType type, std::uint64_t request_id,
+                                     BufferView payload, Clock::time_point deadline) {
+        codec::FrameHeader header;
+        header.type = type;
+        header.request_id = request_id;
+        Buffer encoded;
+        const Expected<void> framed =
+            codec::encode_frame(header, BufferView{}, BufferView{}, payload, encoded);
+        if (!framed) {
+            return framed.error();
+        }
+        std::lock_guard<std::mutex> send(send_mutex_);
+        if (!socket_.valid()) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        return send_all(encoded.view(), deadline);
+    }
+
+    // Reads for whoever is waiting, or waits for the thread that holds the read lock to make
+    // progress. One connection has one reader at a time, the same rule the blocking calls
+    // follow, so a stream needs no reader thread of its own.
+    void pump_or_wait(Clock::time_point deadline) {
+        std::unique_lock<std::mutex> reader(read_mutex_, std::try_to_lock);
+        if (reader.owns_lock()) {
+            const ErrorCode outcome = pump_once();
+            reader.unlock();
+            if (outcome != ErrorCode::OK) {
+                fail_all(outcome);
+                close();
+            }
+            return;
+        }
+        std::unique_lock<std::mutex> lock(pending_mutex_);
+        const std::uint64_t observed = progress_generation_;
+        progress_.wait_until(lock, deadline,
+                             [this, observed] { return progress_generation_ != observed; });
+    }
+
     void fail_all(ErrorCode error) noexcept {
         std::unordered_map<std::uint64_t, std::shared_ptr<Pending>> failed;
+        std::unordered_map<std::uint64_t, std::shared_ptr<Stream::State>> streams;
         {
             std::lock_guard<std::mutex> lock(pending_mutex_);
             failed.swap(pending_);
+            streams.swap(streams_);
         }
         for (auto& entry : failed) {
             {
@@ -560,6 +872,15 @@ private:
                 }
                 entry.second->done = true;
                 entry.second->error = error;
+            }
+        }
+        // Open streams die with the connection for the same reason: their reader has no
+        // socket left to wait on, and telling them now beats each one finding out at its
+        // own deadline.
+        for (auto& entry : streams) {
+            std::lock_guard<std::mutex> lock(entry.second->mutex);
+            if (!entry.second->failure.has_value()) {
+                entry.second->failure = error;
             }
         }
         {
@@ -883,6 +1204,9 @@ private:
     std::condition_variable progress_;
     std::uint64_t progress_generation_ = 0;
     std::unordered_map<std::uint64_t, std::shared_ptr<Pending>> pending_;
+    // The streams this channel has open, keyed like pending_ because the two share the id
+    // space: one call, one id, one entry in exactly one of the two tables.
+    std::unordered_map<std::uint64_t, std::shared_ptr<Stream::State>> streams_;
     std::unordered_map<std::uint64_t, Clock::time_point> cancelled_;
     // Elects the single reader of incoming_ per frame. Held only while that reader is
     // inside pump_once, so it is a turnstile rather than a gate on the connection.
