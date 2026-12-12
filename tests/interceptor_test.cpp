@@ -1,0 +1,248 @@
+#include "tinyrpc/rpc/interceptor.hpp"
+
+#include <gtest/gtest.h>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/util/buffer.hpp"
+
+namespace {
+
+using tinyrpc::Buffer;
+using tinyrpc::ErrorCode;
+using tinyrpc::Expected;
+using tinyrpc::rpc::AuditRecord;
+using tinyrpc::rpc::AuthOptions;
+using tinyrpc::rpc::CallContext;
+using tinyrpc::rpc::caller_identity_of;
+using tinyrpc::rpc::ConcurrencyLimiter;
+using tinyrpc::rpc::Credential;
+using tinyrpc::rpc::InterceptorChain;
+using tinyrpc::rpc::make_audit_interceptor;
+using tinyrpc::rpc::make_auth_interceptor;
+using tinyrpc::rpc::make_limit_interceptor;
+using tinyrpc::rpc::Next;
+
+// The state one call would have: metadata a link may edit, and a request it may read.
+// Declared in this order because the context holds a reference to the metadata.
+struct Scope {
+    tinyrpc::codec::FrameMetadata metadata;
+    Buffer request;
+    CallContext context{"Echo", "Echo", metadata, request.view()};
+};
+
+Expected<Buffer> answer(std::string_view text) {
+    Buffer response;
+    response.append(text);
+    return response;
+}
+
+AuthOptions one_credential() {
+    AuthOptions options;
+    options.credentials.push_back(Credential{"t-1", "svc-a"});
+    return options;
+}
+
+// The outermost link runs first and the innermost last, and each one sees the answer on
+// the way back: that pair is what an audit link depends on.
+TEST(InterceptorChainTest, RunsLinksInTheOrderTheyWereAdded) {
+    std::vector<int> order;
+    InterceptorChain chain;
+    chain.add([&order](CallContext&, const Next& next) {
+        order.push_back(1);
+        Expected<Buffer> outcome = next();
+        order.push_back(4);
+        return outcome;
+    });
+    chain.add([&order](CallContext&, const Next& next) {
+        order.push_back(2);
+        Expected<Buffer> outcome = next();
+        order.push_back(3);
+        return outcome;
+    });
+    EXPECT_EQ(chain.size(), 2U);
+
+    Scope scope;
+    const auto outcome = chain.invoke(scope.context, [] { return answer("ok"); });
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_EQ(outcome.value().to_string(), "ok");
+    EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 4}));
+}
+
+// A link that answers without calling next is how a refusal costs nothing: the handler
+// and every link inside it must not run.
+TEST(InterceptorChainTest, StopsAtTheLinkThatAnswers) {
+    InterceptorChain chain;
+    chain.add(
+        [](CallContext&, const Next&) { return Expected<Buffer>(ErrorCode::UNAUTHENTICATED); });
+    bool inner_ran = false;
+    chain.add([&inner_ran](CallContext&, const Next& next) {
+        inner_ran = true;
+        return next();
+    });
+
+    Scope scope;
+    bool tail_ran = false;
+    const auto outcome = chain.invoke(scope.context, [&tail_ran] {
+        tail_ran = true;
+        return answer("never");
+    });
+    ASSERT_FALSE(outcome.has_value());
+    EXPECT_EQ(outcome.error(), ErrorCode::UNAUTHENTICATED);
+    EXPECT_FALSE(inner_ran);
+    EXPECT_FALSE(tail_ran);
+}
+
+TEST(InterceptorChainTest, CallsTheTailDirectlyWhenEmpty) {
+    InterceptorChain chain;
+    EXPECT_TRUE(chain.empty());
+    Scope scope;
+    const auto outcome = chain.invoke(scope.context, [] { return answer("plain"); });
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_EQ(outcome.value().to_string(), "plain");
+}
+
+// A tag added by one link is visible to the next one and to whatever frames the block:
+// that is the whole mechanism a credential travels by.
+TEST(InterceptorChainTest, ALinkCanAddATagTheRestOfTheChainSees) {
+    InterceptorChain chain;
+    chain.add([](CallContext& context, const Next& next) {
+        context.metadata.auth_token = std::string("t-1");
+        return next();
+    });
+    std::string seen;
+    chain.add([&seen](CallContext& context, const Next& next) {
+        seen = context.metadata.auth_token.value_or(std::string());
+        return next();
+    });
+
+    Scope scope;
+    ASSERT_TRUE(chain.invoke(scope.context, [] { return answer("ok"); }).has_value());
+    EXPECT_EQ(seen, "t-1");
+    EXPECT_EQ(scope.metadata.auth_token, "t-1");
+}
+
+TEST(InterceptorAuthTest, NamesTheCallerOfAKnownCredential) {
+    InterceptorChain chain;
+    chain.add(make_auth_interceptor(one_credential()));
+
+    Scope scope;
+    scope.metadata.auth_token = std::string("t-1");
+    ASSERT_TRUE(chain.invoke(scope.context, [] { return answer("ok"); }).has_value());
+    EXPECT_EQ(caller_identity_of(scope.context), "svc-a");
+}
+
+TEST(InterceptorAuthTest, RefusesAnUnknownOrMissingCredential) {
+    InterceptorChain chain;
+    chain.add(make_auth_interceptor(one_credential()));
+
+    Scope unknown;
+    unknown.metadata.auth_token = std::string("t-2");
+    const auto refused = chain.invoke(unknown.context, [] { return answer("ok"); });
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::UNAUTHENTICATED);
+    EXPECT_EQ(caller_identity_of(unknown.context), "");
+
+    Scope missing;
+    const auto absent = chain.invoke(missing.context, [] { return answer("ok"); });
+    ASSERT_FALSE(absent.has_value());
+    EXPECT_EQ(absent.error(), ErrorCode::UNAUTHENTICATED);
+}
+
+// The rollout case: a server that is not ready to require a credential still resolves
+// one when it is offered, so an audit line has a name for the callers that send one.
+TEST(InterceptorAuthTest, LetsAnAnonymousCallThroughWhenNotRequired) {
+    AuthOptions options = one_credential();
+    options.required = false;
+    InterceptorChain chain;
+    chain.add(make_auth_interceptor(std::move(options)));
+
+    Scope anonymous;
+    ASSERT_TRUE(chain.invoke(anonymous.context, [] { return answer("ok"); }).has_value());
+    EXPECT_EQ(caller_identity_of(anonymous.context), "");
+
+    Scope known;
+    known.metadata.auth_token = std::string("t-1");
+    ASSERT_TRUE(chain.invoke(known.context, [] { return answer("ok"); }).has_value());
+    EXPECT_EQ(caller_identity_of(known.context), "svc-a");
+}
+
+// The record has to name the outcome the caller received, which for a refusal further
+// down the chain is that refusal and not OK.
+TEST(InterceptorAuditTest, RecordsTheOutcomeAndTheCaller) {
+    std::vector<AuditRecord> records;
+    InterceptorChain chain;
+    chain.add(make_auth_interceptor(one_credential()));
+    chain.add(make_audit_interceptor(
+        [&records](const AuditRecord& record) { records.push_back(record); }));
+
+    Scope scope;
+    scope.metadata.auth_token = std::string("t-1");
+    scope.context.connection_id = 9;
+    scope.context.request_id = 77;
+    const auto failed =
+        chain.invoke(scope.context, [] { return Expected<Buffer>(ErrorCode::OVERLOADED); });
+    ASSERT_FALSE(failed.has_value());
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].service, "Echo");
+    EXPECT_EQ(records[0].method, "Echo");
+    EXPECT_EQ(records[0].caller, "svc-a");
+    EXPECT_EQ(records[0].connection_id, 9U);
+    EXPECT_EQ(records[0].request_id, 77U);
+    EXPECT_EQ(records[0].outcome, ErrorCode::OVERLOADED);
+
+    const auto served = chain.invoke(scope.context, [] { return answer("ok"); });
+    ASSERT_TRUE(served.has_value());
+    ASSERT_EQ(records.size(), 2U);
+    EXPECT_EQ(records[1].outcome, ErrorCode::OK);
+}
+
+// Capacity is per method, and a refusal must not consume any of it: a limiter that
+// leaked a slot on the refused path would ratchet itself shut.
+TEST(InterceptorLimitTest, RefusesAboveTheCapAndReturnsTheSlot) {
+    auto limiter = std::make_shared<ConcurrencyLimiter>(1);
+    InterceptorChain chain;
+    chain.add(make_limit_interceptor(limiter));
+
+    Scope scope;
+    bool ran = false;
+    const auto outer = chain.invoke(scope.context, [&] {
+        ran = true;
+        EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+        // A second call to the same method while the first is still inside the chain.
+        const auto inner = chain.invoke(scope.context, [] { return answer("inner"); });
+        EXPECT_FALSE(inner.has_value());
+        EXPECT_EQ(inner.error(), ErrorCode::OVERLOADED);
+        EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+        return answer("outer");
+    });
+    ASSERT_TRUE(outer.has_value());
+    EXPECT_TRUE(ran);
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
+
+    // The other method was never touched by the refusal.
+    EXPECT_EQ(limiter->in_flight("Echo.Other"), 0U);
+}
+
+TEST(InterceptorLimitTest, RefusesEverythingWhenTheCapacityIsZero) {
+    InterceptorChain chain;
+    chain.add(make_limit_interceptor(std::make_shared<ConcurrencyLimiter>(0)));
+
+    Scope scope;
+    bool tail_ran = false;
+    const auto outcome = chain.invoke(scope.context, [&tail_ran] {
+        tail_ran = true;
+        return answer("never");
+    });
+    ASSERT_FALSE(outcome.has_value());
+    EXPECT_EQ(outcome.error(), ErrorCode::OVERLOADED);
+    EXPECT_FALSE(tail_ran);
+}
+
+}  // namespace

@@ -56,6 +56,11 @@ enum class ErrorCode : std::uint16_t {
     CIRCUIT_OPEN = 104,
     NO_AVAILABLE_BACKEND = 105,
     RPC_CANCELLED = 106,
+    // The caller did not prove who it is, or proved it with a credential this
+    // server does not accept. Kept apart from INVALID_ARGUMENT because it is the
+    // one refusal a caller is expected to act on: retrying it unchanged can only
+    // fail again.
+    UNAUTHENTICATED = 107,
 
     // Message serialization errors.
     MESSAGE_INVALID_TAG = 120,
@@ -172,6 +177,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "NO_AVAILABLE_BACKEND";
         case ErrorCode::RPC_CANCELLED:
             return "RPC_CANCELLED";
+        case ErrorCode::UNAUTHENTICATED:
+            return "UNAUTHENTICATED";
         case ErrorCode::MESSAGE_INVALID_TAG:
             return "MESSAGE_INVALID_TAG";
         case ErrorCode::MESSAGE_INVALID_WIRE_TYPE:

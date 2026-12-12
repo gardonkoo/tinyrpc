@@ -1,0 +1,261 @@
+#ifndef TINYRPC_RPC_INTERCEPTOR_HPP
+#define TINYRPC_RPC_INTERCEPTOR_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+
+namespace tinyrpc::rpc {
+
+// Per call state a link may read and change. The same struct serves both sides of a
+// connection: a server fills in service, method, request and the peer's metadata, a
+// client fills in the first and last and lets its links add what they need. `metadata`
+// is a copy owned by the call, so a link that adds a tag cannot reach into a handler's
+// view of what the peer actually sent.
+struct CallContext {
+    CallContext(std::string_view service_name, std::string_view method_name,
+                codec::FrameMetadata& call_metadata, BufferView request_bytes)
+        : service(service_name),
+          method(method_name),
+          metadata(call_metadata),
+          request(request_bytes) {}
+
+    std::string_view service;
+    std::string_view method;
+    codec::FrameMetadata& metadata;
+    BufferView request;
+    std::uint64_t connection_id = 0;
+    std::uint64_t request_id = 0;
+    // Per call scratch space that never travels: an identity a link resolved, a
+    // decision a later link reads. Keys and values are short by construction; a link
+    // that needs more than a line belongs in the metadata or in the payload.
+    std::map<std::string, std::string> attributes;
+};
+
+// The rest of the chain, or the handler when a link is the last one.
+using Next = std::function<Expected<Buffer>()>;
+
+// A link either calls `next` and passes the outcome through, or answers without calling
+// it. It may edit the metadata or the attributes before handing over, and it may answer
+// after `next` returns, which is how a link observes an outcome.
+using Interceptor = std::function<Expected<Buffer>(CallContext&, const Next&)>;
+
+// Order is the order links are added: the first added runs outermost, so an auth link
+// added first refuses before a rate limit link spends a slot on the call.
+class InterceptorChain {
+public:
+    void add(Interceptor link) { links_.push_back(std::move(link)); }
+
+    bool empty() const noexcept { return links_.empty(); }
+
+    std::size_t size() const noexcept { return links_.size(); }
+
+    // Runs the chain around `tail`. Templated rather than taking a Next so a call on an
+    // empty chain — the default everywhere — allocates nothing: the one std::function
+    // per level exists only when there is at least one link to hand it to.
+    template <typename Tail>
+    Expected<Buffer> invoke(CallContext& context, Tail&& tail) const {
+        if (links_.empty()) {
+            return std::forward<Tail>(tail)();
+        }
+        const Next terminal = std::forward<Tail>(tail);
+        return run(0, context, terminal);
+    }
+
+private:
+    Expected<Buffer> run(std::size_t index, CallContext& context, const Next& terminal) const {
+        if (index >= links_.size()) {
+            return terminal();
+        }
+        const Next rest = [this, index, &context, &terminal]() {
+            return run(index + 1, context, terminal);
+        };
+        return links_[index](context, rest);
+    }
+
+    std::vector<Interceptor> links_;
+};
+
+// One credential this server accepts and the name it resolves to. The name is what ends
+// up in an audit line, so it should be a stable caller name rather than an index.
+struct Credential {
+    std::string token;
+    std::string identity;
+};
+
+struct AuthOptions {
+    std::vector<Credential> credentials;
+    // A server that configured credentials usually wants the tag mandatory; the flag
+    // exists for the rollout window where some callers do not send one yet.
+    bool required = true;
+};
+
+// Attribute key an auth link writes and an audit link reads.
+inline constexpr char kCallerIdentityAttribute[] = "caller.identity";
+
+// The identity the auth link resolved, or an empty string when the chain has no auth
+// link, or it was not required and the caller sent nothing.
+inline std::string caller_identity_of(const CallContext& context) {
+    const auto it = context.attributes.find(kCallerIdentityAttribute);
+    return it == context.attributes.end() ? std::string() : it->second;
+}
+
+// Verifies the AUTH_TOKEN tag and records the identity in `attributes` under
+// kCallerIdentityAttribute. The token is left in the metadata: the caller owns the copy
+// a handler sees, and whether a secret belongs there is its decision, not a link's.
+inline Interceptor make_auth_interceptor(AuthOptions options) {
+    // Shared and const inside the closure: the chain outlives the options struct it was
+    // built from, and comparing against a copy keeps a reload from tearing the list.
+    auto credentials =
+        std::make_shared<const std::vector<Credential>>(std::move(options.credentials));
+    const bool required = options.required;
+    return [credentials, required](CallContext& context, const Next& next) -> Expected<Buffer> {
+        const std::optional<std::string>& token = context.metadata.auth_token;
+        if (!token.has_value()) {
+            if (!required) {
+                return next();
+            }
+            return ErrorCode::UNAUTHENTICATED;
+        }
+        for (const Credential& credential : *credentials) {
+            // Length first, so the comparison is a byte compare of equal length rather
+            // than a scan that depends on the secret's prefix.
+            if (credential.token.size() == token->size() &&
+                std::memcmp(credential.token.data(), token->data(), token->size()) == 0) {
+                context.attributes[kCallerIdentityAttribute] = credential.identity;
+                return next();
+            }
+        }
+        return ErrorCode::UNAUTHENTICATED;
+    };
+}
+
+// One finished call, as the audit link sees it. `outcome` is what the call answered
+// with, not what the handler returned: a link deeper in the chain may have refused it.
+struct AuditRecord {
+    std::string service;
+    std::string method;
+    std::string caller;
+    std::uint64_t connection_id = 0;
+    std::uint64_t request_id = 0;
+    ErrorCode outcome = ErrorCode::OK;
+};
+
+using AuditSink = std::function<void(const AuditRecord&)>;
+
+// Reports every call to `sink` after the rest of the chain has answered, so the record
+// carries the real outcome. A recording sink is a logging facility, not a policy: this
+// link never changes an answer.
+inline Interceptor make_audit_interceptor(AuditSink sink) {
+    return [sink = std::move(sink)](CallContext& context, const Next& next) -> Expected<Buffer> {
+        AuditRecord record;
+        record.service = std::string(context.service);
+        record.method = std::string(context.method);
+        record.connection_id = context.connection_id;
+        record.request_id = context.request_id;
+        Expected<Buffer> outcome = next();
+        // Read after the rest of the chain has run, so an audit link placed outermost
+        // still names the caller an auth link further in resolved.
+        record.caller = caller_identity_of(context);
+        record.outcome = outcome ? ErrorCode::OK : outcome.error();
+        if (sink) {
+            sink(record);
+        }
+        return outcome;
+    };
+}
+
+// In-flight calls per key. A key is whatever the operator considers one pool of
+// capacity; the link below uses "service.method".
+class ConcurrencyLimiter {
+public:
+    explicit ConcurrencyLimiter(std::size_t limit_per_key) noexcept : limit_(limit_per_key) {}
+
+    // True when the call may proceed, in which case the caller releases exactly once.
+    bool acquire(std::string_view key) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string owned(key);
+        const auto it = in_flight_.find(owned);
+        if (it == in_flight_.end()) {
+            if (limit_ == 0) {
+                return false;
+            }
+            in_flight_.emplace(owned, 1);
+            return true;
+        }
+        if (it->second >= limit_) {
+            return false;
+        }
+        ++it->second;
+        return true;
+    }
+
+    void release(std::string_view key) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string owned(key);
+        const auto it = in_flight_.find(owned);
+        if (it == in_flight_.end()) {
+            return;
+        }
+        if (it->second > 1) {
+            --it->second;
+            return;
+        }
+        // Erased at zero, so a server that sees a long tail of one-off keys does not
+        // keep an entry per key it has ever served.
+        in_flight_.erase(it);
+    }
+
+    std::size_t in_flight(std::string_view key) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = in_flight_.find(std::string(key));
+        return it == in_flight_.end() ? 0 : it->second;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::size_t limit_;
+    std::unordered_map<std::string, std::size_t> in_flight_;
+};
+
+// Refuses a call with OVERLOADED when its method already has `limit_per_key` calls in
+// flight. Keyed by method rather than by socket, which is what makes it per method
+// capacity instead of per connection fairness.
+inline Interceptor make_limit_interceptor(std::shared_ptr<ConcurrencyLimiter> limiter) {
+    return
+        [limiter = std::move(limiter)](CallContext& context, const Next& next) -> Expected<Buffer> {
+            std::string key(context.service);
+            key.push_back('.');
+            key.append(context.method);
+            if (!limiter->acquire(key)) {
+                return ErrorCode::OVERLOADED;
+            }
+            // The slot returns however the next link exits, so a refusal further down cannot
+            // leak capacity and ratchet the limiter shut.
+            struct Release {
+                ConcurrencyLimiter& limiter;
+                const std::string& key;
+                ~Release() { limiter.release(key); }
+            } release{*limiter, key};
+            return next();
+        };
+}
+
+}  // namespace tinyrpc::rpc
+
+#endif  // TINYRPC_RPC_INTERCEPTOR_HPP
