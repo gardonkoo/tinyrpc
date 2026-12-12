@@ -156,6 +156,14 @@ public:
     // later PING replaces the value: a peer that renegotiates is taken at its word.
     std::uint16_t negotiated_version() const noexcept { return negotiated_version_; }
 
+    // Optional features the peer advertised in the PING that opened or re-negotiated the
+    // connection. Zero until one arrives, which is also the value a peer that predates
+    // the feature bits means: it can do none of them. Kept on the connection because it
+    // is a property of the pair, not of the frame.
+    std::uint32_t peer_features() const noexcept { return peer_features_; }
+
+    void set_peer_features(std::uint32_t features) noexcept { peer_features_ = features; }
+
     // Reactor thread, set by the PING answer.
     void set_negotiated_version(std::uint16_t version) noexcept { negotiated_version_ = version; }
 
@@ -389,6 +397,8 @@ private:
     std::uint64_t frames_received_ = 0;
     std::uint64_t frames_sent_ = 0;
     std::uint16_t negotiated_version_ = 0;
+    // Feature bits of the peer, from its last accepted PING.
+    std::uint32_t peer_features_ = 0;
 };
 
 }  // namespace tinyrpc

@@ -5,6 +5,9 @@
 #
 #   googletest        unit tests               (TINYRPC_BUILD_TESTS)
 #   google-benchmark  performance benchmarks   (TINYRPC_BUILD_BENCHMARK)
+#   zstd              payload compression      (TINYRPC_ENABLE_COMPRESSION)
+#   zlib              gzip payload compression (TINYRPC_ENABLE_COMPRESSION)
+#   lz4               lz4 payload compression  (TINYRPC_ENABLE_COMPRESSION)
 #
 # The fuzz targets (TINYRPC_BUILD_FUZZ) fetch nothing either: honggfuzz is the
 # engine, it drives the compiled executables from the outside, and the targets
@@ -23,6 +26,21 @@ set(TINYRPC_GOOGLETEST_SHA256
 set(TINYRPC_BENCHMARK_SHA256
     "35a77f46cc782b16fac8d3b107fbfbb37dcd645f7c28eee19f3b8e0758b48994"
     CACHE STRING "google-benchmark archive checksum")
+
+set(TINYRPC_ZSTD_VERSION "1.5.6" CACHE STRING "zstd version to fetch")
+set(TINYRPC_ZSTD_SHA256
+    "30f35f71c1203369dc979ecde0400ffea93c27391bfd2ac5a9715d2173d92ff7"
+    CACHE STRING "zstd archive checksum")
+
+set(TINYRPC_ZLIB_VERSION "1.3.1" CACHE STRING "zlib version to fetch")
+set(TINYRPC_ZLIB_SHA256
+    "17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c"
+    CACHE STRING "zlib archive checksum")
+
+set(TINYRPC_LZ4_VERSION "1.9.4" CACHE STRING "lz4 version to fetch")
+set(TINYRPC_LZ4_SHA256
+    "0b0e3aa07c8c063ddf40b082bdf7e37a1562bda40a0ff5272957f3e987e0e54b"
+    CACHE STRING "lz4 archive checksum")
 
 option(TINYRPC_DEPS_USE_MIRROR
        "Fetch googletest from the gitcode mirror instead of github.com" OFF)
@@ -70,4 +88,144 @@ function(tinyrpc_fetch_google_benchmark)
     set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
     set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(google_benchmark)
+endfunction()
+
+# Fetches zstd and exposes libzstd_static.
+#
+# Static only, and that is a requirement rather than a preference: the point of this
+# component is that a process linking tinyrpc does not need libzstd installed on the host,
+# which a shared libzstd would give back. The programs, tests and shared library upstream
+# also builds are switched off so the fetch costs one archive and one object set.
+#
+# The target name is upstream's (`libzstd_static`); the alias below is what the rest of
+# this tree links, so a future second provider can be added without the call sites
+# learning zstd's naming.
+function(tinyrpc_fetch_zstd)
+    if(TARGET tinyrpc::zstd_static)
+        return()
+    endif()
+
+    set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_COMPRESSION ON CACHE BOOL "" FORCE)
+    # No legacy formats: this is a new protocol, and the readers for zstd v0.1..v0.7 are
+    # both dead weight and the noisiest code in the dependency.
+    set(ZSTD_LEGACY_SUPPORT 0 CACHE STRING "" FORCE)
+    # One thread per call: the compressor is used on a reactor thread whose whole job is to
+    # stay responsive, and handing a 1 KiB payload to a thread pool costs more than it saves.
+    set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)
+
+    if(TINYRPC_DEPS_USE_MIRROR)
+        FetchContent_Declare(
+            zstd
+            GIT_REPOSITORY https://gitcode.com/gh_mirrors/zs/zstd.git
+            GIT_TAG v${TINYRPC_ZSTD_VERSION}
+            GIT_SHALLOW TRUE
+            SOURCE_SUBDIR build/cmake)
+    else()
+        FetchContent_Declare(
+            zstd
+            URL https://codeload.github.com/facebook/zstd/tar.gz/refs/tags/v${TINYRPC_ZSTD_VERSION}
+            URL_HASH SHA256=${TINYRPC_ZSTD_SHA256}
+            SOURCE_SUBDIR build/cmake)
+    endif()
+
+    FetchContent_MakeAvailable(zstd)
+
+    # A configure that silently got the shared library would ship a binary that needs
+    # libzstd.so at run time, which is exactly the deployment surprise this component
+    # exists to avoid. Fail instead of guessing.
+    if(NOT TARGET libzstd_static)
+        message(FATAL_ERROR
+            "zstd was fetched but libzstd_static is missing: TINYRPC_ENABLE_COMPRESSION "
+            "requires the static build (ZSTD_BUILD_STATIC=ON, ZSTD_BUILD_SHARED=OFF).")
+    endif()
+    add_library(tinyrpc::zstd_static ALIAS libzstd_static)
+    set_target_properties(libzstd_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endfunction()
+
+# Fetches zlib and exposes tinyrpc::zlib_static.
+#
+# Upstream's CMakeLists always builds a shared `zlib` alongside `zlibstatic`, and installs
+# both into whatever prefix the consumer configures. Neither is acceptable here: a static
+# only component must not put a libz.so into the installed package, and the shared target
+# would be built for nothing. There is no upstream switch for it, so the install
+# destinations are redirected into this build tree and only the static archive is linked.
+# The dynamic-both behaviour stays upstream's business; this function's contract is the
+# archive.
+function(tinyrpc_fetch_zlib)
+    if(TARGET tinyrpc::zlib_static)
+        return()
+    endif()
+
+    set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(INSTALL_BIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/zlib-staging/bin" CACHE PATH "" FORCE)
+    set(INSTALL_LIB_DIR "${CMAKE_CURRENT_BINARY_DIR}/zlib-staging/lib" CACHE PATH "" FORCE)
+    set(INSTALL_INC_DIR "${CMAKE_CURRENT_BINARY_DIR}/zlib-staging/include" CACHE PATH "" FORCE)
+    set(INSTALL_MAN_DIR "${CMAKE_CURRENT_BINARY_DIR}/zlib-staging/share/man" CACHE PATH "" FORCE)
+    set(INSTALL_PKGCONFIG_DIR "${CMAKE_CURRENT_BINARY_DIR}/zlib-staging/share/pkgconfig"
+        CACHE PATH "" FORCE)
+
+    if(TINYRPC_DEPS_USE_MIRROR)
+        FetchContent_Declare(
+            zlib
+            GIT_REPOSITORY https://gitcode.com/gh_mirrors/zl/zlib.git
+            GIT_TAG v${TINYRPC_ZLIB_VERSION}
+            GIT_SHALLOW TRUE)
+    else()
+        FetchContent_Declare(
+            zlib
+            URL https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v${TINYRPC_ZLIB_VERSION}
+            URL_HASH SHA256=${TINYRPC_ZLIB_SHA256})
+    endif()
+
+    FetchContent_MakeAvailable(zlib)
+
+    if(NOT TARGET zlibstatic)
+        message(FATAL_ERROR
+            "zlib was fetched but zlibstatic is missing: TINYRPC_ENABLE_COMPRESSION requires "
+            "the static archive to link the gzip provider.")
+    endif()
+    add_library(tinyrpc::zlib_static ALIAS zlibstatic)
+    set_target_properties(zlibstatic PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endfunction()
+
+# Fetches lz4 and exposes tinyrpc::lz4_static.
+#
+# Upstream's CMakeLists builds and installs both a shared and a static library, with no
+# switch for either, and installs its export into the consumer's prefix. The library itself
+# is four C files with no generated header, so this compiles them directly: an artifact that
+# owns the target cannot accidentally ship a liblz4.so, and there is no install rule to
+# neutralise. `lib/` on the include path is all lz4 needs to be built.
+function(tinyrpc_fetch_lz4)
+    if(TARGET tinyrpc::lz4_static)
+        return()
+    endif()
+
+    if(TINYRPC_DEPS_USE_MIRROR)
+        FetchContent_Declare(
+            lz4
+            GIT_REPOSITORY https://gitcode.com/gh_mirrors/lz/lz4.git
+            GIT_TAG v${TINYRPC_LZ4_VERSION}
+            GIT_SHALLOW TRUE)
+    else()
+        FetchContent_Declare(
+            lz4
+            URL https://codeload.github.com/lz4/lz4/tar.gz/refs/tags/v${TINYRPC_LZ4_VERSION}
+            URL_HASH SHA256=${TINYRPC_LZ4_SHA256})
+    endif()
+    # The archive has no CMakeLists.txt at its root, so this populates without adding a
+    # subdirectory: our target is the only one built from these sources.
+    FetchContent_MakeAvailable(lz4)
+
+    add_library(tinyrpc_lz4_static STATIC
+        ${lz4_SOURCE_DIR}/lib/lz4.c
+        ${lz4_SOURCE_DIR}/lib/lz4frame.c
+        ${lz4_SOURCE_DIR}/lib/lz4hc.c
+        ${lz4_SOURCE_DIR}/lib/xxhash.c)
+    target_include_directories(tinyrpc_lz4_static PUBLIC ${lz4_SOURCE_DIR}/lib)
+    set_target_properties(tinyrpc_lz4_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_library(tinyrpc::lz4_static ALIAS tinyrpc_lz4_static)
 endfunction()
