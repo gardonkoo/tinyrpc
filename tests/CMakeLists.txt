@@ -20,6 +20,7 @@ add_executable(tinyrpc_tests
     idl_codec_test.cpp
     idl_parser_test.cpp
     idl_generator_test.cpp
+    idl_stream_test.cpp
     log_test.cpp
     log_edge_test.cpp
     thread_pool_test.cpp
@@ -45,6 +46,7 @@ add_executable(tinyrpc_tests
     rpc_server_test.cpp
     streaming_test.cpp
     rpc_client_test.cpp
+    rpc_client_stream_test.cpp
     rpc_channel_test.cpp
     interceptor_test.cpp
     resilience_test.cpp
@@ -167,4 +169,41 @@ if(TARGET idlc)
         PRIVATE GTest::gmock_main Threads::Threads)
 
     gtest_discover_tests(tinyrpc_idlc_features_generated_tests DISCOVERY_TIMEOUT 30)
+
+    # End to end check for streaming stubs: chat.idl declares one method of each kind, so
+    # the generated client and dispatcher are exercised against a real server.
+    set(TINYRPC_CHAT_IDL "${CMAKE_CURRENT_SOURCE_DIR}/data/chat.idl")
+    set(TINYRPC_CHAT_HEADER "${TINYRPC_GENERATED_DIR}/chat.idl.hpp")
+    set(TINYRPC_CHAT_CLIENT_HEADER "${TINYRPC_GENERATED_DIR}/chat.idl.client.hpp")
+    set(TINYRPC_CHAT_SERVER_HEADER "${TINYRPC_GENERATED_DIR}/chat.idl.server.hpp")
+
+    add_custom_command(
+        OUTPUT "${TINYRPC_CHAT_HEADER}" "${TINYRPC_CHAT_CLIENT_HEADER}"
+               "${TINYRPC_CHAT_SERVER_HEADER}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${TINYRPC_GENERATED_DIR}"
+        COMMAND $<TARGET_FILE:idlc>
+                --input "${TINYRPC_CHAT_IDL}"
+                --output "${TINYRPC_CHAT_HEADER}"
+                --client-output "${TINYRPC_CHAT_CLIENT_HEADER}"
+                --server-output "${TINYRPC_CHAT_SERVER_HEADER}"
+                --namespace demo::chat
+                --guard TINYRPC_GENERATED_CHAT_IDL_HPP_
+        DEPENDS idlc "${TINYRPC_CHAT_IDL}"
+        COMMENT "Generating typed, client and server headers from chat.idl"
+        VERBATIM)
+
+    add_executable(tinyrpc_idlc_stream_generated_tests
+        idl_stream_generated_test.cpp
+        "${TINYRPC_CHAT_HEADER}"
+        "${TINYRPC_CHAT_CLIENT_HEADER}"
+        "${TINYRPC_CHAT_SERVER_HEADER}")
+    tinyrpc_apply_build_options(tinyrpc_idlc_stream_generated_tests)
+    target_include_directories(tinyrpc_idlc_stream_generated_tests
+        PRIVATE "${TINYRPC_GENERATED_DIR}")
+    target_compile_definitions(tinyrpc_idlc_stream_generated_tests
+        PRIVATE TINYRPC_TEST_CHAT_IDL_PATH="${TINYRPC_CHAT_IDL}")
+    target_link_libraries(tinyrpc_idlc_stream_generated_tests
+        PRIVATE GTest::gmock_main Threads::Threads)
+
+    gtest_discover_tests(tinyrpc_idlc_stream_generated_tests DISCOVERY_TIMEOUT 30)
 endif()

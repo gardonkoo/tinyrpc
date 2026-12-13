@@ -1,0 +1,17 @@
+package demo.chat;
+
+// One message, carried in both directions. The stream tests assert on the text that comes
+// back and on how many messages crossed, so one field per fact is enough.
+message Line {
+    required string text = 1;
+    optional int32 index = 2;
+}
+
+service ChatService {
+    // Unary next to the streaming methods on purpose: one dispatcher has to serve both,
+    // and a generated stub that only ever saw streams would not prove that.
+    rpc Single(Line) returns (Line);
+    rpc Both(stream Line) returns (stream Line);
+    rpc Upload(stream Line) returns (Line);
+    rpc Feed(Line) returns (stream Line);
+}
