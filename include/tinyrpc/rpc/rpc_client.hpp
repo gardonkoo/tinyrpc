@@ -21,6 +21,8 @@
 #include "tinyrpc/governance/load_balancer.hpp"
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/resolver.hpp"
+#include "tinyrpc/registry/registry.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/trace/exporter.hpp"
@@ -28,6 +30,7 @@
 #include "tinyrpc/trace/span.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/util/mpsc_queue.hpp"
 
 namespace tinyrpc::rpc {
 
@@ -101,28 +104,127 @@ public:
     RpcClient(const RpcClient&) = delete;
     RpcClient& operator=(const RpcClient&) = delete;
 
-    // Registers a backend and creates its channel pool. The name is used for
-    // logging only; host must be a numeric IPv4 endpoint, as RpcChannel requires.
+    // Registers a backend and creates its channel pool. The name is for logging and for
+    // matching registry deltas; host may be a name or a literal, and a name that resolves
+    // to several addresses becomes one node per address. That is the first of the two
+    // places allowed to resolve, the other being a registry delta -- both run on a
+    // caller's thread, never on a reactor.
     Expected<void> add_node(std::string name, std::string host, std::uint16_t port,
                             std::uint32_t weight = 1) {
         std::lock_guard<std::mutex> lock(mutex_);
-        const std::size_t index = balancer_->node_count();
-        Expected<void> added =
-            balancer_->add_node(BackendNode(std::move(name), std::move(host), port, weight));
-        if (!added) {
-            return added;
+        return add_node_locked(std::move(name), std::move(host), port, weight);
+    }
+
+    // Attaches a registry and takes its first snapshot. Effective before the first call:
+    // the designed use is a client that learns its backends from discovery, not one that
+    // mixes a hand written table with a subscribed one.
+    //
+    // The watch callback only enqueues a delta -- it runs on the registry's thread, and a
+    // callback that touched the balancer would be the data race section 2.3 of the plan
+    // exists to avoid. Deltas are applied by apply_registry_deltas(), which every call
+    // runs first, so a client that never calls it explicitly still follows the table.
+    Expected<void> set_registry(std::unique_ptr<registry::Registry> discovery) {
+        if (discovery == nullptr) {
+            return ErrorCode::INVALID_ARGUMENT;
         }
-        const BackendNode* node = balancer_->node_at(index);
-        if (node == nullptr) {
-            return ErrorCode::INTERNAL_ERROR;
+        const Expected<std::vector<registry::BackendNodeSpec>> snapshot = discovery->snapshot();
+        if (!snapshot) {
+            return snapshot.error();
         }
-        auto pool = std::make_unique<ConnectionPool>(node->host(), node->port(), options_.pool);
-        if (options_.budget != nullptr && !pool->set_budget(options_.budget)) {
-            TINYRPC_LOG_WARN("node %s starts without a connection budget", node->name().c_str());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (registry_ != nullptr) {
+                return ErrorCode::ALREADY_EXISTS;
+            }
+            for (const registry::BackendNodeSpec& spec : snapshot.value()) {
+                const Expected<void> added =
+                    add_node_locked(spec.name, spec.host, spec.port, spec.weight);
+                if (!added) {
+                    // A table with one unusable line is still a table: the rest of the
+                    // snapshot is worth having, and the line is in the log.
+                    TINYRPC_LOG_WARN("registry node %s was refused: %s", spec.name.c_str(),
+                                     to_string(added.error()).data());
+                }
+            }
+            if (pools_.empty()) {
+                return ErrorCode::NO_AVAILABLE_BACKEND;
+            }
+            registry_ = std::move(discovery);
         }
-        pools_.push_back(std::move(pool));
-        publish_table_locked();
+        auto queue = std::make_shared<MpscQueue<registry::RegistryDelta>>(REGISTRY_DELTA_QUEUE_MAX);
+        Expected<registry::Subscription> watched =
+            registry_->watch([queue](const registry::RegistryDelta& delta) {
+                registry::RegistryDelta copy = delta;
+                if (!queue->try_push(std::move(copy))) {
+                    // Losing a delta is recoverable -- the registry resends on its next
+                    // snapshot -- while an unbounded queue is not. Saying so is the point.
+                    TINYRPC_LOG_WARN(
+                        "registry delta queue is full, dropping a delta of %zu node(s)",
+                        delta.added.size() + delta.removed.size());
+                }
+            });
+        if (!watched) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                registry_.reset();
+            }
+            return watched.error();
+        }
+        subscription_ = std::move(watched.value());
+        deltas_ = std::move(queue);
         return make_ok();
+    }
+
+    // Applies up to `max_deltas` queued changes on this thread and returns how many it
+    // took. Bounded because each one may resolve a name, and a burst should be spread
+    // over several calls rather than stall one.
+    std::size_t apply_registry_deltas(std::size_t max_deltas = REGISTRY_MAX_DELTAS_PER_APPLY) {
+        if (deltas_ == nullptr) {
+            return 0;
+        }
+        std::size_t applied = 0;
+        registry::RegistryDelta delta;
+        while (applied < max_deltas && deltas_->try_pop(delta)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const registry::BackendNodeSpec& spec : delta.added) {
+                const Expected<void> added =
+                    add_node_locked(spec.name, spec.host, spec.port, spec.weight);
+                if (!added) {
+                    TINYRPC_LOG_WARN("registry node %s was refused: %s", spec.name.c_str(),
+                                     to_string(added.error()).data());
+                }
+            }
+            for (const registry::BackendNodeSpec& spec : delta.changed) {
+                update_weight_locked(spec);
+            }
+            for (const std::string& removed : delta.removed) {
+                remove_nodes_locked(removed);
+            }
+            prune_draining_locked();
+            publish_table_locked();
+            ++applied;
+        }
+        return applied;
+    }
+
+    // Channels still held by a call, across every node this facade knows. A draining node
+    // reaches zero once the calls that were already on it have finished, and that is the
+    // moment its pool may be destroyed.
+    std::size_t live_connection_count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::size_t live = 0;
+        for (const NodeSlot& slot : pools_) {
+            live += slot.pool->live_count();
+        }
+        for (const DrainingPool& pool : draining_) {
+            live += pool.pool->live_count();
+        }
+        return live;
+    }
+
+    std::size_t draining_node_count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return draining_.size();
     }
 
     // Replaces the built-in strategy. Only valid before the first add_node(),
@@ -143,6 +245,10 @@ public:
     // Issues one unary call through the whole governance chain, as one traced attempt.
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
                           std::uint32_t timeout_ms = 0) {
+        // Registry changes are applied here so a caller that only calls never has to poll.
+        // The work is bounded, and resolution happens on this thread, which is not a
+        // reactor.
+        (void)apply_registry_deltas();
         // The pipeline is read once per call and carried through it: a reconfiguration
         // in flight then cannot start a span one way and export it another. The snapshot
         // stays alive because superseded ones are retired rather than freed.
@@ -226,6 +332,22 @@ public:
     }
 
 private:
+    // One node of the client's own table: the balancer's node object and the pool that
+    // owns its connections. Kept together because a node and its pool are added and
+    // retired as one, and because the published table is built from this list.
+    struct NodeSlot {
+        const BackendNode* node = nullptr;
+        std::unique_ptr<ConnectionPool> pool;
+    };
+
+    // A pool whose node discovery removed. It lives until the last call that was already
+    // on it comes back, then it is destroyed -- which closes its idle connections and its
+    // sockets rather than leaving them for a node nobody can select.
+    struct DrainingPool {
+        std::string name;
+        std::unique_ptr<ConnectionPool> pool;
+    };
+
     struct PoolSlot {
         const BackendNode* node = nullptr;
         ConnectionPool* pool = nullptr;
@@ -368,6 +490,111 @@ private:
         }
     }
 
+    // Registers one host as one node per address it resolves to. A name with a single
+    // address keeps the name the caller gave it; a name with several suffixes each node
+    // with its address, because "alpha" naming three endpoints would make the metrics and
+    // the logs unable to say which one failed.
+    Expected<void> add_node_locked(std::string name, const std::string& host, std::uint16_t port,
+                                   std::uint32_t weight) {
+        const Expected<EndpointSet> resolved = resolver_.resolve(host, port);
+        if (!resolved) {
+            TINYRPC_LOG_WARN("cannot resolve %s for node %s: %s", host.c_str(), name.c_str(),
+                             to_string(resolved.error()).data());
+            return resolved.error();
+        }
+        const EndpointSet& endpoints = resolved.value();
+        for (const Endpoint& endpoint : endpoints) {
+            std::string node_name = name;
+            if (endpoints.size() > 1) {
+                node_name.append("/");
+                node_name.append(endpoint.address);
+            }
+            const Expected<void> added =
+                add_resolved_locked(std::move(node_name), endpoint, weight);
+            if (!added) {
+                return added;
+            }
+        }
+        publish_table_locked();
+        return make_ok();
+    }
+
+    Expected<void> add_resolved_locked(std::string name, const Endpoint& endpoint,
+                                       std::uint32_t weight) {
+        const std::size_t index = balancer_->node_count();
+        Expected<void> added = balancer_->add_node(
+            BackendNode(std::move(name), endpoint.address, endpoint.port, weight));
+        if (!added) {
+            return added;
+        }
+        const BackendNode* node = balancer_->node_at(index);
+        if (node == nullptr) {
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        auto pool = std::make_unique<ConnectionPool>(node->host(), node->port(), options_.pool);
+        if (options_.budget != nullptr && !pool->set_budget(options_.budget)) {
+            TINYRPC_LOG_WARN("node %s starts without a connection budget", node->name().c_str());
+        }
+        pools_.push_back(NodeSlot{node, std::move(pool)});
+        return make_ok();
+    }
+
+    // A weight change is the only in-place update a registry delta is allowed to make:
+    // host and port arrive as removed + added, because the pool is bound to an address.
+    void update_weight_locked(const registry::BackendNodeSpec& spec) {
+        for (NodeSlot& slot : pools_) {
+            if (node_answers_to(*slot.node, spec.name)) {
+                const_cast<BackendNode*>(slot.node)->set_weight(spec.weight);
+                TINYRPC_LOG_INFO("node %s weight is now %u", slot.node->name().c_str(),
+                                 slot.node->weight());
+            }
+        }
+    }
+
+    // Removal is a drain, not a drop: the node stops being selectable immediately, its
+    // pool stops handing out channels, and the channels already on loan are allowed to
+    // finish. The pool is destroyed by prune_draining_locked() once the last one is back.
+    void remove_nodes_locked(const std::string& name) {
+        for (auto iterator = pools_.begin(); iterator != pools_.end();) {
+            if (!node_answers_to(*iterator->node, name)) {
+                ++iterator;
+                continue;
+            }
+            BackendNode* node = const_cast<BackendNode*>(iterator->node);
+            TINYRPC_LOG_INFO("node %s is draining", node->name().c_str());
+            node->mark_draining();
+            iterator->pool->begin_drain();
+            draining_.push_back(DrainingPool{node->name(), std::move(iterator->pool)});
+            // The node object outlives its slot: tables published before this moment still
+            // point at it.
+            balancer_->retire(node);
+            iterator = pools_.erase(iterator);
+        }
+    }
+
+    void prune_draining_locked() {
+        for (auto iterator = draining_.begin(); iterator != draining_.end();) {
+            if (iterator->pool->live_count() == 0) {
+                TINYRPC_LOG_INFO("node %s drained, its pool is gone", iterator->name.c_str());
+                iterator = draining_.erase(iterator);
+            } else {
+                ++iterator;
+            }
+        }
+    }
+
+    // A registry names a node the way it was configured, and a multi-address name is
+    // registered as `<name>/<address>`, so a delta for the configured name has to match
+    // its addresses too.
+    static bool node_answers_to(const BackendNode& node, std::string_view name) {
+        const std::string& node_name = node.name();
+        if (node_name == name) {
+            return true;
+        }
+        return node_name.size() > name.size() && node_name[name.size()] == '/' &&
+               node_name.compare(0, name.size(), name) == 0;
+    }
+
     ConnectionPool* find_pool(const BackendNode* node) const noexcept {
         const PoolTable* table = table_.load(std::memory_order_acquire);
         if (table == nullptr) {
@@ -386,8 +613,8 @@ private:
     void publish_table_locked() {
         auto table = std::make_unique<PoolTable>();
         table->slots.reserve(pools_.size());
-        for (std::size_t index = 0; index < pools_.size(); ++index) {
-            table->slots.push_back(PoolSlot{balancer_->node_at(index), pools_[index].get()});
+        for (const NodeSlot& slot : pools_) {
+            table->slots.push_back(PoolSlot{slot.node, slot.pool.get()});
         }
         const PoolTable* published = table.get();
         retired_.push_back(std::move(table));
@@ -418,9 +645,19 @@ private:
     bool limiter_enabled_ = false;
 
     mutable std::mutex mutex_;
-    std::vector<std::unique_ptr<ConnectionPool>> pools_;
+    std::vector<NodeSlot> pools_;
+    std::vector<DrainingPool> draining_;
     std::vector<std::unique_ptr<PoolTable>> retired_;
     std::atomic<const PoolTable*> table_{nullptr};
+
+    // Name resolution, shared by add_node() and by a delta that carries a name.
+    Resolver resolver_;
+    // The discovery input, if one was attached, and the bounded queue its watch callback
+    // writes into. Both are control-plane only: the call path touches the queue and never
+    // the registry.
+    std::unique_ptr<registry::Registry> registry_;
+    std::shared_ptr<MpscQueue<registry::RegistryDelta>> deltas_;
+    registry::Subscription subscription_;
 
     std::vector<std::unique_ptr<TracePipeline>> retired_pipelines_;
     std::atomic<const TracePipeline*> pipeline_{nullptr};

@@ -59,6 +59,7 @@ option(TINYRPC_ENABLE_WERROR "Treat warnings as errors" ON)
 option(TINYRPC_LOG_DISABLE "Disable the async logger globally" OFF)
 option(TINYRPC_ENABLE_IWYU "Fail the build on an unused include (include-what-you-use)" OFF)
 option(TINYRPC_ENABLE_COMPRESSION "Build the optional payload compression component" ON)
+option(TINYRPC_ENABLE_REFLECTION "Build the built-in reflection service" OFF)
 set(TINYRPC_IWYU_RESOURCE_DIR "" CACHE PATH
     "clang resource directory for include-what-you-use (auto-detected when empty)")
 set(TINYRPC_IWYU_MAPPING_DIR "" CACHE PATH
@@ -195,6 +196,13 @@ target_link_libraries(tinyrpc INTERFACE Threads::Threads)
 
 if(TINYRPC_LOG_DISABLE)
     target_compile_definitions(tinyrpc INTERFACE TINYRPC_LOG_DISABLE=1)
+endif()
+
+#Reflection is a service an application opts into, so the handler only exists when
+#the option is on: a build without it registers nothing and answers like an older
+#server does.
+if(TINYRPC_ENABLE_REFLECTION)
+    target_compile_definitions(tinyrpc INTERFACE TINYRPC_ENABLE_REFLECTION=1)
 endif()
 
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -

@@ -210,3 +210,30 @@ Acceptance:
 - No change to health checking. A node's isolation window and probe stay as they are;
   discovery decides membership, health decides reachability, and conflating them would
   make both harder to reason about.
+
+## 10. As built
+
+Three things the tree decided differently from the plan above, recorded here because a
+plan that is silently contradicted by the code is worse than no plan.
+
+- **Reflection does not read the server's handler table.** `rpc/rpc_server.hpp` registers
+  one handler per *service*, not one per method, so there is no method map to enumerate.
+  Descriptors are therefore published by the application into a `ReflectionCatalog`
+  (`rpc/reflection.hpp`), and `make_reflection_handler()` turns the catalogue into an
+  ordinary service handler. Nothing in the dispatch path changed; what changed is where
+  the method names come from -- the application knows them, the server never did.
+- **The switch is the absence of a handler, not a new error code.**
+  `TINYRPC_ENABLE_REFLECTION` is off in the core target and on in the tests. Without it
+  `make_reflection_handler()` returns a null handler, so the service is never registered
+  and a caller sees the same `SERVICE_NOT_FOUND` it would see from a server that predates
+  this work. The plan said `UNIMPLEMENTED`; the tree already has `NOT_SUPPORTED` for "this
+  build cannot", and no new member was added to the public enum for a distinction a client
+  cannot use.
+- **Deltas are applied on the calling thread, at the start of `call()`.** The facade owns
+  no thread of its own, so there is no control thread to drain the queue: `call()` applies
+  a bounded batch (`REGISTRY_MAX_DELTAS_PER_APPLY`) before it selects a node, and
+  `apply_registry_deltas()` is public for an application that would rather drive it from
+  its own loop. Resolution still never runs on a reactor -- `call()` is a caller's thread.
+
+The substantive decisions are unchanged: resolution at add and apply time only, removal as
+a drain rather than a drop, and a watch callback whose only job is to fill a bounded queue.
