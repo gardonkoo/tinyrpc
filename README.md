@@ -674,6 +674,49 @@ connection, so the peer is pushed back by TCP instead of queueing unbounded work
 for one socket, and each answer releases one slot. Requests are never dropped
 because of the window; synchronous handlers do not take slots at all.
 
+#### A service with a pool of its own
+
+One pool means one queue: a slow service that fills it answers everyone else with
+`OVERLOADED`. A service can be given its own pool instead:
+
+```cpp
+tinyrpc::rpc::RpcServer::Options options;
+options.worker_count = 4;                        // the default pool, for everything else
+options.service_workers = {{"Report", 2}, {"Import", 1}};
+```
+
+Each listed service gets `min_workers == max_workers == n` and a queue of
+`n * THREAD_POOL_QUEUE_PER_WORKER` slots, and `dispatch_async` / stream dispatch
+pick it by service name; a service that is not listed keeps using the default
+pool. The isolation unit is the service, not the method: threads multiplied by
+method count would exceed any sensible process budget, and methods of one
+service usually share the same downstream. The table is validated at `start()`
+and refused with `INVALID_ARGUMENT` rather than trimmed — at most
+`SERVER_MAX_SERVICE_POOL_COUNT` (4) services, each size 1..
+`THREAD_POOL_MAX_WORKER_COUNT`, non-empty names, and only on a server that
+actually has workers. `publish_metrics` adds `tinyrpc_rpc_pool_pending{service}`
+and `tinyrpc_rpc_pool_rejected_total{service}` for each isolated pool.
+
+#### Where a new connection lands
+
+With several reactors the listener accepts on the first one and hands each
+connection to a reactor in turn. `Options::accept_weighted = true` replaces that
+with the smallest current cost, where a connection counts one and a live stream
+counts `RPC_ACCEPT_STREAM_WEIGHT` (2), because a stream moves bytes for its whole
+duration. A tie falls back to the round robin cursor, so the spread stays
+reproducible. Only accept is weighted: an established connection is never moved.
+The default is `false`, which keeps the previous behaviour.
+
+#### Replies without a second buffer
+
+`register_in_place_service` (and the generated `dispatch_into` /
+`register_in_place_with`) gives the handler a `Buffer&` to encode into. With no
+interceptor attached that buffer belongs to the connection and keeps its
+capacity between requests, so a steady reply stream allocates once per connection
+instead of once per request; `send_reply` takes a view, so the storage is not
+handed away. With an interceptor chain the buffer belongs to the chain instead,
+because a link may replace the payload that reaches the peer.
+
 Generated stubs plug straight in: pass
 `[&channel](service, method, request) {
     return channel.call(service, method, request); }`
@@ -976,6 +1019,38 @@ exposed for metrics. The rate limiter is a token bucket that starts full,
 refills at `rate_per_second` from the caller's millisecond clock, clamps at the
 burst capacity, accepts fractional costs and reports rejected acquisitions.
 
+### A quota per caller identity
+
+The peer limiter sheds a network; it cannot tell two tenants behind one load
+balancer apart. `IdentityRateLimiter` adds a bucket per caller identity, and
+`make_identity_limit_interceptor` charges the call to the identity the auth link
+resolved:
+
+```cpp
+#include "tinyrpc/governance/identity_limiter.hpp"
+#include "tinyrpc/rpc/identity_limit.hpp"
+
+auto quota = std::make_shared<tinyrpc::governance::IdentityRateLimiter>();
+options.interceptors.add(tinyrpc::rpc::make_audit_interceptor(sink));
+options.interceptors.add(tinyrpc::rpc::make_auth_interceptor(std::move(auth)));
+options.interceptors.add(tinyrpc::rpc::make_identity_limit_interceptor(quota));
+options.interceptors.add(tinyrpc::rpc::make_limit_interceptor(limiter));
+```
+
+It sits after auth (an identity only exists once something resolved one) and
+before the per-method capacity link, so one tenant is refused before it can take
+the capacity another tenant needed. A refused call maps to `RESOURCE_EXHAUSTED`.
+A call with no identity is charged to its aggregated peer key instead of being
+let through: a deployment without auth must not gain a second, unlimited path.
+The table is bounded by `IDENTITY_LIMIT_MAX_KEYS` (4096) and evicts the least
+recently used bucket when full, because the key comes from the caller. Rates
+default to `IDENTITY_LIMIT_RATE_PER_SECOND` (100/s) and
+`IDENTITY_LIMIT_BURST` (200). The three knobs are hot reloadable as
+`rate_limiter.identity_rate_per_second`, `rate_limiter.identity_burst` and
+`rate_limiter.identity_max_keys`; `publish_metrics` reports
+`tinyrpc_rpc_identity_shed_total` without labels, since an identity is user data
+and does not belong in a series name.
+
 ## Interceptors, retries and deduplication
 
 ```cpp
@@ -1168,8 +1243,10 @@ handshake and a probe has to speak TLS too.
 
 Hot reload is allowlisted: `log.level`, `circuit_breaker.failure_threshold`,
 `circuit_breaker.open_window_ms`, `rate_limiter.rate_per_second`,
-`rate_limiter.burst`, `load_balancer.failure_threshold` and
-`load_balancer.isolation_window_ms`. Keys that would move the listener or change
+`rate_limiter.burst`, `rate_limiter.identity_rate_per_second`,
+`rate_limiter.identity_burst`, `rate_limiter.identity_max_keys`,
+`load_balancer.failure_threshold` and `load_balancer.isolation_window_ms`. Keys
+that would move the listener or change
 frame sizing (`server.listen_port`, `server.max_frame_size`,
 `server.endpoint`, `rpc.frame_max_size`) are read only and answer `400`, and an
 invalid value rejects the entire request instead of applying half of it. The

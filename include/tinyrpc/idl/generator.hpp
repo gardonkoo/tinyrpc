@@ -792,6 +792,51 @@ inline void emit_dispatch_method(std::string& out, const MethodDescriptor& metho
     append_line(out, "        }");
 }
 
+inline void emit_dispatch_into_method(std::string& out, const MethodDescriptor& method) {
+    const std::string name(method.name);
+    const std::string request(method.request != nullptr ? method.request->name : "void");
+    const std::string response(method.response != nullptr ? method.response->name : "void");
+    append_line(out, "        if (method == \"" + name + "\") {");
+    append_line(out, "            " + request + " decoded;");
+    append_line(out, "            const tinyrpc::Expected<void> status =");
+    append_line(out, "                decode(request, schema_, decoded);");
+    append_line(out, "            if (!status) {");
+    append_line(out, "                return status.error();");
+    append_line(out, "            }");
+    append_line(out, "            tinyrpc::Expected<" + response + "> result = service_." + name +
+                         "(decoded);");
+    append_line(out, "            if (!result) {");
+    append_line(out, "                return result.error();");
+    append_line(out, "            }");
+    // Encoded straight into the caller's buffer: the server hands one it already owns, so
+    // the reply bytes and the storage they live in do not have to change hands.
+    append_line(out, "            return encode(*result, schema_, out);");
+    append_line(out, "        }");
+}
+
+// The unary dispatcher that answers into a buffer the caller owns. Kept separate from
+// dispatch() rather than replacing it, because a caller that wants a private buffer (a test,
+// a router) keeps the form it already had, and the two bodies cannot drift: dispatch() is
+// generated from the same emitter, one method at a time.
+inline void emit_dispatch_into_body(std::string& out, const ServiceDescriptor& service) {
+    append_line(out,
+                "    // Encodes the reply straight into `out`, which the caller may reuse across");
+    append_line(out, "    // calls. An unknown method leaves `out` untouched.");
+    append_line(out, "    tinyrpc::Expected<void> dispatch_into(");
+    append_line(out,
+                "        std::string_view method, tinyrpc::BufferView request, "
+                "tinyrpc::Buffer& out) const {");
+    for (std::size_t index = 0; index < service.method_count; ++index) {
+        const MethodDescriptor& method = service.methods[index];
+        if (!method.streaming()) {
+            emit_dispatch_into_method(out, method);
+        }
+    }
+    append_line(out, "        return tinyrpc::ErrorCode::METHOD_NOT_FOUND;");
+    append_line(out, "    }");
+    out.push_back('\n');
+}
+
 inline bool service_has_streams(const ServiceDescriptor& service) noexcept {
     for (std::size_t index = 0; index < service.method_count; ++index) {
         if (service.methods[index].streaming()) {
@@ -1006,6 +1051,83 @@ inline void emit_client_service(std::string& out, const ServiceDescriptor& servi
     out.push_back('\n');
 }
 
+// Registration is a template so the generated header never includes the server: the caller
+// passes whatever owns services, and `Server::ServerStream` names the type. One entry point
+// for every shape, because the server keys on the service name and a generated stub should
+// not make the caller pick between two registries.
+inline void emit_register_with(std::string& out, bool has_unary, bool streaming) {
+    append_line(out,
+                "    // Binds every method of this service to `server`, which must outlive this");
+    append_line(out, "    // dispatcher. A service that both streams and answers unary methods is");
+    append_line(out, "    // registered once, with both handlers.");
+    append_line(out, "    template <typename Server>");
+    append_line(out, "    tinyrpc::Expected<void> register_with(Server& server) const {");
+    if (has_unary) {
+        append_line(out, "        auto unary = [this](std::string_view method,");
+        append_line(out, "                           tinyrpc::BufferView request) {");
+        append_line(out, "            return dispatch(method, request);");
+        append_line(out, "        };");
+    }
+    if (streaming) {
+        append_line(out, "        auto streams = [this](typename Server::ServerStream stream) {");
+        append_line(out, "            dispatch_stream(stream.method(), stream);");
+        append_line(out, "        };");
+    }
+    if (has_unary && streaming) {
+        append_line(out,
+                    "        return server.register_mixed_service(std::string(service_name()),");
+        append_line(out, "            std::move(unary), std::move(streams));");
+    } else if (has_unary) {
+        append_line(out, "        return server.register_service(std::string(service_name()),");
+        append_line(out, "            std::move(unary));");
+    } else {
+        append_line(out,
+                    "        return server.register_stream_service(std::string(service_name()),");
+        append_line(out, "            std::move(streams));");
+    }
+    append_line(out, "    }");
+    out.push_back('\n');
+}
+
+// The in-place registration. Separate from register_with so a Server that only knows the
+// Buffer-returning entry points keeps compiling: a caller opts in by calling this one.
+inline void emit_register_in_place_with(std::string& out, bool has_unary, bool streaming) {
+    append_line(out,
+                "    // Same binding as register_with, but the unary half encodes into a buffer");
+    append_line(out,
+                "    // the server owns and reuses, so a steady reply stream allocates once per");
+    append_line(out, "    // connection instead of once per request.");
+    append_line(out, "    template <typename Server>");
+    append_line(out, "    tinyrpc::Expected<void> register_in_place_with(Server& server) const {");
+    if (has_unary) {
+        append_line(out, "        auto unary = [this](std::string_view method,");
+        append_line(out, "                           tinyrpc::BufferView request,");
+        append_line(out, "                           tinyrpc::Buffer& out) {");
+        append_line(out, "            return dispatch_into(method, request, out);");
+        append_line(out, "        };");
+    }
+    if (streaming) {
+        append_line(out, "        auto streams = [this](typename Server::ServerStream stream) {");
+        append_line(out, "            dispatch_stream(stream.method(), stream);");
+        append_line(out, "        };");
+    }
+    if (has_unary && streaming) {
+        append_line(out,
+                    "        return server.register_mixed_service(std::string(service_name()),");
+        append_line(out, "            std::move(unary), std::move(streams));");
+    } else if (has_unary) {
+        append_line(out,
+                    "        return server.register_in_place_service(std::string(service_name()),");
+        append_line(out, "            std::move(unary));");
+    } else {
+        append_line(out,
+                    "        return server.register_stream_service(std::string(service_name()),");
+        append_line(out, "            std::move(streams));");
+    }
+    append_line(out, "    }");
+    out.push_back('\n');
+}
+
 inline void emit_server_service(std::string& out, const ServiceDescriptor& service) {
     const std::string name(service.name);
     const bool streaming = service_has_streams(service);
@@ -1043,6 +1165,9 @@ inline void emit_server_service(std::string& out, const ServiceDescriptor& servi
         append_line(out, "        return tinyrpc::ErrorCode::METHOD_NOT_FOUND;");
         append_line(out, "    }");
         out.push_back('\n');
+        emit_dispatch_into_body(out, service);
+        emit_register_with(out, true, false);
+        emit_register_in_place_with(out, true, false);
         append_line(out, "private:");
         append_line(out, "    " + name + "& service_;");
         append_line(out, "    const tinyrpc::idl::Schema& schema_;");
@@ -1071,6 +1196,7 @@ inline void emit_server_service(std::string& out, const ServiceDescriptor& servi
         append_line(out, "        return tinyrpc::ErrorCode::METHOD_NOT_FOUND;");
         append_line(out, "    }");
         out.push_back('\n');
+        emit_dispatch_into_body(out, service);
     }
     append_line(out, "    void dispatch_stream(");
     append_line(out,
@@ -1084,36 +1210,8 @@ inline void emit_server_service(std::string& out, const ServiceDescriptor& servi
     append_line(out, "        (void)stream.fail(tinyrpc::ErrorCode::METHOD_NOT_FOUND);");
     append_line(out, "    }");
     out.push_back('\n');
-    // Registration is a template so the generated header never includes the server: the
-    // caller passes whatever owns services, and `Server::ServerStream` names the type. One
-    // entry point for every shape, because the server keys on the service name and a
-    // generated stub should not make the caller pick between two registries.
-    append_line(out,
-                "    // Binds every method of this service to `server`, which must outlive this");
-    append_line(out, "    // dispatcher. A service that both streams and answers unary methods is");
-    append_line(out, "    // registered once, with both handlers.");
-    append_line(out, "    template <typename Server>");
-    append_line(out, "    tinyrpc::Expected<void> register_with(Server& server) const {");
-    if (has_unary) {
-        append_line(out, "        auto unary = [this](std::string_view method,");
-        append_line(out, "                           tinyrpc::BufferView request) {");
-        append_line(out, "            return dispatch(method, request);");
-        append_line(out, "        };");
-    }
-    append_line(out, "        auto streams = [this](typename Server::ServerStream stream) {");
-    append_line(out, "            dispatch_stream(stream.method(), stream);");
-    append_line(out, "        };");
-    if (has_unary) {
-        append_line(out,
-                    "        return server.register_mixed_service(std::string(service_name()),");
-        append_line(out, "            std::move(unary), std::move(streams));");
-    } else {
-        append_line(out,
-                    "        return server.register_stream_service(std::string(service_name()),");
-        append_line(out, "            std::move(streams));");
-    }
-    append_line(out, "    }");
-    out.push_back('\n');
+    emit_register_with(out, has_unary, true);
+    emit_register_in_place_with(out, has_unary, true);
     for (std::size_t index = 0; index < service.method_count; ++index) {
         const MethodDescriptor& method = service.methods[index];
         if (method.streaming()) {

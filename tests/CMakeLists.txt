@@ -65,6 +65,8 @@ add_executable(tinyrpc_tests
     audit_log_test.cpp
     audit_admin_test.cpp
     peer_limiter_test.cpp
+    identity_limiter_test.cpp
+    scheduling_test.cpp
     config_apply_test.cpp
     admin_readiness_test.cpp
     dns_registry_test.cpp)

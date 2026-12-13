@@ -145,6 +145,9 @@ Allowed keys and ranges:
 | `circuit_breaker.open_window_ms` | 1..600000 |
 | `rate_limiter.rate_per_second` | 1..1000000 |
 | `rate_limiter.burst` | 1..1000000 |
+| `rate_limiter.identity_rate_per_second` | Greater than 0, at most `1.0e9` |
+| `rate_limiter.identity_burst` | 1.0..`1.0e9` |
+| `rate_limiter.identity_max_keys` | 1..65536 |
 | `load_balancer.failure_threshold` | 1..1000 |
 | `load_balancer.isolation_window_ms` | 1..600000 |
 

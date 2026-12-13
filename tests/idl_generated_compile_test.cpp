@@ -218,4 +218,69 @@ TEST(IdlcGeneratedTest, TypedCallOverFramesEndToEnd) {
     EXPECT_EQ(server.request_count(), 1U);
 }
 
+TEST(IdlcGeneratedTest, DispatcherEncodesIntoACallerBuffer) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    EchoServiceImpl service;
+    demo::echo::EchoServiceDispatcher dispatcher(service, schema);
+
+    EchoRequest request;
+    request.text = "ping";
+    Buffer payload;
+    ASSERT_TRUE(demo::echo::encode(request, schema, payload).has_value());
+
+    Buffer out;
+    ASSERT_TRUE(dispatcher.dispatch_into("Echo", payload.view(), out).has_value());
+    EchoResponse response;
+    ASSERT_TRUE(demo::echo::decode(out.view(), schema, response).has_value());
+    EXPECT_EQ(response.text, "pong:ping");
+
+    // An unknown method leaves the buffer as it was: a caller that reuses it can keep the
+    // bytes it already wrote there.
+    const std::size_t size = out.size();
+    const auto missing = dispatcher.dispatch_into("Missing", payload.view(), out);
+    ASSERT_FALSE(missing.has_value());
+    EXPECT_EQ(missing.error(), ErrorCode::METHOD_NOT_FOUND);
+    EXPECT_EQ(out.size(), size);
+}
+
+// The in-place registration path end to end: generated stub registers a handler that encodes
+// into the connection's scratch, and the typed client reads the answer back.
+TEST(IdlcGeneratedTest, InPlaceRegistrationRoundTripsOverFrames) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    EchoServiceImpl service;
+    demo::echo::EchoServiceDispatcher dispatcher(service, schema);
+
+    tinyrpc::EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    tinyrpc::rpc::RpcServer server(reactor);
+    ASSERT_TRUE(dispatcher.register_in_place_with(server).has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    tinyrpc::Expected<EchoResponse> response = ErrorCode::INTERNAL_ERROR;
+    {
+        tinyrpc::rpc::RpcChannel channel("127.0.0.1", server.port(), 2000);
+        demo::echo::EchoServiceClient client(
+            [&channel](std::string_view service_name, std::string_view method,
+                       tinyrpc::BufferView request) {
+                return channel.call(service_name, method, request);
+            },
+            schema);
+        EchoRequest request;
+        request.text = "ping";
+        response = client.Echo(request);
+    }
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response.value().text, "pong:ping");
+}
+
 }  // namespace

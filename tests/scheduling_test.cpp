@@ -1,0 +1,355 @@
+// The scheduling half of issue 40: a service that gets its own pool, accept weighted by
+// load, and a reply path that encodes into a buffer the connection already owns.
+#include "tinyrpc/rpc/rpc_server.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <future>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/accept_dispatcher.hpp"
+#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
+#include "tinyrpc/rpc/rpc_channel.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+
+namespace {
+
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
+using tinyrpc::ErrorCode;
+using tinyrpc::Expected;
+using tinyrpc::rpc::RpcChannel;
+using tinyrpc::rpc::RpcServer;
+
+Buffer echo(BufferView request) {
+    Buffer response;
+    response.append(request);
+    return response;
+}
+
+TEST(ServicePoolTest, RefusesAServiceTableLargerThanTheCeiling) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    for (std::size_t index = 0; index <= tinyrpc::SERVER_MAX_SERVICE_POOL_COUNT; ++index) {
+        options.service_workers["service-" + std::to_string(index)] = 1;
+    }
+    RpcServer server(1, options);
+    ASSERT_TRUE(server
+                    .register_async_service("Any",
+                                            [](RpcServer::RequestContext context, Buffer request) {
+                                                context.reply(
+                                                    Expected<Buffer>(echo(request.view())));
+                                            })
+                    .has_value());
+    // Refused instead of trimmed: five pools must not become four.
+    EXPECT_FALSE(server.start("127.0.0.1", 0).has_value());
+}
+
+TEST(ServicePoolTest, RefusesAPoolWithoutWorkers) {
+    RpcServer::Options options;
+    options.worker_count = 0;
+    options.service_workers["Slow"] = 1;
+    RpcServer server(1, options);
+    EXPECT_FALSE(server.start("127.0.0.1", 0).has_value());
+}
+
+TEST(ServicePoolTest, RefusesAPoolSizeOutsideItsRange) {
+    RpcServer::Options options;
+    options.worker_count = 2;
+    options.service_workers["Zero"] = 0;
+    RpcServer server(1, options);
+    EXPECT_FALSE(server.start("127.0.0.1", 0).has_value());
+
+    RpcServer::Options wide;
+    wide.worker_count = 2;
+    wide.service_workers["Wide"] = tinyrpc::THREAD_POOL_MAX_WORKER_COUNT + 1;
+    RpcServer wide_server(1, wide);
+    EXPECT_FALSE(wide_server.start("127.0.0.1", 0).has_value());
+}
+
+TEST(ServicePoolTest, RefusesAnEmptyServiceName) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    options.service_workers[""] = 1;
+    RpcServer server(1, options);
+    EXPECT_FALSE(server.start("127.0.0.1", 0).has_value());
+}
+
+// The point of a pool of its own: a service that blocks every worker it has must not stop
+// a different service from answering. With one worker per pool and a blocking handler on
+// the isolated pool, a call to the default pool still completes.
+TEST(ServicePoolTest, AnIsolatedServiceCannotStarveAnother) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    options.service_workers["Blocking"] = 1;
+    RpcServer server(1, options);
+
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    ASSERT_TRUE(server
+                    .register_async_service(
+                        "Blocking",
+                        [release_future](RpcServer::RequestContext context, Buffer request) {
+                            release_future.wait();
+                            context.reply(Expected<Buffer>(echo(request.view())));
+                        })
+                    .has_value());
+    ASSERT_TRUE(server
+                    .register_async_service("Fast",
+                                            [](RpcServer::RequestContext context, Buffer request) {
+                                                context.reply(
+                                                    Expected<Buffer>(echo(request.view())));
+                                            })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    std::thread blocking([&server] {
+        RpcChannel channel("127.0.0.1", server.port(), 5000);
+        Buffer request;
+        request.append(std::string_view("stuck"));
+        (void)channel.call("Blocking", "Run", request.view());
+    });
+    // Long enough for the isolated pool to be busy: its only worker is inside the handler,
+    // which is blocked until `release` is set below.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    RpcChannel fast("127.0.0.1", server.port(), 1000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+    const auto response = fast.call("Fast", "Run", request.view());
+    release.set_value();
+    blocking.join();
+    server.stop();
+
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response->to_string(), "ping");
+}
+
+TEST(ServicePoolTest, PublishesTheIsolatedPoolAsAMetric) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    options.service_workers["Report"] = 2;
+    RpcServer server(1, options);
+    tinyrpc::metrics::Registry registry;
+    server.set_metrics(&registry);
+
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    ASSERT_TRUE(server
+                    .register_async_service(
+                        "Report",
+                        [release_future](RpcServer::RequestContext context, Buffer request) {
+                            release_future.wait();
+                            context.reply(Expected<Buffer>(echo(request.view())));
+                        })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    std::thread caller([&server] {
+        RpcChannel channel("127.0.0.1", server.port(), 3000);
+        Buffer request;
+        request.append(std::string_view("pending"));
+        (void)channel.call("Report", "Run", request.view());
+    });
+    // Two workers, one call: the second slot is still free and the queue is empty, so the
+    // gauge settles at zero once the call is picked up. The series existing at all is what
+    // the test is about -- it names the service so a scrape can tell pools apart.
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    server.publish_metrics(registry);
+    const std::string rendered = registry.render();
+    EXPECT_NE(rendered.find("tinyrpc_rpc_pool_pending{service=\"Report\"}"), std::string::npos)
+        << rendered;
+
+    release.set_value();
+    caller.join();
+    server.stop();
+}
+
+TEST(WeightedPickTest, ChoosesTheCheapestEndpoint) {
+    const std::uint64_t costs[] = {4, 2, 7};
+    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 0, 3), 1U);
+    const std::uint64_t reversed[] = {9, 8, 1};
+    EXPECT_EQ(tinyrpc::net::weighted_pick(reversed, 0, 3), 2U);
+}
+
+TEST(WeightedPickTest, KeepsTheCursorOnATie) {
+    const std::uint64_t costs[] = {3, 3, 3};
+    // Equal cost falls back to the round robin cursor, so the spread stays in turn.
+    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 0, 3), 0U);
+    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 1, 3), 1U);
+    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 2, 3), 2U);
+}
+
+TEST(WeightedPickTest, HandlesAnEmptyAndASingleEndpoint) {
+    EXPECT_EQ(tinyrpc::net::weighted_pick(nullptr, 0, 0), 0U);
+    const std::uint64_t costs[] = {5};
+    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 4, 1), 0U);
+}
+
+TEST(WeightedPickTest, ClampsACursorOutsideTheEndpointCount) {
+    const std::uint64_t costs[] = {1, 1, 1};
+    // A cursor that is not a reactor index is clamped to the first one rather than read
+    // outside the array.
+    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 5, 3), 0U);
+}
+
+// Wiring: a weighted server spreads connections and still answers every one of them.
+TEST(WeightedAcceptTest, SpreadsConnectionsAcrossReactors) {
+    auto serve_eight = [](bool weighted) {
+        RpcServer::Options options;
+        options.accept_weighted = weighted;
+        RpcServer server(2, options);
+        EXPECT_TRUE(server
+                        .register_service("Echo",
+                                          [](std::string_view, BufferView request) {
+                                              return Expected<Buffer>(echo(request));
+                                          })
+                        .has_value());
+        if (!server.start("127.0.0.1", 0).has_value()) {
+            return false;
+        }
+        server.start_background();
+        {
+            std::vector<std::unique_ptr<RpcChannel>> channels;
+            for (std::size_t index = 0; index < 8; ++index) {
+                channels.push_back(std::make_unique<RpcChannel>("127.0.0.1", server.port(), 2000));
+            }
+            for (std::unique_ptr<RpcChannel>& channel : channels) {
+                Buffer request;
+                request.append(std::string_view("ping"));
+                const auto response = channel->call("Echo", "Echo", request.view());
+                if (!response.has_value()) {
+                    return false;
+                }
+            }
+        }
+        // Both reactors ended up with connections; a spread that put everything on one
+        // reactor would make the weighted and the round robin case read the same.
+        const std::uint64_t first = server.accepted_count(0);
+        const std::uint64_t second = server.accepted_count(1);
+        server.stop();
+        return first > 0 && second > 0;
+    };
+    EXPECT_TRUE(serve_eight(false));
+    EXPECT_TRUE(serve_eight(true));
+}
+
+// The reply path: an in-place handler encodes into the connection's scratch, and that
+// scratch is handed back for the next request with its capacity intact.
+TEST(InPlaceServiceTest, ReusesTheConnectionScratchBetweenRequests) {
+    tinyrpc::EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+
+    struct Observation {
+        const std::uint8_t* data = nullptr;
+        std::size_t capacity = 0;
+    };
+    std::vector<Observation> seen;
+    const auto registered = server.register_in_place_service(
+        "Encode", [&seen](std::string_view method, BufferView request, Buffer& out) {
+            EXPECT_EQ(method, "Encode");
+            if (out.size() != 0) {
+                return Expected<void>(ErrorCode::INVALID_ARGUMENT);
+            }
+            seen.push_back(Observation{out.data(), out.capacity()});
+            out.append(std::string_view("pong:"));
+            out.append(request);
+            return tinyrpc::make_ok();
+        });
+    ASSERT_TRUE(registered.has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    Expected<Buffer> first = ErrorCode::INTERNAL_ERROR;
+    Expected<Buffer> second = ErrorCode::INTERNAL_ERROR;
+    Expected<Buffer> third = ErrorCode::INTERNAL_ERROR;
+    {
+        RpcChannel channel("127.0.0.1", server.port(), 2000);
+        Buffer request;
+        request.append(std::string_view("ping"));
+        first = channel.call("Encode", "Encode", request.view());
+        Buffer again;
+        again.append(std::string_view("ping-again"));
+        second = channel.call("Encode", "Encode", again.view());
+        Buffer once_more;
+        once_more.append(std::string_view("ping-again"));
+        third = channel.call("Encode", "Encode", once_more.view());
+    }
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+
+    ASSERT_TRUE(first.has_value()) << std::string(tinyrpc::to_string(first.error()));
+    ASSERT_TRUE(second.has_value()) << std::string(tinyrpc::to_string(second.error()));
+    ASSERT_TRUE(third.has_value()) << std::string(tinyrpc::to_string(third.error()));
+    EXPECT_EQ(first->to_string(), "pong:ping");
+    EXPECT_EQ(second->to_string(), "pong:ping-again");
+    EXPECT_EQ(third->to_string(), "pong:ping-again");
+    ASSERT_EQ(seen.size(), 3U);
+    // The first request meets an empty buffer and allocates; the two after it find the
+    // capacity the first reply asked for, and the same storage, so they do not allocate.
+    EXPECT_EQ(seen[0].capacity, 0U);
+    EXPECT_GT(seen[1].capacity, 0U);
+    EXPECT_EQ(seen[1].data, seen[2].data);
+    EXPECT_EQ(seen[1].capacity, seen[2].capacity);
+}
+
+TEST(InPlaceServiceTest, RejectsAnEmptyHandler) {
+    tinyrpc::EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    EXPECT_FALSE(
+        server.register_in_place_service("Empty", RpcServer::InPlaceHandler{}).has_value());
+}
+
+TEST(InPlaceServiceTest, AnInPlaceHandlerBehindAChainStillAnswers) {
+    tinyrpc::EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer::Options options;
+    options.interceptors.add(
+        [](tinyrpc::rpc::CallContext&, const tinyrpc::rpc::Next& next) { return next(); });
+    RpcServer server(reactor, options);
+    ASSERT_TRUE(
+        server
+            .register_in_place_service("Encode",
+                                       [](std::string_view, BufferView request, Buffer& out) {
+                                           out.append(std::string_view("chained:"));
+                                           out.append(request);
+                                           return tinyrpc::make_ok();
+                                       })
+            .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    Expected<Buffer> response = ErrorCode::INTERNAL_ERROR;
+    {
+        RpcChannel channel("127.0.0.1", server.port(), 2000);
+        Buffer request;
+        request.append(std::string_view("ping"));
+        response = channel.call("Encode", "Encode", request.view());
+    }
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response->to_string(), "chained:ping");
+}
+
+}  // namespace
