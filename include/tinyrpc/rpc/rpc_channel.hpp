@@ -540,14 +540,7 @@ private:
             // Whoever wins the read lock reads for everyone; the others wait on their
             // own slot instead of polling the socket, which is what keeps a connection
             // to one reader without a read thread of its own.
-            std::unique_lock<std::mutex> reader(read_mutex_, std::try_to_lock);
-            if (reader.owns_lock()) {
-                const ErrorCode outcome = pump_once();
-                reader.unlock();
-                if (outcome != ErrorCode::OK) {
-                    fail_all(outcome);
-                    close();
-                }
+            if (read_for_everyone()) {
                 continue;
             }
             // Any progress on the connection wakes the waiters, not just the answer of
@@ -581,8 +574,11 @@ private:
 
     // Reads at most one frame and hands it to its waiter. OK means there is nothing
     // left to do here: a frame was dispatched, or nothing arrived before the earliest
-    // deadline of the calls in flight. Anything else ends the stream for all of them.
-    ErrorCode pump_once() {
+    // deadline of the calls in flight. `handed_over` separates the two, because only the
+    // first one says the peer may have more to send right behind it. Anything but OK ends
+    // the stream for all of them.
+    ErrorCode pump_once(bool& handed_over) {
+        handed_over = false;
         std::uint8_t chunk[4096];
         for (;;) {
             if (incoming_.size() >= RPC_FRAME_HEADER_SIZE) {
@@ -599,6 +595,7 @@ private:
                     }
                     const ErrorCode delivered = dispatch(frame.value());
                     incoming_.consume(frame.value().header.frame_size);
+                    handed_over = true;
                     return delivered;
                 }
             }
@@ -869,7 +866,8 @@ private:
     void pump_or_wait(Clock::time_point deadline) {
         std::unique_lock<std::mutex> reader(read_mutex_, std::try_to_lock);
         if (reader.owns_lock()) {
-            const ErrorCode outcome = pump_once();
+            bool handed_over = false;
+            const ErrorCode outcome = pump_once(handed_over);
             reader.unlock();
             if (outcome != ErrorCode::OK) {
                 fail_all(outcome);
@@ -881,6 +879,41 @@ private:
         const std::uint64_t observed = progress_generation_;
         progress_.wait_until(lock, deadline,
                              [this, observed] { return progress_generation_ != observed; });
+    }
+
+    // True while some call is still waiting for its answer. Streams are left out on purpose:
+    // their caller is the reader, so it gets the lock back as soon as it has one frame to
+    // look at, and keeping it longer would only stop it from sending.
+    bool calls_are_waiting() {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        return !pending_.empty();
+    }
+
+    // Reads for everyone, and reports whether this caller got the reader role at all. Unlike
+    // a stream, a caller that waits has nobody to hand the socket to: its answer arrives on
+    // a thread it does not control, and the callers still waiting are asleep on the
+    // generation counter. The role is therefore kept across a run of handed-over frames
+    // while other calls are waiting -- a reader that walked away right after handing one
+    // answer over left the next one sitting in the socket until a deadline expired.
+    bool read_for_everyone() {
+        std::unique_lock<std::mutex> reader(read_mutex_, std::try_to_lock);
+        if (!reader.owns_lock()) {
+            return false;
+        }
+        ErrorCode outcome = ErrorCode::OK;
+        for (;;) {
+            bool handed_over = false;
+            outcome = pump_once(handed_over);
+            if (outcome != ErrorCode::OK || !handed_over || !calls_are_waiting()) {
+                break;
+            }
+        }
+        reader.unlock();
+        if (outcome != ErrorCode::OK) {
+            fail_all(outcome);
+            close();
+        }
+        return true;
     }
 
     void fail_all(ErrorCode error) noexcept {
