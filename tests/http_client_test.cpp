@@ -130,6 +130,36 @@ TEST_F(HttpClientHttpServerTest, GetHealthRoundTrip) {
     EXPECT_NE(content_type->find("text/plain"), std::string::npos);
 }
 
+// Two requests, one dial: that is what keep-alive buys, and the counter is how a test
+// tells the second request apart from "it reconnected and worked anyway".
+TEST_F(HttpClientHttpServerTest, ReusesTheConnectionWhenThePeerAgrees) {
+    HttpClient client("127.0.0.1", server_.port());
+    ASSERT_TRUE(client.get("/health").has_value());
+    ASSERT_TRUE(client.get("/health").has_value());
+    EXPECT_EQ(client.reused_request_count(), 1U);
+}
+
+// The opt-out still holds: with reuse disabled in the options the client says close and
+// dials for every request.
+TEST_F(HttpClientHttpServerTest, DialsAgainWhenKeepAliveIsOff) {
+    HttpClientOptions options;
+    options.keep_alive_enabled = false;
+    HttpClient client("127.0.0.1", server_.port(), options);
+    ASSERT_TRUE(client.get("/health").has_value());
+    ASSERT_TRUE(client.get("/health").has_value());
+    EXPECT_EQ(client.reused_request_count(), 0U);
+}
+
+// A name is resolved before the dial, and the answers are tried in order, so a client
+// configured with a service name works against a listener on one of its addresses.
+TEST_F(HttpClientHttpServerTest, ResolvesANameBeforeDialling) {
+    HttpClient client("localhost", server_.port());
+    auto response = client.get("/health");
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response->status, 200);
+    EXPECT_EQ(response->body, "ok");
+}
+
 // Reactor driven AdminServer: exercises the real POST /admin/config route.
 class HttpClientAdminTest : public ::testing::Test {
 protected:
@@ -198,11 +228,14 @@ TEST(HttpClientConnectionTest, RefusedConnectionIsClassified) {
     EXPECT_EQ(response.error(), ErrorCode::HTTP_CONNECTION_REFUSED);
 }
 
+// A host that is not a dialable literal is now treated as a name, so a typo lands on the
+// resolver's answer rather than on the address parser's: NOT_FOUND says "no such name",
+// which is a fact about the table, not about a socket that refused us.
 TEST(HttpClientConnectionTest, InvalidAddressIsClassified) {
     HttpClient client("999.999.1.1", 80);
     auto response = client.get("/health");
     ASSERT_FALSE(response.has_value());
-    EXPECT_EQ(response.error(), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(response.error(), ErrorCode::NOT_FOUND);
 }
 
 TEST(HttpClientConnectionTest, SilentPeerTimesOutOnRead) {
@@ -232,7 +265,10 @@ TEST(HttpClientConnectionTest, PeerClosedEarlyIsPartialResponse) {
     EXPECT_EQ(response.error(), ErrorCode::HTTP_PARTIAL_RESPONSE);
 }
 
-TEST(HttpClientConnectionTest, RejectsChunkedResponse) {
+// Chunked is the one transfer coding this client decodes: a gateway that streams a
+// response without knowing its length is the common case, and refusing it made the client
+// unusable behind one.
+TEST(HttpClientConnectionTest, DecodesChunkedResponse) {
     FdGuard listener;
     const std::uint16_t port = listen_loopback(listener);
     RawPeer peer(std::move(listener), [](int fd) {
@@ -241,7 +277,31 @@ TEST(HttpClientConnectionTest, RejectsChunkedResponse) {
                   "Content-Type: text/plain\r\n"
                   "Transfer-Encoding: chunked\r\n"
                   "\r\n"
-                  "5\r\nhello\r\n0\r\n\r\n");
+                  "5\r\nhello\r\n"
+                  "6\r\n world\r\n"
+                  "0\r\n"
+                  "X-Trailer: value\r\n"
+                  "\r\n");
+        ::sleep(1);
+        ::close(fd);
+    });
+
+    HttpClient client("127.0.0.1", port);
+    auto response = client.get("/health");
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(response->status, 200);
+    EXPECT_EQ(response->body, "hello world");
+}
+
+TEST(HttpClientConnectionTest, RejectsAMalformedChunkedBody) {
+    FdGuard listener;
+    const std::uint16_t port = listen_loopback(listener);
+    RawPeer peer(std::move(listener), [](int fd) {
+        write_raw(fd,
+                  "HTTP/1.1 200 OK\r\n"
+                  "Transfer-Encoding: chunked\r\n"
+                  "\r\n"
+                  "zz\r\nhello\r\n0\r\n\r\n");
         ::sleep(1);
         ::close(fd);
     });
@@ -249,7 +309,7 @@ TEST(HttpClientConnectionTest, RejectsChunkedResponse) {
     HttpClient client("127.0.0.1", port);
     auto response = client.get("/health");
     ASSERT_FALSE(response.has_value());
-    EXPECT_EQ(response.error(), ErrorCode::HTTP_PROTOCOL_UNSUPPORTED);
+    EXPECT_EQ(response.error(), ErrorCode::HTTP_MALFORMED_RESPONSE);
 }
 
 TEST(HttpClientConnectionTest, RejectsUpgradeResponse) {
@@ -520,12 +580,14 @@ TEST(HttpClientResponseTest, ReportsPartialResponses) {
     }
 }
 
-TEST(HttpClientResponseTest, RefusesUpgradesAndChunkedBodies) {
+TEST(HttpClientResponseTest, RefusesUpgradesAndUnknownCodings) {
     {
         ScriptedServer server("HTTP/1.1 101 Switching Protocols\r\n\r\n");
         EXPECT_EQ(failure_of(server), ErrorCode::HTTP_PROTOCOL_UNSUPPORTED);
     }
     {
+        // gzip in front of chunked is a compression layer this client does not undo;
+        // saying so beats returning bytes the caller would read as plain text.
         ScriptedServer server(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n");
         EXPECT_EQ(failure_of(server), ErrorCode::HTTP_PROTOCOL_UNSUPPORTED);

@@ -23,6 +23,7 @@
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/timer/timer_wheel.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -78,10 +79,16 @@ private:
     std::function<void()> on_tick_;
 };
 
-// Minimal HTTP/1.x server for the admin interface: GET / POST only, no TLS, no
-// chunked bodies. Requests are parsed incrementally and bounded by the
+// Minimal HTTP/1.x server for the admin interface: GET / POST only, no inbound
+// chunked request bodies. Requests are parsed incrementally and bounded by the
 // HTTP_MAX_* limits, so an oversized or malformed request gets a 4xx and the
 // connection is dropped.
+//
+// Bytes travel through a Transport, not a raw descriptor: `Options::transport_factory`
+// installs a record layer (a TLS context supplies one via
+// `tls::make_transport_factory`) and everything above it -- parsing, routing,
+// keep-alive, the timing wheel -- is the same code as plaintext. The factory
+// returns null to drop the accepted socket.
 //
 // Connection reuse (keep-alive) is on by default and negotiated per request:
 // HTTP/1.1 keeps the connection open unless the request carries
@@ -103,13 +110,19 @@ public:
         // Maximum requests served on one reused connection; the response that
         // reaches the limit carries Connection: close.
         std::size_t max_requests_per_connection = HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION;
+        // Builds the byte stream for an accepted socket. Empty means plain TCP; a
+        // record layer installs its own and nothing above it -- parsing, keep-alive,
+        // the timing wheel -- learns the difference. The same contract the RPC
+        // connection manager already takes, so a TLS context plugs in unchanged.
+        std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory{};
     };
 
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
 
     explicit HttpServer(EpollReactor& reactor) : HttpServer(reactor, Options{}) {}
 
-    HttpServer(EpollReactor& reactor, Options options) : reactor_(reactor), options_(options) {}
+    HttpServer(EpollReactor& reactor, Options options)
+        : reactor_(reactor), options_(std::move(options)) {}
 
     ~HttpServer() { stop(); }
 
@@ -253,17 +266,17 @@ private:
 
     class HttpConnection : public EventHandler {
     public:
-        HttpConnection(HttpServer& server, std::uint64_t id, FdGuard fd)
-            : server_(server), id_(id), fd_(std::move(fd)) {}
+        HttpConnection(HttpServer& server, std::uint64_t id, std::unique_ptr<Transport> transport)
+            : server_(server), id_(id), transport_(std::move(transport)) {}
 
-        int fd() const override { return fd_.get(); }
+        int fd() const override { return transport_ != nullptr ? transport_->fd() : -1; }
 
         void close() noexcept {
             if (timer_id_ != 0) {
                 server_.wheel_.cancel(timer_id_);
                 timer_id_ = 0;
             }
-            fd_.reset();
+            transport_.reset();
             closed_ = true;
         }
 
@@ -281,7 +294,11 @@ private:
         bool handle_read() override {
             std::uint8_t chunk[4096];
             for (;;) {
-                const ssize_t received = ::recv(fd_.get(), chunk, sizeof(chunk), 0);
+                // 0 is the peer's EOF, negative with EAGAIN is "nothing right now".
+                // A record layer reports a still-running handshake the same way, so the
+                // reactor keeps asking and no byte is lost while it finishes.
+                const std::ptrdiff_t received =
+                    transport_->read(MutableBufferView(chunk, sizeof(chunk)));
                 if (received > 0) {
                     incoming_.append(chunk, static_cast<std::size_t>(received));
                     continue;
@@ -307,7 +324,7 @@ private:
                 finish();
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (out_offset_ < outgoing_.size() || pending_output() > 0) {
                 return true;
             }
             complete_response();
@@ -369,7 +386,7 @@ private:
                     finish();
                     return false;
                 }
-                if (out_offset_ < outgoing_.size()) {
+                if (out_offset_ < outgoing_.size() || pending_output() > 0) {
                     reactor_modify_write();
                     return true;
                 }
@@ -397,8 +414,8 @@ private:
 
         bool flush() {
             while (out_offset_ < outgoing_.size()) {
-                const ssize_t sent = ::send(fd_.get(), outgoing_.data() + out_offset_,
-                                            outgoing_.size() - out_offset_, MSG_NOSIGNAL);
+                const std::ptrdiff_t sent = transport_->write(
+                    BufferView(outgoing_.data() + out_offset_, outgoing_.size() - out_offset_));
                 if (sent > 0) {
                     out_offset_ += static_cast<std::size_t>(sent);
                     continue;
@@ -406,23 +423,32 @@ private:
                 if (sent < 0 && errno == EINTR) {
                     continue;
                 }
-                if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
                     return true;
                 }
                 return false;
             }
+            // The caller's bytes are out, but a record layer may still owe ciphertext
+            // (half a record the socket could not take). An empty write is what retries
+            // it; the descriptor stays write-interested until pending_output() is zero.
+            if (pending_output() > 0) {
+                (void)transport_->write(BufferView{});
+            }
             return true;
         }
 
+        std::size_t pending_output() const noexcept {
+            return transport_ != nullptr ? transport_->pending_output() : 0;
+        }
+
         void reactor_modify_write() {
-            if (!server_.reactor_.modify(fd_.get(), EpollReactor::WRITE_EVENTS).has_value()) {
+            if (!server_.reactor_.modify(fd(), EpollReactor::WRITE_EVENTS).has_value()) {
                 finish();
             }
         }
 
         void reactor_modify_read() {
-            if (!server_.reactor_.modify(fd_.get(), EpollReactor::READ_EVENTS | EPOLLET)
-                     .has_value()) {
+            if (!server_.reactor_.modify(fd(), EpollReactor::READ_EVENTS | EPOLLET).has_value()) {
                 finish();
             }
         }
@@ -433,7 +459,7 @@ private:
                 server_.wheel_.cancel(timer_id_);
                 timer_id_ = 0;
             }
-            fd_.reset();
+            transport_.reset();
             closed_ = true;
         }
 
@@ -449,7 +475,7 @@ private:
 
         HttpServer& server_;
         std::uint64_t id_;
-        FdGuard fd_;
+        std::unique_ptr<Transport> transport_;
         Buffer incoming_;
         std::string outgoing_;
         std::size_t out_offset_ = 0;
@@ -539,7 +565,16 @@ private:
                 continue;
             }
             const std::uint64_t id = next_id_++;
-            auto connection = std::make_unique<HttpConnection>(*this, id, std::move(*accepted));
+            std::unique_ptr<Transport> transport;
+            if (options_.transport_factory) {
+                transport = options_.transport_factory(std::move(*accepted));
+            } else {
+                transport = std::make_unique<PlainTransport>(std::move(*accepted));
+            }
+            if (transport == nullptr) {
+                continue;
+            }
+            auto connection = std::make_unique<HttpConnection>(*this, id, std::move(transport));
             const auto added = reactor_.add(connection->fd(), connection.get(),
                                             EpollReactor::READ_EVENTS | EPOLLET);
             if (!added.has_value()) {

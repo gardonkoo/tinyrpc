@@ -1,4 +1,4 @@
-# tinyrpc
+#tinyrpc
 
 Lightweight header-only C++17 RPC framework. The core library has no external
 runtime dependency: INI / restricted JSON / IDL parsing, the frame codec, the
@@ -46,37 +46,43 @@ scripts/build.sh        build helper
 
 Nothing below is linked into the core library. Test, benchmark and fuzz
 dependencies are fetched only when their feature is enabled, and those downloads
-pin an upstream tag and a SHA256 checksum; the two tools that only inspect code
-(clang-format and include-what-you-use) come from the platform instead.
+pin an upstream tag and a SHA256 checksum;
+the two tools that only inspect code(clang - format and
+                                     include - what - you - use) come from the platform instead.
 
-| Dependency | Version | Used by | Option | Source |
-| --- | --- | --- | --- | --- |
-| googletest | v1.14.0 | unit tests | `TINYRPC_BUILD_TESTS` | github.com/google/googletest |
-| google-benchmark | v1.9.0 | benchmarks | `TINYRPC_BUILD_BENCHMARK` | github.com/google/benchmark |
-| honggfuzz | 2.6 | fuzz entry points | `TINYRPC_BUILD_FUZZ` | github.com/google/honggfuzz (installed, never linked) |
-| include-what-you-use | 0.21 (clang 17) | unused-include gate | `TINYRPC_ENABLE_IWYU` | platform package manager (apt, dnf, pacman, brew) |
+    | Dependency | Version | Used by | Option | Source | | -- - | -- - | -- - | -- - | -- - |
+    | googletest | v1 .14.0 | unit tests | `TINYRPC_BUILD_TESTS` | github.com / google / googletest
+    | | google - benchmark | v1 .9.0 | benchmarks
+    | `TINYRPC_BUILD_BENCHMARK` | github.com / google / benchmark | | honggfuzz |
+    2.6 | fuzz entry points
+    | `TINYRPC_BUILD_FUZZ` | github.com / google / honggfuzz(installed, never linked) |
+    | include - what - you - use | 0.21(clang 17) | unused - include gate
+    | `TINYRPC_ENABLE_IWYU` | platform package manager(apt, dnf, pacman, brew) |
 
-Notes:
+    Notes :
 
-- Licenses of the components below are listed in
-  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- googletest and google-benchmark are downloaded through CMake `FetchContent`.
-  If `github.com` is blocked, configure with `-DTINYRPC_DEPS_USE_MIRROR=ON` to
-  take googletest from the gitcode mirror instead.
-- include-what-you-use is not required to build the library, and it is the one
-  dependency this repository does **not** download: it comes from the platform,
-  the way clang-format does. That keeps the version the gate judges with a
-  property of the machine rather than of a pinned artifact of one distribution,
-  so the same checkout is checkable on any Linux or macOS. The gate expects the
-  `0.21` line built against clang 17 and fails loudly when the installed tool
-  ships a different mapping set, instead of silently judging by another rule
-  book. A missing tool is a configure error, so an enabled gate can never
-  quietly turn into a no-op; point `-DTINYRPC_IWYU_EXE=` at a private prefix if
-  it is not on `PATH`.
-- honggfuzz is the fuzz engine, and it is the one tool no build depends on:
-  `TINYRPC_BUILD_FUZZ` compiles ordinary executables, so neither the library, the
-  tests nor a consumer links a fuzzing runtime. `scripts/fuzz.sh` installs nothing
-  and expects honggfuzz with its `hfuzz_cc` wrappers on `PATH`; the CI job builds
+    -Licenses of the components below are listed in[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+        .-
+        googletest and google
+        - benchmark are downloaded through CMake `FetchContent`.If `github.com` is blocked,
+    configure with `-
+        DTINYRPC_DEPS_USE_MIRROR = ON` to take googletest from the gitcode mirror instead.- include
+                                   - what - you - use is not required to build the library,
+        and it is the one dependency this repository does* * not **download
+    : it comes from the platform,
+        the way clang - format does.That keeps the version the gate judges with a property of the
+                        machine rather than of a pinned artifact of one distribution,
+        so the same checkout is checkable on any Linux or macOS.The gate expects the
+  `0.21` line built against clang 17 and fails loudly when the installed tool ships a different
+                                                              mapping set,
+        instead of silently judging by another rule book.A missing tool is a configure error,
+        so an enabled gate can never quietly turn into a no - op;
+point `- DTINYRPC_IWYU_EXE =` at a private prefix if it is not on `PATH`.-
+                            honggfuzz is the fuzz engine,
+         and it is the one tool no build depends on :
+  `TINYRPC_BUILD_FUZZ` compiles ordinary executables, so neither the library,
+         the tests nor a consumer links a fuzzing runtime. `scripts /
+             fuzz.sh` installs nothing and expects honggfuzz with its `hfuzz_cc` wrappers on `PATH`; the CI job builds
   tag `2.6` from source, which is the version a finding is judged by. Build it once
   with `make -j && sudo make install` (needs `libunwind-dev` and `binutils-dev`),
   then `scripts/fuzz.sh --toolchain gcc` configures the targets through `hfuzz-g++`
@@ -86,26 +92,26 @@ Notes:
 ## Build
 
 ```bash
-# Release build plus unit tests
+#Release build plus unit tests
 scripts/build.sh
 
-# Sanitizer builds. ASAN and TSAN are exclusive; UBSan instruments single
-# operations rather than the address space, so it also stacks on either one.
+#Sanitizer builds.ASAN and TSAN are exclusive; UBSan instruments single
+#operations rather than the address space, so it also stacks on either one.
 scripts/build.sh asan
 scripts/build.sh tsan
 scripts/build.sh ubsan
-# Kernels that randomise the address space aggressively break the TSAN runtime
-# ("unexpected memory mapping"); build and run under:
-#   setarch $(uname -m) -R scripts/build.sh tsan
+#Kernels that randomise the address space aggressively break the TSAN runtime
+#("unexpected memory mapping"); build and run under:
+#setarch $(uname - m) - R scripts / build.sh tsan
 
-# Benchmarks and fuzz targets
+#Benchmarks and fuzz targets
 scripts/build.sh bench
 scripts/build.sh fuzz
 
-# Fuzz the entry points (honggfuzz with its wrappers has to be installed first)
+#Fuzz the entry points(honggfuzz with its wrappers has to be installed first)
 scripts/fuzz.sh --toolchain gcc --seconds 60
 
-# Header hygiene: unused includes fail the compile
+#Header hygiene : unused includes fail the compile
 scripts/build.sh iwyu
 ```
 
@@ -508,8 +514,8 @@ the async logger.
 ## RPC server and client channel
 
 ```cpp
-#include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
+#include "tinyrpc/rpc/rpc_server.hpp"
 
 tinyrpc::EpollReactor reactor;
 reactor.open();
@@ -517,7 +523,7 @@ tinyrpc::rpc::RpcServer server(reactor);
 server.register_service("Echo", [](std::string_view method, tinyrpc::BufferView request) {
     tinyrpc::Buffer reply;
     reply.append(request);
-    return reply;                               // Expected<Buffer>
+    return reply;  // Expected<Buffer>
 });
 server.start("127.0.0.1", 9000);
 // reactor.run() on its own thread
@@ -547,7 +553,8 @@ thread when a caller also uses a channel in the same process.
 
 A `PING` frame carries a protocol version range and nothing else, so a peer can
 settle on a version before the first request instead of failing halfway through
-a session. Both directions use the same four byte payload, `{min u16, max u16}`
+a session. Both directions use the same four byte payload, `{
+    min u16, max u16}`
 little endian:
 
 - the client offers `RPC_PROTOCOL_VERSION_MIN..RPC_PROTOCOL_VERSION_MAX` and
@@ -639,9 +646,9 @@ tinyrpc::rpc::RpcServer server(reactor, options);
 
 server.register_async_service(
     "Lookup", [](tinyrpc::rpc::RpcServer::RequestContext context, tinyrpc::Buffer request) {
-        tinyrpc::Buffer reply;
-        // ... work that may block ...
-        context.reply(reply);                  // hops back to the connection's reactor
+    tinyrpc::Buffer reply;
+    // ... work that may block ...
+    context.reply(reply);  // hops back to the connection's reactor
     });
 ```
 
@@ -668,7 +675,8 @@ for one socket, and each answer releases one slot. Requests are never dropped
 because of the window; synchronous handlers do not take slots at all.
 
 Generated stubs plug straight in: pass
-`[&channel](service, method, request) { return channel.call(service, method, request); }`
+`[&channel](service, method, request) {
+    return channel.call(service, method, request); }`
 to the generated `<Service>Client`, and register a `<Service>Dispatcher` with
 `server.register_service(std::string(Service::service_name()), ...)`. The
 generated test in `tests/idl_generated_compile_test.cpp` exercises exactly that
@@ -767,10 +775,10 @@ generated stubs carry them end to end:
 
 ```idl
 service ChatService {
-  rpc Single (Line) returns (Line);
-  rpc Both (stream Line) returns (stream Line);
-  rpc Upload (stream Line) returns (Line);
-  rpc Feed (Line) returns (stream Line);
+    rpc Single(Line) returns(Line);
+    rpc Both(stream Line) returns(stream Line);
+    rpc Upload(stream Line) returns(Line);
+    rpc Feed(Line) returns(stream Line);
 }
 ```
 
@@ -901,6 +909,47 @@ the probe, restoring it on success or isolating it again on failure. Three
 strategies are provided: `RoundRobinLoadBalancer`, `RandomLoadBalancer` (seed
 injectable) and `WeightedRoundRobinLoadBalancer` (smooth weighted round robin).
 The node count is capped by `CLIENT_MAX_BACKEND_NODE_COUNT`.
+
+### Service discovery
+
+`include/tinyrpc/registry/registry.hpp` feeds the balancer from a source of
+truth instead of a hand written node list. `FileRegistry` reloads a JSON table
+when its mtime moves; `DnsRegistry` expands a name into its addresses and
+follows the answers as they change.
+
+```cpp
+#include "tinyrpc/registry/registry.hpp"
+
+auto source = tinyrpc::registry::FileRegistry::open("backend.json").value();
+auto discovery = tinyrpc::registry::DnsRegistry::open(source).value();
+
+auto subscription = discovery->watch([&balancer](const tinyrpc::registry::RegistryDelta& delta) {
+    for (const auto& spec : delta.added) {
+        (void)balancer.add_node({spec.name, spec.host, spec.port, spec.weight});
+    }
+    for (const auto& name : delta.removed) {
+        for (std::size_t i = 0; i < balancer.node_count(); ++i) {
+            if (balancer.node_at(i)->name() == name) {
+                balancer.retire(balancer.node_at(i));
+                break;
+            }
+        }
+    }
+    // `changed` is weight only; a moved host arrives as removed + added.
+});
+```
+
+`watch()` returns `Expected<Subscription>`; the handle is RAII and dropping it
+stops delivery, so a discovery that outlives its client delivers nothing
+rather than a dangling callback.
+
+Every candidate address gets its own node named `name#0..#n` (a single
+address keeps the plain name), weights are inherited from the source record
+and the expansion is capped by `REGISTRY_MAX_NODES`. A name that fails to
+resolve is skipped and counted in `unresolved_name_count()` instead of
+failing the whole table, and the watch thread re-expands every
+`REGISTRY_DNS_POLL_MS` (5 s, chosen to sit inside a typical resolver cache
+TTL) and emits a delta only when the table actually moved.
 
 ## Circuit breaking and rate limiting
 
@@ -1063,7 +1112,7 @@ routes:
 tinyrpc::metrics::Registry registry;
 tinyrpc::http::AdminServer admin(reactor, registry);
 admin.set_metrics_refresher([&server](tinyrpc::metrics::Registry& target) {
-    server.publish_metrics(target);            // gauges from live state
+    server.publish_metrics(target);  // gauges from live state
 });
 server.set_metrics(&registry);                 // request / failure counters
 admin.set_change_callback([](std::uint64_t version, const auto& snapshot) {
@@ -1074,24 +1123,48 @@ admin.start("127.0.0.1", 9100);
 
 | Route | Behaviour |
 | --- | --- |
-| `GET /health` | `200 ok`, plain text |
+| `GET /health` | `200 ok`, plain text; liveness, answers while draining |
+| `GET /ready` | `200 ready`, or `503 draining` once the plane drains or the readiness callback returns false |
 | `GET /metrics` | Prometheus text, refresher runs before rendering |
-| `GET /admin/config` | `{"version":n,"config":{...}}` |
+| `GET /admin/config` | `{
+    "version" : n, "config" : {
+        ...
+    }}` |
 | `POST /admin/config` | validates the whole JSON object, then applies it, bumps the version and calls the change callback |
+
+`/health` and `/ready` split the two questions a supervisor asks: `liveness`
+is "is this process alive" and stays `200` even while draining, `readiness` is
+"should traffic go here" and turns `503` the moment `drain()` begins. A
+deployment therefore wires `/ready` into the load balancer and `/health` into
+the restart policy, and a rolling restart stops new traffic before the last
+request finishes:
+
+```cpp
+admin.set_readiness([&server] {
+    return !server.draining(); });  // any own gate
+admin.drain(std::chrono::seconds(5));      // /ready answers 503 from here on
+```
 
 The plane mutates live traffic settings, so it is closed by default: `start()`
 refuses an address outside the loopback interface unless `allow_remote` is set,
-and refuses any such address without an `auth_token`. With a token configured,
+and refuses any such address without an `auth_token`. A remote bind also needs
+encryption: pass a TLS context, or set `allow_plaintext_remote` and accept the
+logged warning when the network is already trusted. With a token configured,
 `/metrics` and `/admin/*` require `Authorization: Bearer <token>` and answer
-`401` with `WWW-Authenticate: Bearer` otherwise; `/health` stays open so a
-liveness probe needs no secret (set `protect_health` to change that).
+`401` with `WWW-Authenticate: Bearer` otherwise; `/health` and `/ready` stay
+open so probes need no secret (set `protect_health` to change that).
 
 ```cpp
 tinyrpc::http::AdminServerOptions admin_options;
 admin_options.auth_token = read_admin_token();   // required off loopback
 admin_options.allow_remote = true;               // bind beyond 127.0.0.1
+admin_options.tls = tinyrpc::tls::make_context(server_settings).value();
 tinyrpc::http::AdminServer admin(reactor, registry, admin_options);
 ```
+
+With a TLS context the admin plane speaks the record layer through the same
+transport seam the RPC server uses, so plaintext on that port is refused at the
+handshake and a probe has to speak TLS too.
 
 Hot reload is allowlisted: `log.level`, `circuit_breaker.failure_threshold`,
 `circuit_breaker.open_window_ms`, `rate_limiter.rate_per_second`,
@@ -1165,9 +1238,47 @@ client.set_header("Authorization", "Bearer token");  // overrides defaults
   automatically; an optional `Content-Type` can be supplied.
 - Headers: caller supplied entries are sent with the request; a custom
   `Host`, `User-Agent` or `Connection` entry overrides the matching default.
-- Response: the status line, headers and the body framed by `Content-Length`
-  are parsed into `HttpResponseMessage` (`status`, `reason_phrase`,
-  `headers`, `body`), with a case-insensitive `header(name)` accessor.
+- Response: the status line, headers and the body are parsed into
+  `HttpResponseMessage` (`status`, `reason_phrase`, `headers`, `body`), with a
+  case-insensitive `header(name)` accessor.
+- Framing: `Content-Length` and `Transfer-Encoding: chunked` are both decoded,
+  chunk extensions are tolerated and the trailer section is discarded. A
+  `204`/`304` answer carries no body by definition.
+- A transfer coding other than `chunked`/`identity` (for example
+  `gzip, chunked`) is refused with `HTTP_PROTOCOL_UNSUPPORTED`: decoding it is
+  the caller's job, not the framing layer's.
+
+### Connection reuse
+
+The client keeps one socket alive between requests when the peer agrees, so a
+poll loop against an admin plane costs one handshake instead of one per tick.
+Reuse is granted only when the response framing is self delimiting and the
+peer did not ask to close (`HTTP/1.1` without `Connection: close`, or
+`HTTP/1.0` with `Connection: keep-alive`). `reused_request_count()` reports how
+many requests skipped the dial, which is what makes a keep-alive test
+assertable rather than timing dependent.
+
+`HttpClientOptions::keep_alive_enabled` (default `true`) turns the reuse off
+when a caller wants the old one-request-one-connection behaviour.
+
+### Names and addresses
+
+The host may be a name: it is resolved through the shared `Resolver`, every
+candidate that `can_dial` accepts is tried in order, and the last error is
+returned when all of them fail. An IPv4 literal skips resolution entirely, so
+a literal target behaves exactly as before.
+
+### TLS
+
+A fourth constructor argument takes a `std::shared_ptr<tls::Context>`; when it
+is non-null the dialled socket is wrapped in a `TlsTransport` and the handshake
+runs inside the first write. The HTTP code above the transport is unchanged,
+so chunked framing, keep-alive and status handling behave identically over
+plaintext and over the record layer.
+
+```cpp
+tinyrpc::http::HttpClient client("gateway.internal", 443, HttpClientOptions{}, tls_context);
+```
 
 ### Timeouts
 
@@ -1185,20 +1296,18 @@ client.set_header("Authorization", "Bearer token");  // overrides defaults
 | --- | --- |
 | `HTTP_CONNECTION_REFUSED` | peer rejected the dial (`ECONNREFUSED`) |
 | `CONNECTION_TIMEOUT` | connect or read wait expired |
-| `ADDRESS_INVALID` | IPv4 literal unparseable, host or network unreachable |
-| `HTTP_PROTOCOL_UNSUPPORTED` | chunked transfer encoding or a `101` upgrade answer |
+| `ADDRESS_INVALID` | no dialable address for the target |
+| `HTTP_PROTOCOL_UNSUPPORTED` | unknown transfer coding, or a `101` upgrade answer |
 | `HTTP_PARTIAL_RESPONSE` | peer closed before the declared body arrived |
-| `HTTP_MALFORMED_RESPONSE` | status line, headers or `Content-Length` invalid |
+| `HTTP_MALFORMED_RESPONSE` | status line, headers, `Content-Length` or chunk framing invalid |
 | `IO_ERROR` / `SOCKET_ERROR` | other socket or OS failure |
 
 ### Not supported
 
-- `Transfer-Encoding: chunked` bodies are refused with
-  `HTTP_PROTOCOL_UNSUPPORTED` instead of being silently truncated.
 - HTTP/1.1 upgrades: a `101 Switching Protocols` answer is refused with
   `HTTP_PROTOCOL_UNSUPPORTED`; the client has no handshake to continue with.
-- TLS, keep-alive connection reuse, hostname / DNS resolution (the host must
-  be an IPv4 literal) and streaming bodies: one request per connection.
+- Streaming request bodies and response bodies with no known framing: the
+  response still has to be complete before it is handed back.
 
 ## Graceful shutdown
 
@@ -1354,18 +1463,31 @@ Two caveats worth knowing:
 - Metrics and HTTP admin service (`include/tinyrpc/metrics`,
   `include/tinyrpc/http`): counter / gauge / histogram registry with labels and
   Prometheus rendering, bounded HTTP/1.x request parsing and serialization, a
-  reactor served admin endpoint with `/health`, `/metrics` and `GET`/`POST`
+  reactor served admin endpoint with `/health`, `/ready`, `/metrics` and `GET`/`POST`
   `/admin/config`, allowlist and range validation with read only keys, version
   bumped snapshots and a change callback, a bearer token guard plus a
-  loopback-only default for the admin plane, and `RpcServer::set_metrics` /
-  `publish_metrics` wiring request, failure, status, latency, connection,
-  reactor and service metrics into the registry, labeled by listening endpoint.
+  loopback-only default for the admin plane, an optional TLS context for that
+  plane (a remote bind needs either TLS or an explicit plaintext opt-in), a
+  `/ready` probe that turns `503` as soon as `drain()` begins, and
+  `RpcServer::set_metrics` / `publish_metrics` wiring request, failure, status,
+  latency, connection, reactor and service metrics into the registry, labeled by
+  listening endpoint.
 - Synchronous HTTP client (`include/tinyrpc/http/http_client.hpp`): blocking
-  one-request-one-connection client with separate connect / write / read
-  deadlines, `GET` and `POST` with automatic `Content-Length`, response
-  parsing into `HttpResponseMessage`; chunked bodies and `101` upgrades are
-  refused with `HTTP_PROTOCOL_UNSUPPORTED`; no TLS, keep-alive reuse or DNS
-  resolution (the host must be an IPv4 literal).
+  client with separate connect / write / read deadlines, `GET` and `POST` with
+  automatic `Content-Length`, response parsing into `HttpResponseMessage`,
+  `Content-Length` and chunked response framing (trailer discarded, unknown
+  transfer codings refused), keep-alive reuse with `reused_request_count()`,
+  hostname resolution through the shared `Resolver` with every dialable address
+  tried in order, and an optional TLS context that wraps the socket without
+  changing any HTTP code above it; `101` upgrades stay refused with
+  `HTTP_PROTOCOL_UNSUPPORTED`.
+- Service discovery (`include/tinyrpc/registry/registry.hpp`): `FileRegistry`
+  reloads a JSON / INI node table on mtime movement, `DnsRegistry` expands a
+  name into its addresses (`name#0..#n`), inherits weights, skips names that fail
+  to resolve while counting them, and re-expands every `REGISTRY_DNS_POLL_MS`;
+  both publish `RegistryDelta` (added / removed / weight-only changed) to
+  `watch()` subscribers through a move-only `Subscription`, and the shared
+  `diff_specs` gives both registries the same "the table moved" semantics.
 - HTTP server keep-alive (`include/tinyrpc/http/http_server.hpp`): one TCP
   connection serves several requests under HTTP/1.x negotiation semantics;
   an idle reused connection is reaped by a `TimerWheel` deadline, each

@@ -25,6 +25,8 @@
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/tls/tls.hpp"
+#include "tinyrpc/net/tls/tls_transport.hpp"
 
 namespace tinyrpc::http {
 
@@ -44,9 +46,25 @@ struct AdminServerOptions {
     // non-empty auth_token.
     bool allow_remote = false;
 
-    // Also guard /health. Off by default so a liveness probe needs no secret; the
-    // route reveals nothing but process liveness.
+    // Also guard /health and /ready. Off by default so a probe needs no secret; these
+    // routes reveal nothing but liveness and readiness.
     bool protect_health = false;
+
+    // A record layer for the admin plane. Null serves plaintext, which is the loopback
+    // default: the token never leaves the host. Set this and the plane speaks TLS, and
+    // a remote bind becomes possible without the token crossing the network in clear.
+    std::shared_ptr<tls::Context> tls;
+
+    // Allow a remote bind without TLS. Off by default, because a bearer token sent in
+    // clear text over an untrusted network is a token someone else now has; an operator
+    // that really wants it can say so and gets a warning in the log.
+    bool allow_plaintext_remote = false;
+
+    // Readiness verdict answered by GET /ready. Null means "ready whenever the plane is
+    // serving". An application wires this to "every dependency is up and the server is
+    // not draining", which is what separates a probe that should restart the pod from
+    // one that should only take it out of rotation.
+    std::function<bool()> readiness;
 };
 
 // Admin API on top of HttpServer:
@@ -65,13 +83,32 @@ public:
 
     AdminServer(EpollReactor& reactor, metrics::Registry& registry,
                 AdminServerOptions options = AdminServerOptions{})
-        : http_(reactor), registry_(registry), options_(std::move(options)) {
+        : http_(reactor, http_options_for(options)),
+          registry_(registry),
+          options_(std::move(options)) {
+        readiness_ = options_.readiness;
         http_.route(HttpMethod::GET, "/health", [this](const HttpRequest& request) {
             if (const auto denied = authorize(request)) {
                 return *denied;
             }
             HttpResponse response;
             response.body = "ok";
+            return response;
+        });
+        // Readiness is a different question from liveness: a process that answers /health
+        // but cannot serve traffic should leave the rotation without being restarted. The
+        // answer comes from the application (typically "the RPC server is not draining"),
+        // and while the plane itself is draining HttpServer::dispatch answers 503 before
+        // this route is even reached.
+        http_.route(HttpMethod::GET, "/ready", [this](const HttpRequest& request) {
+            if (const auto denied = authorize(request)) {
+                return *denied;
+            }
+            HttpResponse response;
+            const bool ready = readiness_ == nullptr || readiness_();
+            response.status = ready ? 200 : 503;
+            response.content_type = "text/plain; charset=utf-8";
+            response.body = ready ? "ready" : "draining";
             return response;
         });
         http_.route(HttpMethod::GET, "/metrics", [this](const HttpRequest& request) {
@@ -123,6 +160,19 @@ public:
                                   std::string(ip).c_str());
                 return ErrorCode::INVALID_ARGUMENT;
             }
+            if (options_.tls == nullptr && !options_.allow_plaintext_remote) {
+                TINYRPC_LOG_ERROR(
+                    "refusing to bind the admin plane on %s in plaintext: the token would cross "
+                    "the network in clear; install a tls context or set allow_plaintext_remote",
+                    std::string(ip).c_str());
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (options_.tls == nullptr) {
+                TINYRPC_LOG_WARN(
+                    "admin plane on %s is plaintext beyond loopback: the token is "
+                    "readable on the wire",
+                    std::string(ip).c_str());
+            }
         }
         return http_.start(ip, port);
     }
@@ -130,8 +180,18 @@ public:
     void stop() { http_.stop(); }
 
     // Stops serving and waits for in-flight responses; the reactor owner still
-    // calls stop() after its loop exits.
+    // calls stop() after its loop exits. Both /ready and every request answered while
+    // this runs say 503, so a probe takes the instance out of rotation before it stops
+    // answering at all.
     void drain(std::chrono::milliseconds grace) { http_.drain(grace); }
+
+    // Replaces the readiness verdict. Safe to call before start(); the callback runs on
+    // the reactor thread, so it must be a cheap read of state the application publishes.
+    void set_readiness(std::function<bool()> readiness) { readiness_ = std::move(readiness); }
+
+    // The same verdict /ready answers with, for tests and for a supervisor that wants it
+    // without a request.
+    bool ready() const { return !http_.draining() && (readiness_ == nullptr || readiness_()); }
 
     std::uint16_t port() const noexcept { return http_.port(); }
 
@@ -200,6 +260,16 @@ public:
     }
 
 private:
+    // Wires the plane's byte stream. A TLS context turns the plane into an HTTPS
+    // endpoint without any route, parser or keep-alive rule changing underneath it.
+    static HttpServer::Options http_options_for(const AdminServerOptions& options) {
+        HttpServer::Options http_options;
+        if (options.tls != nullptr) {
+            http_options.transport_factory = tls::make_transport_factory(options.tls);
+        }
+        return http_options;
+    }
+
     // True for the loopback interface in the forms start() can be handed: the
     // 127.0.0.0/8 block, the IPv6 loopback and the usual name for either.
     static bool is_loopback_address(std::string_view ip) noexcept {
@@ -232,12 +302,15 @@ private:
         return response;
     }
 
-    // Empty optional means "allowed". A token is checked on every route except
-    // /health, whose answer is a constant and whose caller is usually a probe that
-    // has no credentials to offer.
+    // Empty optional means "allowed". A token is checked on every route except the two
+    // probes, whose answers are constants and whose callers are usually supervisors that
+    // have no credentials to offer.
     std::optional<HttpResponse> authorize(const HttpRequest& request) const {
-        const bool public_health = request.path == "/health" && !options_.protect_health;
-        if (public_health || options_.auth_token.empty()) {
+        // Both probes answer a constant and are usually called by a supervisor that has
+        // no credentials, so the same rule applies to both.
+        const bool public_probe =
+            (request.path == "/health" || request.path == "/ready") && !options_.protect_health;
+        if (public_probe || options_.auth_token.empty()) {
             return std::nullopt;
         }
         const std::string* header = request.header("authorization");
@@ -556,6 +629,9 @@ private:
     HttpServer http_;
     metrics::Registry& registry_;
     AdminServerOptions options_;
+    // The live verdict behind /ready; separate from options_ because set_readiness() may
+    // replace it at any time.
+    std::function<bool()> readiness_;
     std::function<void(metrics::Registry&)> refresher_;
 
     mutable std::mutex mutex_;

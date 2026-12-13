@@ -25,6 +25,8 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/resolver.hpp"
+#include "tinyrpc/net/socket.hpp"
 
 namespace tinyrpc::registry {
 
@@ -131,6 +133,64 @@ public:
 private:
     std::vector<BackendNodeSpec> nodes_;
 };
+
+inline const BackendNodeSpec* find_spec_by_name(const std::vector<BackendNodeSpec>& specs,
+                                                std::string_view name) {
+    for (const BackendNodeSpec& spec : specs) {
+        if (spec.name == name) {
+            return &spec;
+        }
+    }
+    return nullptr;
+}
+
+inline bool same_specs(const std::vector<BackendNodeSpec>& left,
+                       const std::vector<BackendNodeSpec>& right) {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (left[index].name != right[index].name || left[index].host != right[index].host ||
+            left[index].port != right[index].port || left[index].weight != right[index].weight) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// `previous` is null for the first snapshot, which is all added: there was no table
+// before, so nothing can be removed or changed. Shared by every registry, so two
+// implementations cannot disagree about what "the table changed" means.
+inline RegistryDelta diff_specs(const std::vector<BackendNodeSpec>* previous,
+                                const std::vector<BackendNodeSpec>& current) {
+    RegistryDelta delta;
+    for (const BackendNodeSpec& spec : current) {
+        const BackendNodeSpec* old =
+            previous == nullptr ? nullptr : find_spec_by_name(*previous, spec.name);
+        if (old == nullptr) {
+            delta.added.push_back(spec);
+            continue;
+        }
+        // A moved endpoint is a different node: its pool is bound to the old address,
+        // so the pair is what changes, not a field of the entry.
+        if (old->host != spec.host || old->port != spec.port) {
+            delta.removed.push_back(old->name);
+            delta.added.push_back(spec);
+            continue;
+        }
+        if (old->weight != spec.weight) {
+            delta.changed.push_back(spec);
+        }
+    }
+    if (previous != nullptr) {
+        for (const BackendNodeSpec& spec : *previous) {
+            if (find_spec_by_name(current, spec.name) == nullptr) {
+                delta.removed.push_back(spec.name);
+            }
+        }
+    }
+    return delta;
+}
 
 // A registry file that is re-read when its contents change, so a deploy edits a file
 // and the clients follow. Two shapes are accepted, picked by the first non-blank byte:
@@ -390,10 +450,10 @@ private:
                                  to_string(loaded.error()).data());
                 continue;
             }
-            if (primed_ && same_table(last_, loaded.value())) {
+            if (primed_ && same_specs(last_, loaded.value())) {
                 continue;
             }
-            const RegistryDelta delta = diff(primed_ ? &last_ : nullptr, loaded.value());
+            const RegistryDelta delta = diff_specs(primed_ ? &last_ : nullptr, loaded.value());
             last_ = std::move(loaded.value());
             primed_ = true;
             if (delta.empty()) {
@@ -413,64 +473,6 @@ private:
         }
     }
 
-    static bool same_table(const std::vector<BackendNodeSpec>& left,
-                           const std::vector<BackendNodeSpec>& right) {
-        if (left.size() != right.size()) {
-            return false;
-        }
-        for (std::size_t index = 0; index < left.size(); ++index) {
-            if (left[index].name != right[index].name || left[index].host != right[index].host ||
-                left[index].port != right[index].port ||
-                left[index].weight != right[index].weight) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    static const BackendNodeSpec* find_by_name(const std::vector<BackendNodeSpec>& specs,
-                                               std::string_view name) {
-        for (const BackendNodeSpec& spec : specs) {
-            if (spec.name == name) {
-                return &spec;
-            }
-        }
-        return nullptr;
-    }
-
-    // `previous` is null for the first snapshot, which is all added: there was no table
-    // before, so nothing can be removed or changed.
-    static RegistryDelta diff(const std::vector<BackendNodeSpec>* previous,
-                              const std::vector<BackendNodeSpec>& current) {
-        RegistryDelta delta;
-        for (const BackendNodeSpec& spec : current) {
-            const BackendNodeSpec* old =
-                previous == nullptr ? nullptr : find_by_name(*previous, spec.name);
-            if (old == nullptr) {
-                delta.added.push_back(spec);
-                continue;
-            }
-            // A moved endpoint is a different node: its pool is bound to the old
-            // address, so the pair is what changes, not a field of the entry.
-            if (old->host != spec.host || old->port != spec.port) {
-                delta.removed.push_back(old->name);
-                delta.added.push_back(spec);
-                continue;
-            }
-            if (old->weight != spec.weight) {
-                delta.changed.push_back(spec);
-            }
-        }
-        if (previous != nullptr) {
-            for (const BackendNodeSpec& spec : *previous) {
-                if (find_by_name(current, spec.name) == nullptr) {
-                    delta.removed.push_back(spec.name);
-                }
-            }
-        }
-        return delta;
-    }
-
     std::string path_;
     std::uint32_t poll_ms_ = REGISTRY_FILE_POLL_MS;
     std::shared_ptr<State> state_;
@@ -479,6 +481,231 @@ private:
     // exists, and by that thread afterwards, so it needs no lock of its own.
     std::vector<BackendNodeSpec> last_;
     bool primed_ = false;
+
+    std::mutex poll_mutex_;
+    std::condition_variable poll_cv_;
+    bool stop_ = false;
+    std::thread poller_;
+};
+
+// A registry that follows DNS. The source table names services rather than hosts, and this
+// layer expands each name into the addresses it resolves to right now, then re-resolves on
+// a poll so a replica that moves -- or one that a DNS record adds -- enters and leaves the
+// client's pool without a restart.
+//
+// Two properties are worth stating, because both are the opposite of a naive implementation:
+//
+//   * A name that does not resolve today contributes nothing and is logged, not rejected:
+//     one broken record must not take the rest of the table down with it.
+//   * Several addresses behind one name become several nodes (`svc#0`, `svc#1`, ...), each
+//     carrying the source weight. A name with a single address keeps the plain name, so the
+//     common case does not grow a suffix nobody asked for.
+//
+// Resolution happens on the poller thread -- the same contract Resolver states -- and the
+// lookup cache means a poll shorter than its TTL costs no query at all.
+class DnsRegistry final : public Registry {
+public:
+    // How a name is turned into addresses. The default asks the real resolver; a test (or
+    // an environment with its own naming authority) may supply one, which is also how the
+    // replica numbering is verified without depending on what /etc/hosts happens to say.
+    using ResolveFn = std::function<Expected<EndpointSet>(std::string_view, std::uint16_t)>;
+
+    static Expected<std::shared_ptr<DnsRegistry>> open(std::shared_ptr<Registry> source,
+                                                       std::uint32_t poll_ms = REGISTRY_DNS_POLL_MS,
+                                                       ResolveFn resolve = nullptr) {
+        if (source == nullptr || poll_ms == 0) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        auto registry = std::shared_ptr<DnsRegistry>(
+            new DnsRegistry(std::move(source), poll_ms, std::move(resolve)));
+        Expected<std::vector<BackendNodeSpec>> primed = registry->expand();
+        if (!primed.has_value()) {
+            return primed.error();
+        }
+        // The first poll diffs against what snapshot() answers now, so subscribing does not
+        // replay the whole table as "added" a moment later.
+        registry->last_ = std::move(primed.value());
+        registry->primed_ = true;
+        return registry;
+    }
+
+    ~DnsRegistry() override {
+        {
+            std::lock_guard<std::mutex> lock(poll_mutex_);
+            stop_ = true;
+        }
+        poll_cv_.notify_all();
+        if (poller_.joinable()) {
+            poller_.join();
+        }
+    }
+
+    DnsRegistry(const DnsRegistry&) = delete;
+    DnsRegistry& operator=(const DnsRegistry&) = delete;
+
+    Expected<std::vector<BackendNodeSpec>> snapshot() const override { return expand(); }
+
+    Expected<Subscription> watch(OnDelta on_delta) override {
+        if (!on_delta) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        std::uint64_t id = 0;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            id = ++state_->next_id;
+            state_->callbacks.emplace(id, std::move(on_delta));
+        }
+        start_poller();
+        std::shared_ptr<State> state = state_;
+        return Subscription([state, id] { state->unsubscribe(id); });
+    }
+
+    // Names that failed to resolve on the last pass. Exposed because "the table shrank"
+    // and "DNS is down" look identical from a delta, and an operator deserves the answer.
+    std::size_t unresolved_name_count() const noexcept {
+        return unresolved_.load(std::memory_order_relaxed);
+    }
+
+private:
+    DnsRegistry(std::shared_ptr<Registry> source, std::uint32_t poll_ms, ResolveFn resolve)
+        : source_(std::move(source)),
+          poll_ms_(poll_ms),
+          resolve_(std::move(resolve)),
+          state_(std::make_shared<State>()) {}
+
+    struct State {
+        std::mutex mutex;
+        std::map<std::uint64_t, OnDelta> callbacks;
+        std::uint64_t next_id = 0;
+
+        void unsubscribe(std::uint64_t id) {
+            std::lock_guard<std::mutex> lock(mutex);
+            callbacks.erase(id);
+        }
+    };
+
+    // The source table with every name replaced by the addresses it answers with today.
+    // Literal hosts pass through unchanged: a deployment that pins an address should not
+    // pay a lookup for it.
+    Expected<std::vector<BackendNodeSpec>> expand() const {
+        Expected<std::vector<BackendNodeSpec>> source = source_->snapshot();
+        if (!source.has_value()) {
+            return source.error();
+        }
+        std::vector<BackendNodeSpec> expanded;
+        std::size_t unresolved = 0;
+        for (const BackendNodeSpec& spec : source.value()) {
+            if (can_dial(spec.host, spec.port)) {
+                expanded.push_back(spec);
+                continue;
+            }
+            Expected<EndpointSet> resolved = resolve_name(spec.host, spec.port);
+            if (!resolved.has_value()) {
+                ++unresolved;
+                TINYRPC_LOG_WARN("registry name %s:%u did not resolve: %s", spec.host.c_str(),
+                                 spec.port, to_string(resolved.error()).data());
+                continue;
+            }
+            std::size_t usable = 0;
+            for (const Endpoint& endpoint : resolved.value()) {
+                if (can_dial(endpoint.address, endpoint.port)) {
+                    ++usable;
+                }
+            }
+            if (usable == 0) {
+                ++unresolved;
+                TINYRPC_LOG_WARN(
+                    "registry name %s:%u resolved to no address this socket layer can "
+                    "dial",
+                    spec.host.c_str(), spec.port);
+                continue;
+            }
+            std::size_t index = 0;
+            for (const Endpoint& endpoint : resolved.value()) {
+                if (!can_dial(endpoint.address, endpoint.port)) {
+                    continue;
+                }
+                if (expanded.size() >= REGISTRY_MAX_NODES) {
+                    TINYRPC_LOG_WARN("registry expanded past %zu node(s), dropping the rest",
+                                     REGISTRY_MAX_NODES);
+                    break;
+                }
+                BackendNodeSpec node = spec;
+                node.host = endpoint.address;
+                if (usable > 1) {
+                    node.name = spec.name + "#" + std::to_string(index);
+                }
+                ++index;
+                expanded.push_back(std::move(node));
+            }
+        }
+        unresolved_.store(unresolved, std::memory_order_relaxed);
+        return expanded;
+    }
+
+    Expected<EndpointSet> resolve_name(std::string_view host, std::uint16_t port) const {
+        if (resolve_ != nullptr) {
+            return resolve_(host, port);
+        }
+        return resolver_.resolve(host, port);
+    }
+
+    void start_poller() {
+        std::lock_guard<std::mutex> lock(poll_mutex_);
+        if (poller_.joinable()) {
+            return;
+        }
+        poller_ = std::thread([this] { poll_loop(); });
+    }
+
+    void poll_loop() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(poll_mutex_);
+                poll_cv_.wait_for(lock, std::chrono::milliseconds(poll_ms_),
+                                  [this] { return stop_; });
+                if (stop_) {
+                    return;
+                }
+            }
+            Expected<std::vector<BackendNodeSpec>> expanded = expand();
+            if (!expanded.has_value()) {
+                TINYRPC_LOG_WARN("registry source could not be read: %s",
+                                 to_string(expanded.error()).data());
+                continue;
+            }
+            if (primed_ && same_specs(last_, expanded.value())) {
+                continue;
+            }
+            const RegistryDelta delta = diff_specs(primed_ ? &last_ : nullptr, expanded.value());
+            last_ = std::move(expanded.value());
+            primed_ = true;
+            if (delta.empty()) {
+                continue;
+            }
+            std::vector<OnDelta> callbacks;
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                callbacks.reserve(state_->callbacks.size());
+                for (const auto& entry : state_->callbacks) {
+                    callbacks.push_back(entry.second);
+                }
+            }
+            for (const OnDelta& callback : callbacks) {
+                callback(delta);
+            }
+        }
+    }
+
+    std::shared_ptr<Registry> source_;
+    std::uint32_t poll_ms_ = REGISTRY_DNS_POLL_MS;
+    ResolveFn resolve_;
+    std::shared_ptr<State> state_;
+    // Only the poller thread and open() touch this baseline, as in FileRegistry.
+    mutable std::vector<BackendNodeSpec> last_;
+    bool primed_ = false;
+    mutable Resolver resolver_;
+    mutable std::atomic<std::size_t> unresolved_{0};
 
     std::mutex poll_mutex_;
     std::condition_variable poll_cv_;
