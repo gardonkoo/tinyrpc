@@ -1,0 +1,491 @@
+#ifndef TINYRPC_REGISTRY_REGISTRY_HPP
+#define TINYRPC_REGISTRY_REGISTRY_HPP
+
+#include <sys/stat.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "tinyrpc/config/ini.hpp"
+#include "tinyrpc/config/json.hpp"
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/log/logger.hpp"
+
+namespace tinyrpc::registry {
+
+// One node as a registry describes it. The fields are exactly the arguments of
+// RpcClient::add_node, so a registry adds no vocabulary a client does not already
+// speak -- and host is allowed to be a name, which is why the client resolves it.
+struct BackendNodeSpec {
+    std::string name;
+    std::string host;
+    std::uint16_t port = 0;
+    std::uint32_t weight = 1;
+};
+
+// What changed between two snapshots. `changed` carries weight-only changes on purpose:
+// a changed host is a different endpoint, so it arrives as removed + added rather than
+// as a mutation of a node whose pool is bound to the old address.
+struct RegistryDelta {
+    std::vector<BackendNodeSpec> added;
+    std::vector<std::string> removed;
+    std::vector<BackendNodeSpec> changed;
+
+    bool empty() const noexcept { return added.empty() && removed.empty() && changed.empty(); }
+};
+
+using OnDelta = std::function<void(const RegistryDelta&)>;
+
+// The handle a watcher holds. It is RAII and move-only: dropping it stops delivery, and
+// a registry is then left with no callback to call. That is what makes "the client was
+// destroyed in the middle of a deploy" a non-event.
+class Subscription {
+public:
+    Subscription() = default;
+
+    explicit Subscription(std::function<void()> stop) : stop_(std::move(stop)) {}
+
+    ~Subscription() { reset(); }
+
+    Subscription(const Subscription&) = delete;
+    Subscription& operator=(const Subscription&) = delete;
+
+    Subscription(Subscription&& other) noexcept : stop_(std::move(other.stop_)) {
+        other.stop_ = nullptr;
+    }
+
+    Subscription& operator=(Subscription&& other) noexcept {
+        if (this != &other) {
+            reset();
+            stop_ = std::move(other.stop_);
+            other.stop_ = nullptr;
+        }
+        return *this;
+    }
+
+    void reset() {
+        if (stop_) {
+            // Moved out first: unsubscribe() may run code that destroys this handle.
+            std::function<void()> stop = std::move(stop_);
+            stop_ = nullptr;
+            stop();
+        }
+    }
+
+    bool active() const noexcept { return static_cast<bool>(stop_); }
+
+private:
+    std::function<void()> stop_;
+};
+
+// A client side input, not a server side protocol: a registry decides which nodes a
+// client should have, the client still owns their health. Two implementations ship in
+// the core (a fixed list and a watched file); an etcd or Consul adapter belongs outside
+// it, because the core library carries no third party runtime dependency.
+class Registry {
+public:
+    virtual ~Registry() = default;
+
+    Registry(const Registry&) = delete;
+    Registry& operator=(const Registry&) = delete;
+
+    Registry() = default;
+
+    // The table as it is now. A call to this may do IO, so it is a control-plane call:
+    // never on a reactor thread.
+    virtual Expected<std::vector<BackendNodeSpec>> snapshot() const = 0;
+
+    // Subscribes to changes. Deltas are delivered on the registry's own thread, so a
+    // callback may only hand the delta to a bounded queue -- it must not call into a
+    // client, a balancer or a reactor.
+    virtual Expected<Subscription> watch(OnDelta on_delta) = 0;
+};
+
+// A fixed table: the INI list a deployment already has, exposed through the same seam so
+// a client does not branch on which kind of discovery it was given.
+class StaticRegistry final : public Registry {
+public:
+    explicit StaticRegistry(std::vector<BackendNodeSpec> nodes) : nodes_(std::move(nodes)) {}
+
+    Expected<std::vector<BackendNodeSpec>> snapshot() const override { return nodes_; }
+
+    // Nothing can change, so the handle is inert rather than an error: a client that
+    // subscribes unconditionally still works.
+    Expected<Subscription> watch(OnDelta /*on_delta*/) override { return Subscription{}; }
+
+private:
+    std::vector<BackendNodeSpec> nodes_;
+};
+
+// A registry file that is re-read when its contents change, so a deploy edits a file
+// and the clients follow. Two shapes are accepted, picked by the first non-blank byte:
+//
+//   {"nodes": [{"name": "alpha", "host": "svc-a", "port": 9000, "weight": 1}]}
+//
+//   [node.alpha]
+//   host = svc-a
+//   port = 9000
+//   weight = 1
+//
+// Changes are found by comparing the parsed table with the last one, not by watching
+// mtime: a file rewritten twice inside one second has the same mtime at one-second
+// granularity, and the second write is the one that matters during a deploy.
+class FileRegistry final : public Registry {
+public:
+    static Expected<std::shared_ptr<FileRegistry>> open(
+        std::string path, std::uint32_t poll_ms = REGISTRY_FILE_POLL_MS) {
+        if (path.empty() || poll_ms == 0) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        // The file is parsed once here so a malformed one is refused at construction
+        // instead of silently watching a table nobody can read.
+        auto registry = std::shared_ptr<FileRegistry>(new FileRegistry(std::move(path), poll_ms));
+        const Expected<std::vector<BackendNodeSpec>> loaded = registry->load();
+        if (!loaded) {
+            return loaded.error();
+        }
+        // The first poll diffs against this, not against "nothing": whatever snapshot()
+        // returns at subscription time must not come back as a burst of `added` deltas a
+        // second later.
+        registry->last_ = loaded.value();
+        registry->primed_ = true;
+        return registry;
+    }
+
+    ~FileRegistry() override {
+        {
+            std::lock_guard<std::mutex> lock(poll_mutex_);
+            stop_ = true;
+        }
+        poll_cv_.notify_all();
+        if (poller_.joinable()) {
+            poller_.join();
+        }
+    }
+
+    FileRegistry(const FileRegistry&) = delete;
+    FileRegistry& operator=(const FileRegistry&) = delete;
+
+    Expected<std::vector<BackendNodeSpec>> snapshot() const override { return load(); }
+
+    Expected<Subscription> watch(OnDelta on_delta) override {
+        if (!on_delta) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        std::uint64_t id = 0;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            id = ++state_->next_id;
+            state_->callbacks.emplace(id, std::move(on_delta));
+        }
+        start_poller();
+        std::shared_ptr<State> state = state_;
+        return Subscription([state, id] { state->unsubscribe(id); });
+    }
+
+    // Parses one document. Exposed because a caller that keeps its table in a different
+    // place (a config server, a test fixture) should be able to reuse the format.
+    static Expected<std::vector<BackendNodeSpec>> parse(std::string_view text) {
+        if (text.size() > REGISTRY_MAX_FILE_SIZE) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        std::size_t first = 0;
+        while (first < text.size() && (text[first] == ' ' || text[first] == '\t' ||
+                                       text[first] == '\n' || text[first] == '\r')) {
+            ++first;
+        }
+        if (first == text.size()) {
+            return ErrorCode::CONFIG_PARSE_ERROR;
+        }
+        if (text[first] == '{') {
+            return parse_json(text);
+        }
+        return parse_ini(text);
+    }
+
+private:
+    FileRegistry(std::string path, std::uint32_t poll_ms)
+        : path_(std::move(path)), poll_ms_(poll_ms), state_(std::make_shared<State>()) {}
+
+    struct State {
+        std::mutex mutex;
+        std::map<std::uint64_t, OnDelta> callbacks;
+        std::uint64_t next_id = 0;
+
+        void unsubscribe(std::uint64_t id) {
+            std::lock_guard<std::mutex> lock(mutex);
+            callbacks.erase(id);
+        }
+    };
+
+    static Expected<std::vector<BackendNodeSpec>> parse_json(std::string_view text) {
+        const Expected<config::JsonValue> document = config::JsonParser::parse(text);
+        if (!document) {
+            return document.error();
+        }
+        const config::JsonValue* nodes = document.value().find("nodes");
+        if (nodes == nullptr || !nodes->is_array()) {
+            return ErrorCode::CONFIG_PARSE_ERROR;
+        }
+        if (nodes->size() > REGISTRY_MAX_NODES) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        std::vector<BackendNodeSpec> specs;
+        specs.reserve(nodes->size());
+        for (std::size_t index = 0; index < nodes->size(); ++index) {
+            const config::JsonValue* entry = nodes->at(index);
+            if (entry == nullptr || !entry->is_object()) {
+                return ErrorCode::CONFIG_PARSE_ERROR;
+            }
+            Expected<BackendNodeSpec> spec = parse_fields(
+                [entry](std::string_view key) {
+                    const config::JsonValue* found = entry->find(key);
+                    return found == nullptr ? std::string_view{}
+                                            : found->as_string().value_or(std::string_view{});
+                },
+                [entry](std::string_view key) -> Expected<std::int64_t> {
+                    const config::JsonValue* found = entry->find(key);
+                    if (found == nullptr) {
+                        return ErrorCode::CONFIG_KEY_NOT_FOUND;
+                    }
+                    return found->as_int();
+                });
+            if (!spec) {
+                return spec.error();
+            }
+            specs.push_back(std::move(spec.value()));
+        }
+        return specs;
+    }
+
+    static Expected<std::vector<BackendNodeSpec>> parse_ini(std::string_view text) {
+        const Expected<config::IniDocument> document = config::IniDocument::parse(text);
+        if (!document) {
+            return document.error();
+        }
+        const std::vector<std::string> names = document.value().section_names();
+        std::vector<BackendNodeSpec> specs;
+        for (const std::string& section : names) {
+            constexpr std::string_view kPrefix = "node.";
+            if (section.size() <= kPrefix.size() ||
+                section.compare(0, kPrefix.size(), kPrefix) != 0) {
+                return ErrorCode::CONFIG_PARSE_ERROR;
+            }
+            const std::string name = section.substr(kPrefix.size());
+            const config::IniDocument& ini = document.value();
+            Expected<BackendNodeSpec> spec = parse_fields(
+                [&ini, &section](std::string_view key) {
+                    return ini.get(section, key).value_or(std::string_view{});
+                },
+                [&ini, &section](std::string_view key) -> Expected<std::int64_t> {
+                    return ini.get_int(section, key);
+                });
+            if (!spec) {
+                return spec.error();
+            }
+            spec.value().name = name;
+            specs.push_back(std::move(spec.value()));
+            if (specs.size() > REGISTRY_MAX_NODES) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+        }
+        if (specs.empty()) {
+            return ErrorCode::NOT_FOUND;
+        }
+        return specs;
+    }
+
+    // Shared field rules for both shapes. A node without a host or a port is not a node:
+    // refusing it here keeps the client from discovering a table it cannot dial.
+    template <typename StringField, typename IntField>
+    static Expected<BackendNodeSpec> parse_fields(StringField string_field, IntField int_field) {
+        BackendNodeSpec spec;
+        spec.name = std::string(string_field("name"));
+        spec.host = std::string(string_field("host"));
+        if (spec.host.empty() || spec.name.size() > RPC_MAX_SERVICE_NAME_LENGTH) {
+            return ErrorCode::CONFIG_PARSE_ERROR;
+        }
+        const Expected<std::int64_t> port = int_field("port");
+        if (!port) {
+            return port.error();
+        }
+        if (port.value() <= 0 || port.value() > 65535) {
+            return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+        }
+        spec.port = static_cast<std::uint16_t>(port.value());
+        const Expected<std::int64_t> weight = int_field("weight");
+        if (weight) {
+            if (weight.value() < 0 || weight.value() > 0xFFFF) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            spec.weight = weight.value() == 0 ? 1 : static_cast<std::uint32_t>(weight.value());
+        } else if (weight.error() != ErrorCode::CONFIG_KEY_NOT_FOUND) {
+            return weight.error();
+        }
+        return spec;
+    }
+
+    Expected<std::vector<BackendNodeSpec>> load() const {
+        struct stat info {};
+        if (::stat(path_.c_str(), &info) != 0) {
+            return ErrorCode::NOT_FOUND;
+        }
+        if (info.st_size < 0 || static_cast<std::uint64_t>(info.st_size) > REGISTRY_MAX_FILE_SIZE) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        std::ifstream file(path_, std::ios::binary);
+        if (!file) {
+            return ErrorCode::IO_ERROR;
+        }
+        std::string text;
+        text.resize(static_cast<std::size_t>(info.st_size));
+        if (text.size() != 0) {
+            file.read(text.data(), static_cast<std::streamsize>(text.size()));
+            if (!file) {
+                return ErrorCode::IO_ERROR;
+            }
+        }
+        return parse(text);
+    }
+
+    void start_poller() {
+        std::lock_guard<std::mutex> lock(poll_mutex_);
+        if (poller_.joinable()) {
+            return;
+        }
+        poller_ = std::thread([this] { poll_loop(); });
+    }
+
+    // One thread per registry, started by the first watcher and stopped by the registry's
+    // destructor. It only reads the file and posts deltas; it never blocks a subscriber,
+    // because a delta is handed to a callback whose contract is to enqueue and return.
+    void poll_loop() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(poll_mutex_);
+                poll_cv_.wait_for(lock, std::chrono::milliseconds(poll_ms_),
+                                  [this] { return stop_; });
+                if (stop_) {
+                    return;
+                }
+            }
+            Expected<std::vector<BackendNodeSpec>> loaded = load();
+            if (!loaded) {
+                TINYRPC_LOG_WARN("registry file %s could not be read: %s", path_.c_str(),
+                                 to_string(loaded.error()).data());
+                continue;
+            }
+            if (primed_ && same_table(last_, loaded.value())) {
+                continue;
+            }
+            const RegistryDelta delta = diff(primed_ ? &last_ : nullptr, loaded.value());
+            last_ = std::move(loaded.value());
+            primed_ = true;
+            if (delta.empty()) {
+                continue;
+            }
+            std::vector<OnDelta> callbacks;
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                callbacks.reserve(state_->callbacks.size());
+                for (const auto& entry : state_->callbacks) {
+                    callbacks.push_back(entry.second);
+                }
+            }
+            for (const OnDelta& callback : callbacks) {
+                callback(delta);
+            }
+        }
+    }
+
+    static bool same_table(const std::vector<BackendNodeSpec>& left,
+                           const std::vector<BackendNodeSpec>& right) {
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (std::size_t index = 0; index < left.size(); ++index) {
+            if (left[index].name != right[index].name || left[index].host != right[index].host ||
+                left[index].port != right[index].port ||
+                left[index].weight != right[index].weight) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static const BackendNodeSpec* find_by_name(const std::vector<BackendNodeSpec>& specs,
+                                               std::string_view name) {
+        for (const BackendNodeSpec& spec : specs) {
+            if (spec.name == name) {
+                return &spec;
+            }
+        }
+        return nullptr;
+    }
+
+    // `previous` is null for the first snapshot, which is all added: there was no table
+    // before, so nothing can be removed or changed.
+    static RegistryDelta diff(const std::vector<BackendNodeSpec>* previous,
+                              const std::vector<BackendNodeSpec>& current) {
+        RegistryDelta delta;
+        for (const BackendNodeSpec& spec : current) {
+            const BackendNodeSpec* old =
+                previous == nullptr ? nullptr : find_by_name(*previous, spec.name);
+            if (old == nullptr) {
+                delta.added.push_back(spec);
+                continue;
+            }
+            // A moved endpoint is a different node: its pool is bound to the old
+            // address, so the pair is what changes, not a field of the entry.
+            if (old->host != spec.host || old->port != spec.port) {
+                delta.removed.push_back(old->name);
+                delta.added.push_back(spec);
+                continue;
+            }
+            if (old->weight != spec.weight) {
+                delta.changed.push_back(spec);
+            }
+        }
+        if (previous != nullptr) {
+            for (const BackendNodeSpec& spec : *previous) {
+                if (find_by_name(current, spec.name) == nullptr) {
+                    delta.removed.push_back(spec.name);
+                }
+            }
+        }
+        return delta;
+    }
+
+    std::string path_;
+    std::uint32_t poll_ms_ = REGISTRY_FILE_POLL_MS;
+    std::shared_ptr<State> state_;
+
+    // Baseline for the delta comparison. Written once by open() before the poll thread
+    // exists, and by that thread afterwards, so it needs no lock of its own.
+    std::vector<BackendNodeSpec> last_;
+    bool primed_ = false;
+
+    std::mutex poll_mutex_;
+    std::condition_variable poll_cv_;
+    bool stop_ = false;
+    std::thread poller_;
+};
+
+}  // namespace tinyrpc::registry
+
+#endif  // TINYRPC_REGISTRY_REGISTRY_HPP

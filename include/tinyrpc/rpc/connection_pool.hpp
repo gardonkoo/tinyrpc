@@ -197,6 +197,27 @@ public:
 
     Expected<ConnectionLease> acquire() { return acquire(now_ms()); }
 
+    // Turns the pool into a draining one: no new lease is handed out, the parked
+    // channels are closed, and a channel that comes back from a call is closed instead
+    // of parked. The leases already out keep their channel, which is the whole point --
+    // discovery removing a node must not fail the calls that are already on it.
+    //
+    // Releasing the pool itself is the caller's job, and it may do it as soon as
+    // live_count() reaches zero.
+    void begin_drain() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        draining_ = true;
+        while (!idle_.empty()) {
+            idle_.pop_back();
+            drop_locked();
+        }
+    }
+
+    bool draining() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return draining_;
+    }
+
     std::size_t live_count() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         return live_;
@@ -281,7 +302,7 @@ private:
     void release(std::unique_ptr<RpcChannel> channel, std::uint64_t now_ms) noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (channel != nullptr && channel->connected()) {
+            if (channel != nullptr && channel->connected() && !draining_) {
                 idle_.push_back(IdleEntry{std::move(channel), now_ms});
                 return;
             }
@@ -296,6 +317,7 @@ private:
     mutable std::mutex mutex_;
     std::deque<IdleEntry> idle_;
     std::size_t live_ = 0;
+    bool draining_ = false;
     std::uint64_t created_ = 0;
     std::uint64_t dropped_ = 0;
     std::shared_ptr<ConnectionBudget> budget_;

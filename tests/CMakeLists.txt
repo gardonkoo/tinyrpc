@@ -8,6 +8,9 @@ tinyrpc_fetch_googletest()
 add_executable(tinyrpc_tests
     expected_test.cpp
     socket_helper_test.cpp
+    resolver_test.cpp
+    registry_test.cpp
+    rpc_discovery_test.cpp
     error_code_test.cpp
     fd_guard_test.cpp
     buffer_view_test.cpp
@@ -54,7 +57,8 @@ add_executable(tinyrpc_tests
     admin_server_config_test.cpp
     option_bounds_test.cpp
     examples_config_test.cpp
-    graceful_shutdown_test.cpp)
+    graceful_shutdown_test.cpp
+    reflection_test.cpp)
 
 # Payload compression is an optional component, so its tests come with it: a build that
 # does not carry zstd would otherwise fail to link a test that exercises it.
@@ -70,6 +74,9 @@ endif()
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+#The tests are the build that carries reflection: the core target keeps the option off,
+#so a consumer that does not ask for it never compiles the handler.
+target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_ENABLE_REFLECTION=1)
 target_link_libraries(tinyrpc_tests PRIVATE GTest::gmock_main Threads::Threads)
 if(TARGET tinyrpc_compress)
     target_link_libraries(tinyrpc_tests PRIVATE tinyrpc_compress)

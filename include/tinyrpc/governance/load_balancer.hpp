@@ -44,10 +44,25 @@ public:
     bool isolated() const noexcept { return isolated_; }
 
     // Selectable again once the isolation window has elapsed; that attempt acts
-    // as the probe and either restores the node or isolates it again.
+    // as the probe and either restores the node or isolates it again. A draining
+    // node is never selectable: it was removed from the table, so new calls must
+    // go elsewhere while the calls already holding it finish.
     bool available(std::uint64_t now_ms) const noexcept {
+        if (draining_) {
+            return false;
+        }
         return !isolated_ || now_ms >= isolated_until_ms_;
     }
+
+    // Called when discovery says this node is gone. It is a one-way switch: a node
+    // that comes back is a new node with a new pool, not this one revived.
+    void mark_draining() noexcept { draining_ = true; }
+
+    bool draining() const noexcept { return draining_; }
+
+    // Weight is the one field a registry may change in place; host and port are not,
+    // because a pool is bound to an address.
+    void set_weight(std::uint32_t weight) noexcept { weight_ = weight == 0 ? 1 : weight; }
 
     void report_success() {
         consecutive_failures_ = 0;
@@ -76,6 +91,7 @@ private:
     std::uint32_t weight_ = 1;
     std::uint32_t consecutive_failures_ = 0;
     bool isolated_ = false;
+    bool draining_ = false;
     std::uint64_t isolated_until_ms_ = 0;
 };
 
@@ -144,6 +160,21 @@ public:
 
     void report_success(BackendNode& node) { node.report_success(); }
 
+    // Takes a draining node out of the selectable set without freeing it. Tables published
+    // before this call still point at the node, and a reader that loaded one keeps it
+    // alive until the next publish, so freeing it here would be a use-after-free waiting
+    // for a reload. Retired nodes are kept until the balancer dies.
+    void retire(BackendNode* node) {
+        for (auto iterator = nodes_.begin(); iterator != nodes_.end(); ++iterator) {
+            if (iterator->get() == node) {
+                node->mark_draining();
+                retired_nodes_.push_back(std::move(*iterator));
+                nodes_.erase(iterator);
+                return;
+            }
+        }
+    }
+
     const HealthPolicy& policy() const noexcept { return policy_; }
 
     virtual std::string_view name() const noexcept = 0;
@@ -154,6 +185,9 @@ protected:
 private:
     HealthPolicy policy_;
     std::vector<std::unique_ptr<BackendNode>> nodes_;
+    // Nodes discovery removed. Kept alive because published pool tables and the pools
+    // themselves still name them.
+    std::vector<std::unique_ptr<BackendNode>> retired_nodes_;
 };
 
 // Simple round robin over the currently selectable nodes.

@@ -216,6 +216,55 @@ inline constexpr std::uint32_t CLIENT_HEALTH_CHECK_INTERVAL_MS = 2000;
 inline constexpr std::uint32_t CLIENT_ISOLATION_WINDOW_MS = 5000;
 inline constexpr std::uint32_t CLIENT_FAILURE_THRESHOLD = 3;
 inline constexpr std::uint32_t CLIENT_MAX_REQUEST_ID = 0x7FFFFFFFU;
+
+// ---------------------------------------------------------------------------
+// Discovery: name resolution and registry
+// ---------------------------------------------------------------------------
+// Longest name a resolver is asked about: the DNS wire limit for a host name, so a
+// longer string is a configuration mistake rather than something to hand to
+// getaddrinfo and wonder about afterwards.
+inline constexpr std::size_t DNS_MAX_HOST_NAME_LENGTH = 253;
+// Resolved sets are cached because a call path must not pay for a lookup. The ceiling
+// is a memory bound (256 keys of a handful of addresses each), not a hit rate target;
+// the oldest entry is evicted when it is reached.
+inline constexpr std::size_t DNS_CACHE_MAX_ENTRIES = 256;
+// How long a positive answer is reused. Thirty seconds rides out a burst of new
+// connections while still following a deploy within one refresh cycle.
+inline constexpr std::uint32_t DNS_CACHE_TTL_MS = 30'000U;
+// Negative answers are cached for much less: a name that does not resolve during a
+// rolling deploy is usually a race with the record, not a fact about it.
+inline constexpr std::uint32_t DNS_NEGATIVE_TTL_MS = 5'000U;
+// Addresses kept per name. Records beyond this are dropped with a warning rather than
+// turned into an unbounded node set.
+inline constexpr std::size_t DNS_MAX_ENDPOINTS_PER_NAME = 16;
+
+// Registry files are re-read whenever their mtime moves, and the poll that notices it
+// runs this often. One second is the granularity a deploy needs, and it costs one
+// stat() per watched file at that rate.
+inline constexpr std::uint32_t REGISTRY_FILE_POLL_MS = 1'000U;
+// A registry is a client side table, so it is bounded like one: the same ceiling the
+// balancer enforces, checked before a delta is applied rather than after.
+inline constexpr std::size_t REGISTRY_MAX_NODES = CLIENT_MAX_BACKEND_NODE_COUNT;
+// Size of a registry document this framework is willing to read. A node line is a few
+// dozen bytes, so 64 KiB covers a table far larger than REGISTRY_MAX_NODES allows.
+inline constexpr std::size_t REGISTRY_MAX_FILE_SIZE = 64U * 1024U;
+// Deltas wait in this queue between the registry thread and the caller that applies
+// them. A full queue drops the delta and says so: the registry resends on its next
+// snapshot, which is recoverable, while an unbounded queue is not.
+inline constexpr std::size_t REGISTRY_DELTA_QUEUE_MAX = 64;
+// Deltas applied per pass. The work happens on the calling thread, so a burst of
+// changes is spread over several calls instead of stalling one of them.
+inline constexpr std::size_t REGISTRY_MAX_DELTAS_PER_APPLY = 8;
+
+// ---------------------------------------------------------------------------
+// Reflection
+// ---------------------------------------------------------------------------
+// What one introspection answer may describe. The catalogue is checked when a service
+// is added, so an answer never has to be truncated for the common case; the caps exist
+// because an endpoint that allocates on request is a denial of service with extra steps.
+inline constexpr std::size_t REFLECTION_MAX_SERVICES = 256;
+inline constexpr std::size_t REFLECTION_MAX_METHODS = 1'024;
+inline constexpr std::size_t REFLECTION_MAX_RESPONSE_BYTES = 64U * 1024U;
 // Calls one connection may keep in flight once its peer speaks version 3. One number
 // for both ends of the pipe: the client stops registering new calls at this size, and a
 // server that reaches the same size stops reading, so neither side is the only one
