@@ -32,6 +32,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The version is written down once, in include/tinyrpc/version.hpp, and read from
+  # there by CMake. The changelog section and the release tag are the two places a
+  # human retypes it, so those are the two this job checks. It reads files and runs
+  # git; it does not build, which is why it can run alongside the matrix instead of
+  # behind it.
+  version:
+    name: version agreement
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # A shallow clone carries no tags, and a tag that disagrees with the headers
+          # is exactly the failure this job exists to catch on a release commit.
+          fetch-depth: 0
+
+      - name: Check the header, the changelog and the tag agree
+        run: bash scripts/check_version.sh
+
   format:
     name: clang-format
     runs-on: ubuntu-24.04

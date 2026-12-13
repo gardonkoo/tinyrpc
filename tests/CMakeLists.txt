@@ -12,6 +12,7 @@ add_executable(tinyrpc_tests
     registry_test.cpp
     rpc_discovery_test.cpp
     error_code_test.cpp
+    version_test.cpp
     fd_guard_test.cpp
     buffer_view_test.cpp
     buffer_test.cpp

@@ -119,6 +119,6 @@ and a missing log are different answers.
 ## 7. Delivery
 
 One PR, two commits (implementation, then tests and this document), squashed on merge.
-Gates unchanged: the existing nineteen. Acceptance, as written in issue 40: a call without
+Gates unchanged: the existing gates. Acceptance, as written in issue 40: a call without
 the right scope is refused and audited, an over-limit peer address is shed, and a breaker
 built before the config change answers with the new threshold after it.
