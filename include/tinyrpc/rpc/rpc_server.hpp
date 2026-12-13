@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -65,6 +66,15 @@ public:
     // returns the response payload. It runs on a reactor thread and must not
     // block for long.
     using Handler = std::function<Expected<Buffer>(std::string_view method, BufferView request)>;
+
+    // The same job, written into a buffer the caller owns. Registration through this form
+    // lets the reply path hand the generated encoder a buffer it already holds: the bytes
+    // are written where they will be read from, and a connection's scratch is reused across
+    // replies instead of a fresh allocation per call. The buffer arrives empty and with its
+    // capacity kept, so a server answering steady traffic allocates once per connection and
+    // not once per request.
+    using InPlaceHandler =
+        std::function<Expected<void>(std::string_view method, BufferView request, Buffer& out)>;
 
     // One in-flight async request. The context owns the service and method names
     // and the request bytes, because the frame's views point into the connection's
@@ -322,6 +332,22 @@ public:
         // operator's back.
         ThreadPool::Options workers;
 
+        // Services that get a pool of their own, sized to the value. A service listed here
+        // neither waits behind nor holds up the default pool: that is the isolation this
+        // server can give without letting the thread count drift with the method count.
+        // The count of distinct services is capped by SERVER_MAX_SERVICE_POOL_COUNT and
+        // each count by THREAD_POOL_MAX_WORKER_COUNT; a table outside those bounds is
+        // refused at start() rather than silently trimmed.
+        std::unordered_map<std::string, std::size_t> service_workers;
+
+        // Where a newly accepted connection lands when the server owns several reactors.
+        // Off by default: round robin is deterministic and needs no reading of every
+        // endpoint, and a deployment that never noticed an imbalance should not start
+        // behaving differently on upgrade. On, the endpoint with the smallest cost wins --
+        // see next_endpoint(). Only accept is weighted; established connections are not
+        // migrated, so a redistribution reaches the peers that connect from now on.
+        bool accept_weighted = false;
+
         // Span pipeline. An exporter is what switches tracing on: with none set, the
         // request path does no id work and reads no clock beyond what it already did,
         // and the trace ids in the metadata are only logged and forwarded.
@@ -453,6 +479,19 @@ public:
                                std::make_shared<StreamHandler>(std::move(handler)));
     }
 
+    // Registers a service whose payload the generated dispatcher encodes straight into a
+    // buffer the reply path owns. Same thread semantics as register_service: it runs on the
+    // reactor thread. When no interceptor is attached the buffer belongs to the connection
+    // and keeps its capacity between requests; with a chain the buffer is the chain's to
+    // hand over, because an interceptor is allowed to replace the payload.
+    Expected<void> register_in_place_service(std::string name, InPlaceHandler handler) {
+        if (!handler) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        return publish_service(std::move(name), nullptr, nullptr, "sync in place", nullptr,
+                               std::make_shared<InPlaceHandler>(std::move(handler)));
+    }
+
     // Registers a service that speaks both ways: unary methods through `handler`,
     // streaming methods through `stream_handler`. One registration, because the wire keys
     // on the service name and a caller learns nothing about which methods stream until the
@@ -470,6 +509,24 @@ public:
         return publish_service(std::move(name), std::make_shared<Handler>(std::move(handler)),
                                nullptr, "mixed",
                                std::make_shared<StreamHandler>(std::move(stream_handler)));
+    }
+
+    // The in-place form of register_mixed_service. Same rules: refused without workers
+    // because the stream half blocks between messages, and the unary half encodes into the
+    // buffer the reply path offers instead of returning one.
+    Expected<void> register_mixed_service(std::string name, InPlaceHandler handler,
+                                          StreamHandler stream_handler) {
+        if (!handler || !stream_handler) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        if (options_.worker_count == 0) {
+            TINYRPC_LOG_ERROR("service %s is streaming but the server has no worker threads",
+                              name.c_str());
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        return publish_service(std::move(name), nullptr, nullptr, "mixed in place",
+                               std::make_shared<StreamHandler>(std::move(stream_handler)),
+                               std::make_shared<InPlaceHandler>(std::move(handler)));
     }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
@@ -538,6 +595,10 @@ public:
         const Expected<void> workers = start_workers();
         if (!workers) {
             acceptor_.reset();
+            // A rejected service table leaves the default pool running next to a listener
+            // that is about to be rolled back, so both go here.
+            service_pools_.clear();
+            workers_.reset();
             rollback_start(started_endpoints);
             return workers.error();
         }
@@ -550,7 +611,20 @@ public:
     // never leaves threads behind. The pool is sized exactly to worker_count:
     // a burst waits in the bounded queue and is then rejected with OVERLOADED
     // instead of a thread count that drifts with the load.
+    //
+    // Services named in Options::service_workers get a pool of their own. The default pool
+    // still exists and still handles everything else, so a service that is not isolated
+    // behaves exactly as before. Isolation is per service and not per method: threads
+    // multiplied by method count would exceed any sensible process budget, and methods of
+    // one service usually share the same downstream.
     Expected<void> start_workers() {
+        // The table is checked before the early return: a server without workers cannot run
+        // an isolated pool at all, and a service table that was accepted at registration
+        // time must not be silently dropped at start.
+        const Expected<void> validated = validate_service_workers();
+        if (!validated) {
+            return validated.error();
+        }
         if (options_.worker_count == 0) {
             return make_ok();
         }
@@ -564,7 +638,73 @@ public:
             return started.error();
         }
         TINYRPC_LOG_INFO("async handler pool ready: %zu worker(s)", options_.worker_count);
+        return start_service_pools();
+    }
+
+    // One pool per isolated service. Refused, not trimmed, when the table is outside the
+    // bounds: an operator who asked for six pools must not get four and a log line, because
+    // then the isolation they measured in staging is not the one they get in production.
+    Expected<void> validate_service_workers() const {
+        if (options_.service_workers.empty()) {
+            return make_ok();
+        }
+        if (options_.worker_count == 0) {
+            TINYRPC_LOG_ERROR(
+                "service_workers is set but the server has no worker threads to isolate");
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        if (options_.service_workers.size() > SERVER_MAX_SERVICE_POOL_COUNT) {
+            TINYRPC_LOG_ERROR("service_workers names %zu services, the ceiling is %zu",
+                              options_.service_workers.size(), SERVER_MAX_SERVICE_POOL_COUNT);
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        for (const auto& entry : options_.service_workers) {
+            if (entry.first.empty()) {
+                TINYRPC_LOG_ERROR("service_workers has an empty service name");
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (entry.second == 0 || entry.second > THREAD_POOL_MAX_WORKER_COUNT) {
+                TINYRPC_LOG_ERROR("service_workers[%s] is %zu, outside [1, %zu]",
+                                  entry.first.c_str(), entry.second, THREAD_POOL_MAX_WORKER_COUNT);
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+        }
         return make_ok();
+    }
+
+    Expected<void> start_service_pools() {
+        if (options_.service_workers.empty()) {
+            return make_ok();
+        }
+        for (const auto& entry : options_.service_workers) {
+            ThreadPool::Options pool = options_.workers;
+            pool.min_workers = entry.second;
+            pool.max_workers = entry.second;
+            // The queue scales with the workers rather than with the default pool: an
+            // isolated pool exists to keep one service's backlog from becoming everyone's.
+            pool.queue_capacity = entry.second * THREAD_POOL_QUEUE_PER_WORKER;
+            auto service_pool = std::make_unique<ThreadPool>(pool);
+            const Expected<void> started = service_pool->start();
+            if (!started) {
+                TINYRPC_LOG_ERROR("service pool for %s failed to start", entry.first.c_str());
+                service_pools_.clear();
+                return started.error();
+            }
+            service_pools_.emplace(entry.first, std::move(service_pool));
+        }
+        TINYRPC_LOG_INFO("isolated %zu service(s) into their own pools", service_pools_.size());
+        return make_ok();
+    }
+
+    // The pool that runs a service's handlers. A service without its own pool shares the
+    // default one, which is what makes adding an entry to the table the only change needed
+    // to isolate it.
+    ThreadPool* workers_for(std::string_view service) const {
+        const auto iterator = service_pools_.find(std::string(service));
+        if (iterator != service_pools_.end()) {
+            return iterator->second.get();
+        }
+        return workers_.get();
     }
 
     // Spawns one thread per owned reactor. No-op in the external reactor mode,
@@ -591,6 +731,7 @@ public:
         // as long as the deadline, and one opened after draining started would never see a
         // message at all.
         cancel_all_streams();
+        service_pools_.clear();
         workers_.reset();
         if (!owns_reactors_) {
             acceptor_.reset();
@@ -719,6 +860,35 @@ public:
                                  static_cast<double>(endpoints_.size()));
         (void)registry.set_gauge("tinyrpc_server_services", "Registered services",
                                  static_cast<double>(service_count()));
+        publish_pool_metrics(registry);
+    }
+
+    // Per pool gauges and shed counts. A dedicated pool is invisible from outside unless
+    // its backlog and its refusals are published: an operator who isolated a service
+    // wants to see that the isolation is the thing protecting the rest, not a queue that
+    // silently grew. Counters are absolute inside ThreadPool and the registry takes
+    // deltas, so the last published value is kept per service.
+    void publish_pool_metrics(metrics::Registry& registry) const {
+        for (const auto& entry : service_pools_) {
+            const ThreadPool& pool = *entry.second;
+            (void)registry.set_gauge(
+                "tinyrpc_rpc_pool_pending", "Async calls waiting in a service's own pool",
+                {{"service", entry.first}}, static_cast<double>(pool.pending_count()));
+            const std::uint64_t rejected = pool.rejected_count();
+            std::uint64_t delta = 0;
+            {
+                std::lock_guard<std::mutex> lock(pool_metrics_mutex_);
+                std::uint64_t& last = published_pool_rejected_[entry.first];
+                delta = rejected - last;
+                last = rejected;
+            }
+            if (delta == 0) {
+                continue;
+            }
+            (void)registry.add_counter("tinyrpc_rpc_pool_rejected_total",
+                                       "Async calls a service's own pool refused",
+                                       {{"service", entry.first}}, delta);
+        }
     }
 
     // Only meaningful in the external reactor mode; the first endpoint manager.
@@ -1113,6 +1283,10 @@ private:
     struct ServiceEntry {
         std::string name;
         std::shared_ptr<Handler> handler;
+        // Set instead of `handler` when the service was registered in place. The reply path
+        // prefers it: the generated encoder then writes into a buffer the connection already
+        // holds, and that scratch keeps its capacity between requests.
+        std::shared_ptr<InPlaceHandler> in_place_handler;
         std::shared_ptr<AsyncHandler> async_handler;
         std::shared_ptr<StreamHandler> stream_handler;
     };
@@ -1137,7 +1311,8 @@ private:
     // visible service set untouched.
     Expected<void> publish_service(std::string name, std::shared_ptr<Handler> handler,
                                    std::shared_ptr<AsyncHandler> async_handler, const char* kind,
-                                   std::shared_ptr<StreamHandler> stream_handler = nullptr) {
+                                   std::shared_ptr<StreamHandler> stream_handler = nullptr,
+                                   std::shared_ptr<InPlaceHandler> in_place_handler = nullptr) {
         if (name.empty() || name.size() > RPC_MAX_SERVICE_NAME_LENGTH) {
             return ErrorCode::INVALID_ARGUMENT;
         }
@@ -1163,8 +1338,8 @@ private:
             *next = *current;
             retired_.push_back(handlers_owner_);
         }
-        next->push_back(ServiceEntry{name, std::move(handler), std::move(async_handler),
-                                     std::move(stream_handler)});
+        next->push_back(ServiceEntry{name, std::move(handler), std::move(in_place_handler),
+                                     std::move(async_handler), std::move(stream_handler)});
         TINYRPC_LOG_INFO("registered %s service %s", kind, name.c_str());
         handlers_owner_ = std::move(next);
         handlers_ptr_.store(handlers_owner_.get(), std::memory_order_release);
@@ -1199,6 +1374,45 @@ private:
         }
     }
 
+    // Where the next accepted connection lands.
+    //
+    // Round robin is the default because it needs no reading of every endpoint's state and
+    // gives a deterministic, reproducible spread. With accept_weighted set, the endpoint
+    // with the smallest cost wins instead: connections plus
+    // RPC_ACCEPT_STREAM_WEIGHT * live streams. A stream moves bytes for its whole duration
+    // and keeps state on both sides, so counting it as one connection would let the
+    // endpoint that hosts the long lived streams keep taking new peers at the same rate as
+    // an idle one.
+    //
+    // A tie falls back to the round robin cursor, so two endpoints with equal cost are still
+    // filled alternately and the decision stays reproducible on a quiet server. Weighting
+    // only decides where a new connection goes: a connection already adopted is never moved,
+    // because moving it would mean draining and re-shaking its state.
+    std::size_t next_endpoint() {
+        if (!options_.accept_weighted) {
+            return accept_dispatcher_.next();
+        }
+        // The cursor is taken once and also breaks ties, so endpoints of equal cost are
+        // filled in turn instead of the lowest index winning every time.
+        const std::size_t cursor = accept_dispatcher_.next();
+        // Fixed stack storage: the endpoint count is already bounded by
+        // SERVER_MAX_ENDPOINT_COUNT, so accept does not allocate per connection.
+        std::array<std::uint64_t, SERVER_MAX_ENDPOINT_COUNT> costs{};
+        for (std::size_t index = 0; index < endpoints_.size(); ++index) {
+            costs[index] = endpoint_score(index);
+        }
+        return net::weighted_pick(costs.data(), cursor, endpoints_.size());
+    }
+
+    std::uint64_t endpoint_score(std::size_t index) const {
+        const std::uint64_t connections = endpoints_[index].manager->connection_count();
+        const std::uint64_t streams =
+            endpoints_[index].counters != nullptr
+                ? endpoints_[index].counters->active_streams.load(std::memory_order_relaxed)
+                : 0;
+        return connections + static_cast<std::uint64_t>(RPC_ACCEPT_STREAM_WEIGHT) * streams;
+    }
+
     // Runs on the first reactor: accepts every pending peer and hands it to the
     // next reactor in turn, so connection load is even regardless of the
     // kernel's SO_REUSEPORT hash.
@@ -1215,7 +1429,7 @@ private:
                 TINYRPC_LOG_WARN("accept failed: errno=%d", errno);
                 return true;
             }
-            const std::size_t target = accept_dispatcher_.next();
+            const std::size_t target = next_endpoint();
             if (target == 0) {
                 const Expected<void> adopted = endpoints_[0].manager->adopt(std::move(*accepted));
                 if (!adopted.has_value()) {
@@ -1641,11 +1855,12 @@ private:
                          EndpointCounters* counters) {
         const std::uint64_t connection_id = state->connection_id;
         const std::uint64_t request_id = state->request_id;
-        if (workers_ == nullptr) {
+        ThreadPool* pool = workers_for(state->service);
+        if (pool == nullptr) {
             (void)drop_stream(connection_id, request_id, ErrorCode::OVERLOADED);
             return;
         }
-        const Expected<void> queued = workers_->submit([this, handler, state, counters]() {
+        const Expected<void> queued = pool->submit([this, handler, state, counters]() {
             {
                 ServerStream stream(state);
                 (*handler)(stream);
@@ -1838,8 +2053,8 @@ private:
             TINYRPC_LOG_DEBUG("request id=%llu arrived after its deadline (status=%u)%s",
                               frame.header.request_id, static_cast<unsigned>(deadline_verdict),
                               codec::trace_log_fields(metadata).c_str());
-            return send_reply(connection, endpoint, frame, deadline_verdict, Buffer{}, false, 0.0,
-                              span);
+            return send_reply(connection, endpoint, frame, deadline_verdict, BufferView{}, false,
+                              0.0, span);
         }
 
         const std::string_view service_name = frame.service_name.as_string_view();
@@ -1851,7 +2066,7 @@ private:
                              service_name.data(), codec::trace_log_fields(metadata).c_str());
             note_failure(counters);
             return send_reply(connection, endpoint, frame, codec::RpcStatus::SERVICE_NOT_FOUND,
-                              Buffer{}, false, 0.0, span);
+                              BufferView{}, false, 0.0, span);
         }
 
         // The chain works on a copy of the metadata, so a link may resolve an identity
@@ -1885,7 +2100,7 @@ private:
             if (!admitted) {
                 note_failure(counters);
                 return send_reply(connection, endpoint, frame,
-                                  codec::to_rpc_status(admitted.error()), Buffer{}, false, 0.0,
+                                  codec::to_rpc_status(admitted.error()), BufferView{}, false, 0.0,
                                   span);
             }
             return true;
@@ -1896,7 +2111,53 @@ private:
         // timeout decisions are about service time, not about transport cost.
         const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
         const auto started = Clock::now();
+
+        // With no interceptor attached nobody can rewrite the payload, so an in-place
+        // handler can encode into the connection's scratch and the capacity survives to the
+        // next request. With a chain the buffer belongs to the chain: a link may replace
+        // what reaches the peer, and reusing a buffer a link has already swapped out is
+        // not something the server can promise.
+        if (entry->in_place_handler != nullptr && entry->handler == nullptr &&
+            interceptors_.empty()) {
+            Buffer& out = connection.reply_scratch();
+            out.clear();
+            const Expected<void> encoded =
+                (*entry->in_place_handler)(method_name, frame.payload, out);
+            const double handler_seconds =
+                timed ? std::chrono::duration<double>(Clock::now() - started).count() : 0.0;
+            if (!encoded) {
+                note_failure(counters);
+                TINYRPC_LOG_WARN("request id=%llu %.*s.%.*s failed: %s%s", frame.header.request_id,
+                                 static_cast<int>(service_name.size()), service_name.data(),
+                                 static_cast<int>(method_name.size()), method_name.data(),
+                                 std::string(tinyrpc::to_string(encoded.error())).c_str(),
+                                 codec::trace_log_fields(metadata).c_str());
+                return send_reply(connection, endpoint, frame,
+                                  codec::to_rpc_status(encoded.error()), BufferView{}, true,
+                                  handler_seconds, span);
+            }
+            TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served in place (%zu bytes)%s",
+                              frame.header.request_id, static_cast<int>(service_name.size()),
+                              service_name.data(), static_cast<int>(method_name.size()),
+                              method_name.data(), out.size(),
+                              codec::trace_log_fields(metadata).c_str());
+            return send_reply(connection, endpoint, frame, codec::RpcStatus::OK, out.view(), true,
+                              handler_seconds, span);
+        }
+
+        // An in-place handler behind a chain still gets a buffer, but one the chain owns:
+        // it is handed over with the payload, so a link that keeps or replaces it is safe.
+        Buffer chained_out;
         Expected<Buffer> handled = interceptors_.invoke(call, [&]() -> Expected<Buffer> {
+            if (entry->in_place_handler != nullptr && entry->handler == nullptr) {
+                chained_out.clear();
+                const Expected<void> encoded =
+                    (*entry->in_place_handler)(method_name, frame.payload, chained_out);
+                if (!encoded) {
+                    return encoded.error();
+                }
+                return std::move(chained_out);
+            }
             return (*entry->handler)(method_name, frame.payload);
         });
         const double handler_seconds =
@@ -1921,7 +2182,7 @@ private:
                               codec::trace_log_fields(metadata).c_str());
         }
 
-        return send_reply(connection, endpoint, frame, status, std::move(response), true,
+        return send_reply(connection, endpoint, frame, status, response.view(), true,
                           handler_seconds, span);
     }
 
@@ -2010,7 +2271,12 @@ private:
         // Registered before the task reaches the pool, so a cancel cannot arrive for a
         // request that is running but not yet findable.
         note_inflight(connection_id, state->request_id, state);
-        const Expected<void> queued = workers_->submit(
+        ThreadPool* pool = workers_for(state->service);
+        if (pool == nullptr) {
+            drop_inflight(connection_id, state->request_id);
+            return false;
+        }
+        const Expected<void> queued = pool->submit(
             [handler, state, queue_micros, dispatched, request = Buffer(frame.payload)]() mutable {
                 const auto picked = Clock::now();
                 queue_micros->store(
@@ -2149,16 +2415,21 @@ private:
                                                            : codec::RpcStatus::OK;
     }
 
+    // The payload arrives as a view, not as a buffer: an in-place handler encoded it into
+    // the connection's scratch, and moving that scratch into this function would hand its
+    // capacity away exactly when the next request could have reused it. The bytes are copied
+    // into the connection's write buffer before this returns either way, so a view is
+    // sufficient and the caller keeps its storage.
     bool send_reply(Connection& connection, Endpoint& endpoint, const codec::Frame& frame,
-                    codec::RpcStatus status, Buffer response, bool routed, double handler_seconds,
-                    const trace::Span& span) {
+                    codec::RpcStatus status, BufferView response, bool routed,
+                    double handler_seconds, const trace::Span& span) {
         codec::FrameHeader header;
         header.type = codec::MessageType::UNARY_RESPONSE;
         header.status = status;
         header.request_id = frame.header.request_id;
         Buffer squeezed;
-        BufferView payload = response.view();
-        if (compress_reply(connection, response.view(), squeezed)) {
+        BufferView payload = response;
+        if (compress_reply(connection, response, squeezed)) {
             header.flags |= static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED);
             payload = squeezed.view();
         }
@@ -2233,6 +2504,15 @@ private:
     // Created in start() and stopped before the reactors: a completion that is
     // still queued on a worker must find a running reactor to land on.
     std::unique_ptr<ThreadPool> workers_;
+    // Populated only for the services named in Options::service_workers, and only after
+    // start() validated the table. Read on the reactor thread when a frame is dispatched,
+    // where the map is already const: it is filled once in start_workers() and cleared in
+    // stop(). A service that is registered but not isolated keeps using workers_.
+    std::unordered_map<std::string, std::unique_ptr<ThreadPool>> service_pools_;
+    // Guards the last published refusal count per service pool. Written by whichever
+    // thread serves the admin scrape, so it is not reactor state.
+    mutable std::mutex pool_metrics_mutex_;
+    mutable std::map<std::string, std::uint64_t> published_pool_rejected_;
 
     mutable std::mutex handlers_mutex_;  // writers only
     std::shared_ptr<const ServiceTable> handlers_owner_;

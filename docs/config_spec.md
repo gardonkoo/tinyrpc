@@ -187,6 +187,9 @@ the new `(version, snapshot)`.
 | `circuit_breaker.open_window_ms` | integer | 1..3600000 | Circuit breaker open window, ms |
 | `rate_limiter.rate_per_second` | number | Greater than 0 and at most `1.0e9` | Token bucket refill rate |
 | `rate_limiter.burst` | number | 1.0..`1.0e9` | Token bucket burst capacity |
+| `rate_limiter.identity_rate_per_second` | number | Greater than 0 and at most `1.0e9` | Refill rate of each caller identity's bucket |
+| `rate_limiter.identity_burst` | number | 1.0..`1.0e9` | Burst capacity of each caller identity's bucket |
+| `rate_limiter.identity_max_keys` | integer | 1..65536 | Identities the per identity quota keeps a bucket for |
 | `load_balancer.failure_threshold` | integer | 1..100000 | Backend isolation failure threshold |
 | `load_balancer.isolation_window_ms` | integer | 1..3600000 | Backend isolation window, ms |
 

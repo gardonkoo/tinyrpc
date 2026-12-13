@@ -183,6 +183,17 @@ inline constexpr std::uint32_t SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS = 120;
 // instead of being rejected or queued without bound. Synchronous handlers never
 // occupy a slot.
 inline constexpr std::size_t SERVER_MAX_INFLIGHT_PER_CONNECTION = 64;
+// Services that may get a worker pool of their own. The cap is small on purpose: a pool is
+// a thread group, and an operator who isolates twelve services has not isolated anything,
+// they have built twelve queues with twelve chances to be starved.
+inline constexpr std::size_t SERVER_MAX_SERVICE_POOL_COUNT = 4;
+// Queue slots handed to each worker of a dedicated pool. A pool sized to four workers
+// absorbs short bursts without turning into an unbounded parking lot for a stuck handler.
+inline constexpr std::size_t THREAD_POOL_QUEUE_PER_WORKER = 64;
+// What one accepted connection costs the reactor it lands on, relative to one more
+// connection: a live stream moves bytes for its whole duration and keeps state on both
+// sides, so it counts this many connections when accept picks an endpoint.
+inline constexpr std::uint32_t RPC_ACCEPT_STREAM_WEIGHT = 2;
 
 // ---------------------------------------------------------------------------
 // Reactor and connection limits
@@ -401,6 +412,14 @@ inline constexpr std::size_t PEER_LIMIT_MAX_KEYS = 4096;
 inline constexpr double PEER_LIMIT_RATE_PER_SECOND = 200.0;
 inline constexpr double PEER_LIMIT_BURST = 400.0;
 inline constexpr std::size_t PEER_LIMIT_MAX_IN_FLIGHT_PER_CONNECTION = 64;
+
+// One bucket per caller identity. The identity is whatever the auth link resolved, so the
+// map is bounded for the same reason the peer map is: the key comes from the caller. The
+// rate sits below the per peer rate on purpose -- a peer is a network, an identity is one
+// tenant inside it.
+inline constexpr std::size_t IDENTITY_LIMIT_MAX_KEYS = 4096;
+inline constexpr double IDENTITY_LIMIT_RATE_PER_SECOND = 100.0;
+inline constexpr double IDENTITY_LIMIT_BURST = 200.0;
 
 // ---------------------------------------------------------------------------
 // Message serialization limits

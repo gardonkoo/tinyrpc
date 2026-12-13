@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "tinyrpc/governance/circuit_breaker.hpp"
+#include "tinyrpc/governance/identity_limiter.hpp"
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/log/logger.hpp"
 
@@ -172,6 +173,54 @@ inline void attach_rate_limiter(ConfigApplier& applier,
         limiter->set_burst_capacity(parsed);
         TINYRPC_LOG_INFO("config version %llu: token bucket burst is now %.3f",
                          static_cast<unsigned long long>(version), parsed);
+    });
+}
+
+// Wires the per identity quota's three live knobs. A running identity keeps its tokens;
+// only the refill rate, the ceiling and the table size change, so an operator raising the
+// quota does not hand every tenant a fresh burst at the same instant.
+inline void attach_identity_limiter(ConfigApplier& applier,
+                                    std::shared_ptr<IdentityRateLimiter> limiter,
+                                    std::string prefix = "rate_limiter.identity_") {
+    if (limiter == nullptr) {
+        return;
+    }
+    applier.on(prefix + "rate_per_second",
+               [limiter](std::uint64_t version, std::string_view value) {
+                   double parsed = 0.0;
+                   if (!parse_config_double(value, parsed) || !(parsed > 0.0)) {
+                       TINYRPC_LOG_ERROR(
+                           "config version %llu: identity rate_per_second '%s' is not a "
+                           "positive number",
+                           static_cast<unsigned long long>(version), std::string(value).c_str());
+                       return;
+                   }
+                   limiter->set_rate_per_second(parsed);
+                   TINYRPC_LOG_INFO("config version %llu: identity bucket rate is now %.3f/s",
+                                    static_cast<unsigned long long>(version), parsed);
+               });
+    applier.on(prefix + "burst", [limiter](std::uint64_t version, std::string_view value) {
+        double parsed = 0.0;
+        if (!parse_config_double(value, parsed) || parsed < 1.0) {
+            TINYRPC_LOG_ERROR("config version %llu: identity burst '%s' is not at least one token",
+                              static_cast<unsigned long long>(version), std::string(value).c_str());
+            return;
+        }
+        limiter->set_burst_capacity(parsed);
+        TINYRPC_LOG_INFO("config version %llu: identity bucket burst is now %.3f",
+                         static_cast<unsigned long long>(version), parsed);
+    });
+    applier.on(prefix + "max_keys", [limiter](std::uint64_t version, std::string_view value) {
+        std::int64_t parsed = 0;
+        if (!parse_config_int(value, parsed) || parsed < 1) {
+            TINYRPC_LOG_ERROR(
+                "config version %llu: identity max_keys '%s' is not a positive integer",
+                static_cast<unsigned long long>(version), std::string(value).c_str());
+            return;
+        }
+        limiter->set_max_keys(static_cast<std::size_t>(parsed));
+        TINYRPC_LOG_INFO("config version %llu: identity table holds at most %lld keys",
+                         static_cast<unsigned long long>(version), static_cast<long long>(parsed));
     });
 }
 

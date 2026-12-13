@@ -167,6 +167,28 @@ TEST(IdlGeneratorTest, EmitsServerServiceHeader) {
     EXPECT_EQ(header.find("class PingServiceClient"), std::string::npos);
 }
 
+// The in-place half: the same methods, encoded into a buffer the caller owns, and a
+// registration that hands that form to the server.
+TEST(IdlGeneratorTest, EmitsTheInPlaceDispatcherAndRegistration) {
+    Schema schema;
+    ASSERT_TRUE(parse_idl(SERVICE_SOURCE, schema).has_value());
+
+    const auto generated =
+        generate_service_header(schema, make_service_options(), ServiceRole::Server);
+    ASSERT_TRUE(generated.has_value());
+    const std::string& header = generated.value();
+
+    EXPECT_NE(header.find("tinyrpc::Expected<void> dispatch_into("), std::string::npos);
+    EXPECT_NE(header.find("tinyrpc::BufferView request, tinyrpc::Buffer& out) const {"),
+              std::string::npos);
+    EXPECT_NE(header.find("return encode(*result, schema_, out);"), std::string::npos);
+    EXPECT_NE(header.find("register_in_place_with(Server& server) const {"), std::string::npos);
+    EXPECT_NE(header.find("server.register_in_place_service("), std::string::npos);
+    // The original entry points stay, so a Server that only knows register_service keeps
+    // compiling against the same header.
+    EXPECT_NE(header.find("register_with(Server& server) const {"), std::string::npos);
+}
+
 TEST(IdlGeneratorTest, ServiceHeaderRequiresIncludeName) {
     Schema schema;
     ASSERT_TRUE(parse_idl(SERVICE_SOURCE, schema).has_value());

@@ -146,6 +146,12 @@ public:
 
     std::uint64_t id() const noexcept { return id_; }
 
+    // Bytes of a reply being encoded. Owned by the connection so an in-place handler writes
+    // into storage that outlives one request: the payload is copied into write_ before
+    // send_frame() returns, so the next request may clear and reuse this one. Only touched
+    // on the reactor thread that owns the connection.
+    Buffer& reply_scratch() noexcept { return reply_scratch_; }
+
     bool closed() const noexcept {
         return closed_ || transport_ == nullptr || transport_->fd() < 0;
     }
@@ -404,8 +410,10 @@ private:
     std::uint64_t id_ = 0;
     FrameHandler handler_;
     std::string peer_;
+    // Bytes of a reply being encoded, reused across requests on this connection.
     Buffer in_;
     Buffer write_;
+    Buffer reply_scratch_;
     bool write_interest_ = false;
     bool read_interest_ = true;
     bool closed_ = false;

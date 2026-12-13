@@ -250,7 +250,9 @@ public:
     static bool is_allowed_key(std::string_view key) noexcept {
         return key == "log.level" || key == "circuit_breaker.failure_threshold" ||
                key == "circuit_breaker.open_window_ms" || key == "rate_limiter.rate_per_second" ||
-               key == "rate_limiter.burst" || key == "load_balancer.failure_threshold" ||
+               key == "rate_limiter.burst" || key == "rate_limiter.identity_rate_per_second" ||
+               key == "rate_limiter.identity_burst" || key == "rate_limiter.identity_max_keys" ||
+               key == "load_balancer.failure_threshold" ||
                key == "load_balancer.isolation_window_ms";
     }
 
@@ -423,6 +425,38 @@ private:
                 return parsed.error();
             }
             if (parsed.value() < 1.0 || parsed.value() > 1.0e9) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            return make_ok();
+        }
+        if (key == "rate_limiter.identity_rate_per_second") {
+            const auto parsed = value.as_double();
+            if (!parsed) {
+                return parsed.error();
+            }
+            if (!(parsed.value() > 0.0) || parsed.value() > 1.0e9) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            return make_ok();
+        }
+        if (key == "rate_limiter.identity_burst") {
+            const auto parsed = value.as_double();
+            if (!parsed) {
+                return parsed.error();
+            }
+            if (parsed.value() < 1.0 || parsed.value() > 1.0e9) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            return make_ok();
+        }
+        if (key == "rate_limiter.identity_max_keys") {
+            const auto parsed = value.as_int();
+            if (!parsed) {
+                return parsed.error();
+            }
+            // The table is memory an operator hands out; the ceiling keeps one typo from
+            // turning a quota into an allocation the process cannot back.
+            if (parsed.value() < 1 || parsed.value() > 65536) {
                 return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
             }
             return make_ok();

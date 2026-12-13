@@ -184,6 +184,32 @@ TEST_F(AdminConfigTest, RejectsARateLimiterOutsideItsRange) {
     }
 }
 
+TEST_F(AdminConfigTest, RejectsAnIdentityQuotaOutsideItsRange) {
+    for (const std::string_view body :
+         {std::string_view("{\"rate_limiter.identity_rate_per_second\": 0}"),
+          std::string_view("{\"rate_limiter.identity_burst\": 0}"),
+          std::string_view("{\"rate_limiter.identity_max_keys\": 0}"),
+          std::string_view("{\"rate_limiter.identity_max_keys\": 65537}"),
+          std::string_view("{\"rate_limiter.identity_rate_per_second\": \"fast\"}")}) {
+        const std::string response = post(body);
+        EXPECT_NE(response.find("400"), std::string::npos) << body;
+    }
+}
+
+TEST_F(AdminConfigTest, AppliesTheIdentityQuota) {
+    const std::string response = post(
+        "{\"rate_limiter.identity_rate_per_second\":12.5,"
+        "\"rate_limiter.identity_burst\":25,\"rate_limiter.identity_max_keys\":128}");
+    EXPECT_NE(response.find("200"), std::string::npos);
+    EXPECT_NE(response.find("\"applied\":3"), std::string::npos);
+
+    const std::string rendered = get_config();
+    EXPECT_NE(rendered.find("\"rate_limiter.identity_rate_per_second\":12.500000"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("\"rate_limiter.identity_burst\":25"), std::string::npos);
+    EXPECT_NE(rendered.find("\"rate_limiter.identity_max_keys\":128"), std::string::npos);
+}
+
 TEST_F(AdminConfigTest, AppliesEveryAllowedKindAndRendersIt) {
     const std::string response = post(
         "{\"log.level\":\"debug\",\"circuit_breaker.failure_threshold\":5,"
