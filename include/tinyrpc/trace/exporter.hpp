@@ -130,6 +130,8 @@ private:
                 return "cancelled";
             case codec::RpcStatus::UNAUTHENTICATED:
                 return "unauthenticated";
+            case codec::RpcStatus::PERMISSION_DENIED:
+                return "permission_denied";
         }
         return "unknown";
     }

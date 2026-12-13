@@ -372,6 +372,33 @@ inline constexpr std::size_t METRICS_MAX_NAME_LENGTH = 128;
 inline constexpr std::size_t METRICS_MAX_HELP_LENGTH = 256;
 
 // ---------------------------------------------------------------------------
+// Authorization, audit and peer limits
+// ---------------------------------------------------------------------------
+// A rule table is configuration, not a registry: a few hundred methods, each with one
+// scope. The bound exists so a loop that feeds the table cannot grow it without end.
+inline constexpr std::size_t AUTHORIZATION_MAX_RULES = 256;
+inline constexpr std::size_t AUTHORIZATION_MAX_SCOPES_PER_CALLER = 32;
+
+// The ring is what GET /admin/audit pages over, and a page is what one operator reads in
+// one response. At roughly two hundred bytes a record the ring is under a megabyte, which
+// is the point: "recent" is a tail, and the durable copy is the file.
+inline constexpr std::size_t AUDIT_RING_CAPACITY = 4096;
+inline constexpr std::size_t AUDIT_PAGE_MAX_ENTRIES = 256;
+// Every text field of a record is truncated to this: an audit line is a record, not a
+// place to smuggle a payload, and a caller name comes off the wire.
+inline constexpr std::size_t AUDIT_RECORD_MAX_TEXT = 256;
+inline constexpr std::size_t AUDIT_FILE_MAX_BYTES = 64U << 20U;
+inline constexpr std::uint32_t AUDIT_FILE_MAX_FILES = 4;
+
+// One bucket per aggregated address block. The map is bounded because its key is chosen
+// by the peer, and the rate is generous because this sheds a peer that has stopped
+// behaving rather than enforcing a per-call quota.
+inline constexpr std::size_t PEER_LIMIT_MAX_KEYS = 4096;
+inline constexpr double PEER_LIMIT_RATE_PER_SECOND = 200.0;
+inline constexpr double PEER_LIMIT_BURST = 400.0;
+inline constexpr std::size_t PEER_LIMIT_MAX_IN_FLIGHT_PER_CONNECTION = 64;
+
+// ---------------------------------------------------------------------------
 // Message serialization limits
 // ---------------------------------------------------------------------------
 inline constexpr std::uint32_t MESSAGE_MAX_FIELD_NUMBER = (1U << 29U) - 1U;

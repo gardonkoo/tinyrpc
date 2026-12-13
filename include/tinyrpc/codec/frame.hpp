@@ -300,6 +300,10 @@ enum class RpcStatus : std::uint8_t {
     NOT_SUPPORTED = 7,
     CANCELLED = 8,
     UNAUTHENTICATED = 9,
+    // A peer that predates this value answers it as INTERNAL_ERROR after decoding, which
+    // is the right shape: it cannot name the refusal, but it does not mistake it for a
+    // success either.
+    PERMISSION_DENIED = 10,
 };
 
 // Maps a local error to the status a peer is told. Lives here rather than in the
@@ -324,6 +328,8 @@ inline constexpr RpcStatus to_rpc_status(ErrorCode error) noexcept {
             return RpcStatus::CANCELLED;
         case ErrorCode::UNAUTHENTICATED:
             return RpcStatus::UNAUTHENTICATED;
+        case ErrorCode::PERMISSION_DENIED:
+            return RpcStatus::PERMISSION_DENIED;
         case ErrorCode::INVALID_ARGUMENT:
         case ErrorCode::MALFORMED_FRAME:
         case ErrorCode::LIMIT_EXCEEDED:
@@ -410,7 +416,7 @@ inline constexpr bool is_known_message_type(std::uint8_t raw) noexcept {
 }
 
 inline constexpr bool is_known_rpc_status(std::uint8_t raw) noexcept {
-    return raw <= static_cast<std::uint8_t>(RpcStatus::UNAUTHENTICATED);
+    return raw <= static_cast<std::uint8_t>(RpcStatus::PERMISSION_DENIED);
 }
 
 // Protocol version range exchanged in a PING frame. Both directions use the same

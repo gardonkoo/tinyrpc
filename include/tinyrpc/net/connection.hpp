@@ -37,18 +37,24 @@ public:
     // Returns false to close the connection after the frame is handled.
     using FrameHandler = std::function<bool(Connection&, const codec::Frame&)>;
 
+    // `peer` is the address the accept path read before the socket was wrapped, empty
+    // when there is none to read. It is a constructor argument rather than a getpeername()
+    // call here because the transport may own the descriptor by now, and because the
+    // server reads it on every frame it dispatches.
     Connection(EpollReactor& reactor, std::unique_ptr<Transport> transport, std::uint64_t id,
-               FrameHandler handler)
+               FrameHandler handler, std::string peer = {})
         : reactor_(reactor),
           transport_(std::move(transport)),
           id_(id),
           handler_(std::move(handler)),
+          peer_(std::move(peer)),
           last_active_(std::chrono::steady_clock::now()) {}
 
     // Convenience for callers that have no transport of their own: plain TCP.
-    Connection(EpollReactor& reactor, FdGuard socket, std::uint64_t id, FrameHandler handler)
+    Connection(EpollReactor& reactor, FdGuard socket, std::uint64_t id, FrameHandler handler,
+               std::string peer = {})
         : Connection(reactor, std::make_unique<PlainTransport>(std::move(socket)), id,
-                     std::move(handler)) {}
+                     std::move(handler), std::move(peer)) {}
 
     ~Connection() override { close(); }
 
@@ -163,6 +169,9 @@ public:
     std::uint32_t peer_features() const noexcept { return peer_features_; }
 
     void set_peer_features(std::uint32_t features) noexcept { peer_features_ = features; }
+
+    // The peer address from accept(), empty when the kernel had none to give.
+    const std::string& peer_address() const noexcept { return peer_; }
 
     // Reactor thread, set by the PING answer.
     void set_negotiated_version(std::uint16_t version) noexcept { negotiated_version_ = version; }
@@ -394,6 +403,7 @@ private:
     std::unique_ptr<Transport> transport_;
     std::uint64_t id_ = 0;
     FrameHandler handler_;
+    std::string peer_;
     Buffer in_;
     Buffer write_;
     bool write_interest_ = false;
@@ -407,6 +417,7 @@ private:
     std::uint64_t frames_received_ = 0;
     std::uint64_t frames_sent_ = 0;
     std::uint16_t negotiated_version_ = 0;
+    // The peer address from accept(), empty when the kernel had none to give.
     // Feature bits of the peer, from its last accepted PING.
     std::uint32_t peer_features_ = 0;
 };

@@ -19,7 +19,7 @@ public:
     explicit TokenBucketRateLimiter(double rate_per_second = 1000.0, double burst_capacity = 2000.0)
         : rate_(rate_per_second < 0.0 ? 0.0 : rate_per_second),
           capacity_(burst_capacity < 1.0 ? 1.0 : burst_capacity),
-          tokens_(capacity_) {}
+          tokens_(capacity_.load(std::memory_order_relaxed)) {}
 
     TokenBucketRateLimiter(const TokenBucketRateLimiter&) = delete;
     TokenBucketRateLimiter& operator=(const TokenBucketRateLimiter&) = delete;
@@ -47,8 +47,19 @@ public:
         return tokens_;
     }
 
-    double rate_per_second() const noexcept { return rate_; }
-    double burst_capacity() const noexcept { return capacity_; }
+    double rate_per_second() const noexcept { return rate_.load(std::memory_order_relaxed); }
+    double burst_capacity() const noexcept { return capacity_.load(std::memory_order_relaxed); }
+
+    // Adopted from the admin plane. The token count is kept rather than reset, so a change
+    // of limit is a change of limit and not a fresh burst for everybody; the next refill
+    // clamps to the new ceiling.
+    void set_rate_per_second(double rate_per_second) noexcept {
+        rate_.store(rate_per_second < 0.0 ? 0.0 : rate_per_second, std::memory_order_relaxed);
+    }
+
+    void set_burst_capacity(double burst_capacity) noexcept {
+        capacity_.store(burst_capacity < 1.0 ? 1.0 : burst_capacity, std::memory_order_relaxed);
+    }
 
     std::uint64_t rejected_count() const noexcept {
         return rejected_.load(std::memory_order_relaxed);
@@ -59,7 +70,7 @@ private:
         if (!started_) {
             started_ = true;
             last_ms_ = now_ms;
-            tokens_ = capacity_;
+            tokens_ = capacity_.load(std::memory_order_relaxed);
             return;
         }
         if (now_ms <= last_ms_) {
@@ -67,11 +78,12 @@ private:
         }
         const double elapsed_ms = static_cast<double>(now_ms - last_ms_);
         last_ms_ = now_ms;
-        tokens_ = std::min(capacity_, tokens_ + elapsed_ms * rate_ / 1000.0);
+        tokens_ = std::min(capacity_.load(std::memory_order_relaxed),
+                           tokens_ + elapsed_ms * rate_.load(std::memory_order_relaxed) / 1000.0);
     }
 
-    double rate_ = 0.0;
-    double capacity_ = 1.0;
+    std::atomic<double> rate_{0.0};
+    std::atomic<double> capacity_{1.0};
     double tokens_ = 0.0;
     std::uint64_t last_ms_ = 0;
     bool started_ = false;
