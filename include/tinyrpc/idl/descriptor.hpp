@@ -86,6 +86,14 @@ struct MethodDescriptor {
     std::string_view name;
     const MessageDescriptor* request = nullptr;
     const MessageDescriptor* response = nullptr;
+    // Which side of the call may send more than one message. Both false is a unary
+    // method and the only shape v1 pays for; the other three combinations map onto the
+    // three reserved STREAM frame types, so the wire is the same for all of them and
+    // only the generated stubs differ.
+    bool client_streaming = false;
+    bool server_streaming = false;
+
+    bool streaming() const noexcept { return client_streaming || server_streaming; }
 };
 
 struct ServiceDescriptor {

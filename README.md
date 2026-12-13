@@ -307,6 +307,16 @@ stays outside the generated code. The server header declares the abstract
 calls the implementation, encodes the response, and returns
 `METHOD_NOT_FOUND` for unknown methods.
 
+`stream` may mark the request, the response, both or neither, which covers the
+four shapes of a method. A streaming method changes what is generated: the
+client header grows `open_<Method>` (taking the first message for a
+client-streaming or unary request), `send_<Method>` and `recv_<Method>` over an
+`idl::MessageStream`, and the server header grows a `dispatch_stream` plus a
+`virtual Expected<void> <Method>(idl::MessageStream&)` in the interface. Both
+sides bind through `register_with(server)`, one entry point that registers the
+service once whatever mix of methods it has. The streaming forms reuse the
+existing `STREAM_*` frames.
+
 At runtime the generated code needs the schema built from the same IDL:
 
 ```cpp
@@ -737,6 +747,40 @@ because it says nothing about node health. A node with no local capacity is shed
 from the balancer but does not move the shared breaker. `balancer()`,
 `breaker()`, `limiter()` and `set_balancer()` expose the underlying objects for
 tuning and for wiring the admin config callback.
+
+Streams take the same path rather than a parallel one:
+
+```cpp
+auto stream = client.open_stream("ChatService", "Both");   // limiter, balancer, pool, breaker
+if (!stream) {
+    // OVERLOADED / CIRCUIT_OPEN / NO_AVAILABLE_BACKEND, decided before anything is dialled
+}
+stream.value().send(first_message.view());
+```
+
+The lease lives inside the handle, so the connection is held for as long as the
+stream is open and goes back to its pool when the handle is destroyed. A stream
+closes once, records its span and tells the breaker and balancer how it ended;
+`cancel` counts as the caller's decision and does not isolate a node, while a
+socket failure does. IDL services declare their streaming methods and the
+generated stubs carry them end to end:
+
+```idl
+service ChatService {
+  rpc Single (Line) returns (Line);
+  rpc Both (stream Line) returns (stream Line);
+  rpc Upload (stream Line) returns (Line);
+  rpc Feed (Line) returns (stream Line);
+}
+```
+
+```cpp
+generated::ChatServiceDispatcher dispatcher(implementation);
+dispatcher.register_with(server);   // one call, unary and streaming methods alike
+```
+
+The four shapes map onto the three existing frame types, so the wire format did
+not change for this.
 
 ## Tracing
 
@@ -1208,7 +1252,8 @@ Two caveats worth knowing:
 - IDL parser (`include/tinyrpc/idl/parser.hpp`): hand written lexer and
   recursive descent parser for `package` / `message` / `enum` / `service`,
   `map<K, V>` fields and `oneof` blocks, `//` and `/* */` comments,
-  `[packed = true]` field options, two phase descriptor construction with
+  `[packed = true]` field options, `stream` request and response markers on
+  service methods, two phase descriptor construction with
   duplicate, unknown type, invalid map key type and field number validation;
   failures surface as `IDL_*` error codes and clear the schema.
 - Async logger (`include/tinyrpc/log/logger.hpp`): bounded multi-producer
@@ -1287,7 +1332,16 @@ Two caveats worth knowing:
   with blocking `recv`, `send`, `finish`, `fail` and `cancel`, half close in
   either direction, per connection and per stream byte caps, a bounded receive
   queue, a deadline timer, and cancellation that wakes a handler parked in
-  `recv`.
+  `recv`. `register_mixed_service` hosts a service that both answers and
+  streams, so one service name keeps one entry; the generated stubs bind it
+  through `register_with`, and `RpcClient::open_stream` opens one on the facade
+  path, so a stream takes a rate limiter token once, selects a node through the
+  balancer, holds a pool lease for its lifetime, and reports its outcome back to
+  the breaker and balancer when it closes. Streams run the same interceptor
+  chain as calls, so authentication, authorization and the audit trail cover
+  them too, and they export a span with `messages_in` / `messages_out` counts
+  plus `tinyrpc_rpc_active_streams`, `tinyrpc_rpc_stream_seconds` and
+  `tinyrpc_rpc_stream_messages_total`.
 - Multi reactor server (`include/tinyrpc/rpc/rpc_server.hpp`): the server can own
   a reactor pool, accepts on one listener and hands each connection to the next
   reactor round-robin, runs one `run()` thread per reactor, shares one immutable

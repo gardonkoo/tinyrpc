@@ -291,6 +291,27 @@ public:
             return state_ == nullptr ? 0 : state_->request_id;
         }
 
+        // Why the stream stopped being readable, empty while it is healthy. A facade
+        // reads this when the stream closes: a peer that went away is a node health
+        // signal, while a cancel the caller asked for is not.
+        std::optional<ErrorCode> failure() const {
+            if (state_ == nullptr) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            return state_->failure;
+        }
+
+        // True once the peer said it will send no more messages. Together with failure()
+        // empty this is the clean ending: the caller read everything there was.
+        bool input_closed() const {
+            if (state_ == nullptr) {
+                return true;
+            }
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            return state_->input_closed;
+        }
+
     private:
         friend class RpcChannel;
 

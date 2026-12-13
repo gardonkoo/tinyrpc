@@ -249,8 +249,12 @@ inline bool builtin_field_type(std::string_view name, FieldType& type) noexcept 
 //   field   := label type identifier "=" integer ("[" options "]")? ";"
 //   label   := "optional" | "required" | "repeated"
 //   enum    := "enum" identifier "{" (identifier "=" ("-")? integer ";")* "}"
-//   service := "service" identifier "{" ("rpc" identifier "(" type ")" "returns"
-//                                        "(" type ")" ";")* "}"
+//   service := "service" identifier "{" ("rpc" identifier
+//                                        "(" "stream"? type ")" "returns"
+//                                        "(" "stream"? type ")" ";")* "}"
+// `stream` marks the side that may send more than one message, which is the whole
+// difference between the four kinds of method; the payload types are ordinary messages
+// either way, so nothing below the signature has to know a method streams.
 class Parser {
 public:
     Parser(std::string_view source, Schema& schema) : lexer_(source), schema_(schema) {}
@@ -328,6 +332,11 @@ private:
         std::string name;
         std::string request;
         std::string response;
+        // `stream` on either side of the signature. Not a separate grammar production
+        // per shape: all four combinations read as "stream?" before a type, which keeps
+        // the four kinds of method one rule instead of four.
+        bool client_streaming = false;
+        bool server_streaming = false;
     };
 
     struct ServiceSpec {
@@ -823,6 +832,14 @@ private:
             if (!open_request) {
                 return open_request.error();
             }
+            bool client_streaming = false;
+            if (at_keyword("stream")) {
+                const Expected<void> consumed_stream = advance();
+                if (!consumed_stream) {
+                    return consumed_stream.error();
+                }
+                client_streaming = true;
+            }
             Expected<std::string> request = read_dotted_name();
             if (!request) {
                 return request.error();
@@ -842,6 +859,14 @@ private:
             if (!open_response) {
                 return open_response.error();
             }
+            bool server_streaming = false;
+            if (at_keyword("stream")) {
+                const Expected<void> consumed_stream = advance();
+                if (!consumed_stream) {
+                    return consumed_stream.error();
+                }
+                server_streaming = true;
+            }
             Expected<std::string> response = read_dotted_name();
             if (!response) {
                 return response.error();
@@ -859,6 +884,8 @@ private:
             method.name = std::move(method_name.value());
             method.request = std::move(request.value());
             method.response = std::move(response.value());
+            method.client_streaming = client_streaming;
+            method.server_streaming = server_streaming;
             service.methods.push_back(std::move(method));
         }
         const Expected<void> closed = expect(detail::TokenType::RBRACE);
@@ -1109,6 +1136,8 @@ private:
                 descriptor.name = name;
                 descriptor.request = &schema_.messages_[request_it->second];
                 descriptor.response = &schema_.messages_[response_it->second];
+                descriptor.client_streaming = method.client_streaming;
+                descriptor.server_streaming = method.server_streaming;
                 methods.push_back(descriptor);
             }
             schema_.services_[index].methods = methods.data();

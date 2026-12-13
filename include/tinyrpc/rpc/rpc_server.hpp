@@ -24,6 +24,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/accept_dispatcher.hpp"
@@ -138,12 +139,12 @@ public:
     // The handler owns the stream for as long as it runs. Returning from it ends the
     // stream with OK unless the handler already said how it ended, so a generator that
     // simply runs out of items needs no closing call.
-    class ServerStream {
+    class ServerStream final : public idl::MessageStream {
     public:
         // Waits for the next message. True when one arrived, false when the peer ended the
         // stream, and an error when there is nothing more to read from it: cancelled by the
         // peer, past its deadline, refused for going over a limit, or its connection died.
-        Expected<bool> recv(Buffer& out) {
+        Expected<bool> recv(Buffer& out) override {
             std::unique_lock<std::mutex> lock(state_->mutex);
             state_->ready.wait(lock, [this]() {
                 return !state_->incoming.empty() || state_->input_closed ||
@@ -162,7 +163,7 @@ public:
 
         // Queues one message for the peer. Refused once the stream is over, in either
         // direction, and once the stream has carried its whole byte budget.
-        Expected<void> send(BufferView payload) {
+        Expected<void> send(BufferView payload) override {
             if (payload.size() > RPC_FRAME_MAX_PAYLOAD_SIZE) {
                 return ErrorCode::LIMIT_EXCEEDED;
             }
@@ -183,6 +184,7 @@ public:
                     return ErrorCode::RESOURCE_EXHAUSTED;
                 }
                 state_->bytes_out += payload.size();
+                ++state_->messages_out;
                 manager = state_->manager.lock();
                 reactor = state_->reactor;
                 connection_id = state_->connection_id;
@@ -209,11 +211,11 @@ public:
         // Ends the stream with OK. Idempotent: the dispatcher ends a stream with OK when the
         // handler returns without saying how it ended, and a handler that does say it must
         // not produce a second END.
-        Expected<void> finish() { return end(codec::RpcStatus::OK); }
+        Expected<void> finish() override { return end(codec::RpcStatus::OK); }
 
         // Ends the stream with the status the error maps to. A handler that failed tells the
         // peer this way instead of leaving it to read the disconnection as the answer.
-        Expected<void> fail(ErrorCode error) { return end(codec::to_rpc_status(error)); }
+        Expected<void> fail(ErrorCode error) override { return end(codec::to_rpc_status(error)); }
 
         bool cancelled() const {
             std::lock_guard<std::mutex> lock(state_->mutex);
@@ -247,6 +249,16 @@ public:
             // Why reading stopped, OK while the stream is still healthy. A cancel, a
             // deadline and a limit breach all land here, so recv() never has to guess.
             ErrorCode failure = ErrorCode::OK;
+            // Who the chain decided the caller is, and the scope it needed. Copied out of
+            // the chain's attributes when the stream was admitted, because the audit line
+            // written when it ends runs long after that context is gone.
+            std::string caller;
+            std::string scope;
+            // Messages each way, counted here rather than at the metrics call so a stream
+            // that ends while its handler is parked still reports what it carried.
+            std::size_t messages_in = 0;
+            std::size_t messages_out = 0;
+            std::chrono::steady_clock::time_point started{};
         };
 
         explicit ServerStream(std::shared_ptr<State> state) : state_(std::move(state)) {}
@@ -439,6 +451,25 @@ public:
         }
         return publish_service(std::move(name), nullptr, nullptr, "stream",
                                std::make_shared<StreamHandler>(std::move(handler)));
+    }
+
+    // Registers a service that speaks both ways: unary methods through `handler`,
+    // streaming methods through `stream_handler`. One registration, because the wire keys
+    // on the service name and a caller learns nothing about which methods stream until the
+    // dispatcher answers. Refused without workers, for the same reason a stream service is.
+    Expected<void> register_mixed_service(std::string name, Handler handler,
+                                          StreamHandler stream_handler) {
+        if (!handler || !stream_handler) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        if (options_.worker_count == 0) {
+            TINYRPC_LOG_ERROR("service %s is streaming but the server has no worker threads",
+                              name.c_str());
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        return publish_service(std::move(name), std::make_shared<Handler>(std::move(handler)),
+                               nullptr, "mixed",
+                               std::make_shared<StreamHandler>(std::move(stream_handler)));
     }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
@@ -654,6 +685,17 @@ public:
         metrics_.store(registry, std::memory_order_release);
     }
 
+    // Where the line written when a stream ends goes. Admission of a stream is already
+    // audited by the audit link in the chain; this sink is only for the closing line, so a
+    // server without one keeps the admission records and loses the durations. The sink is
+    // called from whichever worker ended the stream, so it must be thread safe -- the
+    // audit sinks in this repository are.
+    void set_stream_audit_sink(audit::Sink sink) {
+        auto boxed = std::make_shared<audit::Sink>(std::move(sink));
+        std::lock_guard<std::mutex> lock(stream_audit_mutex_);
+        stream_audit_ = std::move(boxed);
+    }
+
     // Publishes gauges that are cheap to read at scrape time. Called by the
     // HTTP admin server from its /metrics handler.
     void publish_metrics(metrics::Registry& registry) const {
@@ -711,6 +753,11 @@ private:
         std::string method;
         MetricSeries* requests = nullptr;
         MetricSeries* latency = nullptr;
+        // Streams get their own latency family rather than sharing the unary one: a stream
+        // that lasts a minute would otherwise look like a handler that took a minute.
+        MetricSeries* stream_latency = nullptr;
+        MetricSeries* messages_in = nullptr;
+        MetricSeries* messages_out = nullptr;
     };
 
     // Resolved metric handles for one endpoint. A handle is owned by the registry
@@ -722,6 +769,10 @@ private:
         MetricSeries* failures = nullptr;
         MetricSeries* latency = nullptr;
         MetricSeries* queue = nullptr;
+        // Streams open right now, and how long they lasted. Both per endpoint only: the
+        // per method split lives on MethodHandles, the same way unary latency does.
+        MetricSeries* streams = nullptr;
+        MetricSeries* stream_latency = nullptr;
         std::array<MetricSeries*, static_cast<std::size_t>(codec::RpcStatus::PERMISSION_DENIED) + 1>
             status{};
         std::vector<MethodHandles> methods;
@@ -739,6 +790,10 @@ private:
     struct alignas(64) EndpointCounters {
         std::atomic<std::uint64_t> requests{0};
         std::atomic<std::uint64_t> failures{0};
+        // Streams open on this endpoint. Written by the reactor that accepted them and by
+        // the workers that end them, so this one is a fetch_add rather than the relaxed
+        // store the request counters get away with.
+        std::atomic<std::uint64_t> active_streams{0};
         std::atomic<std::uint32_t> inflight{0};
         // "ip:port" this endpoint answers on. Written once by start(), before
         // the reactor serves traffic, and read by the request path afterwards.
@@ -868,6 +923,112 @@ private:
         if (method_handles->latency != nullptr) {
             method_handles->latency->observe(handler_seconds);
         }
+    }
+
+    // A stream is admitted: it counts as live from here, and the gauge is what an operator
+    // watches when a service holds more conversations than it should.
+    void note_stream_start(EndpointCounters& counters) {
+        const std::uint64_t active =
+            counters.active_streams.fetch_add(1, std::memory_order_relaxed) + 1;
+        metrics::Registry* registry = metrics_.load(std::memory_order_acquire);
+        if (registry == nullptr) {
+            return;
+        }
+        MetricHandles& handles = handles_for(counters, registry);
+        if (MetricSeries* sample =
+                resolve(*registry, handles.streams, "tinyrpc_rpc_active_streams",
+                        "Streams open right now, per listening endpoint",
+                        metrics::Registry::Type::Gauge, {{"endpoint", counters.endpoint}})) {
+            sample->set(static_cast<double>(active));
+        }
+    }
+
+    // A stream is over. The duration is the handler's, from admission to the last END, and
+    // the message counts are added in bulk: incrementing a labelled counter per message
+    // would put a mutex on every frame of a stream for a number nobody scrapes that often.
+    void note_stream_end(EndpointCounters& counters, const ServerStream::State& state) {
+        const double seconds = std::chrono::duration<double>(Clock::now() - state.started).count();
+        const std::uint64_t active =
+            counters.active_streams.fetch_sub(1, std::memory_order_relaxed) - 1;
+        metrics::Registry* registry = metrics_.load(std::memory_order_acquire);
+        if (registry == nullptr) {
+            return;
+        }
+        MetricHandles& handles = handles_for(counters, registry);
+        if (MetricSeries* sample =
+                resolve(*registry, handles.streams, "tinyrpc_rpc_active_streams",
+                        "Streams open right now, per listening endpoint",
+                        metrics::Registry::Type::Gauge, {{"endpoint", counters.endpoint}})) {
+            sample->set(static_cast<double>(active));
+        }
+        if (MetricSeries* sample =
+                resolve(*registry, handles.stream_latency, "tinyrpc_rpc_stream_seconds",
+                        "Stream duration in seconds, per listening endpoint",
+                        metrics::Registry::Type::Histogram, {{"endpoint", counters.endpoint}})) {
+            sample->observe(seconds);
+        }
+
+        MethodHandles* method_handles = find_method(handles, state.service, state.method);
+        if (method_handles == nullptr) {
+            if (handles.methods.size() >= SERVER_MAX_METHOD_METRIC_COUNT) {
+                TINYRPC_LOG_WARN("per method metric cardinality is capped at %zu entries",
+                                 SERVER_MAX_METHOD_METRIC_COUNT);
+                return;
+            }
+            handles.methods.push_back(MethodHandles{state.service, state.method});
+            method_handles = &handles.methods.back();
+            resolve(*registry, method_handles->stream_latency, "tinyrpc_rpc_stream_seconds",
+                    "Stream duration in seconds", metrics::Registry::Type::Histogram,
+                    {{"service", method_handles->service}, {"method", method_handles->method}});
+            resolve(*registry, method_handles->messages_in, "tinyrpc_rpc_stream_messages_total",
+                    "Stream messages carried", metrics::Registry::Type::Counter,
+                    {{"service", method_handles->service},
+                     {"method", method_handles->method},
+                     {"direction", "in"}});
+            resolve(*registry, method_handles->messages_out, "tinyrpc_rpc_stream_messages_total",
+                    "Stream messages carried", metrics::Registry::Type::Counter,
+                    {{"service", method_handles->service},
+                     {"method", method_handles->method},
+                     {"direction", "out"}});
+        }
+        if (method_handles->stream_latency != nullptr) {
+            method_handles->stream_latency->observe(seconds);
+        }
+        if (method_handles->messages_in != nullptr) {
+            method_handles->messages_in->add(state.messages_in);
+        }
+        if (method_handles->messages_out != nullptr) {
+            method_handles->messages_out->add(state.messages_out);
+        }
+    }
+
+    // One audit line per stream, written when it ends. Admission is already audited: the
+    // audit link in the chain records the stream's open the same way it records a call, so
+    // a refused stream leaves a line even if it never reaches a handler. This one adds what
+    // only the stream knows -- how long it ran, how much it carried, and how it ended.
+    void note_stream_audit(const ServerStream::State& state) {
+        std::shared_ptr<audit::Sink> sink;
+        {
+            std::lock_guard<std::mutex> lock(stream_audit_mutex_);
+            sink = stream_audit_;
+        }
+        if (sink == nullptr || !*sink) {
+            return;
+        }
+        const double seconds = std::chrono::duration<double>(Clock::now() - state.started).count();
+        audit::Record record;
+        record.service = state.service;
+        record.method = state.method;
+        record.caller = state.caller;
+        record.scope = state.scope;
+        record.connection_id = state.connection_id;
+        record.request_id = state.request_id;
+        record.outcome = state.failure;
+        record.detail =
+            "duration_ms=" + std::to_string(static_cast<std::uint64_t>(seconds * 1000.0)) +
+            " msgs_in=" + std::to_string(state.messages_in) +
+            " msgs_out=" + std::to_string(state.messages_out);
+        (*sink)(record);
     }
 
     // Reactor thread: how long an async request waited for a worker. Kept apart
@@ -1185,6 +1346,30 @@ private:
                              service_name.data());
             return send_stream_end(connection, request_id, codec::RpcStatus::METHOD_NOT_FOUND);
         }
+        // The chain runs for a stream exactly as it does for a call, on a copy of the
+        // metadata, and its verdict is admission rather than completion: auth, scope and
+        // the peer limit all decide before a worker slot is spent on a conversation that
+        // may last minutes. Without this a stream would be the one path around the chain.
+        codec::FrameMetadata chain_metadata = frame.metadata;
+        CallContext call(service_name, frame.method_name.as_string_view(), chain_metadata,
+                         frame.payload);
+        call.connection_id = connection.id();
+        call.request_id = request_id;
+        call.peer = connection.peer_address();
+        const Expected<Buffer> admitted = interceptors_.invoke(call, [&]() -> Expected<Buffer> {
+            // Nothing to do here: the handler is what reads the messages, and a link that
+            // needs the outcome of a conversation has no business holding it open.
+            return Buffer{};
+        });
+        if (!admitted) {
+            note_failure(counters);
+            TINYRPC_LOG_WARN("stream id=%llu %.*s.%.*s refused: %s", request_id,
+                             static_cast<int>(service_name.size()), service_name.data(),
+                             static_cast<int>(frame.method_name.size()), frame.method_name.data(),
+                             std::string(tinyrpc::to_string(admitted.error())).c_str());
+            return send_stream_end(connection, request_id, codec::to_rpc_status(admitted.error()));
+        }
+
         auto state = std::make_shared<ServerStream::State>();
         state->service.assign(service_name);
         state->method.assign(frame.method_name.as_string_view());
@@ -1192,6 +1377,17 @@ private:
         state->connection_id = connection.id();
         state->manager = endpoint.manager;
         state->reactor = endpoint.reactor;
+        state->started = Clock::now();
+        // Read once, here: the attributes live in a context that dies with this frame,
+        // while the audit line is written when the stream ends.
+        if (const auto identity = call.attributes.find(std::string(kCallerIdentityAttribute));
+            identity != call.attributes.end()) {
+            state->caller = identity->second;
+        }
+        if (const auto scope = call.attributes.find(std::string(kCallerScopeAttribute));
+            scope != call.attributes.end()) {
+            state->scope = scope->second;
+        }
         // A START may carry the first message, which saves a round trip for the common
         // case of a request that streams its answer. It enters the queue like any other
         // message so the handler never has to know where it came from.
@@ -1206,6 +1402,7 @@ private:
             return send_stream_end(connection, request_id, codec::RpcStatus::OVERLOADED);
         }
         note_request(counters);
+        note_stream_start(counters);
         const std::uint32_t delay_ms = frame.metadata.deadline_unix_ms.has_value()
                                            ? deadline_delay_ms(*frame.metadata.deadline_unix_ms)
                                            : RPC_STREAM_DEFAULT_DEADLINE_MS;
@@ -1213,7 +1410,7 @@ private:
             delay_ms, [this, connection_id = connection.id(), request_id]() {
                 (void)drop_stream(connection_id, request_id, ErrorCode::DEADLINE_EXCEEDED);
             });
-        dispatch_stream(state, entry->stream_handler);
+        dispatch_stream(state, entry->stream_handler, &counters);
         return true;
     }
 
@@ -1242,6 +1439,7 @@ private:
             over_queue = state->incoming.size() >= RPC_STREAM_BUFFERED_MESSAGES;
             if (!over_budget && !over_queue) {
                 state->bytes_in += size;
+                ++state->messages_in;
                 state->incoming.emplace_back(frame.payload);
             }
         }
@@ -1439,17 +1637,26 @@ private:
     // "the handler ran out of items" and "the handler called finish()" the same thing to
     // the peer.
     void dispatch_stream(const std::shared_ptr<ServerStream::State>& state,
-                         const std::shared_ptr<StreamHandler>& handler) {
+                         const std::shared_ptr<StreamHandler>& handler,
+                         EndpointCounters* counters) {
         const std::uint64_t connection_id = state->connection_id;
         const std::uint64_t request_id = state->request_id;
         if (workers_ == nullptr) {
             (void)drop_stream(connection_id, request_id, ErrorCode::OVERLOADED);
             return;
         }
-        const Expected<void> queued = workers_->submit([this, handler, state]() {
-            ServerStream stream(state);
-            (*handler)(stream);
-            (void)stream.finish();
+        const Expected<void> queued = workers_->submit([this, handler, state, counters]() {
+            {
+                ServerStream stream(state);
+                (*handler)(stream);
+                (void)stream.finish();
+            }
+            // Reported after the handle is gone, so the numbers a stream publishes cover
+            // every write it made: the automatic END included.
+            if (counters != nullptr) {
+                note_stream_end(*counters, *state);
+            }
+            note_stream_audit(*state);
             forget_stream(state->connection_id, state->request_id);
         });
         if (!queued) {
@@ -2052,6 +2259,10 @@ private:
     // Copied out of Options at construction: the chain is read on every request and
     // never mutated afterwards, so a request pays a vector walk and no lock.
     InterceptorChain interceptors_;
+    // A stream ends on whichever worker ran it, and an operator may replace the sink at
+    // runtime; a short mutex is enough for both and this is not a per message path.
+    mutable std::mutex stream_audit_mutex_;
+    std::shared_ptr<audit::Sink> stream_audit_;
 };
 
 }  // namespace tinyrpc::rpc

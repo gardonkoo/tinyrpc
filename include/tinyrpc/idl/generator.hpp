@@ -792,26 +792,215 @@ inline void emit_dispatch_method(std::string& out, const MethodDescriptor& metho
     append_line(out, "        }");
 }
 
+inline bool service_has_streams(const ServiceDescriptor& service) noexcept {
+    for (std::size_t index = 0; index < service.method_count; ++index) {
+        if (service.methods[index].streaming()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline std::string type_name(const MessageDescriptor* message) {
+    return message != nullptr ? std::string(message->name) : std::string("void");
+}
+
+// The client half of a streaming method. Four generated members rather than one: opening
+// is the only step that talks to the facade (the injected `OpenStream`), sending and
+// receiving are payload codec work on a handle the caller already owns, and keeping them
+// apart is what lets a caller write its own loop.
+//
+// `OpenStream` returns the handle by unique_ptr because the handle owns a pooled
+// connection: the generated stub must be able to hand the caller something whose lifetime
+// decides when that connection goes back, and a raw interface reference could not.
+inline void emit_client_stream_methods(std::string& out, const MethodDescriptor& method) {
+    const std::string name(method.name);
+    const std::string request = type_name(method.request);
+    const std::string response = type_name(method.response);
+    const std::string handle = "tinyrpc::idl::MessageStream";
+
+    if (!method.client_streaming) {
+        // A unary request is the first message, and sending it with the open saves a
+        // round trip; a streaming request has no such first message to send, so the
+        // caller opens and then sends.
+        out += "    tinyrpc::Expected<std::unique_ptr<" + handle + ">> open_" + name + "(\n";
+        out += "        const " + request + "& first) const {\n";
+    } else {
+        out +=
+            "    tinyrpc::Expected<std::unique_ptr<" + handle + ">> open_" + name + "() const {\n";
+    }
+    append_line(out, "        if (!open_) {");
+    append_line(out, "            return tinyrpc::ErrorCode::INVALID_ARGUMENT;");
+    append_line(out, "        }");
+    if (!method.client_streaming) {
+        append_line(out, "        tinyrpc::Buffer payload;");
+        append_line(
+            out,
+            "        const tinyrpc::Expected<void> encoded = encode(first, schema_, payload);");
+        append_line(out, "        if (!encoded) {");
+        append_line(out, "            return encoded.error();");
+        append_line(out, "        }");
+        append_line(out, "        return open_(service_name(), \"" + name + "\", payload.view());");
+    } else {
+        append_line(
+            out, "        return open_(service_name(), \"" + name + "\", tinyrpc::BufferView{});");
+    }
+    append_line(out, "    }");
+    out.push_back('\n');
+
+    out += "    tinyrpc::Expected<void> send_" + name + "(" + handle + "& stream,\n";
+    out += "        const " + request + "& message) const {\n";
+    append_line(out, "        tinyrpc::Buffer payload;");
+    append_line(
+        out, "        const tinyrpc::Expected<void> encoded = encode(message, schema_, payload);");
+    append_line(out, "        if (!encoded) {");
+    append_line(out, "            return encoded.error();");
+    append_line(out, "        }");
+    append_line(out, "        return stream.send(payload.view());");
+    append_line(out, "    }");
+    out.push_back('\n');
+
+    out += "    tinyrpc::Expected<bool> recv_" + name + "(" + handle + "& stream,\n";
+    out += "        " + response + "& message) const {\n";
+    append_line(out, "        tinyrpc::Buffer payload;");
+    append_line(out, "        const tinyrpc::Expected<bool> received = stream.recv(payload);");
+    append_line(out, "        if (!received) {");
+    append_line(out, "            return received.error();");
+    append_line(out, "        }");
+    append_line(out, "        if (!received.value()) {");
+    append_line(out, "            return false;");
+    append_line(out, "        }");
+    append_line(out,
+                "        const tinyrpc::Expected<void> decoded = decode(payload.view(), schema_, "
+                "message);");
+    append_line(out, "        if (!decoded) {");
+    append_line(out, "            return decoded.error();");
+    append_line(out, "        }");
+    append_line(out, "        return true;");
+    append_line(out, "    }");
+    out.push_back('\n');
+}
+
+// The server half: one virtual per streaming method, taking the bytes stream instead of
+// a typed request. Typed access is the two static helpers below, which is why the virtual
+// stays a plain method and the generated dispatcher never has to guess a method's shape.
+inline void emit_server_stream_method(std::string& out, const MethodDescriptor& method) {
+    const std::string name(method.name);
+    out += "    virtual tinyrpc::Expected<void> " + name +
+           "(tinyrpc::idl::MessageStream& stream) = 0;\n";
+}
+
+inline void emit_dispatch_stream_method(std::string& out, const MethodDescriptor& method) {
+    const std::string name(method.name);
+    append_line(out, "        if (method == \"" + name + "\") {");
+    append_line(
+        out, "            const tinyrpc::Expected<void> result = service_." + name + "(stream);");
+    append_line(out, "            if (!result) {");
+    append_line(out, "                (void)stream.fail(result.error());");
+    append_line(out, "            }");
+    append_line(out, "            return;");
+    append_line(out, "        }");
+}
+
+// Typed send/receive over the byte stream, generated on both roles: the sequence is
+// always encode-then-send or receive-then-decode, and nobody should have to retype it.
+inline void emit_codec_helpers(std::string& out, const MethodDescriptor& method, bool is_static) {
+    const std::string name(method.name);
+    const std::string request = type_name(method.request);
+    const std::string response = type_name(method.response);
+    const std::string handle = "tinyrpc::idl::MessageStream";
+    // A static helper takes the schema it must decode against; the member one has its own.
+    const std::string prefix = is_static ? "    static " : "    ";
+    const std::string schema_param = is_static ? "const tinyrpc::idl::Schema& schema, " : "";
+    const std::string schema_expr = is_static ? "schema" : "schema_";
+
+    append_line(out, prefix + "tinyrpc::Expected<bool> recv_" + name + "(" + schema_param + handle +
+                         "& stream,");
+    append_line(out, "        " + response + "& message) {");
+    append_line(out, "        tinyrpc::Buffer payload;");
+    append_line(out, "        const tinyrpc::Expected<bool> received = stream.recv(payload);");
+    append_line(out, "        if (!received) {");
+    append_line(out, "            return received.error();");
+    append_line(out, "        }");
+    append_line(out, "        if (!received.value()) {");
+    append_line(out, "            return false;");
+    append_line(out, "        }");
+    append_line(out, "        const tinyrpc::Expected<void> decoded =");
+    append_line(out, "            decode(payload.view(), " + schema_expr + ", message);");
+    append_line(out, "        if (!decoded) {");
+    append_line(out, "            return decoded.error();");
+    append_line(out, "        }");
+    append_line(out, "        return true;");
+    append_line(out, "    }");
+    out.push_back('\n');
+
+    append_line(out, prefix + "tinyrpc::Expected<void> send_" + name + "(" + schema_param + handle +
+                         "& stream,");
+    append_line(out, "        const " + request + "& message) {");
+    append_line(out, "        tinyrpc::Buffer payload;");
+    append_line(out, "        const tinyrpc::Expected<void> encoded =");
+    append_line(out, "            encode(message, " + schema_expr + ", payload);");
+    append_line(out, "        if (!encoded) {");
+    append_line(out, "            return encoded.error();");
+    append_line(out, "        }");
+    append_line(out, "        return stream.send(payload.view());");
+    append_line(out, "    }");
+    out.push_back('\n');
+}
+
 inline void emit_client_service(std::string& out, const ServiceDescriptor& service) {
     const std::string name(service.name);
+    const bool streaming = service_has_streams(service);
     out += "class " + name + "Client {\n";
     append_line(out, "public:");
     append_line(out, "    using Call = std::function<tinyrpc::Expected<tinyrpc::Buffer>(");
     append_line(out, "        std::string_view service, std::string_view method,");
     append_line(out, "        tinyrpc::BufferView request)>;");
+    if (streaming) {
+        // Injected exactly like Call: the stub knows how to encode a message and what a
+        // method is called, and nothing about pooling, balancing or tracing.
+        append_line(out, "    using OpenStream = std::function<");
+        append_line(out,
+                    "        tinyrpc::Expected<std::unique_ptr<tinyrpc::idl::MessageStream>>(");
+        append_line(out, "            std::string_view service, std::string_view method,");
+        append_line(out, "            tinyrpc::BufferView first)>;");
+    }
     out.push_back('\n');
     append_line(out, "    " + name + "Client(Call call, const tinyrpc::idl::Schema& schema)");
     append_line(out, "        : call_(std::move(call)), schema_(schema) {}");
+    if (streaming) {
+        append_line(out,
+                    "    " + name + "Client(OpenStream open, const tinyrpc::idl::Schema& schema)");
+        append_line(out, "        : open_(std::move(open)), schema_(schema) {}");
+        out.push_back('\n');
+        append_line(out, "    " + name + "Client(Call call, OpenStream open,");
+        append_line(out, "        const tinyrpc::idl::Schema& schema)");
+        append_line(out,
+                    "        : call_(std::move(call)), open_(std::move(open)), schema_(schema) {}");
+    }
     out.push_back('\n');
     append_line(out, "    static constexpr std::string_view service_name() noexcept {");
     append_line(out, "        return \"" + name + "\";");
     append_line(out, "    }");
     out.push_back('\n');
     for (std::size_t index = 0; index < service.method_count; ++index) {
-        emit_client_method(out, service.methods[index]);
+        const MethodDescriptor& method = service.methods[index];
+        if (method.streaming()) {
+            emit_client_stream_methods(out, method);
+        } else {
+            emit_client_method(out, method);
+        }
     }
     append_line(out, "private:");
+    if (!streaming) {
+        append_line(out, "    Call call_;");
+        append_line(out, "    const tinyrpc::idl::Schema& schema_;");
+        append_line(out, "};");
+        out.push_back('\n');
+        return;
+    }
     append_line(out, "    Call call_;");
+    append_line(out, "    OpenStream open_;");
     append_line(out, "    const tinyrpc::idl::Schema& schema_;");
     append_line(out, "};");
     out.push_back('\n');
@@ -819,12 +1008,18 @@ inline void emit_client_service(std::string& out, const ServiceDescriptor& servi
 
 inline void emit_server_service(std::string& out, const ServiceDescriptor& service) {
     const std::string name(service.name);
+    const bool streaming = service_has_streams(service);
     out += "class " + name + " {\n";
     append_line(out, "public:");
     out += "    virtual ~" + name + "() = default;\n";
     out.push_back('\n');
     for (std::size_t index = 0; index < service.method_count; ++index) {
-        emit_server_method(out, service.methods[index]);
+        const MethodDescriptor& method = service.methods[index];
+        if (method.streaming()) {
+            emit_server_stream_method(out, method);
+        } else {
+            emit_server_method(out, method);
+        }
     }
     append_line(out, "};");
     out.push_back('\n');
@@ -839,14 +1034,92 @@ inline void emit_server_service(std::string& out, const ServiceDescriptor& servi
     append_line(out, "        return \"" + name + "\";");
     append_line(out, "    }");
     out.push_back('\n');
-    append_line(out, "    tinyrpc::Expected<tinyrpc::Buffer> dispatch(");
-    append_line(out, "        std::string_view method, tinyrpc::BufferView request) const {");
-    for (std::size_t index = 0; index < service.method_count; ++index) {
-        emit_dispatch_method(out, service.methods[index]);
+    if (!streaming) {
+        append_line(out, "    tinyrpc::Expected<tinyrpc::Buffer> dispatch(");
+        append_line(out, "        std::string_view method, tinyrpc::BufferView request) const {");
+        for (std::size_t index = 0; index < service.method_count; ++index) {
+            emit_dispatch_method(out, service.methods[index]);
+        }
+        append_line(out, "        return tinyrpc::ErrorCode::METHOD_NOT_FOUND;");
+        append_line(out, "    }");
+        out.push_back('\n');
+        append_line(out, "private:");
+        append_line(out, "    " + name + "& service_;");
+        append_line(out, "    const tinyrpc::idl::Schema& schema_;");
+        append_line(out, "};");
+        out.push_back('\n');
+        return;
     }
-    append_line(out, "        return tinyrpc::ErrorCode::METHOD_NOT_FOUND;");
+
+    // A service that has both kinds needs both entries: the unary one answers with a
+    // Buffer, the streaming one owns the handle for as long as its handler runs.
+    bool has_unary = false;
+    for (std::size_t index = 0; index < service.method_count; ++index) {
+        if (!service.methods[index].streaming()) {
+            has_unary = true;
+        }
+    }
+    if (has_unary) {
+        append_line(out, "    tinyrpc::Expected<tinyrpc::Buffer> dispatch(");
+        append_line(out, "        std::string_view method, tinyrpc::BufferView request) const {");
+        for (std::size_t index = 0; index < service.method_count; ++index) {
+            const MethodDescriptor& method = service.methods[index];
+            if (!method.streaming()) {
+                emit_dispatch_method(out, method);
+            }
+        }
+        append_line(out, "        return tinyrpc::ErrorCode::METHOD_NOT_FOUND;");
+        append_line(out, "    }");
+        out.push_back('\n');
+    }
+    append_line(out, "    void dispatch_stream(");
+    append_line(out,
+                "        std::string_view method, tinyrpc::idl::MessageStream& stream) const {");
+    for (std::size_t index = 0; index < service.method_count; ++index) {
+        const MethodDescriptor& method = service.methods[index];
+        if (method.streaming()) {
+            emit_dispatch_stream_method(out, method);
+        }
+    }
+    append_line(out, "        (void)stream.fail(tinyrpc::ErrorCode::METHOD_NOT_FOUND);");
     append_line(out, "    }");
     out.push_back('\n');
+    // Registration is a template so the generated header never includes the server: the
+    // caller passes whatever owns services, and `Server::ServerStream` names the type. One
+    // entry point for every shape, because the server keys on the service name and a
+    // generated stub should not make the caller pick between two registries.
+    append_line(out,
+                "    // Binds every method of this service to `server`, which must outlive this");
+    append_line(out, "    // dispatcher. A service that both streams and answers unary methods is");
+    append_line(out, "    // registered once, with both handlers.");
+    append_line(out, "    template <typename Server>");
+    append_line(out, "    tinyrpc::Expected<void> register_with(Server& server) const {");
+    if (has_unary) {
+        append_line(out, "        auto unary = [this](std::string_view method,");
+        append_line(out, "                           tinyrpc::BufferView request) {");
+        append_line(out, "            return dispatch(method, request);");
+        append_line(out, "        };");
+    }
+    append_line(out, "        auto streams = [this](typename Server::ServerStream stream) {");
+    append_line(out, "            dispatch_stream(stream.method(), stream);");
+    append_line(out, "        };");
+    if (has_unary) {
+        append_line(out,
+                    "        return server.register_mixed_service(std::string(service_name()),");
+        append_line(out, "            std::move(unary), std::move(streams));");
+    } else {
+        append_line(out,
+                    "        return server.register_stream_service(std::string(service_name()),");
+        append_line(out, "            std::move(streams));");
+    }
+    append_line(out, "    }");
+    out.push_back('\n');
+    for (std::size_t index = 0; index < service.method_count; ++index) {
+        const MethodDescriptor& method = service.methods[index];
+        if (method.streaming()) {
+            emit_codec_helpers(out, method, true);
+        }
+    }
     append_line(out, "private:");
     append_line(out, "    " + name + "& service_;");
     append_line(out, "    const tinyrpc::idl::Schema& schema_;");
@@ -879,11 +1152,13 @@ inline Expected<std::string> generate_service_header(const Schema& schema,
     detail::append_line(out, "#define " + options.header_guard);
     out.push_back('\n');
     detail::append_line(out, "#include <functional>");
+    detail::append_line(out, "#include <memory>");
     detail::append_line(out, "#include <string_view>");
     detail::append_line(out, "#include <utility>");
     out.push_back('\n');
     detail::append_line(out, "#include \"tinyrpc/error_code.hpp\"");
     detail::append_line(out, "#include \"tinyrpc/expected.hpp\"");
+    detail::append_line(out, "#include \"tinyrpc/idl/message_stream.hpp\"");
     detail::append_line(out, "#include \"tinyrpc/idl/schema.hpp\"");
     detail::append_line(out, "#include \"tinyrpc/util/buffer.hpp\"");
     detail::append_line(out, "#include \"tinyrpc/util/buffer_view.hpp\"");

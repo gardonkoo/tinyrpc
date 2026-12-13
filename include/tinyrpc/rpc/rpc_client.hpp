@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,6 +21,7 @@
 #include "tinyrpc/governance/circuit_breaker.hpp"
 #include "tinyrpc/governance/load_balancer.hpp"
 #include "tinyrpc/governance/rate_limiter.hpp"
+#include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/socket.hpp"
@@ -326,6 +328,225 @@ public:
 
     std::size_t node_count() const noexcept { return balancer_->node_count(); }
 
+    // Immutable snapshot of the tracing configuration, published once per
+    // set_trace_pipeline() and retired rather than freed, so a call or a stream that holds
+    // the old one keeps a live object until it is done with it. Public only because the
+    // stream handle below names it; it is not part of the facade's API.
+    struct TracePipeline {
+        std::shared_ptr<trace::Sampler> sampler;
+        std::shared_ptr<trace::Exporter> exporter;
+    };
+
+    // One open stream, owned by the caller. It holds its pooled connection for as long as
+    // it lives: a channel whose request id space is shared with a second, unrelated call
+    // would let two conversations answer each other, so the lease rides with the stream
+    // instead of being returned after the open.
+    // Closing the stream is what feeds the governance layer, not the open: a stream that
+    // ran to its end without a failure is a successful use of the node, a peer that went
+    // away is a failed one, and a cancel the caller asked for says nothing about either.
+    class ClientStream final : public idl::MessageStream {
+    public:
+        ClientStream(ClientStream&& other) noexcept
+            : owner_(std::exchange(other.owner_, nullptr)),
+              lease_(std::move(other.lease_)),
+              stream_(std::move(other.stream_)),
+              node_(std::exchange(other.node_, nullptr)),
+              node_name_(std::move(other.node_name_)),
+              service_(std::move(other.service_)),
+              method_(std::move(other.method_)),
+              pipeline_(std::exchange(other.pipeline_, nullptr)),
+              span_(other.span_) {}
+        ClientStream& operator=(ClientStream&& other) noexcept {
+            if (this != &other) {
+                close();
+                owner_ = std::exchange(other.owner_, nullptr);
+                lease_ = std::move(other.lease_);
+                stream_ = std::move(other.stream_);
+                node_ = std::exchange(other.node_, nullptr);
+                node_name_ = std::move(other.node_name_);
+                service_ = std::move(other.service_);
+                method_ = std::move(other.method_);
+                pipeline_ = std::exchange(other.pipeline_, nullptr);
+                span_ = other.span_;
+            }
+            return *this;
+        }
+        ClientStream(const ClientStream&) = delete;
+        ClientStream& operator=(const ClientStream&) = delete;
+
+        ~ClientStream() override { close(); }
+
+        Expected<void> send(BufferView payload) override { return stream_.send(payload); }
+
+        Expected<bool> recv(Buffer& out) override { return stream_.recv(out); }
+
+        Expected<void> finish() override { return stream_.finish(); }
+
+        Expected<void> fail(ErrorCode error) override {
+            // The caller has no status channel of its own: the only way to tell the server
+            // that a caller-side failure ended the conversation is to cancel it.
+            (void)error;
+            stream_.cancel();
+            return make_ok();
+        }
+
+        void cancel() { stream_.cancel(); }
+
+        bool valid() const noexcept { return lease_.valid(); }
+
+        std::uint64_t request_id() const noexcept { return stream_.request_id(); }
+
+        // Node the stream was opened on, empty when nothing was dialled.
+        const std::string& node_name() const noexcept { return node_name_; }
+
+        // Reports the outcome once and releases the connection. Idempotent, and called by
+        // the destructor, so a caller that lets the handle go without finishing it still
+        // tells the governance layer and the trace what happened.
+        void close() {
+            if (owner_ == nullptr) {
+                return;
+            }
+            RpcClient* owner = std::exchange(owner_, nullptr);
+            const std::optional<ErrorCode> failure = stream_.failure();
+            if (failure.has_value() && is_backend_failure(*failure)) {
+                if (node_ != nullptr) {
+                    owner->balancer_->report_failure(*node_, now_millis());
+                }
+                owner->breaker_.on_failure(now_millis());
+            } else if (!failure.has_value() && stream_.input_closed()) {
+                if (node_ != nullptr) {
+                    owner->balancer_->report_success(*node_);
+                }
+                owner->breaker_.on_success();
+            }
+            const codec::RpcStatus status =
+                failure.has_value() ? codec::to_rpc_status(*failure) : codec::RpcStatus::OK;
+            owner->emit_span(pipeline_, span_, service_, method_, status, node_);
+        }
+
+    private:
+        friend class RpcClient;
+
+        ClientStream(RpcClient* owner, ConnectionLease lease, RpcChannel::Stream stream,
+                     BackendNode* node, std::string node_name, std::string service,
+                     std::string method, const TracePipeline* pipeline, const trace::Span& span)
+            : owner_(owner),
+              lease_(std::move(lease)),
+              stream_(std::move(stream)),
+              node_(node),
+              node_name_(std::move(node_name)),
+              service_(std::move(service)),
+              method_(std::move(method)),
+              pipeline_(pipeline),
+              span_(span) {}
+
+        RpcClient* owner_ = nullptr;
+        // Declared before the stream so the connection outlives the handle that writes on
+        // it: the stream's destructor sends its END through the channel this lease owns.
+        ConnectionLease lease_;
+        RpcChannel::Stream stream_;
+        BackendNode* node_ = nullptr;
+        std::string node_name_;
+        std::string service_;
+        std::string method_;
+        const TracePipeline* pipeline_ = nullptr;
+        trace::Span span_;
+    };
+
+    // Opens one stream through the same chain as a unary call: bucket, balancer, pool,
+    // breaker, then the channel. The difference is what comes back -- the lease stays with
+    // the handle -- and when the outcome is reported: on close, because that is when the
+    // stream is over.
+    Expected<ClientStream> open_stream(std::string_view service, std::string_view method,
+                                       BufferView first = BufferView{},
+                                       std::uint32_t timeout_ms = 0) {
+        (void)apply_registry_deltas();
+        const TracePipeline* pipeline = pipeline_.load(std::memory_order_acquire);
+        const bool traced = pipeline != nullptr && pipeline->exporter != nullptr;
+        const codec::TraceId trace_id = call_trace_id(traced);
+        const std::uint64_t span_id = traced ? trace::new_span_id() : 0;
+        const trace::Span span = begin_span(pipeline, trace_id, span_id);
+
+        const std::uint64_t now_ms = now_millis();
+        if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
+            // One token per stream, not per message: a caller that opened a stream has
+            // already paid the admission cost, and charging every message would turn a
+            // long conversation into a bucket drain.
+            emit_span(pipeline, span, service, method, codec::RpcStatus::OVERLOADED, nullptr);
+            return ErrorCode::OVERLOADED;
+        }
+
+        const Expected<BackendNode*> selected = balancer_->select(now_ms);
+        if (!selected) {
+            emit_span(pipeline, span, service, method, codec::to_rpc_status(selected.error()),
+                      nullptr);
+            return selected.error();
+        }
+        BackendNode* node = selected.value();
+
+        ConnectionPool* pool = find_pool(node);
+        if (pool == nullptr) {
+            TINYRPC_LOG_ERROR("backend %s has no channel pool", node->name().c_str());
+            emit_span(pipeline, span, service, method, codec::RpcStatus::INTERNAL_ERROR, node);
+            return ErrorCode::INTERNAL_ERROR;
+        }
+
+        Expected<ConnectionLease> lease = pool->acquire(now_ms);
+        if (!lease) {
+            balancer_->report_failure(*node, now_ms);
+            emit_span(pipeline, span, service, method, codec::to_rpc_status(lease.error()), node);
+            return lease.error();
+        }
+
+        if (!breaker_.allow(now_ms)) {
+            emit_span(pipeline, span, service, method,
+                      codec::to_rpc_status(ErrorCode::CIRCUIT_OPEN), node);
+            return ErrorCode::CIRCUIT_OPEN;
+        }
+
+        RpcChannel* channel = lease->channel();
+        if (channel == nullptr) {
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        if (span_id != 0) {
+            channel->set_trace_context(trace_id, span_id);
+        } else {
+            channel->clear_trace_context();
+        }
+
+        Expected<RpcChannel::Stream> opened =
+            channel->open_stream(service, method, first, timeout_ms);
+        if (!opened) {
+            if (is_backend_failure(opened.error())) {
+                balancer_->report_failure(*node, now_ms);
+                breaker_.on_failure(now_ms);
+            }
+            emit_span(pipeline, span, service, method, codec::to_rpc_status(opened.error()), node);
+            return opened.error();
+        }
+        // The node name is copied rather than read from the node later: a discovery delta
+        // may retire the node while the stream is still open, and the span must still be
+        // able to name where the stream went.
+        return ClientStream(this, std::move(lease.value()), std::move(opened.value()), node,
+                            node->name(), std::string(service), std::string(method), pipeline,
+                            span);
+    }
+
+    // The opener a generated client stub wants: same chain, wrapped in the callback shape
+    // idlc emits, so a generated client never has to know RpcClient exists.
+    std::function<Expected<std::unique_ptr<idl::MessageStream>>(std::string_view, std::string_view,
+                                                                BufferView)>
+    stream_opener() {
+        return [this](std::string_view service, std::string_view method,
+                      BufferView first) -> Expected<std::unique_ptr<idl::MessageStream>> {
+            Expected<ClientStream> opened = open_stream(service, method, first);
+            if (!opened) {
+                return opened.error();
+            }
+            return std::unique_ptr<idl::MessageStream>(new ClientStream(std::move(opened.value())));
+        };
+    }
+
     static std::uint64_t now_millis() noexcept {
         return static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
@@ -360,14 +581,6 @@ private:
     // add_node() and never mutated afterwards, so readers need no lock.
     struct PoolTable {
         std::vector<PoolSlot> slots;
-    };
-
-    // Immutable snapshot of the tracing configuration, published the same way and for
-    // the same reason: the call path reads it without a lock, and a call that loaded
-    // the old one keeps a live object until it is done with it.
-    struct TracePipeline {
-        std::shared_ptr<trace::Sampler> sampler;
-        std::shared_ptr<trace::Exporter> exporter;
     };
 
     codec::TraceId call_trace_id(bool traced) const {
@@ -468,6 +681,17 @@ private:
         }
         const codec::RpcStatus status =
             result.has_value() ? codec::RpcStatus::OK : codec::to_rpc_status(result.error());
+        emit_span(pipeline, span, service, method, status, node);
+    }
+
+    // The half both paths share: a stream already knows how it ended, so it hands the
+    // status over instead of an Expected.
+    static void emit_span(const TracePipeline* pipeline, const trace::Span& span,
+                          std::string_view service, std::string_view method,
+                          codec::RpcStatus status, const BackendNode* node) {
+        if (pipeline == nullptr || pipeline->exporter == nullptr || !span.sampled()) {
+            return;
+        }
         trace::SpanRecord record = span.record(service, method, status, trace::SpanKind::CLIENT);
         if (node != nullptr) {
             record.peer = node->name();
