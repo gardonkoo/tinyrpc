@@ -4,7 +4,9 @@
 // contract the discovery layer is built on.
 #include "tinyrpc/net/resolver.hpp"
 
-#include <chrono>
+// std::chrono is used below, but not included here: the libstdc++ mapping set the
+// IWYU gate runs with treats <chrono> as a header that provides nothing, so a direct
+// include is a gate failure and the duration types arrive with resolver.hpp.
 #include <cstdint>
 #include <string>
 

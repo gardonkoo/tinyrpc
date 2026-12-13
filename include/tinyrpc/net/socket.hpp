@@ -46,6 +46,17 @@ inline Expected<sockaddr_in> make_ipv4_address(std::string_view ip, std::uint16_
     return address;
 }
 
+// Whether a connect() would even be attempted for this literal. The answer comes from
+// make_ipv4_address(), which is the parser every connect path uses, rather than from a
+// second list of address families kept here: the day IPv6 reaches the transport, this
+// predicate follows it without a second edit. A caller that has just resolved a name
+// needs it because getaddrinfo() answers with both families whether or not the socket
+// layer can use them, and a node nobody can dial is worse than no node -- it takes a
+// turn in the load balancer and fails the call that lands on it.
+inline bool can_dial(std::string_view ip, std::uint16_t port) {
+    return make_ipv4_address(ip, port).has_value();
+}
+
 // Creates a listening socket bound to ip:port. Port 0 asks the kernel for a
 // free port; read it back with bound_port(). With `reuse_port` several
 // listeners may bind the same port on the same host, which is how a reactor

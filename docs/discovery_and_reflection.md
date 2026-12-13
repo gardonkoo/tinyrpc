@@ -235,5 +235,16 @@ plan that is silently contradicted by the code is worse than no plan.
   `apply_registry_deltas()` is public for an application that would rather drive it from
   its own loop. Resolution still never runs on a reactor -- `call()` is a caller's thread.
 
+- **A name is registered only where the transport can dial it.** The resolver asks
+  `getaddrinfo()` with `AF_UNSPEC` and gets both families; the socket layer parses
+  literals with `inet_pton(AF_INET)` and speaks IPv4 only. Registering `::1` therefore
+  buys nothing and costs a call -- the balancer gives it a turn, `connect()` answers
+  `INVALID_ARGUMENT`, and only the retry saves the caller. `add_node` now asks
+  `can_dial()`, which is `make_ipv4_address()` asked one question, and skips what the
+  transport cannot use with a log line naming it. The predicate is the parser, not a
+  second table of address families, so the day IPv6 reaches the transport the filter
+  follows it without another edit. A name whose every answer is skipped is `NOT_FOUND`,
+  which is exactly what it means for the caller.
+
 The substantive decisions are unchanged: resolution at add and apply time only, removal as
 a drain rather than a drop, and a watch callback whose only job is to fill a bounded queue.

@@ -5,7 +5,8 @@
 #include "tinyrpc/registry/registry.hpp"
 
 #include <atomic>
-#include <chrono>
+// std::chrono is used below; registry.hpp brings it, for the reason spelled out in
+// resolver_test.cpp.
 #include <cstdint>
 #include <fstream>
 #include <memory>
@@ -16,7 +17,6 @@
 
 #include <gtest/gtest.h>
 
-#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 

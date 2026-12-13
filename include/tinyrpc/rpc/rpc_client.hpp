@@ -22,6 +22,7 @@
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/resolver.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/registry/registry.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
@@ -112,7 +113,7 @@ public:
     Expected<void> add_node(std::string name, std::string host, std::uint16_t port,
                             std::uint32_t weight = 1) {
         std::lock_guard<std::mutex> lock(mutex_);
-        return add_node_locked(std::move(name), std::move(host), port, weight);
+        return add_node_locked(std::move(name), host, port, weight);
     }
 
     // Attaches a registry and takes its first snapshot. Effective before the first call:
@@ -336,7 +337,9 @@ private:
     // owns its connections. Kept together because a node and its pool are added and
     // retired as one, and because the published table is built from this list.
     struct NodeSlot {
-        const BackendNode* node = nullptr;
+        // Mutable because draining is the client's edit to a node the balancer owns:
+        // taking it as const here only pushed a const_cast to every use.
+        BackendNode* node = nullptr;
         std::unique_ptr<ConnectionPool> pool;
     };
 
@@ -503,14 +506,33 @@ private:
             return resolved.error();
         }
         const EndpointSet& endpoints = resolved.value();
+        // getaddrinfo() answers with every family it found, and this transport speaks
+        // IPv4 only, so ::1 arrives next to 127.0.0.1 for the same name. Registering it
+        // buys nothing and costs a call: the balancer hands it a turn, the connect fails
+        // with INVALID_ARGUMENT, and the retry is the only thing that saves the caller.
+        std::vector<const Endpoint*> dialable;
+        dialable.reserve(endpoints.size());
         for (const Endpoint& endpoint : endpoints) {
+            if (can_dial(endpoint.address, endpoint.port)) {
+                dialable.push_back(&endpoint);
+                continue;
+            }
+            TINYRPC_LOG_INFO("%s resolved to %s, which this transport cannot dial; skipping it",
+                             name.c_str(), endpoint.address.c_str());
+        }
+        if (dialable.empty()) {
+            TINYRPC_LOG_WARN("%s resolved to %zu address(es) and none of them is dialable",
+                             name.c_str(), endpoints.size());
+            return ErrorCode::NOT_FOUND;
+        }
+        for (const Endpoint* endpoint : dialable) {
             std::string node_name = name;
-            if (endpoints.size() > 1) {
+            if (dialable.size() > 1) {
                 node_name.append("/");
-                node_name.append(endpoint.address);
+                node_name.append(endpoint->address);
             }
             const Expected<void> added =
-                add_resolved_locked(std::move(node_name), endpoint, weight);
+                add_resolved_locked(std::move(node_name), *endpoint, weight);
             if (!added) {
                 return added;
             }
@@ -527,7 +549,7 @@ private:
         if (!added) {
             return added;
         }
-        const BackendNode* node = balancer_->node_at(index);
+        BackendNode* node = balancer_->node_at(index);
         if (node == nullptr) {
             return ErrorCode::INTERNAL_ERROR;
         }
@@ -544,7 +566,7 @@ private:
     void update_weight_locked(const registry::BackendNodeSpec& spec) {
         for (NodeSlot& slot : pools_) {
             if (node_answers_to(*slot.node, spec.name)) {
-                const_cast<BackendNode*>(slot.node)->set_weight(spec.weight);
+                slot.node->set_weight(spec.weight);
                 TINYRPC_LOG_INFO("node %s weight is now %u", slot.node->name().c_str(),
                                  slot.node->weight());
             }
@@ -560,7 +582,7 @@ private:
                 ++iterator;
                 continue;
             }
-            BackendNode* node = const_cast<BackendNode*>(iterator->node);
+            BackendNode* node = iterator->node;
             TINYRPC_LOG_INFO("node %s is draining", node->name().c_str());
             node->mark_draining();
             iterator->pool->begin_drain();

@@ -3,7 +3,6 @@
 // the node.
 #include "tinyrpc/rpc/rpc_client.hpp"
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>

@@ -22,6 +22,17 @@ TEST(SocketHelperTest, RejectsAnAddressThatIsNotAnIPv4Literal) {
     EXPECT_FALSE(tinyrpc::connect_tcp("localhost", 1, 50).has_value());
 }
 
+// The client asks this before it registers a node, so the important answer is the
+// negative one: an IPv6 literal is something getaddrinfo() produces and connect() here
+// cannot use.
+TEST(SocketHelperTest, KnowsWhichLiteralsTheTransportCanDial) {
+    EXPECT_TRUE(tinyrpc::can_dial("127.0.0.1", 80));
+    EXPECT_TRUE(tinyrpc::can_dial("0.0.0.0", 1));
+    EXPECT_FALSE(tinyrpc::can_dial("::1", 80));
+    EXPECT_FALSE(tinyrpc::can_dial("fe80::1", 80));
+    EXPECT_FALSE(tinyrpc::can_dial("localhost", 80));
+}
+
 TEST(SocketHelperTest, RejectsClosedAndInvalidDescriptors) {
     EXPECT_EQ(tinyrpc::set_nonblocking(-1).error(), ErrorCode::SOCKET_ERROR);
     EXPECT_EQ(tinyrpc::accept_connection(-1).error(), ErrorCode::SOCKET_ERROR);
