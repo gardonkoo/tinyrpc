@@ -242,6 +242,10 @@ inline constexpr std::size_t DNS_MAX_ENDPOINTS_PER_NAME = 16;
 // runs this often. One second is the granularity a deploy needs, and it costs one
 // stat() per watched file at that rate.
 inline constexpr std::uint32_t REGISTRY_FILE_POLL_MS = 1'000U;
+// A DNS-backed registry re-resolves every name this often. Five seconds is short enough
+// that a moved replica leaves the pool within a scrape, and long enough that the lookup
+// cache -- whose positive TTL is the real bound on queries -- absorbs the polling.
+inline constexpr std::uint32_t REGISTRY_DNS_POLL_MS = 5'000U;
 // A registry is a client side table, so it is bounded like one: the same ceiling the
 // balancer enforces, checked before a delta is applied rather than after.
 inline constexpr std::size_t REGISTRY_MAX_NODES = CLIENT_MAX_BACKEND_NODE_COUNT;

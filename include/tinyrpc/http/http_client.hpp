@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,8 +18,13 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_message.hpp"
+#include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/tls/tls.hpp"
+#include "tinyrpc/net/tls/tls_transport.hpp"
+#include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc::http {
@@ -29,6 +35,10 @@ struct HttpClientOptions {
     std::uint32_t connect_timeout_ms = CLIENT_DEFAULT_CONNECT_TIMEOUT_MS;
     std::uint32_t write_timeout_ms = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
     std::uint32_t read_timeout_ms = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
+    // Ask for connection reuse when the peer agrees. A response that says `Connection:
+    // close`, or one whose body length cannot be known in advance, closes the socket and
+    // the next request dials again; nothing is ever reused when it is unsafe to.
+    bool keep_alive_enabled = true;
 };
 
 // One parsed HTTP response handed back to the caller.
@@ -74,26 +84,32 @@ inline ErrorCode classify_connect_errno(int err) noexcept {
 
 }  // namespace detail
 
-// Minimal synchronous blocking HTTP/1.x client.
+// Synchronous HTTP/1.x client.
 //
-// One request owns one connection: the socket is dialed, the request is
-// written, the response is read to completion, then the descriptor is closed.
-// There is no keep-alive reuse, no TLS and no DNS resolution; the host must be
-// an IPv4 literal. All failures travel through `Expected<T, ErrorCode>`, the
-// client never throws.
+// One request owns one connection by default: the socket is dialed, the request is
+// written, the response is read to completion, then the descriptor is closed -- unless
+// the peer and the framing both allow reuse, in which case the next request on this
+// object skips the dial. A host may be a name (resolved through the bounded cache, IPv4
+// answers only, each tried in order) or an IPv4 literal. A TLS context, when given,
+// drives the record layer underneath; the parser above never sees a difference. All
+// failures travel through `Expected<T, ErrorCode>`, the client never throws.
 //
 // Supported request shapes: GET and POST with a body (Content-Length written
 // automatically), caller supplied headers that may override the default
 // Host / User-Agent / Connection entries. Supported response shapes: status
-// line + headers + a Content-Length framed body. Chunked transfer encoding and
-// HTTP/1.1 upgrades (101 Switching Protocols) are rejected with
-// HTTP_PROTOCOL_UNSUPPORTED instead of being silently truncated.
+// line + headers + a Content-Length or chunked framed body. HTTP/1.1 upgrades
+// (101 Switching Protocols) are rejected with HTTP_PROTOCOL_UNSUPPORTED instead
+// of being silently truncated.
 class HttpClient {
 public:
     using Clock = std::chrono::steady_clock;
 
-    HttpClient(std::string host, std::uint16_t port, HttpClientOptions options = {})
-        : host_(std::move(host)), port_(port), options_(options) {}
+    HttpClient(std::string host, std::uint16_t port, HttpClientOptions options = {},
+               std::shared_ptr<tls::Context> context = nullptr)
+        : host_(std::move(host)),
+          port_(port),
+          options_(options),
+          tls_context_(std::move(context)) {}
 
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
@@ -133,11 +149,16 @@ public:
             return ErrorCode::INVALID_ARGUMENT;
         }
 
-        auto connected = connect_socket();
-        if (!connected.has_value()) {
-            return connected.error();
+        if (transport_ != nullptr && reusable_) {
+            ++reused_requests_;
+        } else {
+            // Anything left over from an earlier connection is not this response's bytes.
+            close();
+            const Expected<void> connected = connect_transport();
+            if (!connected.has_value()) {
+                return connected.error();
+            }
         }
-        socket_ = std::move(connected.value());
 
         const std::string wire = build_request(method, target, body, content_type);
         const Clock::time_point write_deadline =
@@ -149,14 +170,27 @@ public:
         }
 
         Expected<HttpResponseMessage> response = receive_response();
-        close();
+        if (!response.has_value()) {
+            close();
+            return response;
+        }
+        // receive_response() decides reuse from the framing and the peer's own header;
+        // when it says no, the socket goes back right here rather than at the next request.
+        if (!reusable_) {
+            close();
+        }
         return response;
     }
 
     void close() noexcept {
-        socket_.reset();
+        transport_.reset();
         incoming_.clear();
+        reusable_ = false;
     }
+
+    // Requests served on a socket that was already open. Zero after each close, and what
+    // a test reads to tell reuse from a second dial.
+    std::uint64_t reused_request_count() const noexcept { return reused_requests_; }
 
 private:
     bool has_custom_header(std::string_view name) const noexcept {
@@ -168,8 +202,35 @@ private:
         return false;
     }
 
-    Expected<FdGuard> connect_socket() const {
-        const auto address = make_ipv4_address(host_, port_);
+    // Dials the host: a literal as-is, a name through the bounded cache. Every answer is
+    // tried in order, because one unreachable replica should not hide the ones behind it;
+    // an address the socket layer cannot use is skipped rather than dialled and failed.
+    Expected<void> connect_transport() {
+        if (can_dial(host_, port_)) {
+            return connect_one(host_, port_);
+        }
+        const Expected<EndpointSet> resolved = resolver_.resolve(host_, port_);
+        if (!resolved.has_value()) {
+            return resolved.error();
+        }
+        ErrorCode last = ErrorCode::ADDRESS_INVALID;
+        bool tried = false;
+        for (const Endpoint& endpoint : resolved.value()) {
+            if (!can_dial(endpoint.address, endpoint.port)) {
+                continue;
+            }
+            tried = true;
+            const Expected<void> attempt = connect_one(endpoint.address, endpoint.port);
+            if (attempt.has_value()) {
+                return attempt;
+            }
+            last = attempt.error();
+        }
+        return tried ? last : ErrorCode::ADDRESS_INVALID;
+    }
+
+    Expected<void> connect_one(std::string_view ip, std::uint16_t port) {
+        const auto address = make_ipv4_address(ip, port);
         if (!address.has_value()) {
             return ErrorCode::ADDRESS_INVALID;
         }
@@ -181,7 +242,7 @@ private:
         FdGuard guard(fd);
 
         if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) == 0) {
-            return guard;
+            return adopt(std::move(guard));
         }
         if (errno != EINPROGRESS) {
             return detail::classify_connect_errno(errno);
@@ -212,7 +273,26 @@ private:
 
         int nodelay = 1;
         (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        return guard;
+        return adopt(std::move(guard));
+    }
+
+    // Wraps a connected descriptor in the byte stream this client talks through. The
+    // handshake a TLS context owes runs on the first read or write, driven by the same
+    // poll this client already does, so a dial that succeeds is still a dial that can
+    // fail later — and it fails through the same error path as any other write.
+    Expected<void> adopt(FdGuard socket) {
+        if (tls_context_ != nullptr) {
+            transport_ =
+                std::make_unique<tls::TlsTransport>(tls_context_->create(std::move(socket)));
+        } else {
+            transport_ = std::make_unique<PlainTransport>(std::move(socket));
+        }
+        if (transport_ == nullptr || transport_->fd() < 0) {
+            transport_.reset();
+            return ErrorCode::SOCKET_ERROR;
+        }
+        reusable_ = options_.keep_alive_enabled;
+        return make_ok();
     }
 
     bool wait_ready(short events, const Clock::time_point& deadline) {
@@ -224,7 +304,7 @@ private:
                 return false;
             }
             pollfd pending{};
-            pending.fd = socket_.get();
+            pending.fd = transport_->fd();
             pending.events = events;
             const int timeout = remaining > 1000 ? 1000 : static_cast<int>(remaining);
             const int ready = ::poll(&pending, 1, timeout);
@@ -244,8 +324,8 @@ private:
     Expected<void> send_all(BufferView data, const Clock::time_point& deadline) {
         std::size_t offset = 0;
         while (offset < data.size()) {
-            const ssize_t sent =
-                ::send(socket_.get(), data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
+            const std::ptrdiff_t sent =
+                transport_->write(BufferView(data.data() + offset, data.size() - offset));
             if (sent > 0) {
                 offset += static_cast<std::size_t>(sent);
                 continue;
@@ -253,7 +333,10 @@ private:
             if (sent < 0 && errno == EINTR) {
                 continue;
             }
-            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            // 0 is "the stream cannot take more right now" (a record still being
+            // flushed, a handshake in progress); negative with EAGAIN is the same
+            // condition from a plain socket. Both wait for write readiness.
+            if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
                 if (!wait_ready(POLLOUT, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
@@ -269,7 +352,8 @@ private:
         peer_closed = false;
         std::uint8_t chunk[4096];
         for (;;) {
-            const ssize_t received = ::recv(socket_.get(), chunk, sizeof(chunk), 0);
+            const std::ptrdiff_t received =
+                transport_->read(MutableBufferView(chunk, sizeof(chunk)));
             if (received > 0) {
                 incoming.append(chunk, static_cast<std::size_t>(received));
                 return make_ok();
@@ -312,7 +396,8 @@ private:
             output += "User-Agent: tinyrpc-http-client/1.0\r\n";
         }
         if (!has_custom_header("connection")) {
-            output += "Connection: close\r\n";
+            output += options_.keep_alive_enabled ? "Connection: keep-alive\r\n"
+                                                  : "Connection: close\r\n";
         }
         for (const auto& entry : custom_headers_) {
             output += entry.first;
@@ -395,6 +480,7 @@ private:
         std::size_t content_length = 0;
         bool has_content_length = false;
         bool chunked = false;
+        bool unsupported_coding = false;
 
         std::size_t offset = line_end == std::string_view::npos ? head.size() : line_end + 2;
         while (offset < head.size()) {
@@ -418,8 +504,9 @@ private:
                 return ErrorCode::HTTP_MALFORMED_RESPONSE;
             }
             if (HttpRequest::equals_ignore_case(name, "transfer-encoding")) {
-                // Split the comma separated list on tokens; chunked is the only
-                // transfer encoding this client refuses outright.
+                // Chunked is decoded below. Any other coding (gzip, deflate, ...) is a
+                // layer this client does not undo, and handing the caller a body it thinks
+                // is plain while it is still compressed is worse than saying so.
                 std::size_t cursor = 0;
                 while (cursor < value.size()) {
                     const std::size_t comma = value.find(',', cursor);
@@ -428,6 +515,9 @@ private:
                                                                              : comma - cursor));
                     if (HttpRequest::equals_ignore_case(token, "chunked")) {
                         chunked = true;
+                    } else if (!token.empty() &&
+                               !HttpRequest::equals_ignore_case(token, "identity")) {
+                        unsupported_coding = true;
                     }
                     if (comma == std::string_view::npos) {
                         break;
@@ -459,12 +549,95 @@ private:
         if (status == 101) {
             return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
         }
-        if (chunked) {
+        if (unsupported_coding) {
             return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
         }
 
+        // 204 and 304 carry no body whatever their headers say, and reading one would
+        // block on bytes that are never coming.
+        const bool bodyless = status == 204 || status == 304;
         const std::size_t body_start = header_end + 4;
-        while (incoming_.size() - body_start < content_length) {
+        if (bodyless) {
+            response.body.clear();
+            incoming_.consume(body_start);
+        } else if (chunked) {
+            Expected<std::string> decoded = decode_chunked(body_start, deadline);
+            if (!decoded.has_value()) {
+                return decoded.error();
+            }
+            response.body = std::move(decoded.value());
+        } else {
+            while (incoming_.size() - body_start < content_length) {
+                bool peer_closed = false;
+                const Expected<void> got = recv_into(incoming_, peer_closed, deadline);
+                if (!got.has_value()) {
+                    return got.error();
+                }
+                if (peer_closed) {
+                    return ErrorCode::HTTP_PARTIAL_RESPONSE;
+                }
+            }
+            response.body = incoming_.as_string_view().substr(body_start, content_length);
+            incoming_.consume(body_start + content_length);
+        }
+
+        // Reuse needs both halves of the answer to agree: the client asked for it, the
+        // framing is length-delimited (chunked or Content-Length, not "read until the
+        // peer closes"), and the peer did not say close.
+        const bool framed = bodyless || chunked || has_content_length;
+        reusable_ = options_.keep_alive_enabled && framed &&
+                    connection_allows_reuse(version, response.headers);
+        return response;
+    }
+
+    // Whether the peer's `Connection` header keeps the socket open, applying the two
+    // protocol defaults: HTTP/1.1 reuses unless told to close, HTTP/1.0 closes unless
+    // told to keep alive.
+    static bool connection_allows_reuse(
+        std::string_view version, const std::vector<std::pair<std::string, std::string>>& headers) {
+        const bool http_1_0 = version.size() == 8 && version[7] == '0';
+        bool saw_keep_alive = false;
+        for (const auto& entry : headers) {
+            if (!HttpRequest::equals_ignore_case(entry.first, "connection")) {
+                continue;
+            }
+            std::size_t cursor = 0;
+            while (cursor < entry.second.size()) {
+                const std::size_t comma = entry.second.find(',', cursor);
+                const std::size_t end = comma == std::string::npos ? entry.second.size() : comma;
+                // Trim a view of the header value, not of a temporary `substr`: a
+                // `std::string` temporary would die at the end of this statement and the
+                // token would point into freed stack.
+                const std::string_view token =
+                    trim(std::string_view(entry.second).substr(cursor, end - cursor));
+                if (HttpRequest::equals_ignore_case(token, "close")) {
+                    return false;
+                }
+                if (HttpRequest::equals_ignore_case(token, "keep-alive")) {
+                    saw_keep_alive = true;
+                }
+                if (comma == std::string::npos) {
+                    break;
+                }
+                cursor = comma + 1;
+            }
+        }
+        if (http_1_0) {
+            return saw_keep_alive;
+        }
+        return true;
+    }
+
+    // Reads one CRLF-terminated line starting at `from`, pulling bytes until it is whole.
+    Expected<std::string_view> read_line(std::size_t from, const Clock::time_point& deadline) {
+        for (;;) {
+            const std::size_t end = incoming_.as_string_view().find("\r\n", from);
+            if (end != std::string_view::npos) {
+                return incoming_.as_string_view().substr(from, end - from);
+            }
+            if (incoming_.size() - from > HTTP_MAX_HEADER_SIZE) {
+                return ErrorCode::HTTP_MALFORMED_RESPONSE;
+            }
             bool peer_closed = false;
             const Expected<void> got = recv_into(incoming_, peer_closed, deadline);
             if (!got.has_value()) {
@@ -474,16 +647,108 @@ private:
                 return ErrorCode::HTTP_PARTIAL_RESPONSE;
             }
         }
-        response.body = incoming_.as_string_view().substr(body_start, content_length);
-        return response;
+    }
+
+    static Expected<std::size_t> parse_chunk_size(std::string_view line) {
+        // A chunk extension is legal and carries no meaning here.
+        const std::size_t semicolon = line.find(';');
+        if (semicolon != std::string_view::npos) {
+            line = line.substr(0, semicolon);
+        }
+        line = trim(line);
+        if (line.empty() || line.size() > 16) {
+            return ErrorCode::HTTP_MALFORMED_RESPONSE;
+        }
+        std::size_t value = 0;
+        for (const char character : line) {
+            std::size_t digit = 0;
+            if (character >= '0' && character <= '9') {
+                digit = static_cast<std::size_t>(character - '0');
+            } else if (character >= 'a' && character <= 'f') {
+                digit = static_cast<std::size_t>(character - 'a') + 10;
+            } else if (character >= 'A' && character <= 'F') {
+                digit = static_cast<std::size_t>(character - 'A') + 10;
+            } else {
+                return ErrorCode::HTTP_MALFORMED_RESPONSE;
+            }
+            value = value * 16 + digit;
+            if (value > HTTP_MAX_RESPONSE_SIZE) {
+                return ErrorCode::HTTP_BODY_TOO_LARGE;
+            }
+        }
+        return value;
+    }
+
+    // Decodes a chunked body that starts at `start`, reading as much as it needs. The
+    // trailers after the zero chunk are read and dropped: they are not part of the body,
+    // and leaving them in the buffer would corrupt the next response on a reused socket.
+    Expected<std::string> decode_chunked(std::size_t start, const Clock::time_point& deadline) {
+        std::string body;
+        std::size_t cursor = start;
+        for (;;) {
+            Expected<std::string_view> line = read_line(cursor, deadline);
+            if (!line.has_value()) {
+                return line.error();
+            }
+            Expected<std::size_t> size = parse_chunk_size(line.value());
+            if (!size.has_value()) {
+                return size.error();
+            }
+            cursor += line.value().size() + 2;
+            if (size.value() == 0) {
+                // Trailers: zero or more header lines, ended by an empty one.
+                for (;;) {
+                    Expected<std::string_view> trailer = read_line(cursor, deadline);
+                    if (!trailer.has_value()) {
+                        return trailer.error();
+                    }
+                    cursor += trailer.value().size() + 2;
+                    if (trailer.value().empty()) {
+                        break;
+                    }
+                }
+                incoming_.consume(cursor);
+                return body;
+            }
+            if (body.size() + size.value() > HTTP_MAX_RESPONSE_SIZE) {
+                return ErrorCode::HTTP_BODY_TOO_LARGE;
+            }
+            // The chunk and the CRLF that terminates it.
+            const std::size_t need = cursor + size.value() + 2;
+            while (incoming_.size() < need) {
+                bool peer_closed = false;
+                const Expected<void> got = recv_into(incoming_, peer_closed, deadline);
+                if (!got.has_value()) {
+                    return got.error();
+                }
+                if (peer_closed) {
+                    return ErrorCode::HTTP_PARTIAL_RESPONSE;
+                }
+            }
+            const std::string_view text = incoming_.as_string_view();
+            if (text.substr(cursor + size.value(), 2) != "\r\n") {
+                return ErrorCode::HTTP_MALFORMED_RESPONSE;
+            }
+            body.append(text.substr(cursor, size.value()));
+            cursor = need;
+        }
     }
 
     std::string host_;
     std::uint16_t port_ = 0;
     HttpClientOptions options_;
     std::vector<std::pair<std::string, std::string>> custom_headers_;
-    FdGuard socket_;
+    std::shared_ptr<tls::Context> tls_context_;
+    // Name answers are cached here, so a long-lived client does not call getaddrinfo per
+    // request. The cache is this client's own: a second client with a different view of
+    // DNS is a legitimate case (a test, a blue/green deployment).
+    Resolver resolver_;
+    std::unique_ptr<Transport> transport_;
     Buffer incoming_;
+    // Set per response: whether the socket may serve the next request. A framing we
+    // could not size, or a peer that said close, ends it.
+    bool reusable_ = false;
+    std::uint64_t reused_requests_ = 0;
 };
 
 }  // namespace tinyrpc::http

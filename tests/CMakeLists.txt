@@ -65,7 +65,9 @@ add_executable(tinyrpc_tests
     audit_log_test.cpp
     audit_admin_test.cpp
     peer_limiter_test.cpp
-    config_apply_test.cpp)
+    config_apply_test.cpp
+    admin_readiness_test.cpp
+    dns_registry_test.cpp)
 
 # Payload compression is an optional component, so its tests come with it: a build that
 # does not carry zstd would otherwise fail to link a test that exercises it.
@@ -76,7 +78,7 @@ endif()
 # TLS is an optional component too, and its end to end test is the only thing that proves
 # the transport seam carries a real call. It links whichever backends the build carries.
 if(TARGET tinyrpc_tls)
-    target_sources(tinyrpc_tests PRIVATE tls_test.cpp)
+    target_sources(tinyrpc_tests PRIVATE tls_test.cpp http_tls_test.cpp)
 endif()
 
 tinyrpc_apply_build_options(tinyrpc_tests)
