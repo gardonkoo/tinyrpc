@@ -8,6 +8,8 @@ tinyrpc_fetch_googletest()
 add_executable(tinyrpc_tests
     expected_test.cpp
     socket_helper_test.cpp
+    resolver_test.cpp
+    registry_test.cpp
     error_code_test.cpp
     fd_guard_test.cpp
     buffer_view_test.cpp
