@@ -216,4 +216,103 @@ TEST(BufferTest, InterleavedAppendAndConsumeKeepsTheData) {
     }
 }
 
+// A pin is not a copy: the share reads the same addresses, so a request that a
+// worker answers costs no second copy of the payload.
+TEST(BufferTest, PinsBytesWithoutCopyingThem) {
+    Buffer source;
+    source.append(std::string_view("prefix-payload-suffix"));
+    const tinyrpc::BufferView payload(source.data() + 7, 7);
+
+    Buffer share = source.pin(payload);
+
+    EXPECT_TRUE(share.shared());
+    EXPECT_TRUE(share.pinned());
+    EXPECT_EQ(share.data(), payload.data());
+    EXPECT_EQ(share.size(), 7U);
+    // No room to write: everything from the share's last byte onwards belongs to
+    // the lender, so the first write detaches instead of appending in place.
+    EXPECT_EQ(share.capacity(),
+              share.size() + static_cast<std::size_t>(payload.data() - source.data()));
+    EXPECT_EQ(share.to_string(), "payload");
+}
+
+// The lender refills while the share is out. Compaction and growth would move the
+// bytes the share names, so the lender copies its live region into storage of its
+// own first, and the share keeps reading what it was handed.
+TEST(BufferTest, AShareKeepsItsBytesWhenTheLenderRefills) {
+    Buffer source;
+    source.append(std::string_view("firstsecond"));
+
+    const tinyrpc::BufferView first(source.data(), 5);
+    Buffer share = source.pin(first);
+    source.consume(5);
+
+    // Enough to force a reclaim of a non-empty prefix followed by real growth.
+    source.append(std::string(2 * tinyrpc::BUFFER_STREAM_MIN_CHUNK, 'z'));
+
+    EXPECT_EQ(share.to_string(), "first");
+    EXPECT_EQ(source.as_string_view().substr(0, 6), "second");
+    EXPECT_FALSE(source.shared());
+}
+
+// A handler is allowed to mutate the request it was handed. It must not be able
+// to write the lender's bytes: the first write detaches the share.
+TEST(BufferTest, AWriteThroughAShareDetachesItFromTheLender) {
+    Buffer source;
+    source.append(std::string_view("abc"));
+
+    Buffer share = source.pin(source.view());
+    share.append(std::string_view("def"));
+
+    EXPECT_EQ(source.to_string(), "abc");
+    EXPECT_EQ(share.to_string(), "abcdef");
+    EXPECT_FALSE(share.pinned());
+    EXPECT_FALSE(share.shared());
+}
+
+// A copied share is a value, not a second owner: writing the copy cannot reach
+// the lender either, and the lender keeps its own bytes.
+TEST(BufferTest, ACopyOfAShareOwnsItsBytes) {
+    Buffer source;
+    source.append(std::string_view("abc"));
+
+    const Buffer share = source.pin(source.view());
+    Buffer copy(share);
+    copy.append(std::string_view("xyz"));
+
+    EXPECT_EQ(source.to_string(), "abc");
+    EXPECT_EQ(share.to_string(), "abc");
+    EXPECT_EQ(copy.to_string(), "abcxyz");
+}
+
+// Pinning an empty range is not a share: a frame without a payload must not keep
+// a whole read buffer alive.
+TEST(BufferTest, AnEmptyPinIsNotAShare) {
+    Buffer source;
+    source.append(std::string_view("abc"));
+
+    Buffer share = source.pin(tinyrpc::BufferView());
+    EXPECT_TRUE(share.empty());
+    EXPECT_FALSE(share.shared());
+    EXPECT_FALSE(share.pinned());
+}
+
+// Dropping the live region while a share reads it must not let the next append
+// write where the share is looking: the cursor moves past the bytes instead, and
+// the first write that needs room detaches.
+TEST(BufferTest, ClearingTheLenderDoesNotOverwriteAShare) {
+    Buffer source;
+    source.append(std::string_view("payload"));
+
+    Buffer share = source.pin(source.view());
+    source.clear();
+    source.append(std::string_view("next"));
+
+    EXPECT_EQ(share.to_string(), "payload");
+    EXPECT_EQ(source.to_string(), "next");
+    // No copy was needed: the lender kept sharing the storage and appended past
+    // the bytes the share names.
+    EXPECT_GE(source.data(), share.data() + share.size());
+}
+
 }  // namespace

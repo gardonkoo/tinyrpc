@@ -1949,6 +1949,10 @@ private:
         Buffer expanded;
         codec::Frame plain;
         const codec::Frame* source = &encoded;
+        // Where the bytes a handler will read live: the expansion for a compressed
+        // request, the connection's read buffer otherwise. The unary worker path pins
+        // that storage instead of copying the payload out of it.
+        bool expanded_payload = false;
         if (is_compressed(encoded.header)) {
             if (encoded.header.type != codec::MessageType::UNARY_REQUEST) {
                 // Only a request payload may travel compressed. A control frame that
@@ -1982,8 +1986,10 @@ private:
             plain.header.flags = static_cast<std::uint8_t>(
                 plain.header.flags & ~static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED));
             source = &plain;
+            expanded_payload = true;
         }
         const codec::Frame& frame = *source;
+        const Buffer& payload_source = expanded_payload ? expanded : connection.read_buffer();
         EndpointCounters& counters = *endpoint.counters;
         if (frame.header.type == codec::MessageType::PING) {
             return handle_ping(connection, frame);
@@ -2087,7 +2093,7 @@ private:
             // not completion: the answer itself leaves from the worker through reply().
             const Expected<Buffer> admitted = interceptors_.invoke(call, [&]() -> Expected<Buffer> {
                 if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame,
-                                    metadata, connection.peer_features(), span)) {
+                                    metadata, connection.peer_features(), span, payload_source)) {
                     // The queue is full. The request never reached a handler, so the
                     // caller is told so right away instead of waiting for the pool.
                     return ErrorCode::OVERLOADED;
@@ -2187,14 +2193,16 @@ private:
     }
 
     // Hands one frame to the worker pool and returns whether it was accepted.
-    // The frame's views point into the connection's read buffer, which is reused
-    // as soon as this callback returns, so the payload is copied into a Buffer
-    // owned by the task. Sharing those bytes instead of copying them needs a
-    // refcounted read buffer and is left for a later change.
+    // The frame's views point into the connection's read buffer, which is reused as
+    // soon as this callback returns, so the payload is pinned out of `payload_source`
+    // rather than copied: the share keeps the read storage alive until the handler
+    // drops the request, and the connection copies its live region into fresh
+    // storage instead of moving bytes a share can see. `payload_source` is the read
+    // buffer for a plain request and the expansion for a compressed one.
     bool dispatch_async(Endpoint& endpoint, const std::shared_ptr<AsyncHandler>& handler,
                         std::uint64_t connection_id, const codec::Frame& frame,
                         const codec::FrameMetadata& metadata, std::uint32_t peer_features,
-                        const trace::Span& span) {
+                        const trace::Span& span, const Buffer& payload_source) {
         auto state = std::make_shared<RequestContext::State>();
         state->service = std::string(frame.service_name.as_string_view());
         state->method = std::string(frame.method_name.as_string_view());
@@ -2276,8 +2284,9 @@ private:
             drop_inflight(connection_id, state->request_id);
             return false;
         }
-        const Expected<void> queued = pool->submit(
-            [handler, state, queue_micros, dispatched, request = Buffer(frame.payload)]() mutable {
+        const Expected<void> queued =
+            pool->submit([handler, state, queue_micros, dispatched,
+                          request = payload_source.pin(frame.payload)]() mutable {
                 const auto picked = Clock::now();
                 queue_micros->store(
                     static_cast<std::uint64_t>(

@@ -549,6 +549,90 @@ TEST_F(RpcServerAsyncTest, SplitsQueueingFromHandlerTime) {
               std::string::npos);
 }
 
+// The bytes a worker reads are the ones the socket read: the dispatch pins them out
+// of the connection's read buffer instead of copying them into a buffer of the task,
+// so a large request crosses the thread boundary once.
+TEST_F(RpcServerAsyncTest, HandsTheWorkerTheBytesTheSocketRead) {
+    auto shared_seen = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Echo",
+                        [shared_seen](RpcServer::RequestContext context, Buffer request) {
+                            shared_seen->store(request.shared(), std::memory_order_release);
+                            context.reply(Buffer(request));
+                        })
+                    .has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    const std::string body(4096, 'x');
+    Buffer request;
+    request.append(std::string_view(body));
+    const auto response = channel.call("Echo", "Ping", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response.value().to_string(), body);
+    EXPECT_TRUE(shared_seen->load(std::memory_order_acquire));
+}
+
+// Two requests in flight hold two shares of one read buffer at once, so a reply that
+// arrives while the other handler still runs must not disturb the bytes of either.
+TEST_F(RpcServerAsyncTest, ServesTwoPinnedRequestsOverOneConnection) {
+    auto arrived = std::make_shared<std::atomic<int>>(0);
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Echo",
+                        [arrived](RpcServer::RequestContext context, Buffer request) {
+                            arrived->fetch_add(1, std::memory_order_acq_rel);
+                            // Keep the first request in flight until the second has arrived, so
+                            // the read buffer is refilled while a share of it is still out.
+                            for (int spin = 0;
+                                 spin < 2000 && arrived->load(std::memory_order_acquire) < 2;
+                                 ++spin) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            context.reply(Buffer(request));
+                        })
+                    .has_value());
+    run();
+
+    const auto peer = tinyrpc::connect_tcp("127.0.0.1", server_->port());
+    ASSERT_TRUE(peer.has_value());
+    const std::string first(2048, 'a');
+    const std::string second(2048, 'b');
+    const auto encode_request = [](std::uint64_t request_id, const std::string& body) {
+        tinyrpc::codec::FrameHeader header;
+        header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+        header.request_id = request_id;
+        Buffer encoded;
+        (void)tinyrpc::codec::encode_frame(header, BufferView("Echo"), BufferView("Ping"),
+                                           BufferView(body), encoded);
+        return encoded;
+    };
+    Buffer frames;
+    frames.append(encode_request(901, first).view());
+    frames.append(encode_request(902, second).view());
+    ASSERT_EQ(::send(peer->get(), frames.data(), frames.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(frames.size()));
+
+    Buffer incoming;
+    tinyrpc::codec::FrameHeader header;
+    std::string payload;
+    std::string answered_first;
+    std::string answered_second;
+    for (int frame = 0; frame < 2; ++frame) {
+        ASSERT_TRUE(read_frame(peer->get(), incoming, header, payload));
+        if (header.request_id == 901) {
+            answered_first = payload;
+        } else if (header.request_id == 902) {
+            answered_second = payload;
+        } else {
+            FAIL() << "unexpected request id " << header.request_id;
+        }
+    }
+    EXPECT_EQ(answered_first, first);
+    EXPECT_EQ(answered_second, second);
+}
+
 TEST(RpcServerAsyncRegistrationTest, RequiresWorkerThreads) {
     EpollReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
