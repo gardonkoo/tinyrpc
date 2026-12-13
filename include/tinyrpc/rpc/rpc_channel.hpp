@@ -1044,6 +1044,8 @@ private:
                 return ErrorCode::RPC_CANCELLED;
             case codec::RpcStatus::UNAUTHENTICATED:
                 return ErrorCode::UNAUTHENTICATED;
+            case codec::RpcStatus::PERMISSION_DENIED:
+                return ErrorCode::PERMISSION_DENIED;
         }
         return ErrorCode::INTERNAL_ERROR;
     }

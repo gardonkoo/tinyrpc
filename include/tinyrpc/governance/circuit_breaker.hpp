@@ -26,7 +26,9 @@ public:
 
     CircuitBreaker() : CircuitBreaker(Options{}) {}
 
-    explicit CircuitBreaker(Options options) : options_(normalize(options)) {}
+    explicit CircuitBreaker(Options options)
+        : failure_threshold_(normalize(options).failure_threshold),
+          open_duration_ms_(normalize(options).open_duration_ms) {}
 
     CircuitBreaker(const CircuitBreaker&) = delete;
     CircuitBreaker& operator=(const CircuitBreaker&) = delete;
@@ -65,8 +67,11 @@ public:
     void on_failure(std::uint64_t now_ms) {
         probe_in_flight_.store(false, std::memory_order_release);
         const std::uint32_t failures = failures_.fetch_add(1, std::memory_order_relaxed) + 1;
+        // Read once per failure rather than cached: this load is what makes a threshold
+        // adopted from the admin plane visible to calls that were already running, and it
+        // costs one relaxed load on a path that just took a lock or a syscall.
         if (state_.load(std::memory_order_acquire) == half_open_state() ||
-            failures >= options_.failure_threshold) {
+            failures >= failure_threshold_.load(std::memory_order_relaxed)) {
             open(now_ms);
         }
     }
@@ -81,6 +86,28 @@ public:
 
     std::uint32_t consecutive_failures() const noexcept {
         return failures_.load(std::memory_order_relaxed);
+    }
+
+    std::uint32_t failure_threshold() const noexcept {
+        return failure_threshold_.load(std::memory_order_relaxed);
+    }
+
+    std::uint32_t open_duration_ms() const noexcept {
+        return open_duration_ms_.load(std::memory_order_relaxed);
+    }
+
+    // Adopted from the admin plane, so both are set while calls are running. A threshold
+    // already passed by the current failure count does not open the breaker here: the
+    // next failure judges by the new value, which keeps the state machine's transitions
+    // in on_failure() where they can be reasoned about.
+    void set_failure_threshold(std::uint32_t threshold) noexcept {
+        failure_threshold_.store(threshold == 0 ? 1 : threshold, std::memory_order_relaxed);
+    }
+
+    // Applies to windows opened from now on. An open window already written to
+    // open_until_ms_ was decided under the old value and is left alone.
+    void set_open_duration_ms(std::uint32_t duration_ms) noexcept {
+        open_duration_ms_.store(duration_ms, std::memory_order_relaxed);
     }
 
     std::uint64_t rejected_count() const noexcept {
@@ -116,7 +143,8 @@ private:
     }
 
     void open(std::uint64_t now_ms) {
-        open_until_ms_.store(now_ms + options_.open_duration_ms, std::memory_order_release);
+        open_until_ms_.store(now_ms + open_duration_ms_.load(std::memory_order_relaxed),
+                             std::memory_order_release);
         const int previous = state_.exchange(open_state(), std::memory_order_acq_rel);
         probe_in_flight_.store(false, std::memory_order_release);
         if (previous != open_state()) {
@@ -126,7 +154,8 @@ private:
         }
     }
 
-    Options options_;
+    std::atomic<std::uint32_t> failure_threshold_{5};
+    std::atomic<std::uint32_t> open_duration_ms_{CLIENT_ISOLATION_WINDOW_MS};
     std::atomic<int> state_{closed_state()};
     std::atomic<bool> probe_in_flight_{false};
     std::atomic<std::uint32_t> failures_{0};

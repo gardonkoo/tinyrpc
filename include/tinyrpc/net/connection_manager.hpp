@@ -223,14 +223,17 @@ public:
         }
 
         const std::uint64_t id = next_id_;
+        // Read before the transport takes the descriptor: a TLS transport owns it from
+        // then on, and the address belongs to the connection rather than to one call.
+        std::string peer = peer_text(socket.get());
         std::unique_ptr<Transport> transport = make_transport(std::move(socket));
         if (transport == nullptr || transport->fd() < 0) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
             TINYRPC_LOG_ERROR("rejecting connection: the transport factory returned no stream");
             return ErrorCode::INVALID_ARGUMENT;
         }
-        auto connection =
-            std::make_unique<Connection>(reactor_, std::move(transport), id, handler_);
+        auto connection = std::make_unique<Connection>(reactor_, std::move(transport), id, handler_,
+                                                       std::move(peer));
         const auto added =
             reactor_.add(connection->fd(), connection.get(), EpollReactor::READ_EVENTS | EPOLLET);
         if (!added.has_value()) {

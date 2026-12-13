@@ -61,6 +61,12 @@ enum class ErrorCode : std::uint16_t {
     // one refusal a caller is expected to act on: retrying it unchanged can only
     // fail again.
     UNAUTHENTICATED = 107,
+    // The caller proved who it is and is still not allowed to run this method. Kept apart
+    // from UNAUTHENTICATED because the only useful reaction differs: repeating the call
+    // with the same credential fails identically, so a caller should stop rather than
+    // reconnect, and an operator reading an audit line can tell a wrong token from a
+    // token that was simply not granted the scope.
+    PERMISSION_DENIED = 108,
 
     // Message serialization errors.
     MESSAGE_INVALID_TAG = 120,
@@ -179,6 +185,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "RPC_CANCELLED";
         case ErrorCode::UNAUTHENTICATED:
             return "UNAUTHENTICATED";
+        case ErrorCode::PERMISSION_DENIED:
+            return "PERMISSION_DENIED";
         case ErrorCode::MESSAGE_INVALID_TAG:
             return "MESSAGE_INVALID_TAG";
         case ErrorCode::MESSAGE_INVALID_WIRE_TYPE:

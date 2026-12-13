@@ -722,7 +722,7 @@ private:
         MetricSeries* failures = nullptr;
         MetricSeries* latency = nullptr;
         MetricSeries* queue = nullptr;
-        std::array<MetricSeries*, static_cast<std::size_t>(codec::RpcStatus::UNAUTHENTICATED) + 1>
+        std::array<MetricSeries*, static_cast<std::size_t>(codec::RpcStatus::PERMISSION_DENIED) + 1>
             status{};
         std::vector<MethodHandles> methods;
     };
@@ -924,6 +924,8 @@ private:
                 return "cancelled";
             case codec::RpcStatus::UNAUTHENTICATED:
                 return "unauthenticated";
+            case codec::RpcStatus::PERMISSION_DENIED:
+                return "permission_denied";
         }
         return "unknown";
     }
@@ -1652,6 +1654,10 @@ private:
         CallContext call(service_name, method_name, chain_metadata, frame.payload);
         call.connection_id = connection.id();
         call.request_id = frame.header.request_id;
+        // The address the accept path recorded, not one asked for here: getpeername()
+        // per call is a syscall on the hot path, and a link that limits by peer only
+        // needs the text.
+        call.peer = connection.peer_address();
 
         if (entry->async_handler != nullptr) {
             // The links run here, on the reactor, so auth and capacity decide before a

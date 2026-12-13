@@ -1,19 +1,25 @@
 #ifndef TINYRPC_HTTP_ADMIN_SERVER_HPP
 #define TINYRPC_HTTP_ADMIN_SERVER_HPP
 
+#include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "tinyrpc/audit/audit_log.hpp"
 #include "tinyrpc/config/json.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/governance/config_apply.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/log/logger.hpp"
@@ -92,6 +98,15 @@ public:
             }
             return apply_config(request);
         });
+        // Read only, paged by sequence. The route exists whether or not a log is attached,
+        // and says which it is: an empty page and a missing log are different answers, and
+        // an operator should not have to guess which one they got.
+        http_.route(HttpMethod::GET, "/admin/audit", [this](const HttpRequest& request) {
+            if (const auto denied = authorize(request)) {
+                return *denied;
+            }
+            return render_audit(request);
+        });
     }
 
     // Refuses a bind address that would expose the plane beyond the loopback
@@ -142,6 +157,33 @@ public:
     }
 
     void set_change_callback(ChangeCallback callback) { on_change_ = std::move(callback); }
+
+    // Attaches the ring that GET /admin/audit pages over. Unless a sink is set separately,
+    // configuration changes are written into the same ring, so the answer to "who changed
+    // this" is in the same place as "who called this".
+    void attach_audit_log(std::shared_ptr<audit::RingLog> log) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        audit_log_ = std::move(log);
+        if (audit_sink_ == nullptr && audit_log_ != nullptr) {
+            audit_sink_ = [log = audit_log_](const audit::Record& record) { log->append(record); };
+        }
+    }
+
+    // Replaces where audit records go. An application that wants a durable copy wires a
+    // fan-out of the ring and a RotatingFile here; the ring is still what the endpoint
+    // reads, so both are usually attached.
+    void set_audit_sink(audit::Sink sink) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        audit_sink_ = std::move(sink);
+    }
+
+    // Wires the component applier. This is the half of E4 the admin plane was missing: the
+    // snapshot it writes and the version it bumps are only real once something adopts them,
+    // and a key nobody adopts is reported in the response instead of silently kept.
+    void set_config_applier(std::shared_ptr<governance::ConfigApplier> applier) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        applier_ = std::move(applier);
+    }
 
     // Allowlisted keys: name -> allowed value kind. Anything else, including the
     // read only high risk settings, is rejected.
@@ -315,6 +357,98 @@ private:
         return ErrorCode::CONFIG_KEY_NOT_FOUND;
     }
 
+    // A JSON object from already normalized values, used for the before/after halves of
+    // an audit line.
+    static std::string render_object(const std::map<std::string, std::string>& values) {
+        std::string body = "{";
+        bool first = true;
+        for (const auto& entry : values) {
+            if (!first) {
+                body += ',';
+            }
+            first = false;
+            body += "\"" + json_escape(entry.first) + "\":" + entry.second;
+        }
+        body += "}";
+        return body;
+    }
+
+    static std::string render_names(const std::vector<std::string>& names) {
+        std::string body;
+        bool first = true;
+        for (const std::string& name : names) {
+            if (!first) {
+                body += ',';
+            }
+            first = false;
+            body += "\"" + json_escape(name) + "\"";
+        }
+        return body;
+    }
+
+    // Reads one decimal query parameter, defaulting to `fallback` when it is absent or is
+    // not a number. A page request that a hand written curl gets slightly wrong should
+    // answer a page, not a 400.
+    static std::uint64_t query_number(std::string_view query, std::string_view name,
+                                      std::uint64_t fallback) {
+        std::size_t start = 0;
+        while (start < query.size()) {
+            const std::size_t end = query.find('&', start);
+            const std::string_view pair = end == std::string_view::npos
+                                              ? query.substr(start)
+                                              : query.substr(start, end - start);
+            const std::size_t equals = pair.find('=');
+            if (equals != std::string_view::npos && pair.substr(0, equals) == name) {
+                std::uint64_t value = 0;
+                const std::string_view digits = pair.substr(equals + 1);
+                const auto parsed =
+                    std::from_chars(digits.data(), digits.data() + digits.size(), value);
+                if (parsed.ec == std::errc() && parsed.ptr == digits.data() + digits.size()) {
+                    return value;
+                }
+                return fallback;
+            }
+            if (end == std::string_view::npos) {
+                break;
+            }
+            start = end + 1;
+        }
+        return fallback;
+    }
+
+    HttpResponse render_audit(const HttpRequest& request) const {
+        std::shared_ptr<audit::RingLog> log;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            log = audit_log_;
+        }
+        HttpResponse response;
+        response.content_type = "application/json";
+        if (log == nullptr) {
+            response.status = 404;
+            response.body = "{\"error\":\"audit log not attached\"}";
+            return response;
+        }
+        const std::uint64_t after = query_number(request.query, "after", 0);
+        const std::size_t limit =
+            static_cast<std::size_t>(query_number(request.query, "limit", AUDIT_PAGE_MAX_ENTRIES));
+        const auto page = log->page(after, limit);
+        response.body = "{\"entries\":[";
+        bool first = true;
+        std::uint64_t next = after;
+        for (const auto& [sequence, record] : page) {
+            if (!first) {
+                response.body += ',';
+            }
+            first = false;
+            response.body += audit::to_json(sequence, record);
+            next = sequence;
+        }
+        response.body += "],\"next\":" + std::to_string(next) +
+                         ",\"dropped\":" + std::to_string(log->dropped()) + "}";
+        return response;
+    }
+
     HttpResponse render_config() const {
         std::lock_guard<std::mutex> lock(mutex_);
         HttpResponse response;
@@ -365,22 +499,57 @@ private:
 
         ChangeCallback callback;
         std::map<std::string, std::string> snapshot;
+        std::map<std::string, std::string> before_values;
         std::uint64_t version = 0;
+        std::shared_ptr<governance::ConfigApplier> applier;
+        audit::Sink sink;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (auto& [fst, snd] : staged) {
-                config_[fst] = std::move(snd);
+            // The old values of exactly the keys this request changes, captured before
+            // they are overwritten: "before" is the half of an audit line that makes it
+            // possible to undo a mistake.
+            for (const auto& [key, value] : staged) {
+                const auto iterator = config_.find(key);
+                before_values[key] =
+                    iterator == config_.end() ? std::string("null") : iterator->second;
+            }
+            // Copied rather than moved: the staged values are read again below for the
+            // audit detail and handed to the applier, and a moved-from string is an empty
+            // one, which is how a first cut managed to audit a change into nothing.
+            for (const auto& [key, value] : staged) {
+                config_[key] = value;
             }
             version_ += 1;
             version = version_;
             snapshot = config_;
             callback = on_change_;
+            applier = applier_;
+            sink = audit_sink_;
+        }
+
+        governance::ConfigApplier::Result adopted;
+        if (applier != nullptr) {
+            adopted = applier->apply(version, staged);
         }
         if (callback) {
             callback(version, snapshot);
         }
+        if (sink) {
+            audit::Record record;
+            record.service = "admin";
+            record.method = "POST /admin/config";
+            record.caller = "admin-plane";
+            record.scope = "admin.config";
+            record.detail =
+                "before=" + render_object(before_values) + " after=" + render_object(staged);
+            record.outcome = ErrorCode::OK;
+            sink(record);
+        }
+
         response.body = "{\"version\":" + std::to_string(version) +
-                        ",\"applied\":" + std::to_string(staged.size()) + "}";
+                        ",\"applied\":" + std::to_string(staged.size()) +
+                        ",\"adopted\":" + std::to_string(adopted.adopted) + ",\"unadopted\":[" +
+                        render_names(adopted.unadopted) + "]}";
         return response;
     }
 
@@ -393,6 +562,9 @@ private:
     std::map<std::string, std::string> config_;
     std::uint64_t version_ = 0;
     ChangeCallback on_change_;
+    std::shared_ptr<governance::ConfigApplier> applier_;
+    std::shared_ptr<audit::RingLog> audit_log_;
+    audit::Sink audit_sink_;
 };
 
 }  // namespace tinyrpc::http

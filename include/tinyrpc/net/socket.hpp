@@ -57,6 +57,38 @@ inline bool can_dial(std::string_view ip, std::uint16_t port) {
     return make_ipv4_address(ip, port).has_value();
 }
 
+// The peer address of an accepted socket, as the kernel reports it: dotted for IPv4 and
+// colon form for IPv6, with no port. The port is left out on purpose -- a caller that
+// aggregates by /24 or /64 would have to strip it again, and one that keys by literal
+// gets a key that survives the peer reconnecting.
+//
+// Empty when the kernel has no answer: a socket that was closed between accept and this
+// call, a transport with no address peer, a unit test that never connected. Empty is a
+// fact, not an error, and the limiter treats it as "nothing to key on".
+inline std::string peer_text(int fd) {
+    sockaddr_storage storage{};
+    socklen_t length = static_cast<socklen_t>(sizeof(storage));
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&storage), &length) != 0) {
+        return std::string();
+    }
+    char text[INET6_ADDRSTRLEN] = {0};
+    if (storage.ss_family == AF_INET) {
+        const auto* address = reinterpret_cast<const sockaddr_in*>(&storage);
+        if (::inet_ntop(AF_INET, &address->sin_addr, text, sizeof(text)) == nullptr) {
+            return std::string();
+        }
+        return std::string(text);
+    }
+    if (storage.ss_family == AF_INET6) {
+        const auto* address = reinterpret_cast<const sockaddr_in6*>(&storage);
+        if (::inet_ntop(AF_INET6, &address->sin6_addr, text, sizeof(text)) == nullptr) {
+            return std::string();
+        }
+        return std::string(text);
+    }
+    return std::string();
+}
+
 // Creates a listening socket bound to ip:port. Port 0 asks the kernel for a
 // free port; read it back with bound_port(). With `reuse_port` several
 // listeners may bind the same port on the same host, which is how a reactor

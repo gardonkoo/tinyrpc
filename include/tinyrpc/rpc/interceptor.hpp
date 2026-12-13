@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/audit/audit_log.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -41,6 +42,11 @@ struct CallContext {
     BufferView request;
     std::uint64_t connection_id = 0;
     std::uint64_t request_id = 0;
+    // The peer the connection came from, as the accept path recorded it, empty when the
+    // call did not arrive over a socket a peer address is known for. A link that limits
+    // by address reads this; it is never written by a link, because a caller must not be
+    // able to name itself as somebody else's neighbour.
+    std::string_view peer;
     // Per call scratch space that never travels: an identity a link resolved, a
     // decision a later link reads. Keys and values are short by construction; a link
     // that needs more than a line belongs in the metadata or in the payload.
@@ -105,14 +111,32 @@ struct AuthOptions {
     bool required = true;
 };
 
-// Attribute key an auth link writes and an audit link reads.
+// Attribute keys the chain agrees on. The auth link writes the identity, the
+// authorisation link writes the scope the call needed, and the audit link reads both --
+// which is why the keys live next to the links rather than in either of them.
 inline constexpr char kCallerIdentityAttribute[] = "caller.identity";
+inline constexpr char kCallerScopeAttribute[] = "caller.scope";
+
+namespace detail {
+
+// The value of `key` in the call's attributes, or an empty string.
+inline std::string attribute_of(const CallContext& context, const char* key) {
+    const auto it = context.attributes.find(key);
+    return it == context.attributes.end() ? std::string() : it->second;
+}
+
+}  // namespace detail
 
 // The identity the auth link resolved, or an empty string when the chain has no auth
 // link, or it was not required and the caller sent nothing.
 inline std::string caller_identity_of(const CallContext& context) {
-    const auto it = context.attributes.find(kCallerIdentityAttribute);
-    return it == context.attributes.end() ? std::string() : it->second;
+    return detail::attribute_of(context, kCallerIdentityAttribute);
+}
+
+// The permission the call needed, or an empty string when no authorisation link ran or
+// the method required nothing.
+inline std::string caller_scope_of(const CallContext& context) {
+    return detail::attribute_of(context, kCallerScopeAttribute);
 }
 
 // Verifies the AUTH_TOKEN tag and records the identity in `attributes` under
@@ -147,16 +171,12 @@ inline Interceptor make_auth_interceptor(AuthOptions options) {
 
 // One finished call, as the audit link sees it. `outcome` is what the call answered
 // with, not what the handler returned: a link deeper in the chain may have refused it.
-struct AuditRecord {
-    std::string service;
-    std::string method;
-    std::string caller;
-    std::uint64_t connection_id = 0;
-    std::uint64_t request_id = 0;
-    ErrorCode outcome = ErrorCode::OK;
-};
-
-using AuditSink = std::function<void(const AuditRecord&)>;
+//
+// The record type itself lives in the audit layer, because the admin plane writes the
+// same records for configuration changes and must not have to include the RPC layer to
+// do it. These aliases keep the names this header has always exposed.
+using AuditRecord = audit::Record;
+using AuditSink = audit::Sink;
 
 // Reports every call to `sink` after the rest of the chain has answered, so the record
 // carries the real outcome. A recording sink is a logging facility, not a policy: this
@@ -172,6 +192,7 @@ inline Interceptor make_audit_interceptor(AuditSink sink) {
         // Read after the rest of the chain has run, so an audit link placed outermost
         // still names the caller an auth link further in resolved.
         record.caller = caller_identity_of(context);
+        record.scope = caller_scope_of(context);
         record.outcome = outcome ? ErrorCode::OK : outcome.error();
         if (sink) {
             sink(record);
