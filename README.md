@@ -717,6 +717,21 @@ instead of once per request; `send_reply` takes a view, so the storage is not
 handed away. With an interceptor chain the buffer belongs to the chain instead,
 because a link may replace the payload that reaches the peer.
 
+#### Requests without a copy
+
+An async handler reads the bytes the socket read, not a copy of them: the dispatch
+pins the payload out of the connection's read buffer (`Buffer::pin`), and the share
+keeps that storage alive until the handler drops the request. The read buffer stays
+the owner, and before it compacts or grows over bytes a share can name it copies its
+live region into storage of its own, so a pin costs one reference count and no
+memcpy. A payload that arrived compressed is expanded first and the share names the
+expansion instead.
+
+A share is read only: writing through it detaches, so a handler that mutates the
+request it was handed cannot reach the connection's buffer. Streaming frames are
+still copied into the stream's queue, because a worker blocks in `recv()` and holds
+the bytes for as long as the stream lives.
+
 Generated stubs plug straight in: pass
 `[&channel](service, method, request) {
     return channel.call(service, method, request); }`

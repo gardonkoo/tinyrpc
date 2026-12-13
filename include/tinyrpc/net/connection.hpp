@@ -152,6 +152,14 @@ public:
     // on the reactor thread that owns the connection.
     Buffer& reply_scratch() noexcept { return reply_scratch_; }
 
+    // The bytes just read, as the decoder sees them. A request can be answered after
+    // this function returns, so a payload handed to a worker is pinned out of this
+    // buffer (Buffer::pin) instead of copied into a buffer of its own: the share keeps
+    // the storage alive across the reads that follow, and the next read that has to
+    // compact or grow copies its live region into storage of its own instead of moving
+    // bytes a share can see. Only touched on the reactor thread that owns the connection.
+    Buffer& read_buffer() noexcept { return in_; }
+
     bool closed() const noexcept {
         return closed_ || transport_ == nullptr || transport_->fd() < 0;
     }
