@@ -106,6 +106,19 @@ the same number.
   (`Buffer::pin`), so a worker reads the bytes the socket read; a lender detaches when
   it needs to compact or grow under a live share.
 
+**Packaging**
+
+- `conanfile.py`: a Conan 2 recipe for the header-only core. It reads the version out of
+  `include/tinyrpc/version.hpp`, rejects any `os` other than Linux in `validate()`,
+  switches off tests, benchmarks, fuzz, `idlc`, compression and TLS, packages through the
+  project's own `install()` rules so a Conan consumer and a CMake consumer get the same
+  files, and pins `CMAKE_INSTALL_LIBDIR` to `lib`.
+- `scripts/check_conan.sh` and `scripts/conan-consumer/`: create the package, resolve it
+  from a generated `conanfile.txt`, build a consumer against
+  `find_package(tinyrpc 0.9 CONFIG)`, run it, and assert the installed layout — headers,
+  CMake config and version file, the license — and that the package carries no archives.
+  A Conan job in CI runs this on every change.
+
 ### Changed
 
 - Project version is `0.9.0` and is read by CMake from `include/tinyrpc/version.hpp`,
@@ -118,11 +131,14 @@ the same number.
 
 This release is pre 1.0 and is honest about what is missing. There is no HTTP/2 and no
 gRPC interop, so `grpcurl`, Envoy and service meshes cannot talk to it; there is no
-second language SDK; the platform is Linux only (epoll, POSIX); there is no package
-manager distribution yet (no Conan or vcpkg recipe), so a consumer vendors the headers
-or installs the CMake package from a build; and there is no soak, fault injection or
-benchmark-threshold gate in CI, only the unit, sanitizer, fuzz and static analysis
-jobs that exist today.
+second language SDK; the platform is Linux only (epoll, POSIX); and there is no soak,
+fault injection or benchmark-threshold gate in CI, only the unit, sanitizer, fuzz and
+static analysis jobs that exist today.
+
+Packaging is partial on purpose: a Conan 2 recipe ships and CI builds and consumes it, but
+it carries the header-only core without compression or TLS, and it is not published to any
+Conan remote, so a consumer still runs `conan create` against the tag. There is no vcpkg
+port. docs/release_policy.md states the boundary.
 
 [Unreleased]: https://github.com/gardonkoo/tinyrpc/compare/v0.9.0...HEAD
 [0.9.0]: https://github.com/gardonkoo/tinyrpc/releases/tag/v0.9.0

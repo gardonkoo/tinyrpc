@@ -102,12 +102,40 @@ changing behavior.
    the notes have to be edited, the changelog is edited first and the tag re-cut — the
    tag is never the only place a change is described.
 7. Verify the release from the outside: build against the tag in a fresh clone with
-   `TINYRPC_BUILD_TESTS=ON`, run `scripts/check_package.sh`, and confirm
-   `tinyrpc::version()` prints the tag without the `v`.
+   `TINYRPC_BUILD_TESTS=ON`, run `scripts/check_package.sh` and `scripts/check_conan.sh`,
+   and confirm `tinyrpc::version()` prints the tag without the `v`.
+
+## Distribution through Conan
+
+[`conanfile.py`](../conanfile.py) is a Conan 2 recipe for the header-only core. It reads
+its version from `include/tinyrpc/version.hpp` — the same header CMake parses — so a
+`tinyrpc/0.9.0` reference and a `find_package(tinyrpc 0.9)` in the same build cannot
+disagree about what release they are using.
+
+- **Package.** The `include/` tree, `tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`,
+  `tinyrpcTargets.cmake` (installed by the project's own rules, not copied by the recipe),
+  `LICENSE` under `licenses/`, and the README, changelog and third-party notices.
+- **Not packaged.** Payload compression, TLS, `idlc`, the tests, the benchmarks and the
+  fuzz targets. Compression and TLS build their archives from pinned upstream sources
+  through the project's own CMake, and no recipe can substitute a Conan-provided zlib or
+  OpenSSL for those. A consumer that wants either builds from the tag with
+  `TINYRPC_ENABLE_COMPRESSION` or `TINYRPC_ENABLE_TLS` — the recipe says so in its own
+  docstring so this is not a surprise discovered at link time.
+- **Platform.** Linux only. `validate()` rejects any other `os` setting rather than
+  shipping a package whose epoll reactor cannot compile.
+
+`scripts/check_conan.sh` is what keeps this honest: it creates the package, then resolves
+it from a generated `conanfile.txt`, builds a consumer against `find_package(tinyrpc 0.9
+CONFIG)`, runs it, and checks the installed layout and that the package carries no
+archives. CI runs it on every change.
+
+**Not published.** The recipe lives in this repository; there is no Conan Center entry
+and no private remote. Consumers therefore `conan create` against the tag themselves, or
+point a `conan export` at their own remote. Publishing is a separate decision with
+separate consequences (a released reference that cannot be withdrawn), so it is not
+implied by the recipe existing.
 
 ## What is not promised yet
 
-Distribution through a package manager is not in place, so there is no Conan or vcpkg
-reference to pin. Until there is, a consumer pins the git tag and installs the CMake
-package from their own build; `docs/release_policy.md` will gain the recipe section at
-the same time as the recipe itself, and the changelog entry will say so.
+A vcpkg port, and a Windows build. Both would need work that has not been done, and
+neither is in the release checklist above.

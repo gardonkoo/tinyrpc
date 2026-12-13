@@ -7,6 +7,7 @@ reactor and the connection pools are all implemented in-house.
 ## Layout
 
 ```
+conanfile.py            Conan 2 recipe for the header-only core
 include/tinyrpc/        public headers (the whole core library)
   constants.hpp         protocol constants and hard limits
   version.hpp           the release number, read out of here by CMake
@@ -30,6 +31,7 @@ bench/                  performance benchmarks (google-benchmark)
 fuzz/                   fuzz entry points, driven by honggfuzz
 cmake/Dependencies.cmake pinned third-party downloads
 scripts/build.sh        build helper
+scripts/check_conan.sh  build the Conan package and consume it
 ```
 
 ## Documentation

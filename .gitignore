@@ -1,3 +1,9 @@
 *.idea
 *.rules
 build/
+
+# The recipe and the check script are Python, and importing either leaves a __pycache__
+# next to it. Nothing in this repository is compiled Python, so none of it belongs in a
+# commit.
+__pycache__/
+*.py[cod]

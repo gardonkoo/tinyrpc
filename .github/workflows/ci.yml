@@ -336,6 +336,43 @@ jobs:
       - name: Install and consume the package
         run: bash scripts/check_package.sh
 
+  # The recipe is the one part of the release surface a consumer uses without ever
+  # reading this repository, so it is built and then consumed here instead of being
+  # trusted. `conan create` alone would only prove the recipe compiles something; the
+  # check script also builds a small consumer against the installed package, which is
+  # what a stranger with a conanfile.txt actually does.
+  #
+  # Conan goes into a throwaway virtualenv rather than the runner's system Python: the
+  # latter is externally managed on 24.04 (pip refuses to install into it), and a venv
+  # also proves the recipe needs nothing beyond `pip install conan`.
+  conan:
+    name: conan package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install toolchain
+        run: |
+          # Same two repository quirks as the other jobs: drop the ones this job never
+          # needs, then tolerate a flaky index instead of failing before an install.
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+          sudo apt-get install -y --no-install-recommends g++ cmake make python3-venv
+
+      - name: Install Conan
+        run: |
+          python3 -m venv "$RUNNER_TEMP/conan"
+          "$RUNNER_TEMP/conan/bin/pip" install --quiet --upgrade pip
+          # A floor rather than a pin: the recipe is checked against the current 2.x so
+          # that a release does not depend on a Conan version from years ago, and the
+          # major is capped because 3.x is a different client.
+          "$RUNNER_TEMP/conan/bin/pip" install --quiet "conan>=2.4,<3"
+          "$RUNNER_TEMP/conan/bin/conan" --version
+
+      - name: Create the package and consume it
+        run: bash scripts/check_conan.sh "$RUNNER_TEMP/conan/bin/conan"
+
   # TLS is an optional component, and the default matrix builds with it off. That
   # leaves the whole record layer, the provider registry and the two seams it plugs
   # into untested on every other job, which is exactly how an optional feature rots.
