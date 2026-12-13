@@ -60,11 +60,20 @@ bool write_all(int fd, BufferView data) {
     return true;
 }
 
-// Blocking read of exactly one frame. The bound is a poll budget rather than a clock
-// reading, so a case that deadlocks fails instead of hanging the suite.
+// How long the scripted peer waits for the frame it expects. The bound is a clock
+// reading rather than "poll once", because a sanitizer build can spend seconds between a
+// peer thread starting and the client's first call arriving, and a peer that gave up in
+// that window looks exactly like a client that never sent anything: the calls then time
+// out against a peer that has already stopped answering. Still bounded, so a genuine
+// deadlock fails instead of hanging the suite.
+constexpr int PEER_FRAME_TIMEOUT_MS = 15'000;
+
+// Blocking read of exactly one frame.
 bool read_frame(int fd, Buffer& incoming, PeerFrame& out) {
     std::uint8_t chunk[4096];
     out.payload.clear();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(PEER_FRAME_TIMEOUT_MS);
     for (;;) {
         const auto decoded = tinyrpc::codec::decode_frame(incoming.view());
         if (decoded.has_value()) {
@@ -74,11 +83,18 @@ bool read_frame(int fd, Buffer& incoming, PeerFrame& out) {
             incoming.consume(frame.encoded.size());
             return true;
         }
+        const auto remaining =
+            static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  deadline - std::chrono::steady_clock::now())
+                                  .count());
+        if (remaining <= 0) {
+            return false;
+        }
         pollfd pending{};
         pending.fd = fd;
         pending.events = POLLIN;
-        if (::poll(&pending, 1, 2000) <= 0) {
-            return false;
+        if (::poll(&pending, 1, static_cast<int>(remaining > 1000 ? 1000 : remaining)) <= 0) {
+            continue;
         }
         const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
         if (received <= 0) {
@@ -150,9 +166,17 @@ public:
 
 private:
     // The listener is non-blocking, so accept goes through poll and only the transient
-    // errors are retried.
+    // errors are retried. The budget is the same clock bound read_frame uses: on a
+    // sanitizer build the client may take seconds to make its first connection, and a peer
+    // that stopped accepting before that would leave every call waiting for an answer that
+    // nobody was there to produce.
     int accept_client() {
-        for (int attempt = 0; attempt < 100; ++attempt) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(PEER_FRAME_TIMEOUT_MS);
+        for (;;) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return -1;
+            }
             pollfd pending{};
             pending.fd = listener_.get();
             pending.events = POLLIN;
@@ -167,7 +191,6 @@ private:
                 return -1;
             }
         }
-        return -1;
     }
 
     void serve() {
@@ -375,10 +398,15 @@ TEST(RpcChannelMultiplexTest, SendsTheSecondCallBeforeTheFirstAnswerIsIn) {
         // and then the poll is what decides.
         bool second_arrived = incoming.size() > 0;
         if (!second_arrived) {
+            // Both callers are released by the same gate, so the second request is in the
+            // socket within microseconds of the first in an unloaded run. The wait is still
+            // generous, because a sanitizer build can lose seconds to scheduling and the
+            // overlap this test is about would then be missed rather than absent. It stays
+            // well under the 4000 ms call budget so the answer still has room.
             pollfd pending{};
             pending.fd = fd;
             pending.events = POLLIN;
-            second_arrived = ::poll(&pending, 1, 2000) > 0;
+            second_arrived = ::poll(&pending, 1, 3000) > 0;
         }
         if (second_arrived) {
             overlapped->store(true, std::memory_order_release);
