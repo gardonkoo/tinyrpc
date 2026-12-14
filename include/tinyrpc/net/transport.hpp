@@ -119,6 +119,9 @@ public:
                 if (part.empty()) {
                     continue;
                 }
+                // sendmsg never writes through iov_base, but iovec is declared with a
+                // mutable pointer, so the cast is the API's, not ours.
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
                 iovecs[used].iov_base = const_cast<std::uint8_t*>(part.data());
                 iovecs[used].iov_len = part.size();
                 batched += part.size();
