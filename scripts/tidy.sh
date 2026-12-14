@@ -6,12 +6,18 @@
 # this project (never over the fetched dependencies, which are third-party code
 # with their own style).
 #
+# The tree is configured, not compiled: configure writes the compile database and the
+# IDL generation target produces the fixtures, which is everything the analyser reads.
+# See the note above the configure call.
+#
 # Usage:
 #   scripts/tidy.sh                     every translation unit; this is the gate
 #   scripts/tidy.sh --changed           what the working tree touches, for the
 #                                       edit-compile loop and for the pull
 #                                       request pass (base defaults to HEAD)
 #   scripts/tidy.sh --changed --base X  the same, measured against commit X
+#   scripts/tidy.sh --shard 1/2         a slice of whatever the other flags left,
+#                                       so two jobs can split the pass between them
 #
 # --changed keeps a translation unit when its own source changed, when it includes
 # a changed header, or when it reaches one through another header: the tree is
@@ -22,6 +28,11 @@
 # narrow the work but not the coverage it stands for. Every push to main takes the
 # full pass, which is the backstop for a header whose dependents the graph does not
 # name.
+#
+# --shard partitions by a checksum of the path, which is stable across runs and
+# independent of the order the compile database happens to list the units in:
+# shard i of n takes the units where cksum(path) % n == i-1. Every unit lands in
+# exactly one shard, so n jobs together cover what one job covered.
 #
 # Environment:
 #   TIDY        the clang-tidy binary (default: clang-tidy from PATH)
@@ -43,11 +54,54 @@ JOBS="${JOBS:-${default_jobs}}"
 
 only_changed=0
 base=HEAD
+shard_index=0
+shard_total=0
 while [ $# -gt 0 ]; do
     case $1 in
         --changed) only_changed=1 ;;
         --base)
             base=${2:?--base needs a git ref}
+            shift
+            ;;
+        --shard)
+            spec="${2:-}"
+            if [ -z "${spec}" ]; then
+                echo "tidy: --shard needs INDEX/TOTAL" >&2
+                exit 2
+            fi
+            case "${spec}" in
+                */*/*)
+                    echo "tidy: --shard takes one INDEX/TOTAL, got ${spec}" >&2
+                    exit 2
+                    ;;
+                */*) ;;
+                *)
+                    echo "tidy: --shard needs INDEX/TOTAL, got ${spec}" >&2
+                    exit 2
+                    ;;
+            esac
+            shard_index=${spec%%/*}
+            shard_total=${spec##*/}
+            # Both halves are checked on their own: "1/" and "/2" concatenate into a
+            # string that looks numeric, and an empty half would reach the arithmetic
+            # tests below as a syntax error rather than a message.
+            case "${shard_index}" in
+                '' | *[!0-9]*)
+                    echo "tidy: --shard needs a numeric index, got ${spec}" >&2
+                    exit 2
+                    ;;
+            esac
+            case "${shard_total}" in
+                '' | *[!0-9]*)
+                    echo "tidy: --shard needs a numeric total, got ${spec}" >&2
+                    exit 2
+                    ;;
+            esac
+            if [ "${shard_total}" -lt 1 ] || [ "${shard_index}" -lt 1 ] ||
+                [ "${shard_index}" -gt "${shard_total}" ]; then
+                echo "tidy: --shard ${spec} is outside 1..TOTAL" >&2
+                exit 2
+            fi
             shift
             ;;
         *)
@@ -64,15 +118,25 @@ if ! command -v "${TIDY}" >/dev/null 2>&1; then
 fi
 
 # The tests are part of the subject: they include the public headers, which is how
-# a header-only library gets analysed at all. The build is part of it too, because
-# the IDL fixtures are generated headers: analysing a tree that never generated
-# them turns one missing include into a screen of cascade diagnostics.
+# a header-only library gets analysed at all. What the run needs from the build is
+# narrower than a build: the compile database, which configure writes, and the IDL
+# fixtures, which are generated headers — analysing a tree that never generated them
+# turns one missing include into a screen of cascade diagnostics.
+#
+# So only the generation target is built. Compiling the tree was the largest single
+# line item in this job, about two minutes of a five-minute shard, and the analyser
+# never reads an object file. The full build stays as the fallback for a tree that
+# does not declare the target.
 cmake -S . -B "${BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DTINYRPC_BUILD_TESTS=ON \
     -DTINYRPC_CXX_COMPILER=gcc \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON >/dev/null || exit 1
-cmake --build "${BUILD_DIR}" -j "$(nproc 2>/dev/null || echo 4)" >/dev/null || exit 1
+if ! cmake --build "${BUILD_DIR}" --target tinyrpc_idl_generated \
+    -j "$(nproc 2>/dev/null || echo 4)" >/dev/null 2>&1; then
+    echo "tidy: no generation target, falling back to the full build" >&2
+    cmake --build "${BUILD_DIR}" -j "$(nproc 2>/dev/null || echo 4)" >/dev/null || exit 1
+fi
 
 database="${BUILD_DIR}/compile_commands.json"
 if [ ! -f "${database}" ]; then
@@ -191,6 +255,24 @@ if [ "${only_changed}" = 1 ]; then
     fi
 fi
 # tidy-select: end
+
+# tidy-shard: begin
+if [ "${shard_total}" -gt 1 ]; then
+    kept=()
+    for unit in "${units[@]}"; do
+        slot=$(printf '%s' "${unit}" | cksum | cut -d' ' -f1)
+        if [ $((slot % shard_total)) -eq $((shard_index - 1)) ]; then
+            kept+=("${unit}")
+        fi
+    done
+    echo "tidy: shard ${shard_index}/${shard_total}, ${#kept[@]} of ${#units[@]} translation units"
+    units=("${kept[@]}")
+    if [ "${#units[@]}" -eq 0 ]; then
+        echo "tidy: shard ${shard_index}/${shard_total} has nothing to check"
+        exit 0
+    fi
+fi
+# tidy-shard: end
 
 echo "tidy: ${#units[@]} translation units, ${JOBS} in parallel, $(date -u +%H:%M:%S)"
 

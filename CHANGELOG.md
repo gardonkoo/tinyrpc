@@ -84,6 +84,16 @@ numbers themselves are written down once, in
 
 ### Changed
 
+- clang-tidy runs as two shards, `clang-tidy (1/2)` and `clang-tidy (2/2)`. `scripts/tidy.sh
+  --shard i/n` keeps the units where `cksum(path) % n == i-1`, a partition that is stable
+  across runs and independent of the order the compile database lists the units in, so the two
+  jobs together cover exactly what one job covered and neither checks anything twice.
+- An analyser run no longer compiles the tree it analyses. `scripts/tidy.sh` builds only the new
+  `tinyrpc_idl_generated` target — the IDL fixtures have to exist or every includer reports a
+  missing header — because the compile database comes from configure and clang-tidy never reads
+  an object file. Compiling all of it was the largest single line item in the job, about two
+  minutes of a five-minute shard; what was 8m30s as one job is now roughly 3m30s as two, with a
+  fallback to the full build for a tree that does not declare the target.
 - The apt block every job repeated is one composite action, `.github/actions/setup`, which takes
   the package list as its input. The two third-party repositories are still dropped before
   `apt-get update`, a flaky index is still tolerated, and each job still names only what it
