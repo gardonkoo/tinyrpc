@@ -273,4 +273,17 @@ if(TARGET idlc)
         PRIVATE GTest::gmock_main Threads::Threads)
 
     gtest_discover_tests(tinyrpc_idlc_split_generated_tests DISCOVERY_TIMEOUT 30)
+
+    # The generated headers on their own, without the test binaries that consume them.
+    # scripts/tidy.sh builds this target and nothing else: the analyser needs the
+    # headers to exist (one missing include turns into a screen of cascade diagnostics)
+    # but has no use for a compiled tree, and compiling all of it was the largest single
+    # cost in each analyser job. Any new generated header belongs in this list.
+    add_custom_target(tinyrpc_idl_generated
+        DEPENDS
+            "${TINYRPC_ECHO_HEADER}" "${TINYRPC_ECHO_CLIENT_HEADER}" "${TINYRPC_ECHO_SERVER_HEADER}"
+            "${TINYRPC_FEATURES_HEADER}" "${TINYRPC_FEATURES_CLIENT_HEADER}"
+            "${TINYRPC_FEATURES_SERVER_HEADER}"
+            "${TINYRPC_CHAT_HEADER}" "${TINYRPC_CHAT_CLIENT_HEADER}" "${TINYRPC_CHAT_SERVER_HEADER}"
+            "${TINYRPC_SPLIT_HEADER}")
 endif()

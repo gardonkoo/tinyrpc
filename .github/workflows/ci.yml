@@ -20,6 +20,14 @@
 # package list as its input: what a job needs is stated once, in that job, and the
 # apt incantation (drop the two volatile repositories, tolerate a flaky index,
 # install without recommends) is stated once, in the action.
+#
+# The jobs are not all peers, but they do all start at once. A separate build gate
+# was tried and dropped: a tree that does not compile already fails in every job at
+# about the same three minutes it takes to compile, and they fail in parallel, so a
+# gate saved runner minutes and queue slots without making the red run any shorter —
+# while on a green run it held fourteen jobs back for three minutes. The jobs that
+# can be split without losing coverage are split (`fuzz` per target, `tidy` per
+# shard), and the split is always a partition, never a sample.
 
 name: CI
 
@@ -289,9 +297,18 @@ jobs:
   # rule for which translation units a pull request reaches lives in the script
   # too, next to the include graph it walks.
   tidy:
-    name: clang-tidy
+    name: clang-tidy (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Two shards, not one: the analysis is most of this job's wall clock, and a
+        # shard is a stable partition of the units the pass would have covered
+        # (--shard keeps cksum(path) % 2 == i-1), so nothing is dropped or checked
+        # twice. Going further would mean a third configure-and-build for two more
+        # minutes saved, which is where the returns stop.
+        shard: ["1/2", "2/2"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -326,9 +343,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            TIDY=clang-tidy-18 bash scripts/tidy.sh --changed --base "${BASE_SHA}"
+            TIDY=clang-tidy-18 bash scripts/tidy.sh --changed --base "${BASE_SHA}" \
+              --shard "${{ matrix.shard }}"
           else
-            TIDY=clang-tidy-18 bash scripts/tidy.sh
+            TIDY=clang-tidy-18 bash scripts/tidy.sh --shard "${{ matrix.shard }}"
           fi
 
   # Coverage is a gate on the library, not a badge: the two floors in the script
