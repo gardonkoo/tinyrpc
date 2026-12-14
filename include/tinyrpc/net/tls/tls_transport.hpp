@@ -10,6 +10,7 @@
 
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/transport.hpp"
+#include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
@@ -80,7 +81,61 @@ public:
         return accepted;
     }
 
+    // Both engines produce one record per call and neither accepts a scatter list, so the
+    // parts of one frame are merged into a single record when they are small enough. Below
+    // kScatterMergeLimit the copy is cheaper than the record it saves — its header, its tag,
+    // a cipher call and a send — while above it a second record is the better trade, because
+    // copying the body is exactly what this path exists to avoid.
+    std::ptrdiff_t write_scatter(const BufferView* parts, std::size_t count) override {
+        if (!advance_handshake()) {
+            errno = EAGAIN;
+            return 0;
+        }
+        if (!flush_owed()) {
+            return -1;
+        }
+        std::size_t total = 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            total += parts[index].size();
+        }
+        // The bytes go out in the caller's order either way, so the answer to "how many were
+        // accepted" maps straight back onto the parts.
+        if (total != 0 && total <= kScatterMergeLimit) {
+            scratch_.clear();
+            for (std::size_t index = 0; index < count; ++index) {
+                scratch_.append(parts[index]);
+            }
+            const std::ptrdiff_t accepted = session_->write(scratch_.view());
+            if (accepted >= 0 && !flush_owed()) {
+                return -1;
+            }
+            return accepted;
+        }
+        std::ptrdiff_t written = 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            const BufferView part = parts[index];
+            if (part.empty()) {
+                continue;
+            }
+            const std::ptrdiff_t accepted = session_->write(part);
+            if (accepted < 0) {
+                return written == 0 ? accepted : written;
+            }
+            written += accepted;
+            if (static_cast<std::size_t>(accepted) < part.size()) {
+                break;
+            }
+        }
+        if (!flush_owed()) {
+            return written == 0 ? -1 : written;
+        }
+        return written;
+    }
+
     std::size_t pending_output() const noexcept override { return session_->pending_output(); }
+
+    // A frame whose prefix and body fit this many bytes together leaves as one record.
+    static constexpr std::size_t kScatterMergeLimit = 1024;
 
     bool handshake_done() const noexcept { return handshake_ == HandshakeStatus::Done; }
 
@@ -126,6 +181,8 @@ private:
     }
 
     std::unique_ptr<Session> session_;
+    // Reused across calls so a merged record does not allocate per frame.
+    Buffer scratch_;
     HandshakeStatus handshake_ = HandshakeStatus::InProgress;
 };
 
