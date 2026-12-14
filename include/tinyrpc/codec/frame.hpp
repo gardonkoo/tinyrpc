@@ -721,10 +721,13 @@ inline Expected<Frame> decode_frame(BufferView input) noexcept {
 #pragma GCC diagnostic ignored "-Warray-bounds"
 #pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
-inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadata& metadata,
-                                   BufferView service_name, BufferView method_name,
-                                   BufferView payload, Buffer& output,
-                                   std::size_t metadata_bound = RPC_METADATA_MAX_SIZE) {
+// Encodes a frame up to its body: the header, the routing and nothing else. The body is
+// only measured, so a caller that already holds the bytes in a buffer of its own can hand
+// them to the stream next to the prefix instead of copying them behind it first.
+inline Expected<void> encode_frame_prefix(const FrameHeader& header, const FrameMetadata& metadata,
+                                          BufferView service_name, BufferView method_name,
+                                          std::size_t payload_size, Buffer& output,
+                                          std::size_t metadata_bound = RPC_METADATA_MAX_SIZE) {
     // Streaming frames are encodable, under the same shape rules the decoder enforces: a
     // START carries the routing, a MESSAGE carries only the id, and an END carries a status
     // and nothing else. Checked here as well so a sender cannot write a frame its own
@@ -737,7 +740,7 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
         (service_name.size() != 0 || method_name.size() != 0)) {
         return ErrorCode::INVALID_ARGUMENT;
     }
-    if (header.type == MessageType::STREAM_END && payload.size() != 0) {
+    if (header.type == MessageType::STREAM_END && payload_size != 0) {
         return ErrorCode::INVALID_ARGUMENT;
     }
     if ((header.flags & RPC_FRAME_RESERVED_FLAGS_MASK) != 0U) {
@@ -756,15 +759,15 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
     }
     // A PING is answered before any dispatch, so a metadata block on one would
     // have no reader, and the negotiation stays a fixed shape frame.
-    if (header.type == MessageType::PING && (!service_name.empty() || !method_name.empty() ||
-                                             (payload.size() != RPC_PING_PAYLOAD_SIZE &&
-                                              payload.size() != RPC_PING_LEGACY_PAYLOAD_SIZE) ||
-                                             has_metadata_flag(header) || !metadata.empty())) {
+    if (header.type == MessageType::PING &&
+        (!service_name.empty() || !method_name.empty() ||
+         (payload_size != RPC_PING_PAYLOAD_SIZE && payload_size != RPC_PING_LEGACY_PAYLOAD_SIZE) ||
+         has_metadata_flag(header) || !metadata.empty())) {
         return ErrorCode::INVALID_ARGUMENT;
     }
     // A cancel is a whole message: an id, and nothing else.
     if (header.type == MessageType::STREAM_CANCEL &&
-        (!service_name.empty() || !method_name.empty() || !payload.empty() ||
+        (!service_name.empty() || !method_name.empty() || payload_size != 0 ||
          has_metadata_flag(header) || !metadata.empty())) {
         return ErrorCode::INVALID_ARGUMENT;
     }
@@ -782,7 +785,7 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
     }
 
     const std::size_t total =
-        frame_total_size(metadata_size, service_name.size(), method_name.size(), payload.size());
+        frame_total_size(metadata_size, service_name.size(), method_name.size(), payload_size);
     if (total > RPC_FRAME_MAX_TOTAL_SIZE) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
@@ -797,11 +800,13 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
                                : static_cast<std::uint8_t>(header.flags | metadata_flag);
     encoded_header.frame_size = static_cast<std::uint32_t>(total);
 
-    // Write the whole frame through one writable region, then publish it once:
-    // a single memcpy per field straight into the destination buffer, with no
-    // capacity check or temporary Buffer per part.
-    const MutableBufferView room = output.writable(total);
-    assert(room.size() == total && "writable() must honour the requested size");
+    // Write the prefix through one writable region, then publish it once: a single
+    // memcpy per field straight into the destination buffer, with no capacity check or
+    // temporary Buffer per part. The body is not reserved here, because it is not
+    // written here.
+    const std::size_t prefix = total - payload_size;
+    const MutableBufferView room = output.writable(prefix);
+    assert(room.size() == prefix && "writable() must honour the requested size");
     std::uint8_t* cursor = room.data();
     encode_frame_header(encoded_header, cursor);
     cursor += RPC_FRAME_HEADER_SIZE;
@@ -827,13 +832,35 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
         cursor += method_name.size();
     }
 
-    if (!payload.empty()) {
-        std::memcpy(cursor, payload.data(), payload.size());
-        cursor += payload.size();
-    }
-
-    output.commit(total);
+    output.commit(prefix);
     return make_ok();
+}
+
+// Encodes a frame whole: the prefix first, then the body behind it. One buffer, one write,
+// which is what every caller except the reply path wants.
+inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadata& metadata,
+                                   BufferView service_name, BufferView method_name,
+                                   BufferView payload, Buffer& output,
+                                   std::size_t metadata_bound = RPC_METADATA_MAX_SIZE) {
+    const Expected<void> prefixed = encode_frame_prefix(header, metadata, service_name, method_name,
+                                                        payload.size(), output, metadata_bound);
+    if (!prefixed.has_value()) {
+        return prefixed.error();
+    }
+    output.append(payload);
+    return make_ok();
+}
+
+// Prefix only, without a metadata block: a header that asks for one is rejected rather
+// than silently cleared, so a caller that meant to send a deadline cannot lose it.
+inline Expected<void> encode_frame_prefix(const FrameHeader& header, BufferView service_name,
+                                          BufferView method_name, std::size_t payload_size,
+                                          Buffer& output) {
+    if (has_metadata_flag(header)) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    return encode_frame_prefix(header, FrameMetadata{}, service_name, method_name, payload_size,
+                               output);
 }
 
 // Encodes a frame without a metadata block. Rejects the HAS_METADATA flag rather

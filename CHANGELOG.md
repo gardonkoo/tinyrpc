@@ -11,6 +11,18 @@ numbers themselves are written down once, in
 
 ## [Unreleased]
 
+### Changed
+
+- A reply and a stream message now leave from the buffer the handler already filled. The
+  frame is written as a prefix queued in the connection plus the body where it lives, in one
+  scatter write, so the common path copies no payload at all; only a blocked or short write
+  falls back to copying the unwritten tail into the backlog. `Transport::write_scatter` is
+  the new seam, and a transport without scatter support of its own writes each part in
+  order.
+- Over TLS a frame below 1 KiB still leaves as one record: the record layer merges the parts
+  first, because a copy that small is cheaper than a second record's header, tag, cipher call
+  and send. A larger body keeps its own records rather than being copied to save one.
+
 ## [0.9.0] - 2026-12-14
 
 The first release a consumer can pin. Before this the tree carried `0.1.0` in CMake
