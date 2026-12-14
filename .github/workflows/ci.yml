@@ -1,9 +1,9 @@
 # Continuous integration.
 #
 # The gates mirror what proj.rules section 13 asks a change to pass: the unit
-# tests in Release, ASAN, TSAN and UBSAN, the fuzz entry points under honggfuzz,
-# plus the formatting, unused-include, standalone-header, clang-tidy, coverage and
-# consumed-install checks. The build itself is always driven through
+# tests in Release, in ASAN and UBSAN together, and in TSAN; the fuzz entry points
+# under honggfuzz; plus the formatting, unused-include, standalone-header,
+# clang-tidy, coverage and consumed-install checks. The build itself is always driven through
 # scripts/build.sh so a developer and CI configure the same way.
 #
 # Two details are runner specific and deliberate:
@@ -85,7 +85,12 @@ jobs:
         # The library is header-only, so a header that only GCC accepts is a
         # defect for half the users; both compilers run every mode.
         toolchain: [gcc, clang]
-        mode: [release, asan, tsan, ubsan]
+        # ASAN and UBSAN compose in one binary, which is how the fuzz mode has always
+        # built and what proj.rules allows, so they are one mode: six jobs carry the
+        # same four variants that used to need eight. The tests inside every mode run
+        # in parallel (scripts/build.sh), and TSAN stays on its own because it is the
+        # one sanitizer that cannot be combined with ASAN.
+        mode: [release, san, tsan]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -115,7 +120,7 @@ jobs:
       - name: Build and test
         run: |
           case "${{ matrix.mode }}" in
-            release|asan|ubsan)
+            release|san)
               bash scripts/build.sh --toolchain "${{ matrix.toolchain }}" "${{ matrix.mode }}"
               ;;
             tsan)

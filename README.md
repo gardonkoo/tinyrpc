@@ -105,6 +105,8 @@ scripts/build.sh
 scripts/build.sh asan
 scripts/build.sh tsan
 scripts/build.sh ubsan
+#ASAN and UBSAN in one binary, which is the mode CI uses for both
+scripts/build.sh san
 #Kernels that randomise the address space aggressively break the TSAN runtime
 #("unexpected memory mapping"); build and run under:
 #setarch $(uname - m) - R scripts / build.sh tsan
@@ -170,9 +172,11 @@ bash scripts/build.sh --toolchain clang asan   # build/clang/asan
 bash scripts/build.sh --toolchain gcc ubsan    # build/gcc/ubsan
 ```
 
-CI runs `release`, `asan`, `tsan` and `ubsan` under both compilers, and fuzzes the
-entry points under both as well: the engine drives an ordinary executable, so there
-is nothing compiler specific left in that gate.
+CI runs `release`, `san` (ASAN and UBSAN in one binary) and `tsan` under both
+compilers, and fuzzes the entry points under both as well: the engine drives an
+ordinary executable, so there is nothing compiler specific left in that gate. Every
+mode runs its cases in parallel, because the suite is one binary per test file over
+servers that all bind port 0.
 
 The core library is header only, so consuming code only needs:
 
