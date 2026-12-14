@@ -38,11 +38,15 @@ struct BackendNodeSpec {
     std::string host;
     std::uint16_t port = 0;
     std::uint32_t weight = 1;
+    // Empty means the row declares no zone. A strategy never treats such a node as the
+    // client's own, which is what keeps a table written before zones existed from
+    // claiming to be local to everyone.
+    std::string zone;
 };
 
-// What changed between two snapshots. `changed` carries weight-only changes on purpose:
-// a changed host is a different endpoint, so it arrives as removed + added rather than
-// as a mutation of a node whose pool is bound to the old address.
+// What changed between two snapshots. `changed` carries the placement attributes -- weight
+// and zone -- on purpose: a changed host is a different endpoint, so it arrives as removed
+// plus added rather than as a mutation of a node whose pool is bound to the old address.
 struct RegistryDelta {
     std::vector<BackendNodeSpec> added;
     std::vector<std::string> removed;
@@ -151,7 +155,8 @@ inline bool same_specs(const std::vector<BackendNodeSpec>& left,
     }
     for (std::size_t index = 0; index < left.size(); ++index) {
         if (left[index].name != right[index].name || left[index].host != right[index].host ||
-            left[index].port != right[index].port || left[index].weight != right[index].weight) {
+            left[index].port != right[index].port || left[index].weight != right[index].weight ||
+            left[index].zone != right[index].zone) {
             return false;
         }
     }
@@ -178,7 +183,9 @@ inline RegistryDelta diff_specs(const std::vector<BackendNodeSpec>* previous,
             delta.added.push_back(spec);
             continue;
         }
-        if (old->weight != spec.weight) {
+        // Weight and zone are placement attributes: the node keeps its pool and the
+        // channels already on it, so a change to either is applied to the node in place.
+        if (old->weight != spec.weight || old->zone != spec.zone) {
             delta.changed.push_back(spec);
         }
     }
@@ -195,12 +202,17 @@ inline RegistryDelta diff_specs(const std::vector<BackendNodeSpec>* previous,
 // A registry file that is re-read when its contents change, so a deploy edits a file
 // and the clients follow. Two shapes are accepted, picked by the first non-blank byte:
 //
-//   {"nodes": [{"name": "alpha", "host": "svc-a", "port": 9000, "weight": 1}]}
+//   {"nodes": [{"name": "alpha", "host": "svc-a", "port": 9000, "weight": 1,
+//               "zone": "eu-west"}]}
 //
 //   [node.alpha]
 //   host = svc-a
 //   port = 9000
 //   weight = 1
+//   zone = eu-west
+//
+// weight and zone are optional in both shapes. A row without a zone declares none, and an
+// undeclared zone is never the client's own; a row without a weight gets 1.
 //
 // Changes are found by comparing the parsed table with the last one, not by watching
 // mtime: a file rewritten twice inside one second has the same mtime at one-second
@@ -396,6 +408,12 @@ private:
             spec.weight = weight.value() == 0 ? 1 : static_cast<std::uint32_t>(weight.value());
         } else if (weight.error() != ErrorCode::CONFIG_KEY_NOT_FOUND) {
             return weight.error();
+        }
+        // Both shapes answer with an empty string for a field they do not have, so one
+        // lookup covers "declared" and "not declared".
+        spec.zone = std::string(string_field("zone"));
+        if (spec.zone.size() > REGISTRY_MAX_ZONE_LENGTH) {
+            return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
         }
         return spec;
     }

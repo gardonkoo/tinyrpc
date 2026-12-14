@@ -149,7 +149,7 @@ public:
             }
             for (const registry::BackendNodeSpec& spec : snapshot.value()) {
                 const Expected<void> added =
-                    add_node_locked(spec.name, spec.host, spec.port, spec.weight);
+                    add_node_locked(spec.name, spec.host, spec.port, spec.weight, spec.zone);
                 if (!added) {
                     // A table with one unusable line is still a table: the rest of the
                     // snapshot is worth having, and the line is in the log.
@@ -199,14 +199,14 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             for (const registry::BackendNodeSpec& spec : delta.added) {
                 const Expected<void> added =
-                    add_node_locked(spec.name, spec.host, spec.port, spec.weight);
+                    add_node_locked(spec.name, spec.host, spec.port, spec.weight, spec.zone);
                 if (!added) {
                     TINYRPC_LOG_WARN("registry node %s was refused: %s", spec.name.c_str(),
                                      to_string(added.error()).data());
                 }
             }
             for (const registry::BackendNodeSpec& spec : delta.changed) {
-                update_weight_locked(spec);
+                update_placement_locked(spec);
             }
             for (const std::string& removed : delta.removed) {
                 remove_nodes_locked(removed);
@@ -734,9 +734,8 @@ private:
     // address keeps the name the caller gave it; a name with several suffixes each node
     // with its address, because "alpha" naming three endpoints would make the metrics and
     // the logs unable to say which one failed.
-    // The zone is defaulted because the registry grammar has no field for it yet: a node
-    // that arrives through a table is registered without one, and an empty zone is never
-    // treated as the client's local zone by any strategy.
+    // The zone is defaulted rather than required: add_node() spells it out and a registry
+    // row may omit it, and an empty zone is never treated as the client's local one.
     Expected<void> add_node_locked(std::string name, const std::string& host, std::uint16_t port,
                                    std::uint32_t weight, std::string zone = {}) {
         const Expected<EndpointSet> resolved = resolver_.resolve(host, port);
@@ -801,14 +800,20 @@ private:
         return make_ok();
     }
 
-    // A weight change is the only in-place update a registry delta is allowed to make:
-    // host and port arrive as removed + added, because the pool is bound to an address.
-    void update_weight_locked(const registry::BackendNodeSpec& spec) {
+    // Weight and zone are the in-place updates a registry delta is allowed to make: host
+    // and port arrive as removed + added, because the pool is bound to an address.
+    void update_placement_locked(const registry::BackendNodeSpec& spec) {
         for (NodeSlot& slot : pools_) {
-            if (node_answers_to(*slot.node, spec.name)) {
-                slot.node->set_weight(spec.weight);
-                TINYRPC_LOG_INFO("node %s weight is now %u", slot.node->name().c_str(),
-                                 slot.node->weight());
+            if (!node_answers_to(*slot.node, spec.name)) {
+                continue;
+            }
+            slot.node->set_weight(spec.weight);
+            TINYRPC_LOG_INFO("node %s weight is now %u", slot.node->name().c_str(),
+                             slot.node->weight());
+            if (slot.node->zone() != spec.zone) {
+                slot.node->set_zone(spec.zone);
+                TINYRPC_LOG_INFO("node %s is now in zone %s", slot.node->name().c_str(),
+                                 slot.node->zone().c_str());
             }
         }
     }

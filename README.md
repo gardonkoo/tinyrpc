@@ -1154,7 +1154,7 @@ auto discovery = tinyrpc::registry::DnsRegistry::open(source).value();
 
 auto subscription = discovery->watch([&balancer](const tinyrpc::registry::RegistryDelta& delta) {
     for (const auto& spec : delta.added) {
-        (void)balancer.add_node({spec.name, spec.host, spec.port, spec.weight});
+        (void)balancer.add_node({spec.name, spec.host, spec.port, spec.weight, spec.zone});
     }
     for (const auto& name : delta.removed) {
         for (std::size_t i = 0; i < balancer.node_count(); ++i) {
@@ -1164,13 +1164,30 @@ auto subscription = discovery->watch([&balancer](const tinyrpc::registry::Regist
             }
         }
     }
-    // `changed` is weight only; a moved host arrives as removed + added.
+    // `changed` is weight and zone; a moved host arrives as removed + added.
 });
 ```
 
 `watch()` returns `Expected<Subscription>`; the handle is RAII and dropping it
 stops delivery, so a discovery that outlives its client delivers nothing
 rather than a dangling callback.
+
+A row may declare the zone it runs in, in either shape:
+
+```
+{"nodes": [{"name": "alpha", "host": "svc-a", "port": 9000, "weight": 1, "zone": "eu-west"}]}
+
+[node.alpha]
+host = svc-a
+port = 9000
+zone = eu-west
+```
+
+That is what makes the zone preference usable with discovery: the client says which zone it
+runs in, the table says where each replica runs, and nothing has to keep two lists in step. A
+row without a zone declares none, and an undeclared zone is never the client's own. A zone that
+moves while the client runs arrives as a `changed` entry and is applied to the node in place,
+because the endpoint is the same and its pool is still good.
 
 Every candidate address gets its own node named `name#0..#n` (a single
 address keeps the plain name), weights are inherited from the source record

@@ -85,6 +85,12 @@ public:
     // because a pool is bound to an address.
     void set_weight(std::uint32_t weight) noexcept { weight_ = weight == 0 ? 1 : weight; }
 
+    // A registry may move a replica between zones while the client runs, so the zone is
+    // mutable for the same reason the weight is. The effect on a keyed strategy is
+    // immediate, because the score folds the zone in -- which is the point of moving the
+    // replica in the first place.
+    void set_zone(std::string zone) { zone_ = std::move(zone); }
+
     void report_success() {
         consecutive_failures_ = 0;
         isolated_ = false;

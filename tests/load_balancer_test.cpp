@@ -424,6 +424,26 @@ TEST(ZoneTest, AnUndeclaredZoneIsNeverTheLocalOne) {
     }
 }
 
+TEST(ZoneTest, MovesAReplicaInPlace) {
+    RoundRobinLoadBalancer balancer;
+    // The far replica goes in first and the unzoned one second, so that the turn order says
+    // which of the two a policy that cannot honour the zone falls back to.
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("far-1", "us-east")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_node("one")).has_value());
+    balancer.set_zone_policy(ZonePolicy{"eu-west", false});
+
+    // Nothing declares eu-west yet, so the choice crosses zones and takes the first turn.
+    EXPECT_EQ(balancer.select(0).value()->name(), "far-1");
+
+    // A registry moves the replica without replacing it, and the preference follows at once:
+    // only the moved node is left in the zone, whatever the turn order was.
+    balancer.node_at(1)->set_zone("eu-west");
+    EXPECT_EQ(balancer.node_at(1)->zone(), "eu-west");
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        EXPECT_EQ(balancer.select(0).value()->name(), "one");
+    }
+}
+
 TEST(ZoneTest, AppliesToTheKeyedStrategyToo) {
     ConsistentHashLoadBalancer balancer;
     ASSERT_TRUE(balancer.add_node(make_zoned_node("local-1", "eu-west")).has_value());

@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 
@@ -56,27 +57,75 @@ TEST(RegistryTest, AStaticTableAnswersWithWhatItWasBuiltFrom) {
 }
 
 TEST(RegistryTest, ReadsTheJsonShape) {
-    const tinyrpc::Expected<std::vector<BackendNodeSpec>> parsed =
-        FileRegistry::parse(R"({"nodes":[{"name":"alpha","host":"svc-a","port":9000},)"
-                            R"({"name":"beta","host":"10.0.0.2","port":9001,"weight":3}]})");
+    const tinyrpc::Expected<std::vector<BackendNodeSpec>> parsed = FileRegistry::parse(
+        R"({"nodes":[{"name":"alpha","host":"svc-a","port":9000},)"
+        R"({"name":"beta","host":"10.0.0.2","port":9001,"weight":3,"zone":"eu-west"}]})");
     ASSERT_TRUE(parsed.has_value());
     ASSERT_EQ(parsed.value().size(), 2U);
     EXPECT_EQ(parsed.value()[0].host, "svc-a");
     EXPECT_EQ(parsed.value()[0].weight, 1U);
+    // A row that says nothing about its zone declares none, rather than inheriting one.
+    EXPECT_TRUE(parsed.value()[0].zone.empty());
     EXPECT_EQ(parsed.value()[1].port, 9001);
     EXPECT_EQ(parsed.value()[1].weight, 3U);
+    EXPECT_EQ(parsed.value()[1].zone, "eu-west");
+}
+
+TEST(RegistryTest, AZoneChangeArrivesAsAPlacementChange) {
+    const std::string path = ::testing::TempDir() + "/tinyrpc_registry_zone.ini";
+    {
+        std::ofstream file(path, std::ios::trunc);
+        file << "[node.alpha]\nhost = 127.0.0.1\nport = 9000\nzone = eu-west\n";
+    }
+    const tinyrpc::Expected<std::shared_ptr<FileRegistry>> opened = FileRegistry::open(path, 20);
+    ASSERT_TRUE(opened.has_value());
+
+    std::mutex mutex;
+    std::vector<RegistryDelta> deltas;
+    tinyrpc::Expected<Subscription> subscription =
+        opened.value()->watch([&mutex, &deltas](const RegistryDelta& delta) {
+            std::lock_guard<std::mutex> lock(mutex);
+            deltas.push_back(delta);
+        });
+    ASSERT_TRUE(subscription.has_value());
+
+    // The replica moves rack and not address, so the caller should see one placement change
+    // and no node leaving the table: a node that left would take its pool with it.
+    {
+        std::ofstream file(path, std::ios::trunc);
+        file << "[node.alpha]\nhost = 127.0.0.1\nport = 9000\nzone = eu-central\n";
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool saw_move = false;
+    while (std::chrono::steady_clock::now() < deadline && !saw_move) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const RegistryDelta& delta : deltas) {
+            for (const BackendNodeSpec& spec : delta.changed) {
+                if (spec.name == "alpha" && spec.zone == "eu-central") {
+                    saw_move = true;
+                    EXPECT_TRUE(delta.added.empty());
+                    EXPECT_TRUE(delta.removed.empty());
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(saw_move);
 }
 
 TEST(RegistryTest, ReadsTheIniShape) {
     const tinyrpc::Expected<std::vector<BackendNodeSpec>> parsed = FileRegistry::parse(
         "[node.alpha]\nhost = svc-a\nport = 9000\n\n[node.beta]\nhost = 10.0.0.2\n"
-        "port = 9001\nweight = 4\n");
+        "port = 9001\nweight = 4\nzone = us-east\n");
     ASSERT_TRUE(parsed.has_value());
     ASSERT_EQ(parsed.value().size(), 2U);
     EXPECT_EQ(parsed.value()[0].name, "alpha");
     EXPECT_EQ(parsed.value()[0].weight, 1U);
+    EXPECT_TRUE(parsed.value()[0].zone.empty());
     EXPECT_EQ(parsed.value()[1].name, "beta");
     EXPECT_EQ(parsed.value()[1].weight, 4U);
+    EXPECT_EQ(parsed.value()[1].zone, "us-east");
 }
 
 TEST(RegistryTest, RefusesADocumentItCannotTurnIntoNodes) {
@@ -94,6 +143,12 @@ TEST(RegistryTest, RefusesADocumentItCannotTurnIntoNodes) {
     // A section that is not a node section says the file is not what it claims to be.
     EXPECT_EQ(FileRegistry::parse("[server]\nhost = h\nport = 1\n").error(),
               ErrorCode::CONFIG_PARSE_ERROR);
+    // A zone is a label, and one that runs past the bound is a mistake in the table.
+    const std::string long_zone(tinyrpc::REGISTRY_MAX_ZONE_LENGTH + 1, 'z');
+    EXPECT_EQ(FileRegistry::parse(R"({"nodes":[{"name":"a","host":"h","port":1,"zone":")" +
+                                  long_zone + R"("}]})")
+                  .error(),
+              ErrorCode::CONFIG_VALUE_OUT_OF_RANGE);
 }
 
 TEST(RegistryTest, AChangedFileArrivesAsADelta) {
