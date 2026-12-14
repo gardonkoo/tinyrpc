@@ -1031,10 +1031,41 @@ balancer.report_failure(**node, now_ms);             // isolates after the thres
 `BackendNode` tracks consecutive failures and an isolation deadline. Once the
 failure threshold is reached the node is skipped by every strategy; when the
 isolation window elapses it becomes selectable again and that attempt acts as
-the probe, restoring it on success or isolating it again on failure. Three
+the probe, restoring it on success or isolating it again on failure. Four
 strategies are provided: `RoundRobinLoadBalancer`, `RandomLoadBalancer` (seed
-injectable) and `WeightedRoundRobinLoadBalancer` (smooth weighted round robin).
-The node count is capped by `CLIENT_MAX_BACKEND_NODE_COUNT`.
+injectable), `WeightedRoundRobinLoadBalancer` (smooth weighted round robin) and
+`P2CLoadBalancer`. The node count is capped by `CLIENT_MAX_BACKEND_NODE_COUNT`.
+
+### Power of two choices over measured latency
+
+A node also carries what the client measured on it: an exponentially weighted
+average of the call latency, and a gauge of calls that were handed to it and
+have not reported back yet. `P2CLoadBalancer` draws two distinct nodes and takes
+the better one, where better means the lower `ewma_latency_us * (inflight + 1)`:
+
+```cpp
+tinyrpc::governance::P2CLoadBalancer balancer;   // seed injectable, like Random
+auto node = balancer.select(now_ms);             // counts one attempt on the node
+const auto started = std::chrono::steady_clock::now();
+auto outcome = call(**node);
+const auto spent = std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - started);
+balancer.report_latency(**node, static_cast<std::uint64_t>(spent.count()));
+if (outcome) {
+    balancer.report_success(**node);             // closes the attempt
+} else {
+    balancer.report_failure(**node, now_ms);     // closes it and counts the failure
+}
+```
+
+Two choices instead of one best node is what stops a stampede: a node nobody has
+measured yet looks fast, and a strategy that always picked the minimum would send
+every client there at once. Reporting the pair `select` / `report_*` is what keeps
+`inflight` honest; a call that never reports has its attempt written off after
+`CLIENT_ATTEMPT_IDLE_RESET_MS`, so a lost report cannot make a healthy node look
+permanently busy. The average decays by `CLIENT_LATENCY_EWMA_DECAY_PERCENT` per
+sample and one sample is clamped to `CLIENT_MAX_LATENCY_SAMPLE_US`, which keeps a
+single hung call from defining a node.
 
 ### Service discovery
 
@@ -1164,6 +1195,29 @@ carries an idempotency key or was marked repeatable with `make_idempotent_marker
 The backoff is full jitter over `50 ms x 2^n` capped at 500 ms, and both the jitter and the
 sleep are injectable through `RetryHooks` so a test asserts the schedule instead of
 waiting it out.
+
+### A retry budget
+
+`max_attempts` bounds one call, not the client: a hundred calls failing at once still
+multiply the load a struggling backend sees by three. `RetryBudget` is the bound on that
+amplification, a token bucket shared by every retry link of one client — a retry spends a
+token, a call that returns earns a fraction of one, and retries stop once the balance
+reaches the reserve:
+
+```cpp
+auto budget = std::make_shared<tinyrpc::rpc::RetryBudget>();
+// A retry costs one token; a success earns 10% of one; the last half of the
+// bucket is a reserve retries may not spend. All three are RetryBudgetPolicy.
+channel.add_link(tinyrpc::rpc::make_retry_interceptor(policy, hooks, budget));
+
+budget->available_tokens();   // what is left, in whole tokens
+budget->reset();              // back to the ceiling
+```
+
+Without a budget the policy is the only bound, which is what a single channel wants; with
+one, a client whose calls succeed keeps its ability to retry and a client failing
+everywhere loses it, which is the direction that matters — the failing client is the one
+whose retries do harm.
 
 `make_idempotency_interceptor` replays the first successful answer for a repeated
 `(service, method, key)` within `IdempotencyStore::Options::ttl`, keeping at most

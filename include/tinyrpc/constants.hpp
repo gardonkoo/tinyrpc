@@ -244,6 +244,26 @@ inline constexpr std::uint32_t CLIENT_ISOLATION_WINDOW_MS = 5000;
 inline constexpr std::uint32_t CLIENT_FAILURE_THRESHOLD = 3;
 inline constexpr std::uint32_t CLIENT_MAX_REQUEST_ID = 0x7FFFFFFFU;
 
+// Load balancing state. The decay is the weight a new sample carries in the latency average,
+// in percent: 20 keeps roughly the last five observations, which is short enough to notice a
+// node that turned slow and long enough not to chase one slow call.
+inline constexpr std::uint32_t CLIENT_LATENCY_EWMA_DECAY_PERCENT = 20;
+// A call that was handed a node and never reported back would leave that node looking busy
+// forever, so an attempt older than this is written off.
+inline constexpr std::uint32_t CLIENT_ATTEMPT_IDLE_RESET_MS = 60000;
+// Upper bound on one latency sample, so a hung call cannot dominate the average (one minute).
+inline constexpr std::uint64_t CLIENT_MAX_LATENCY_SAMPLE_US = 60000000ULL;
+
+// ---------------------------------------------------------------------------
+// Retry budget
+// ---------------------------------------------------------------------------
+// A retry costs one token and a successful call earns a fraction of one, so the client can
+// only amplify itself by the ratio it is configured with. The floor is where retries stop:
+// the last stretch of the bucket is a reserve, not something one burst can spend.
+inline constexpr std::uint32_t RETRY_BUDGET_MAX_TOKENS = 100;
+inline constexpr std::uint32_t RETRY_BUDGET_TOKEN_RATIO_PERCENT = 10;
+inline constexpr std::uint32_t RETRY_BUDGET_FLOOR_PERCENT = 50;
+
 // ---------------------------------------------------------------------------
 // Discovery: name resolution and registry
 // ---------------------------------------------------------------------------

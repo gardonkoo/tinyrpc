@@ -12,9 +12,11 @@
 
 namespace {
 
+using tinyrpc::CLIENT_ATTEMPT_IDLE_RESET_MS;
 using tinyrpc::ErrorCode;
 using tinyrpc::governance::BackendNode;
 using tinyrpc::governance::HealthPolicy;
+using tinyrpc::governance::P2CLoadBalancer;
 using tinyrpc::governance::RandomLoadBalancer;
 using tinyrpc::governance::RoundRobinLoadBalancer;
 using tinyrpc::governance::WeightedRoundRobinLoadBalancer;
@@ -155,6 +157,126 @@ TEST(LoadBalancerTest, NodeIndexLookupIsBoundsChecked) {
     ASSERT_NE(balancer.node_at(0), nullptr);
     EXPECT_EQ(balancer.node_at(0)->port(), 9000);
     EXPECT_EQ(balancer.node_at(1), nullptr);
+}
+
+TEST(BackendNodeTest, LatencySamplesBlendWithTheConfiguredDecay) {
+    BackendNode node = make_node("a");
+    EXPECT_EQ(node.ewma_latency_us(), 0U);
+
+    // The first sample is the average: there is nothing to blend it with yet.
+    node.observe_latency(1000);
+    EXPECT_EQ(node.ewma_latency_us(), 1000U);
+
+    // A second sample moves the average by the decay only.
+    const std::uint64_t decay = tinyrpc::CLIENT_LATENCY_EWMA_DECAY_PERCENT;
+    node.observe_latency(6000);
+    EXPECT_EQ(node.ewma_latency_us(), (1000U * (100U - decay) + 6000U * decay) / 100U);
+}
+
+TEST(BackendNodeTest, AnOutlierSampleIsClamped) {
+    BackendNode node = make_node("a");
+    node.observe_latency(tinyrpc::CLIENT_MAX_LATENCY_SAMPLE_US * 10);
+    EXPECT_EQ(node.ewma_latency_us(), tinyrpc::CLIENT_MAX_LATENCY_SAMPLE_US);
+}
+
+TEST(BackendNodeTest, AnAbandonedAttemptExpires) {
+    BackendNode node = make_node("a");
+    node.begin_attempt(0);
+    EXPECT_EQ(node.inflight(), 1U);
+
+    node.expire_attempts(CLIENT_ATTEMPT_IDLE_RESET_MS - 1);
+    EXPECT_EQ(node.inflight(), 1U);
+
+    node.expire_attempts(CLIENT_ATTEMPT_IDLE_RESET_MS);
+    EXPECT_EQ(node.inflight(), 0U);
+}
+
+TEST(P2CTest, PrefersTheFasterNode) {
+    P2CLoadBalancer balancer(7);
+    ASSERT_TRUE(balancer.add_node(make_node("slow")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_node("fast")).has_value());
+    balancer.report_latency(*balancer.node_at(0), 5000);
+    balancer.report_latency(*balancer.node_at(1), 200);
+
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        auto selected = balancer.select(0);
+        ASSERT_TRUE(selected.has_value());
+        EXPECT_EQ(selected.value()->name(), "fast");
+        balancer.report_success(*selected.value());
+    }
+    EXPECT_EQ(balancer.name(), "p2c_ewma");
+}
+
+TEST(P2CTest, SteersAwayFromACongestedNode) {
+    P2CLoadBalancer balancer(11);
+    ASSERT_TRUE(balancer.add_node(make_node("a")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_node("b")).has_value());
+    // Equal averages, so the only difference is how many calls each one already has.
+    balancer.report_latency(*balancer.node_at(0), 1000);
+    balancer.report_latency(*balancer.node_at(1), 1000);
+
+    BackendNode* first = balancer.select(0).value();
+    EXPECT_EQ(first->inflight(), 1U);
+
+    // Two candidates, so the pair is always both of them and the free node wins.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        BackendNode* next = balancer.select(0).value();
+        EXPECT_NE(next, first);
+        EXPECT_EQ(next->inflight(), 1U);
+        balancer.report_success(*next);
+    }
+    EXPECT_EQ(first->inflight(), 1U);
+
+    balancer.report_success(*first);
+    EXPECT_EQ(first->inflight(), 0U);
+}
+
+TEST(P2CTest, SpreadsAcrossNodesWithNothingToChooseBetween) {
+    P2CLoadBalancer balancer(3);
+    ASSERT_TRUE(balancer.add_node(make_node("a")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_node("b")).has_value());
+    balancer.report_latency(*balancer.node_at(0), 1000);
+    balancer.report_latency(*balancer.node_at(1), 1000);
+
+    std::map<std::string, int> picks;
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        BackendNode* selected = balancer.select(0).value();
+        ++picks[selected->name()];
+        balancer.report_success(*selected);
+    }
+    // A tie is broken by the first draw, not by index, so both nodes see traffic.
+    EXPECT_GT(picks["a"], 0);
+    EXPECT_GT(picks["b"], 0);
+}
+
+TEST(P2CTest, HandlesASingleNode) {
+    P2CLoadBalancer balancer(5);
+    ASSERT_TRUE(balancer.add_node(make_node("only")).has_value());
+    BackendNode* first = balancer.select(0).value();
+    EXPECT_EQ(first->name(), "only");
+    EXPECT_EQ(first->inflight(), 1U);
+    BackendNode* second = balancer.select(0).value();
+    EXPECT_EQ(second, first);
+    EXPECT_EQ(second->inflight(), 2U);
+    balancer.report_failure(*second, 0);
+    EXPECT_EQ(second->inflight(), 1U);
+}
+
+TEST(P2CTest, SkipsIsolatedNodes) {
+    P2CLoadBalancer balancer(13);
+    ASSERT_TRUE(balancer.add_node(make_node("a")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_node("b")).has_value());
+    BackendNode* isolated = balancer.node_at(0);
+    for (std::uint32_t attempt = 0; attempt < tinyrpc::CLIENT_FAILURE_THRESHOLD; ++attempt) {
+        balancer.report_failure(*isolated, 0);
+    }
+    ASSERT_TRUE(isolated->isolated());
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        auto selected = balancer.select(10);
+        ASSERT_TRUE(selected.has_value());
+        EXPECT_EQ(selected.value()->name(), "b");
+        balancer.report_success(*selected.value());
+    }
 }
 
 }  // namespace

@@ -84,6 +84,58 @@ public:
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Load: what the client measured here, and how much of it is busy right now.
+    // -----------------------------------------------------------------------
+
+    // Exponentially weighted average of the call latency observed on this node, in
+    // microseconds. Zero means nothing has been measured yet: a node the client has never
+    // called is an unknown, not a fast one, and the strategies that read this treat it as
+    // worth one exploratory call.
+    std::uint64_t ewma_latency_us() const noexcept { return ewma_latency_us_; }
+
+    // Calls this node was handed and that have not reported back yet.
+    std::uint32_t inflight() const noexcept { return inflight_; }
+
+    // One latency sample, blended with the configured decay. A sample is clamped rather than
+    // rejected: a call that took a minute is a real observation, it just must not swamp the
+    // average of a node whose other calls take a millisecond.
+    void observe_latency(std::uint64_t latency_us) noexcept {
+        const std::uint64_t sample =
+            latency_us > CLIENT_MAX_LATENCY_SAMPLE_US ? CLIENT_MAX_LATENCY_SAMPLE_US : latency_us;
+        if (ewma_latency_us_ == 0) {
+            ewma_latency_us_ = sample;
+            return;
+        }
+        const std::uint64_t decay =
+            CLIENT_LATENCY_EWMA_DECAY_PERCENT > 100 ? 100 : CLIENT_LATENCY_EWMA_DECAY_PERCENT;
+        ewma_latency_us_ = (ewma_latency_us_ * (100ULL - decay) + sample * decay) / 100ULL;
+    }
+
+    // The balancer counts an attempt when it hands the node out and closes it on the report,
+    // so inflight is a gauge of calls in progress rather than a total.
+    void begin_attempt(std::uint64_t now_ms) noexcept {
+        if (inflight_ < UINT32_MAX) {
+            ++inflight_;
+        }
+        last_attempt_ms_ = now_ms;
+    }
+
+    void end_attempt() noexcept {
+        if (inflight_ > 0) {
+            --inflight_;
+        }
+    }
+
+    // Writes off attempts a caller never reported, so a leaked count cannot make a healthy
+    // node look permanently busy.
+    void expire_attempts(std::uint64_t now_ms) noexcept {
+        if (inflight_ != 0 && now_ms >= last_attempt_ms_ &&
+            now_ms - last_attempt_ms_ >= CLIENT_ATTEMPT_IDLE_RESET_MS) {
+            inflight_ = 0;
+        }
+    }
+
 private:
     std::string name_;
     std::string host_;
@@ -93,6 +145,9 @@ private:
     bool isolated_ = false;
     bool draining_ = false;
     std::uint64_t isolated_until_ms_ = 0;
+    std::uint64_t ewma_latency_us_ = 0;
+    std::uint32_t inflight_ = 0;
+    std::uint64_t last_attempt_ms_ = 0;
 };
 
 // Strategy base class. select() returns a non-owning pointer into the pool;
@@ -154,11 +209,24 @@ public:
         return candidates[index % candidates.size()];
     }
 
+    // Both reports close the attempt the strategy opened when it handed the node out; a strategy
+    // that does not count attempts leaves the gauge at zero and this is a no-op.
     void report_failure(BackendNode& node, std::uint64_t now_ms) {
+        node.end_attempt();
         node.report_failure(now_ms, policy_);
     }
 
-    void report_success(BackendNode& node) { node.report_success(); }
+    void report_success(BackendNode& node) {
+        node.end_attempt();
+        node.report_success();
+    }
+
+    // One latency sample for a node, taken by whoever timed the call. Kept separate from
+    // report_success() because success and speed are different observations: a call can fail
+    // slowly or succeed slowly, and the average is about how long the node takes.
+    void report_latency(BackendNode& node, std::uint64_t latency_us) {
+        node.observe_latency(latency_us);
+    }
 
     // Takes a draining node out of the selectable set without freeing it. Tables published
     // before this call still point at the node, and a reader that loaded one keeps it
@@ -257,6 +325,73 @@ protected:
 
 private:
     std::unordered_map<const BackendNode*, std::int64_t> current_;
+};
+
+// Power of two choices over the latency the client measured: two candidates are drawn at
+// random and the better one wins. The score is the average latency multiplied by the calls
+// already in flight, so a fast node that already has a queue loses to a slower one that is
+// free.
+//
+// Two random choices instead of one best node is what keeps the strategy from stampeding: an
+// unmeasured node looks fast, every client picks it, and a "least loaded" balancer would send
+// them all there; picking between two bounds how far the herd can move at once.
+class P2CLoadBalancer : public LoadBalancer {
+public:
+    explicit P2CLoadBalancer(std::uint32_t seed = std::random_device{}(),
+                             HealthPolicy policy = HealthPolicy{})
+        : LoadBalancer(policy), engine_(seed) {}
+
+    std::string_view name() const noexcept override { return "p2c_ewma"; }
+
+protected:
+    std::size_t pick(const std::vector<BackendNode*>& candidates, std::uint64_t now_ms) override {
+        for (BackendNode* candidate : candidates) {
+            candidate->expire_attempts(now_ms);
+        }
+        std::size_t chosen = 0;
+        if (candidates.size() > 1) {
+            std::uniform_int_distribution<std::size_t> distribution(0, candidates.size() - 1);
+            const std::size_t first = distribution(engine_);
+            std::size_t second = distribution(engine_);
+            if (second == first) {
+                second = (second + 1) % candidates.size();
+            }
+            chosen = better(candidates[first], candidates[second], first, second);
+        }
+        candidates[chosen]->begin_attempt(now_ms);
+        return chosen;
+    }
+
+private:
+    // A node with no measurement yet scores as one microsecond: it is worth trying, and the
+    // in-flight multiplier still keeps a crowd from arriving at once.
+    static std::uint64_t score(const BackendNode* node) noexcept {
+        const std::uint64_t latency = node->ewma_latency_us() == 0 ? 1 : node->ewma_latency_us();
+        return latency * (static_cast<std::uint64_t>(node->inflight()) + 1);
+    }
+
+    // Ties go to fewer calls in flight, then to the lower average. A complete tie keeps the first
+    // draw rather than the lower index: breaking it by index would send every call to the first
+    // node whenever two nodes are equally good, which is the one case round robin would have
+    // handled better.
+    static std::size_t better(const BackendNode* first, const BackendNode* second,
+                              std::size_t first_index, std::size_t second_index) noexcept {
+        const std::uint64_t first_score = score(first);
+        const std::uint64_t second_score = score(second);
+        if (first_score != second_score) {
+            return first_score < second_score ? first_index : second_index;
+        }
+        if (first->inflight() != second->inflight()) {
+            return first->inflight() < second->inflight() ? first_index : second_index;
+        }
+        if (first->ewma_latency_us() != second->ewma_latency_us()) {
+            return first->ewma_latency_us() < second->ewma_latency_us() ? first_index
+                                                                        : second_index;
+        }
+        return first_index;
+    }
+
+    std::mt19937 engine_;
 };
 
 }  // namespace tinyrpc::governance

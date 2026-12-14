@@ -29,6 +29,23 @@ numbers themselves are written down once, in
   different packages are `IDL_DUPLICATE_SYMBOL`. `parse_idl` keeps its single-document
   meaning, where an `import` without a loader is `IDL_IMPORT_FAILED`; `idlc` now uses the
   file entry point, so a schema split across files generates one header like a single file.
+- `P2CLoadBalancer`: power of two choices over the latency the client measured. A node now
+  carries an exponentially weighted average of its call latency (`CLIENT_LATENCY_EWMA_DECAY_PERCENT`
+  per sample, one sample clamped to `CLIENT_MAX_LATENCY_SAMPLE_US`) and a gauge of calls handed
+  to it that have not reported back; the strategy draws two distinct nodes and takes the lower
+  `ewma_latency_us * (inflight + 1)`, so a fast node that already has a queue loses to a slower
+  one that is free. Two choices rather than one best node is what bounds a stampede onto a node
+  nobody has measured yet. `select()` counts an attempt and `report_success()` /
+  `report_failure()` close it; an attempt nobody reported is written off after
+  `CLIENT_ATTEMPT_IDLE_RESET_MS`, so a lost report cannot make a healthy node look busy.
+  `report_latency()` takes the sample, because how long a node takes and whether the call
+  succeeded are different observations.
+- `RetryBudget`, a token bucket shared by the retry links of one client: a retry spends a
+  token, a call that returns earns `token_ratio_percent` of one (default 10%), and retries stop
+  at `floor_percent` of the ceiling (default half) so the reserve is not spendable by one burst.
+  `make_retry_interceptor` takes an optional budget as its third argument and asks it before
+  every repeat; a denied retry returns the failure as it stands. That is the bound on retry
+  amplification across calls, which `max_attempts` (one call) cannot express.
 - Per-stream byte window. A peer that advertises `RPC_FEATURE_STREAM_WINDOW` is flow
   controlled: the side that consumes grants credit in `STREAM_WINDOW_UPDATE` frames as it
   reads, and the side that produces waits for that credit in `send()` instead of queueing
