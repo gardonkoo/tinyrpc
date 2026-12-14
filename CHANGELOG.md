@@ -1,0 +1,144 @@
+# Changelog
+
+All notable changes to tinyrpc are recorded here, one section per release, newest
+first.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The
+version rules — what a major, minor and patch release may change, and what counts as
+the public interface — are in [docs/release_policy.md](docs/release_policy.md). The
+numbers themselves are written down once, in
+[include/tinyrpc/version.hpp](include/tinyrpc/version.hpp).
+
+## [Unreleased]
+
+## [0.9.0] - 2026-12-14
+
+The first release a consumer can pin. Before this the tree carried `0.1.0` in CMake
+only, had no tag, and no changelog, so there was nothing to state compatibility
+against; from here the header tree, the packaged CMake config and the tag all report
+the same number.
+
+### Added
+
+**Transport and protocol**
+
+- Frame codec with a fixed 20 byte header, hard limits on total frame size, payload
+  size and name lengths, layered validation before the payload is read, and
+  `RpcStatus` mapping for every failure.
+- Edge triggered epoll reactor with `eventfd` wakeup, bounded read and write buffers,
+  inline writes with `EPOLLOUT` fallback, and per-connection incremental decoding.
+- Multi reactor server: one listener, connections handed to reactors round robin, one
+  immutable service table behind an atomic pointer.
+- Protocol negotiation on connect: version range plus feature bits in the `PING`
+  payload, negotiated once per connection.
+
+**Streaming**
+
+- Server, client and bidirectional streams over `STREAM_START` / `STREAM_MESSAGE` /
+  `STREAM_END`: blocking `recv` / `send` / `finish` / `fail` / `cancel`, half close in
+  either direction, per connection and per stream byte caps, bounded receive queue and
+  a deadline timer.
+- Mixed services (`register_mixed_service`) that answer unary calls and stream under
+  one service name, and generated stubs that bind streaming methods through
+  `register_with`.
+- Streams run the same interceptor chain as calls, take one rate limiter token, hold a
+  pool lease for their lifetime, and report their outcome to the breaker and the
+  balancer when they close.
+
+**IDL and code generation**
+
+- Hand written IDL lexer and recursive descent parser for `package`, `message`,
+  `enum`, `service`, `map<K, V>`, `oneof`, field options and `stream` markers, with two
+  phase descriptor construction and typed validation errors.
+- Descriptor driven message codec covering all scalar types, nested messages, packed
+  and unpacked repeated fields, maps and oneof, with unknown field skipping and limits
+  on depth, element counts and string size.
+- `idlc` emits typed structs, client stubs, server interfaces and dispatchers, and a
+  built-in reflection service is available behind `TINYRPC_ENABLE_REFLECTION`.
+
+**Security**
+
+- TLS record layer with two backends — OpenSSL and mbedTLS — both built into the
+  binary when the switch is on, with the backend chosen at run time by configuration
+  or by name through the provider registry. Mutual TLS is supported
+  (`TINYRPC_TLS_REQUIRE_CLIENT_CERT`, `TINYRPC_TLS_VERIFY_PEER`).
+- Optional TLS on the admin plane as well as the RPC plane; a non-loopback admin bind
+  requires TLS or an explicit plaintext opt-in.
+- Authorization and audit: per-method identity checks, an audit trail that records
+  caller identity, method and outcome, and a bearer token guard for the admin plane.
+
+**Governance**
+
+- Rate limiter (token bucket with fractional cost), per-identity quotas, per-service
+  worker isolation, and accept weighting driven by reactor load.
+- Circuit breaker with a single half-open probe, backend health isolation with timed
+  recovery probes, and round robin, random and smooth weighted round robin selection
+  under a node count cap. Least-in-flight, latency EWMA and consistent hashing are not
+  implemented yet, and neither is zone or locality awareness.
+- Payload compression: zstd, lz4 and gzip behind `TINYRPC_ENABLE_COMPRESSION`, selected
+  per request with a size threshold, plus decompression limits.
+
+**Observability and operations**
+
+- Counter / gauge / histogram registry with Prometheus rendering, published from the
+  server and labeled by listening endpoint.
+- Tracing: one span per request, a trace-id hash sampler, `LineExporter`, a hand encoded
+  OTLP/HTTP exporter, and a batching exporter on its own thread with a bounded queue.
+- Admin HTTP plane with `/health`, `/ready`, `/metrics` and `GET` / `POST`
+  `/admin/config` (allowlist, range validation, read-only keys, versioned snapshots and
+  a change callback), plus a `/ready` probe that turns `503` as soon as `drain()`
+  begins.
+- Service discovery: `FileRegistry` (mtime-triggered reload) and `DnsRegistry`
+  (periodic re-expansion), both publishing added / removed / reweighted deltas to
+  watchers.
+- Synchronous HTTP client with chunked response framing, `Content-Length`, keep-alive
+  reuse, DNS resolution through the shared resolver and an optional TLS context; the
+  admin HTTP server serves several requests per connection with an idle reaper.
+
+**Runtime**
+
+- Async logger on a bounded multi-producer lock-free queue with batch drains, atomic
+  level hot swap, size based rotation, and a `TINYRPC_LOG_DISABLE` no-op build.
+- Thread pool with soft growth, idle reclaim, fast failure on a full queue and
+  per-pool metrics; fixed block memory pool with double-release detection; move-only
+  connection pool leases; hashed timing wheel.
+- Request payloads are pinned rather than copied out of the connection read buffer
+  (`Buffer::pin`), so a worker reads the bytes the socket read; a lender detaches when
+  it needs to compact or grow under a live share.
+
+**Packaging**
+
+- `conanfile.py`: a Conan 2 recipe for the header-only core. It reads the version out of
+  `include/tinyrpc/version.hpp`, rejects any `os` other than Linux in `validate()`,
+  switches off tests, benchmarks, fuzz, `idlc`, compression and TLS, packages through the
+  project's own `install()` rules so a Conan consumer and a CMake consumer get the same
+  files, and pins `CMAKE_INSTALL_LIBDIR` to `lib`.
+- `scripts/check_conan.sh` and `scripts/conan-consumer/`: create the package, resolve it
+  from a generated `conanfile.txt`, build a consumer against
+  `find_package(tinyrpc 0.9 CONFIG)`, run it, and assert the installed layout — headers,
+  CMake config and version file, the license — and that the package carries no archives.
+  A Conan job in CI runs this on every change.
+
+### Changed
+
+- Project version is `0.9.0` and is read by CMake from `include/tinyrpc/version.hpp`,
+  so the installed `tinyrpcConfigVersion.cmake` cannot disagree with the headers.
+- `project(tinyrpc VERSION ...)` no longer hardcodes a number; the header is the single
+  source of truth, and `scripts/check_version.sh` holds the changelog and the release
+  tag to it.
+
+### Known limitations
+
+This release is pre 1.0 and is honest about what is missing. There is no HTTP/2 and no
+gRPC interop, so `grpcurl`, Envoy and service meshes cannot talk to it; there is no
+second language SDK; the platform is Linux only (epoll, POSIX); and there is no soak,
+fault injection or benchmark-threshold gate in CI, only the unit, sanitizer, fuzz and
+static analysis jobs that exist today.
+
+Packaging is partial on purpose: a Conan 2 recipe ships and CI builds and consumes it, but
+it carries the header-only core without compression or TLS, and it is not published to any
+Conan remote, so a consumer still runs `conan create` against the tag. There is no vcpkg
+port. docs/release_policy.md states the boundary.
+
+[Unreleased]: https://github.com/gardonkoo/tinyrpc/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/gardonkoo/tinyrpc/releases/tag/v0.9.0

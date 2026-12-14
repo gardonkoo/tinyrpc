@@ -28,8 +28,39 @@ endif()
 # C is enabled for the optional compression component only: zlib and lz4 are C, and the
 # archive built from their sources cannot be declared before the language is on. The core
 # stays header-only C++, so a build that leaves compression off never compiles a C file.
+#The version is written down once, in the header a consumer can read at compile
+#time, and this file reads it back out. A package that reports one version in
+#tinyrpcConfigVersion.cmake and another in version.hpp is a packaging bug nobody
+#notices until an install is consumed, so the two are kept in step by construction
+#instead of by a note in a document.scripts/check_version.sh holds the changelog and
+#the release tag to the same numbers.
+set(_tinyrpc_version_header "${CMAKE_CURRENT_SOURCE_DIR}/include/tinyrpc/version.hpp")
+if(NOT EXISTS "${_tinyrpc_version_header}")
+    message(FATAL_ERROR "missing ${_tinyrpc_version_header}")
+endif()
+file(STRINGS "${_tinyrpc_version_header}" _tinyrpc_version_lines
+    REGEX "^#define TINYRPC_VERSION_(MAJOR|MINOR|PATCH) ")
+foreach(_part MAJOR MINOR PATCH)
+    set(_tinyrpc_version_${_part} "")
+endforeach()
+foreach(_line IN LISTS _tinyrpc_version_lines)
+    if(_line MATCHES "^#define TINYRPC_VERSION_(MAJOR|MINOR|PATCH) ([0-9]+)$")
+        set(_tinyrpc_version_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+    endif()
+endforeach()
+foreach(_part MAJOR MINOR PATCH)
+    #A "0" is false in CMake, so the empty check has to be explicit or a 0 major
+    #version would look like a missing one.
+    if("${_tinyrpc_version_${_part}}" STREQUAL "")
+        message(FATAL_ERROR
+            "${_tinyrpc_version_header} must define TINYRPC_VERSION_${_part} as a plain number on its own line")
+    endif()
+endforeach()
+set(_tinyrpc_version
+    "${_tinyrpc_version_MAJOR}.${_tinyrpc_version_MINOR}.${_tinyrpc_version_PATCH}")
+
 project(tinyrpc
-    VERSION 0.1.0
+    VERSION "${_tinyrpc_version}"
     DESCRIPTION "Lightweight header-only C++17 RPC framework"
     LANGUAGES C CXX)
 

@@ -7,8 +7,10 @@ reactor and the connection pools are all implemented in-house.
 ## Layout
 
 ```
+conanfile.py            Conan 2 recipe for the header-only core
 include/tinyrpc/        public headers (the whole core library)
   constants.hpp         protocol constants and hard limits
+  version.hpp           the release number, read out of here by CMake
   error_code.hpp        ErrorCode enumeration
   expected.hpp          Expected<T, E> result type (no exceptions)
   util/                 RAII helpers, buffers, bounded lock-free MPSC queue
@@ -29,6 +31,7 @@ bench/                  performance benchmarks (google-benchmark)
 fuzz/                   fuzz entry points, driven by honggfuzz
 cmake/Dependencies.cmake pinned third-party downloads
 scripts/build.sh        build helper
+scripts/check_conan.sh  build the Conan package and consume it
 ```
 
 ## Documentation
@@ -41,6 +44,8 @@ scripts/build.sh        build helper
 | [docs/security.md](docs/security.md) | Boundary checkpoints, enforced upper bounds, DoS surface and mitigations, known gaps |
 | [docs/http_admin_api.md](docs/http_admin_api.md) | Admin HTTP routes, metrics and status codes |
 | [docs/multiplexing_and_interceptors.md](docs/multiplexing_and_interceptors.md) | Protocol version 1 (multiplexing, cancellation), interceptor chain, compatibility matrix |
+| [docs/release_policy.md](docs/release_policy.md) | Version scheme, what a release promises, deprecation window, release checklist |
+| [CHANGELOG.md](CHANGELOG.md) | What each release contains, newest first |
 
 ## Third-party dependencies
 
@@ -1598,8 +1603,9 @@ Two caveats worth knowing:
   `make_trace_pipeline` assembling sampler, batcher and OTLP sink from it. A
   document without the section is a disabled pipeline whose accessors are null,
   which is what keeps an untraced deployment at its old request-path cost.
-- Unit tests (349 cases in `tinyrpc_tests`, 7 in the echo idlc generated
-  target, 2 in the map/oneof features generated target) including end to end
+- Unit tests (807 cases across four binaries: 779 in `tinyrpc_tests`, 9 in the
+  echo idlc generated target, 14 in the map/oneof features generated target and
+  5 in the streaming stubs generated target) including end to end
   idlc tests that generate message,
   client and server headers from `tests/data/echo.idl` and
   `tests/data/map_oneof.idl` at build time, round trips
@@ -1613,7 +1619,20 @@ Two caveats worth knowing:
   scaling, pooled channels, 1 to 8 concurrent clients) and five fuzz entry
   points (varint, frame, message, IDL parser, HTTP request parser).
 
-Next: chunked responses for the HTTP client.
+## Versioning
+
+The release number is written once, in
+[`include/tinyrpc/version.hpp`](include/tinyrpc/version.hpp), and CMake reads it from
+there, so the installed package config cannot disagree with the headers a program
+compiles against. `tinyrpc::version()` reports it at run time, and
+`tinyrpc::version_before(major, minor, patch)` is a `constexpr` comparison for code
+that keeps a workaround for an older release.
+
+[docs/release_policy.md](docs/release_policy.md) states what a version number
+promises: which parts of the tree are covered, how deprecation works, how far back
+fixes go, and what has to be true before a tag is cut. [CHANGELOG.md](CHANGELOG.md)
+records what each release contains. `scripts/check_version.sh` fails when the header,
+the changelog and the release tag disagree, and it runs as its own CI job.
 
 ## License
 
