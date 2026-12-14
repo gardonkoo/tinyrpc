@@ -82,6 +82,10 @@ inline constexpr std::size_t VARINT_MAX_ENCODED_BYTES = 10;
 inline constexpr std::uint32_t RPC_FEATURE_ZSTD_COMPRESSION = 0x0000'0001U;
 inline constexpr std::uint32_t RPC_FEATURE_GZIP_COMPRESSION = 0x0000'0002U;
 inline constexpr std::uint32_t RPC_FEATURE_LZ4_COMPRESSION = 0x0000'0004U;
+// Both sides enforce a byte window per stream and understand STREAM_WINDOW_UPDATE. A
+// peer without the bit never sees the frame and never waits: what it sends is bounded
+// by the receiver's queue as before, so the two versions coexist on one build.
+inline constexpr std::uint32_t RPC_FEATURE_STREAM_WINDOW = 0x0000'0008U;
 // Below this size a compressed payload is usually larger than the plain one: the block
 // header and the frame of the compressor cost more than the run of bytes it removes.
 inline constexpr std::size_t RPC_COMPRESSION_MIN_PAYLOAD_SIZE = 512;
@@ -142,6 +146,18 @@ inline constexpr std::size_t RPC_STREAM_BUFFERED_MESSAGES = 64;
 // when it fires the stream is ended with DEADLINE_EXCEEDED instead of pinning a worker
 // and a registry slot for as long as the peer stays quiet.
 inline constexpr std::uint32_t RPC_STREAM_DEFAULT_DEADLINE_MS = 30'000;
+// Byte credit one open stream may have in flight towards its peer before the sender
+// waits for a WINDOW_UPDATE. Two sides that both advertise RPC_FEATURE_STREAM_WINDOW
+// settle on this window; a peer that does not advertise it keeps the older behaviour,
+// where the receiver's message queue is the only limit and a sender that overruns it
+// has its stream cancelled.
+//
+// Large enough that a generator writing ordinary chunks never waits, small enough
+// that a consumer which stops reading cannot be buried: the window is what turns
+// "queue is full, cancel the stream" into "the reader is behind, wait for it".
+inline constexpr std::size_t RPC_STREAM_WINDOW_BYTES = 256U * 1024U;
+// A window update is four bytes of credit, little endian, and no other content.
+inline constexpr std::size_t RPC_STREAM_WINDOW_UPDATE_PAYLOAD_SIZE = 4;
 
 // lz4's block format carries no length and no magic, so the block this protocol writes is
 // four little endian bytes of original size followed by the block itself.

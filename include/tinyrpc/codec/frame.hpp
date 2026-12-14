@@ -34,6 +34,10 @@ enum class MessageType : std::uint8_t {
     STREAM_END = 5,
     STREAM_CANCEL = 6,
     PING = 7,
+    // Credit for one open stream, sent by the side that consumes. Only a peer that
+    // advertised RPC_FEATURE_STREAM_WINDOW can read it, so a frame of this type never
+    // crosses to an older one.
+    STREAM_WINDOW_UPDATE = 8,
 };
 
 enum class FrameFlags : std::uint8_t {
@@ -411,8 +415,11 @@ inline constexpr bool is_stream_message_type(MessageType type) noexcept {
 }
 
 inline constexpr bool is_known_message_type(std::uint8_t raw) noexcept {
-    return raw >= static_cast<std::uint8_t>(MessageType::UNARY_REQUEST) &&
-           raw <= static_cast<std::uint8_t>(MessageType::PING);
+    // STREAM_WINDOW_UPDATE sits after PING, so the range is spelled out rather than left
+    // as a pair of bounds that would silently admit it or refuse it by accident.
+    return (raw >= static_cast<std::uint8_t>(MessageType::UNARY_REQUEST) &&
+            raw <= static_cast<std::uint8_t>(MessageType::PING)) ||
+           raw == static_cast<std::uint8_t>(MessageType::STREAM_WINDOW_UPDATE);
 }
 
 inline constexpr bool is_known_rpc_status(std::uint8_t raw) noexcept {
@@ -458,6 +465,16 @@ inline Expected<ProtocolVersionRange> decode_version_range(BufferView payload) n
         return ErrorCode::MALFORMED_FRAME;
     }
     return range;
+}
+
+// Credit for one stream, encoded where both sides read it: four bytes, little endian,
+// like every other number on this wire.
+inline void encode_window_update(std::uint32_t credit, std::uint8_t* output) noexcept {
+    store_u32_le(output, credit);
+}
+
+inline std::uint32_t decode_window_update(BufferView payload) noexcept {
+    return load_u32_le(payload.data());
 }
 
 // What a PING carries: the version range above, plus the optional features the sender
@@ -657,6 +674,11 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
          !body.empty())) {
         return ErrorCode::MALFORMED_FRAME;
     }
+    if (header.type == MessageType::STREAM_WINDOW_UPDATE &&
+        (!service_name.empty() || !method_name.empty() || has_metadata_flag(header) ||
+         body.size() != RPC_STREAM_WINDOW_UPDATE_PAYLOAD_SIZE)) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
     if (body.size() > RPC_FRAME_MAX_PAYLOAD_SIZE) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
@@ -769,6 +791,13 @@ inline Expected<void> encode_frame_prefix(const FrameHeader& header, const Frame
     if (header.type == MessageType::STREAM_CANCEL &&
         (!service_name.empty() || !method_name.empty() || payload_size != 0 ||
          has_metadata_flag(header) || !metadata.empty())) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    // A window update is a number: the id travels in the header, the credit is the whole
+    // body, and a name or a block on it would have no reader.
+    if (header.type == MessageType::STREAM_WINDOW_UPDATE &&
+        (!service_name.empty() || !method_name.empty() || has_metadata_flag(header) ||
+         !metadata.empty() || payload_size != RPC_STREAM_WINDOW_UPDATE_PAYLOAD_SIZE)) {
         return ErrorCode::INVALID_ARGUMENT;
     }
 

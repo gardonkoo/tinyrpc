@@ -247,10 +247,30 @@ public:
             }
             for (;;) {
                 {
-                    std::lock_guard<std::mutex> lock(state_->mutex);
+                    std::unique_lock<std::mutex> lock(state_->mutex);
                     if (!state_->incoming.empty()) {
                         out = std::move(state_->incoming.front());
                         state_->incoming.pop_front();
+                        std::uint32_t credit = 0;
+                        if (state_->flow_controlled) {
+                            state_->consumed_in += out.size();
+                            if (state_->consumed_in >= RPC_STREAM_WINDOW_BYTES / 2) {
+                                credit = static_cast<std::uint32_t>(state_->consumed_in);
+                                state_->consumed_in = 0;
+                            }
+                        }
+                        const std::uint64_t request_id = state_->request_id;
+                        const Clock::time_point deadline = state_->deadline;
+                        // The update leaves after the lock is dropped: a write must not
+                        // happen while the reader and the sender share this mutex.
+                        lock.unlock();
+                        if (credit != 0) {
+                            std::uint8_t bytes[RPC_STREAM_WINDOW_UPDATE_PAYLOAD_SIZE];
+                            codec::encode_window_update(credit, bytes);
+                            (void)channel_->send_stream_frame(
+                                codec::MessageType::STREAM_WINDOW_UPDATE, request_id,
+                                BufferView(bytes, sizeof(bytes)), deadline, 0);
+                        }
                         return true;
                     }
                     // Copied out from under the lock so the check and the read are the same
@@ -318,6 +338,18 @@ public:
         struct State {
             std::mutex mutex;
             std::deque<Buffer> incoming;
+            // Credit based window, agreed when the stream opened. A peer that never
+            // advertised the feature is not flow controlled: it reads what it asked for
+            // and the server's queue stays the only bound, which is what it can honour.
+            bool flow_controlled = false;
+            // Bytes this side may still send without hearing from the server. The value
+            // being the whole window means nothing is in flight, which is when a message
+            // larger than the window is allowed through.
+            std::size_t credit_out = RPC_STREAM_WINDOW_BYTES;
+            // Bytes read and not yet credited back to the server.
+            std::size_t consumed_in = 0;
+            // send() calls that had to wait for credit, summed into one metric.
+            std::size_t stalls = 0;
             // Why the stream stopped being readable, empty while it is healthy. The peer's
             // END status lands here too, so a failed stream and a failed call answer alike.
             std::optional<ErrorCode> failure;
@@ -342,7 +374,9 @@ public:
             std::uint64_t request_id = 0;
             Clock::time_point deadline;
             {
-                std::lock_guard<std::mutex> lock(state_->mutex);
+                std::unique_lock<std::mutex> lock(state_->mutex);
+                // Copied out from under the lock so the check and the read are the same
+                // value, the way the blocking calls already do it.
                 const std::optional<ErrorCode> failure = state_->failure;
                 if (failure.has_value()) {
                     return *failure;
@@ -352,11 +386,47 @@ public:
                 }
                 request_id = state_->request_id;
                 deadline = state_->deadline;
+                // Wait for credit instead of handing the server more than it said it can
+                // take. Reading continues while this waits, because pump_or_wait serves
+                // whoever is holding the reader: that is how the credit arrives.
+                while (type == codec::MessageType::STREAM_MESSAGE && state_->flow_controlled &&
+                       payload.size() > state_->credit_out &&
+                       state_->credit_out != RPC_STREAM_WINDOW_BYTES) {
+                    ++state_->stalls;
+                    lock.unlock();
+                    if (Clock::now() >= deadline) {
+                        return ErrorCode::DEADLINE_EXCEEDED;
+                    }
+                    channel_->pump_or_wait(deadline);
+                    lock.lock();
+                    const std::optional<ErrorCode> failure = state_->failure;
+                    if (failure.has_value()) {
+                        return *failure;
+                    }
+                    if (state_->output_closed) {
+                        return ErrorCode::INVALID_ARGUMENT;
+                    }
+                }
+                if (type == codec::MessageType::STREAM_MESSAGE && state_->flow_controlled) {
+                    state_->credit_out = payload.size() >= state_->credit_out
+                                             ? 0
+                                             : state_->credit_out - payload.size();
+                }
                 if (type == codec::MessageType::STREAM_END) {
                     state_->output_closed = true;
                 }
             }
-            return channel_->send_stream_frame(type, request_id, payload, deadline);
+            // The credit charged above counted the plain bytes, which is the unit the
+            // server credits back; squeezing them changes only how they travel.
+            Buffer squeezed;
+            BufferView wire = payload;
+            std::uint8_t flags = 0;
+            if (type == codec::MessageType::STREAM_MESSAGE &&
+                channel_->squeeze_stream_payload(payload, squeezed)) {
+                wire = squeezed.view();
+                flags = static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED);
+            }
+            return channel_->send_stream_frame(type, request_id, wire, deadline, flags);
         }
 
         RpcChannel* channel_ = nullptr;
@@ -385,6 +455,7 @@ public:
 
         auto state = std::make_shared<Stream::State>();
         state->deadline = deadline;
+        state->flow_controlled = (peer_features_ & RPC_FEATURE_STREAM_WINDOW) != 0U;
         codec::FrameHeader header;
         header.type = codec::MessageType::STREAM_START;
         const codec::FrameMetadata metadata = call_metadata(budget, codec::TraceId{}, 0);
@@ -665,11 +736,26 @@ private:
         return make_ok();
     }
 
+    // Compresses one stream message when both sides agreed and the payload is big enough
+    // for the block to pay for itself. Returns true when `scratch` holds fewer bytes than
+    // the plain message, so the caller only has to set the flag. A compressor that fails
+    // leaves the message plain: the call still has to reach the peer.
+    bool squeeze_stream_payload(BufferView payload, Buffer& scratch) const {
+        if (!compression_agreed() || payload.size() < RPC_COMPRESSION_MIN_PAYLOAD_SIZE) {
+            return false;
+        }
+        if (!compressor_->compress(payload, scratch)) {
+            return false;
+        }
+        return scratch.size() < payload.size();
+    }
+
     ErrorCode dispatch(const codec::Frame& frame) {
         // Streaming frames belong to the streams on this connection, not to the request
         // slots: the id space is shared, the tables are not.
         if (frame.header.type == codec::MessageType::STREAM_MESSAGE ||
-            frame.header.type == codec::MessageType::STREAM_END) {
+            frame.header.type == codec::MessageType::STREAM_END ||
+            frame.header.type == codec::MessageType::STREAM_WINDOW_UPDATE) {
             return dispatch_stream_frame(frame);
         }
         if (frame.header.type != codec::MessageType::UNARY_RESPONSE) {
@@ -816,6 +902,47 @@ private:
                 streams_.erase(found);
             }
         }
+        if (frame.header.type == codec::MessageType::STREAM_WINDOW_UPDATE) {
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->credit_out += codec::decode_window_update(frame.payload);
+            }
+            // The sender is waiting in push(): wake it and let it look at the credit.
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex_);
+                ++progress_generation_;
+            }
+            progress_.notify_all();
+            return ErrorCode::OK;
+        }
+        // A compressed message is expanded here, before it enters the queue: recv() then
+        // only ever hands plain bytes, and the credit it returns counts those too, which
+        // is what keeps the two sides' window accounting on the same unit.
+        Buffer plain;
+        BufferView body = frame.payload;
+        if ((frame.header.flags & static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED)) != 0U) {
+            if (frame.header.type != codec::MessageType::STREAM_MESSAGE) {
+                TINYRPC_LOG_WARN("connection sent a compressed frame type=%u on a stream",
+                                 static_cast<unsigned>(frame.header.type));
+                return ErrorCode::MALFORMED_FRAME;
+            }
+            const Expected<void> expanded = expand(frame, plain);
+            if (!expanded) {
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    if (!state->failure.has_value()) {
+                        state->failure = expanded.error();
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(pending_mutex_);
+                    ++progress_generation_;
+                }
+                progress_.notify_all();
+                return expanded.error();
+            }
+            body = plain.view();
+        }
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             if (state->failure.has_value() || state->input_closed) {
@@ -827,11 +954,8 @@ private:
                 if (!status) {
                     state->failure = status.error();
                 }
-            } else if (frame.payload.size() > 0) {
-                // Stream messages travel plain in this version: a compressed one would need
-                // a decompression budget per stream to keep backpressure meaningful, and the
-                // frame that carries it is usually the small one compression cannot help.
-                state->incoming.emplace_back(frame.payload);
+            } else if (body.size() > 0) {
+                state->incoming.emplace_back(body);
             }
         }
         {
@@ -864,9 +988,11 @@ private:
     // Sends one frame of a stream: a message or the END that half closes it. Same rule as
     // every other write on this channel: one frame at a time, under the send lock.
     Expected<void> send_stream_frame(codec::MessageType type, std::uint64_t request_id,
-                                     BufferView payload, Clock::time_point deadline) {
+                                     BufferView payload, Clock::time_point deadline,
+                                     std::uint8_t flags = 0) {
         codec::FrameHeader header;
         header.type = type;
+        header.flags = flags;
         header.request_id = request_id;
         Buffer encoded;
         const Expected<void> framed =

@@ -11,6 +11,17 @@ numbers themselves are written down once, in
 
 ## [Unreleased]
 
+### Added
+
+- Per-stream byte window. A peer that advertises `RPC_FEATURE_STREAM_WINDOW` is flow
+  controlled: the side that consumes grants credit in `STREAM_WINDOW_UPDATE` frames as it
+  reads, and the side that produces waits for that credit in `send()` instead of queueing
+  ahead of a reader that is not keeping up. The window is 256 KiB, half a window is
+  granted per update, and one message larger than the whole window still goes through when
+  nothing is in flight, because a message is never split. A peer without the bit sees no
+  new frame and keeps the older behaviour, where the receiver's message queue is the only
+  bound. `tinyrpc_rpc_stream_window_stalls_total` counts the sends that waited.
+
 ### Changed
 
 - A reply and a stream message now leave from the buffer the handler already filled. The
@@ -22,6 +33,12 @@ numbers themselves are written down once, in
 - Over TLS a frame below 1 KiB still leaves as one record: the record layer merges the parts
   first, because a copy that small is cheaper than a second record's header, tag, cipher call
   and send. A larger body keeps its own records rather than being copied to save one.
+- Stream messages travel compressed as well. A `STREAM_MESSAGE` at or above
+  `RPC_COMPRESSION_MIN_PAYLOAD_SIZE` is squeezed when both sides advertised the feature bit,
+  on the way out of `send()` and on the way into `recv()`, and the frame's `COMPRESSED` flag
+  says so. The window keeps counting the plain bytes, so a compressed stream is flow
+  controlled exactly like a plain one; a message that does not shrink is sent as it is, and
+  a compressed frame of any other type on a stream is refused.
 
 ## [0.9.0] - 2026-12-14
 

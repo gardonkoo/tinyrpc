@@ -155,6 +155,11 @@ public:
         // stream, and an error when there is nothing more to read from it: cancelled by the
         // peer, past its deadline, refused for going over a limit, or its connection died.
         Expected<bool> recv(Buffer& out) override {
+            std::shared_ptr<ConnectionManager> manager;
+            EpollReactor* reactor = nullptr;
+            std::uint64_t connection_id = 0;
+            std::uint64_t request_id = 0;
+            std::uint32_t credit = 0;
             std::unique_lock<std::mutex> lock(state_->mutex);
             state_->ready.wait(lock, [this]() {
                 return !state_->incoming.empty() || state_->input_closed ||
@@ -163,6 +168,33 @@ public:
             if (!state_->incoming.empty()) {
                 out = std::move(state_->incoming.front());
                 state_->incoming.pop_front();
+                // Credit is granted for what was actually read, in half-window batches: a
+                // frame per message would be one write per read for no benefit.
+                if (state_->flow_controlled) {
+                    state_->consumed_in += out.size();
+                    if (state_->consumed_in >= RPC_STREAM_WINDOW_BYTES / 2) {
+                        credit = static_cast<std::uint32_t>(state_->consumed_in);
+                        state_->consumed_in = 0;
+                        manager = state_->manager.lock();
+                        reactor = state_->reactor;
+                        connection_id = state_->connection_id;
+                        request_id = state_->request_id;
+                    }
+                }
+                lock.unlock();
+                if (credit != 0 && manager != nullptr && reactor != nullptr) {
+                    reactor->post(
+                        [manager = std::move(manager), connection_id, request_id, credit]() {
+                            codec::FrameHeader header;
+                            header.type = codec::MessageType::STREAM_WINDOW_UPDATE;
+                            header.request_id = request_id;
+                            std::uint8_t bytes[RPC_STREAM_WINDOW_UPDATE_PAYLOAD_SIZE];
+                            codec::encode_window_update(credit, bytes);
+                            (void)manager->send_response(connection_id, header, BufferView{},
+                                                         BufferView{},
+                                                         BufferView(bytes, sizeof(bytes)));
+                        });
+                }
                 return true;
             }
             if (state_->input_closed) {
@@ -180,10 +212,12 @@ public:
             codec::FrameHeader header;
             header.type = codec::MessageType::STREAM_MESSAGE;
             std::shared_ptr<ConnectionManager> manager;
+            std::shared_ptr<const codec::Compressor> compressor;
+            std::uint32_t peer_features = 0;
             EpollReactor* reactor = nullptr;
             std::uint64_t connection_id = 0;
             {
-                std::lock_guard<std::mutex> lock(state_->mutex);
+                std::unique_lock<std::mutex> lock(state_->mutex);
                 if (state_->failure != ErrorCode::OK) {
                     return state_->failure;
                 }
@@ -193,9 +227,33 @@ public:
                 if (state_->bytes_out + payload.size() > RPC_STREAM_MAX_TOTAL_BYTES) {
                     return ErrorCode::RESOURCE_EXHAUSTED;
                 }
+                // Wait for credit rather than overrun a reader that is not keeping up. A
+                // message larger than the whole window is admitted once the window is
+                // back to full, which means nothing is in flight and no message has to be
+                // split across sends.
+                while (state_->flow_controlled && payload.size() > state_->credit_out &&
+                       state_->credit_out != RPC_STREAM_WINDOW_BYTES) {
+                    if (state_->window_stalls != nullptr) {
+                        state_->window_stalls->fetch_add(1, std::memory_order_relaxed);
+                    }
+                    state_->ready.wait(lock);
+                    if (state_->failure != ErrorCode::OK) {
+                        return state_->failure;
+                    }
+                    if (state_->finished) {
+                        return ErrorCode::INVALID_ARGUMENT;
+                    }
+                }
+                if (state_->flow_controlled) {
+                    state_->credit_out = payload.size() >= state_->credit_out
+                                             ? 0
+                                             : state_->credit_out - payload.size();
+                }
                 state_->bytes_out += payload.size();
                 ++state_->messages_out;
                 manager = state_->manager.lock();
+                compressor = state_->compressor;
+                peer_features = state_->peer_features;
                 reactor = state_->reactor;
                 connection_id = state_->connection_id;
                 header.request_id = state_->request_id;
@@ -203,11 +261,24 @@ public:
             if (manager == nullptr || reactor == nullptr) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
+            // Compressed on the worker thread, before the post: the reactor only has to
+            // write what it is handed. The credit charged above counted the plain bytes,
+            // which is the unit the peer credits back, so squeezing them here only changes
+            // how they travel. A block that did not shrink is sent as it is, because the
+            // flag's whole point is fewer bytes on the wire.
+            Buffer squeezed;
+            BufferView wire = payload;
+            if (compressor != nullptr && payload.size() >= RPC_COMPRESSION_MIN_PAYLOAD_SIZE &&
+                (peer_features & compressor->feature()) != 0U &&
+                compressor->compress(payload, squeezed) && squeezed.size() < payload.size()) {
+                wire = squeezed.view();
+                header.flags |= static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED);
+            }
             // The socket belongs to the reactor that owns it, so a write from a worker is a
             // post: the copy of the payload here is the price of not making the connection
             // map thread safe for one caller.
             reactor->post(
-                [manager = std::move(manager), connection_id, header, payload = Buffer(payload)]() {
+                [manager = std::move(manager), connection_id, header, payload = Buffer(wire)]() {
                     const Expected<void> sent = manager->send_response(
                         connection_id, header, BufferView{}, BufferView{}, payload.view());
                     if (!sent) {
@@ -251,6 +322,22 @@ public:
             EpollReactor* reactor = nullptr;
             std::size_t bytes_in = 0;
             std::size_t bytes_out = 0;
+            // Credit based window, agreed when the stream started. `flow_controlled` is
+            // false for a peer that never advertised the feature: that peer keeps the
+            // queue limit as its only backpressure, which is what it can read.
+            bool flow_controlled = false;
+            // How many bytes this side may still write without hearing from the peer. The
+            // window size is the "nothing in flight" state, which is what lets one message
+            // larger than the whole window through without splitting it.
+            std::size_t credit_out = RPC_STREAM_WINDOW_BYTES;
+            // Bytes this side has read and not yet credited back to the peer.
+            std::size_t consumed_in = 0;
+            // Peer feature bits and the compressor, captured when the stream started: both
+            // are properties of the connection and stay put for its lifetime.
+            std::uint32_t peer_features = 0;
+            std::shared_ptr<const codec::Compressor> compressor;
+            // Stream sends that waited for credit, published as one counter.
+            std::atomic<std::uint64_t>* window_stalls = nullptr;
             // The peer said END: no more messages will arrive, but the stream lives on
             // until the handler has answered everything it already read.
             bool input_closed = false;
@@ -860,6 +947,15 @@ public:
                                  static_cast<double>(endpoints_.size()));
         (void)registry.set_gauge("tinyrpc_server_services", "Registered services",
                                  static_cast<double>(service_count()));
+        // Streams that waited for window credit since the last scrape. The send path only
+        // bumps an atomic, so the delta is taken here where the registry is in hand.
+        const std::uint64_t stalls = window_stalls_.load(std::memory_order_relaxed);
+        const std::uint64_t seen =
+            published_window_stalls_.exchange(stalls, std::memory_order_relaxed);
+        if (stalls != seen) {
+            (void)registry.add_counter("tinyrpc_rpc_stream_window_stalls_total",
+                                       "Stream sends that waited for window credit", stalls - seen);
+        }
         publish_pool_metrics(registry);
     }
 
@@ -1487,7 +1583,8 @@ private:
         codec::Negotiation answer_negotiation;
         answer_negotiation.range = local;
         answer_negotiation.features =
-            options_.compressor == nullptr ? 0U : options_.compressor->feature();
+            (options_.compressor == nullptr ? 0U : options_.compressor->feature()) |
+            RPC_FEATURE_STREAM_WINDOW;
         std::uint8_t answer[RPC_PING_PAYLOAD_SIZE];
         codec::encode_negotiation(answer_negotiation, answer);
         codec::FrameHeader header;
@@ -1592,6 +1689,12 @@ private:
         state->manager = endpoint.manager;
         state->reactor = endpoint.reactor;
         state->started = Clock::now();
+        // Both facts belong to the connection and are read here once, because the stream's
+        // sender runs on a worker thread that must not touch the connection.
+        state->peer_features = connection.peer_features();
+        state->flow_controlled = (connection.peer_features() & RPC_FEATURE_STREAM_WINDOW) != 0U;
+        state->compressor = options_.compressor;
+        state->window_stalls = &window_stalls_;
         // Read once, here: the attributes live in a context that dies with this frame,
         // while the audit line is written when the stream ends.
         if (const auto identity = call.attributes.find(std::string(kCallerIdentityAttribute));
@@ -1665,15 +1768,35 @@ private:
             return true;
         }
         if (over_queue) {
-            // This is the whole of this version's backpressure: a reader this far behind
-            // has its stream cancelled instead of being allowed to grow a queue without a
-            // bound. Credit based flow control is a later change.
+            // The queue limit is what is left of backpressure for a peer that does not
+            // honour the window, and the bound for one that does but is far enough behind
+            // to have filled the queue anyway: such a stream is cancelled instead of
+            // growing a queue without a limit.
             TINYRPC_LOG_WARN("stream id=%llu is more than %zu messages behind",
                              frame.header.request_id, RPC_STREAM_BUFFERED_MESSAGES);
             (void)drop_stream(connection.id(), frame.header.request_id, ErrorCode::OVERLOADED);
             return true;
         }
         state->ready.notify_one();
+        return true;
+    }
+
+    // Reactor thread: the peer read this much and is ready for more. The credit goes into
+    // the stream and the sender waiting on it wakes up, which is the whole mechanism.
+    bool handle_stream_window_update(Connection& connection, const codec::Frame& frame) {
+        const std::shared_ptr<ServerStream::State> state =
+            find_stream(connection.id(), frame.header.request_id);
+        if (state == nullptr) {
+            TINYRPC_LOG_DEBUG("connection id=%llu updated the window of unknown stream id=%llu",
+                              connection.id(), frame.header.request_id);
+            return true;
+        }
+        const std::uint32_t credit = codec::decode_window_update(frame.payload);
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->credit_out += credit;
+        }
+        state->ready.notify_all();
         return true;
     }
 
@@ -1954,10 +2077,12 @@ private:
         // that storage instead of copying the payload out of it.
         bool expanded_payload = false;
         if (is_compressed(encoded.header)) {
-            if (encoded.header.type != codec::MessageType::UNARY_REQUEST) {
-                // Only a request payload may travel compressed. A control frame that
-                // claims to would be answered from bytes nobody compressed, so it is
-                // refused instead of guessed at.
+            if (encoded.header.type != codec::MessageType::UNARY_REQUEST &&
+                encoded.header.type != codec::MessageType::STREAM_MESSAGE) {
+                // A payload may travel compressed on the two frames that carry application
+                // bytes: a request and a stream message. A control frame that claims to
+                // would be answered from bytes nobody compressed, so it is refused instead
+                // of guessed at.
                 TINYRPC_LOG_WARN("connection id=%llu sent a compressed control frame type=%u",
                                  connection.id(), static_cast<unsigned>(encoded.header.type));
                 note_failure(*endpoint.counters);
@@ -2002,6 +2127,9 @@ private:
         }
         if (frame.header.type == codec::MessageType::STREAM_MESSAGE) {
             return handle_stream_message(connection, frame);
+        }
+        if (frame.header.type == codec::MessageType::STREAM_WINDOW_UPDATE) {
+            return handle_stream_window_update(connection, frame);
         }
         if (frame.header.type == codec::MessageType::STREAM_END) {
             return handle_stream_end(connection, frame);
@@ -2525,6 +2653,10 @@ private:
     // thread serves the admin scrape, so it is not reactor state.
     mutable std::mutex pool_metrics_mutex_;
     mutable std::map<std::string, std::uint64_t> published_pool_rejected_;
+    // Stream sends that waited for window credit. A stream bumps the first from a worker
+    // thread; the scrape publishes the delta and records it in the second.
+    mutable std::atomic<std::uint64_t> window_stalls_{0};
+    mutable std::atomic<std::uint64_t> published_window_stalls_{0};
 
     mutable std::mutex handlers_mutex_;  // writers only
     std::shared_ptr<const ServiceTable> handlers_owner_;
