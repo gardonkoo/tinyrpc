@@ -1230,6 +1230,8 @@ admin.start("127.0.0.1", 9100);
         ...
     }}` |
 | `POST /admin/config` | validates the whole JSON object, then applies it, bumps the version and calls the change callback |
+| `GET /admin/status` | build, uptime, config version, the plane's own counters and drain state, plus whatever `set_status_source` reports under `extra` |
+| `POST /admin/drain` | `202`; leaves the rotation on purpose -- `/ready` answers `503` from here on while the socket stays open |
 
 `/health` and `/ready` split the two questions a supervisor asks: `liveness`
 is "is this process alive" and stays `200` even while draining, `readiness` is
@@ -1243,6 +1245,26 @@ admin.set_readiness([&server] {
     return !server.draining(); });  // any own gate
 admin.drain(std::chrono::seconds(5));      // /ready answers 503 from here on
 ```
+
+A signal is not the only way to leave the rotation: `POST /admin/drain` is the same step
+asked for over HTTP, and it exists so the two halves of a rolling restart can happen apart --
+stop being sent work first, die later. The plane answers `202`, `/ready` starts answering
+`503`, and the process keeps serving whoever is still connected until the application decides
+to stop. `set_drain_handler` is where that decision lives:
+
+```cpp
+admin.set_drain_handler([&](std::chrono::milliseconds grace) {
+    std::thread([&server, &reactor, grace] {
+        server.shutdown(grace);
+        reactor.stop();
+    }).detach();
+});
+```
+
+While the plane is up, `GET /admin/status` says what the process is in one answer -- build,
+uptime, the configuration version it serves, its own request and error counters, the audit
+ring depth -- with `set_status_source` adding the facts only the application knows
+(`{"rpc_inflight":"2","peer":"10.0.0.7"}`).
 
 The plane mutates live traffic settings, so it is closed by default: `start()`
 refuses an address outside the loopback interface unless `allow_remote` is set,

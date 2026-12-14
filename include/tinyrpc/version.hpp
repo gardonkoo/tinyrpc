@@ -15,9 +15,14 @@
 // RPC_PROTOCOL_VERSION and RPC_FRAME_VERSION in constants.hpp. A framework release
 // that only fixes bugs leaves both alone, which is what lets an old peer keep talking
 // to a new one.
+// clang-tidy would turn these into an enum, and it cannot be done: CMake reads them back
+// out of this file as text for project(VERSION ...), and scripts/check_version.sh matches
+// the line with ^#define NAME [0-9]+$ -- which is also why no `//` may follow the number.
+// NOLINTBEGIN(modernize-macro-to-enum)
 #define TINYRPC_VERSION_MAJOR 0
 #define TINYRPC_VERSION_MINOR 9
 #define TINYRPC_VERSION_PATCH 0
+// NOLINTEND(modernize-macro-to-enum)
 
 // Two levels because the usual one-level stringify expands its argument before
 // pasting it, which would print the macro name instead of the number.
