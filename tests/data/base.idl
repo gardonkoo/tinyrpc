@@ -1,0 +1,14 @@
+package demo.split;
+
+// The half of the schema that echo_split.idl imports: a message and an enum, so the
+// generated header has to place both ahead of the types that use them.
+message Meta {
+    optional string trace_id = 1;
+    required int64 created_at = 2;
+}
+
+enum State {
+    UNKNOWN = 0;
+    RUNNING = 1;
+    FAILED = -1;
+}

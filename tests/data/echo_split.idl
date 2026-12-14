@@ -1,0 +1,22 @@
+package demo.split;
+
+import "base.idl";
+
+// Imports live above every declaration, and the types they bring in are ordinary types:
+// the generator cannot tell which file a message came from.
+message SplitRequest {
+    required string text = 1;
+    optional Meta meta = 2;
+    optional State state = 3;
+    reserved 4, 6 to 8;
+    reserved "legacy_text";
+}
+
+message SplitResponse {
+    required string text = 1;
+    repeated Meta history = 2;
+}
+
+service SplitService {
+    rpc Split(SplitRequest) returns (SplitResponse);
+}

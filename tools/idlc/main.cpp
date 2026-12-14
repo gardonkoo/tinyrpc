@@ -1,14 +1,13 @@
 #include <cstddef>
 #include <fstream>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <string_view>
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/idl/generator.hpp"
-#include "tinyrpc/idl/parser.hpp"
+#include "tinyrpc/idl/loader.hpp"
 #include "tinyrpc/idl/schema.hpp"
 
 namespace {
@@ -25,18 +24,8 @@ void print_usage(std::ostream& stream) {
               "  --client-output  client stubs for every service\n"
               "  --server-output  server interface and dispatcher for every service\n"
               "  --include        message header included by the service headers\n"
-              "                   (defaults to the base name of --output)\n";
-}
-
-bool read_file(const std::string& path, std::string& content) {
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream) {
-        return false;
-    }
-    std::ostringstream buffer;
-    buffer << stream.rdbuf();
-    content = buffer.str();
-    return true;
+              "                   (defaults to the base name of --output)\n"
+              "  import \"x.idl\"; directives are resolved relative to --input's directory.\n";
 }
 
 bool write_file(const std::string& path, std::string_view content) {
@@ -139,14 +128,10 @@ int main(int argc, char** argv) {
         return EXIT_USAGE_ERROR;
     }
 
-    std::string source;
-    if (!read_file(input_path, source)) {
-        std::cerr << "idlc: cannot read " << input_path << '\n';
-        return EXIT_FAILURE_STATE;
-    }
-
     tinyrpc::idl::Schema schema;
-    const tinyrpc::Expected<void> parsed = tinyrpc::idl::parse_idl(source, schema);
+    // Reads the root document and everything it imports, so a schema split across files
+    // reaches the generator as one type set.
+    const tinyrpc::Expected<void> parsed = tinyrpc::idl::parse_idl_file(input_path, schema);
     if (!parsed) {
         std::cerr << "idlc: " << input_path << ": " << tinyrpc::to_string(parsed.error()) << '\n';
         return EXIT_FAILURE_STATE;

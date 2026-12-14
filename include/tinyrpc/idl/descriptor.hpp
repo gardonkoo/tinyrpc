@@ -44,6 +44,22 @@ struct OneofDescriptor {
     std::size_t member_count = 0;
 };
 
+// One inclusive span of numbers a `reserved` statement took out of circulation.
+struct ReservedRange {
+    std::uint32_t first = 0;
+    std::uint32_t last = 0;
+
+    bool contains(std::uint32_t number) const noexcept { return number >= first && number <= last; }
+};
+
+// The enum counterpart: enum numbers are int32 and may be negative, so the span is signed.
+struct ReservedEnumRange {
+    std::int32_t first = 0;
+    std::int32_t last = 0;
+
+    bool contains(std::int32_t number) const noexcept { return number >= first && number <= last; }
+};
+
 // Static description of a message.
 struct MessageDescriptor {
     std::string_view name;
@@ -51,6 +67,31 @@ struct MessageDescriptor {
     std::size_t field_count = 0;
     const OneofDescriptor* oneofs = nullptr;
     std::size_t oneof_count = 0;
+    // Field numbers and field names an earlier revision retired. Nothing may reuse them,
+    // which is what the parser enforces; they are exposed so tooling can check a schema
+    // against a previous revision of itself.
+    const ReservedRange* reserved_ranges = nullptr;
+    std::size_t reserved_range_count = 0;
+    const std::string_view* reserved_names = nullptr;
+    std::size_t reserved_name_count = 0;
+
+    bool is_reserved_number(std::uint32_t number) const noexcept {
+        for (std::size_t index = 0; index < reserved_range_count; ++index) {
+            if (reserved_ranges[index].contains(number)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool is_reserved_name(std::string_view candidate) const noexcept {
+        for (std::size_t index = 0; index < reserved_name_count; ++index) {
+            if (reserved_names[index] == candidate) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     const FieldDescriptor* find_field(std::uint32_t number) const noexcept {
         for (std::size_t index = 0; index < field_count; ++index) {
@@ -80,6 +121,30 @@ struct EnumDescriptor {
     std::string_view name;
     const EnumValueDescriptor* values = nullptr;
     std::size_t value_count = 0;
+    // The enum counterpart of the message reserved list: value numbers and value names an
+    // earlier revision retired.
+    const ReservedEnumRange* reserved_ranges = nullptr;
+    std::size_t reserved_range_count = 0;
+    const std::string_view* reserved_names = nullptr;
+    std::size_t reserved_name_count = 0;
+
+    bool is_reserved_number(std::int32_t number) const noexcept {
+        for (std::size_t index = 0; index < reserved_range_count; ++index) {
+            if (reserved_ranges[index].contains(number)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool is_reserved_name(std::string_view candidate) const noexcept {
+        for (std::size_t index = 0; index < reserved_name_count; ++index) {
+            if (reserved_names[index] == candidate) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 struct MethodDescriptor {

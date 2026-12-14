@@ -87,6 +87,12 @@ private:
     std::deque<std::vector<EnumValueDescriptor>> enum_value_blocks_;
     std::deque<ServiceDescriptor> services_;
     std::deque<std::vector<MethodDescriptor>> method_blocks_;
+    // Per-message `reserved` lists, indexed in parallel with messages_.
+    std::deque<std::vector<ReservedRange>> reserved_range_blocks_;
+    std::deque<std::vector<std::string_view>> reserved_name_blocks_;
+    // Per-enum reserved lists, indexed in parallel with enums_.
+    std::deque<std::vector<ReservedEnumRange>> enum_reserved_range_blocks_;
+    std::deque<std::vector<std::string_view>> enum_reserved_name_blocks_;
     // Per-message oneof groups, indexed in parallel with messages_.
     std::deque<std::vector<OneofDescriptor>> oneof_descriptor_blocks_;
     std::deque<std::vector<std::uint32_t>> oneof_member_blocks_;
@@ -108,6 +114,10 @@ inline void Schema::clear() {
     method_blocks_.clear();
     oneof_descriptor_blocks_.clear();
     oneof_member_blocks_.clear();
+    reserved_range_blocks_.clear();
+    reserved_name_blocks_.clear();
+    enum_reserved_range_blocks_.clear();
+    enum_reserved_name_blocks_.clear();
     message_index_.clear();
     enum_index_.clear();
     service_index_.clear();

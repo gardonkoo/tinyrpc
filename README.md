@@ -352,6 +352,65 @@ Messages are emitted in dependency order so nested messages are stored by
 value. Cyclic message graphs are rejected with `IDL_CYCLIC_MESSAGE`; model
 recursive data with `repeated` or a hand written descriptor instead.
 
+### Retiring fields: `reserved`
+
+A field number or name that has been deleted from a message cannot be reused:
+an old peer will still encode it, and the two meanings collide on the wire. The
+IDL says so explicitly, and the parser refuses to build a schema that reuses
+either:
+
+```idl
+message EchoRequest {
+    optional string text = 1;
+    reserved 2, 9 to 11, 100 to max;
+    reserved "legacy_count", "retired_note";
+}
+
+enum Status {
+    reserved -3 to -1, 7;
+    reserved "UNUSED";
+    OK = 0;
+    FAILED = 1;
+}
+```
+
+`reserved` takes either numbers or quoted names in one statement, never both
+(`IDL_SYNTAX_ERROR`). Numbers accept `N`, `A to B` and `A to max`, where `max`
+is the field number cap for a message and `INT32_MAX` for an enum. A span that
+leaves the legal range, or whose end precedes its start, is
+`IDL_INVALID_FIELD_NUMBER`; a field, oneof or enum value that lands on a
+reserved number or name, and two overlapping spans, are
+`IDL_RESERVED_CONFLICT`. The tags are visible at runtime as
+`MessageDescriptor::is_reserved_number()` / `is_reserved_name()`, which is what
+a proxy needs to recognise a retired field instead of passing it through.
+
+### Splitting a schema: `import`
+
+A document may import another file's declarations. Every `import` sits above
+the first declaration of the file that issues it, and paths are resolved
+relative to that file:
+
+```idl
+package demo.echo;
+
+import "common/base.idl";
+import "common/status.idl";
+
+message EchoRequest {
+    required Base meta = 1;
+    optional Status status = 2;
+}
+```
+
+`idlc` resolves the tree on its own, so a split schema generates one header just
+like a single file. From code, `parse_idl_file(path, schema)` does the same;
+`parse_idl` keeps its one-document form. One import is read once no matter how
+many files reach it (a diamond is not a duplicate), a cycle is
+`IDL_IMPORT_FAILED`, a missing file is `IDL_IMPORT_FAILED`, a chain deeper than
+`IDL_MAX_IMPORT_DEPTH` (8) is `IDL_IMPORT_FAILED`, and two documents that
+declare different packages are `IDL_DUPLICATE_SYMBOL`. The size of one document
+is capped by `IDL_MAX_SOURCE_SIZE`, the tree by `IDL_MAX_IMPORT_COUNT`.
+
 ## IDL map and oneof
 
 ### `map<K, V>`
@@ -1481,13 +1540,15 @@ Two caveats worth knowing:
   entry messages, key deduplication with last-wins) and `oneof` mutual
   exclusion; unknown field skipping; limits on nesting depth, repeated element
   count, map entry count and string size.
-- IDL parser (`include/tinyrpc/idl/parser.hpp`): hand written lexer and
-  recursive descent parser for `package` / `message` / `enum` / `service`,
-  `map<K, V>` fields and `oneof` blocks, `//` and `/* */` comments,
-  `[packed = true]` field options, `stream` request and response markers on
-  service methods, two phase descriptor construction with
-  duplicate, unknown type, invalid map key type and field number validation;
-  failures surface as `IDL_*` error codes and clear the schema.
+- IDL parser (`include/tinyrpc/idl/parser.hpp`, `include/tinyrpc/idl/loader.hpp`):
+  hand written lexer and recursive descent parser for `package` / `message` /
+  `enum` / `service`, `map<K, V>` fields and `oneof` blocks, `//` and `/* */`
+  comments, `[packed = true]` field options, `stream` request and response
+  markers on service methods, `reserved` field numbers, spans and names, and
+  `import "file.idl"` resolved relative to the importing document; two phase
+  descriptor construction with duplicate, unknown type, invalid map key type,
+  field number and reserved tag validation; failures surface as `IDL_*` error
+  codes and clear the schema.
 - Async logger (`include/tinyrpc/log/logger.hpp`): bounded multi-producer
   lock-free queue with per-slot sequence numbers, one writer thread draining
   batches, producer-side formatting (`YYYY-MM-DD HH:MM:SS.mmm [LEVEL] tid=...
