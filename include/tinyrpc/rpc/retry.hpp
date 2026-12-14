@@ -11,10 +11,13 @@
 #include <thread>
 #include <utility>
 
+#include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
+#include "tinyrpc/util/blocking.hpp"
 #include "tinyrpc/util/buffer.hpp"
 
 namespace tinyrpc::rpc {
@@ -28,6 +31,17 @@ inline constexpr char kIdempotentAttribute[] = "call.idempotent";
 // tell the first attempt from the third. 1 on the first attempt.
 inline constexpr char kAttemptAttribute[] = "call.attempt";
 
+// How a repeat spends the time before the next attempt.
+enum class WaitMode {
+    // Park the calling thread for the backoff. What a caller that owns its thread wants:
+    // the spacing is what keeps a burst of failures from rebuilding itself.
+    sleep,
+    // Do not wait at all. For a link installed where the thread is shared with work that
+    // is not this call's. Attempts then leave back to back, which the attempt limit, the
+    // retry budget and the caller's deadline still bound.
+    none,
+};
+
 struct RetryPolicy {
     // Total attempts, not retries: 3 means one call and at most two repeats.
     std::uint32_t max_attempts = 3;
@@ -35,6 +49,12 @@ struct RetryPolicy {
     std::chrono::milliseconds max_backoff{500};
     // Growth factor of the backoff ceiling between attempts.
     std::uint32_t multiplier = 2;
+    WaitMode wait = WaitMode::sleep;
+    // Whether the backoff may be spent out of the caller's own deadline. When the metadata
+    // carries one, a pause that does not fit in the time left is not waited out: the error
+    // the call already has is more useful to the caller than a later one. Turn it off only
+    // for a link whose calls never set a deadline.
+    bool honour_deadline = true;
 };
 
 // The errors a repeat can actually fix: the peer went away, its queue was full, or the
@@ -44,6 +64,23 @@ struct RetryPolicy {
 inline constexpr bool is_retryable(ErrorCode error) noexcept {
     return error == ErrorCode::OVERLOADED || error == ErrorCode::CONNECTION_CLOSED ||
            error == ErrorCode::CONNECTION_TIMEOUT;
+}
+
+// Whether a pause still fits before the caller's deadline. The metadata carries an absolute
+// unix millisecond deadline rather than a relative timeout, precisely so it survives queueing,
+// so the comparison is against the same clock. A pause that would consume what is left is
+// refused as well: a retry that cannot be attempted inside the budget is the same late error
+// with extra payload on the wire.
+inline bool wait_fits_deadline(const codec::FrameMetadata& metadata,
+                               std::chrono::milliseconds pause) noexcept {
+    if (!metadata.deadline_unix_ms.has_value()) {
+        return true;
+    }
+    const std::int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+    const std::int64_t deadline = static_cast<std::int64_t>(*metadata.deadline_unix_ms);
+    return deadline > now && deadline - now > pause.count();
 }
 
 // A retry multiplies the load a caller puts on a backend that is already struggling, and
@@ -239,7 +276,20 @@ inline Interceptor make_retry_interceptor(RetryPolicy policy, RetryHooks hooks =
                 // being held up by its callers.
                 return outcome;
             }
-            hooks.sleep(hooks.backoff(ceiling));
+            // The ceiling is drawn from, then two things can still refuse the wait: a pause
+            // that does not fit inside the caller's deadline is not a retry but a later error,
+            // and a thread that promised not to park may not wait out any backoff at all.
+            const std::chrono::milliseconds pause = hooks.backoff(ceiling);
+            if (policy.wait == WaitMode::sleep && pause.count() > 0) {
+                if (policy.honour_deadline && !wait_fits_deadline(context.metadata, pause)) {
+                    return outcome;
+                }
+                if (blocking_forbidden()) {
+                    TINYRPC_LOG_DEBUG("repeating without a wait: this thread must not block");
+                } else {
+                    hooks.sleep(pause);
+                }
+            }
             const auto grown = static_cast<std::int64_t>(ceiling.count()) * policy.multiplier;
             ceiling = std::chrono::milliseconds(
                 std::min<std::int64_t>(grown, policy.max_backoff.count()));

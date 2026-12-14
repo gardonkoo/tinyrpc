@@ -787,6 +787,23 @@ instead of once per request; `send_reply` takes a view, so the storage is not
 handed away. With an interceptor chain the buffer belongs to the chain instead,
 because a link may replace the payload that reaches the peer.
 
+#### Which payloads travel compressed
+
+The frame bit is the wire contract; whether to ask for one is a separate decision, and
+`compress::estimator` makes it. `worth_compressing()` reads at most
+`RPC_COMPRESSION_PROBE_BYTES` (4 KiB) of the payload and answers "skip" only on evidence:
+the payload starts with the header of a container that is already entropy coded (gzip,
+zlib, zstd, lz4, xz, bzip2, zip, 7z, rar, png, jpeg, gif, webp, ogg, flac, matroska, mp4),
+or fewer than `RPC_COMPRESSION_PROBE_REPEAT_PERCENT` (1%) of the four byte sequences in
+the sample have been seen before. Text, JSON and protobuf repeat an order of magnitude
+more than that; encrypted or packed bytes repeat almost never.
+
+Every path asks it — the unary request, a stream message from the client, the unary reply,
+a stream message from a handler and the asynchronous reply — and the "did the block
+actually shrink" comparison stays where it was. The estimator can therefore only save a
+compressor call, never send a frame larger than the plain one, and a payload it skips
+travels exactly as it did before compression existed.
+
 #### Requests without a copy
 
 An async handler reads the bytes the socket read, not a copy of them: the dispatch
@@ -1284,6 +1301,22 @@ carries an idempotency key or was marked repeatable with `make_idempotent_marker
 The backoff is full jitter over `50 ms x 2^n` capped at 500 ms, and both the jitter and the
 sleep are injectable through `RetryHooks` so a test asserts the schedule instead of
 waiting it out.
+
+#### Waiting without parking a thread
+
+Two rules keep the link from turning a backoff into a stall. `RetryPolicy::wait =
+WaitMode::none` makes it repeat without waiting at all, for a link whose thread is shared
+with work that is not this call's. And the backoff may not be spent out of the caller's
+own budget: `FrameMetadata::deadline_unix_ms` is compared with the clock before every
+wait, and a pause that does not fit in the time left is not taken — the call answers with
+the error it already has instead of arriving late.
+
+The second rule also applies without being asked when the thread has promised not to
+park. `EpollReactor` marks its thread with `BlockingForbiddenScope` while it dispatches
+events and posted tasks, and a retry link that finds itself there repeats immediately
+rather than sleeping: a handler that makes an outbound call has no business stopping the
+loop that is serving everyone else. `tinyrpc/util/blocking.hpp` exposes the same mark for
+a caller that wants to make that promise on its own threads.
 
 ### A retry budget
 

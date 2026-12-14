@@ -2,6 +2,7 @@
 #include "tinyrpc/rpc/retry.hpp"
 
 #include <gtest/gtest.h>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -11,6 +12,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
+#include "tinyrpc/util/blocking.hpp"
 #include "tinyrpc/util/buffer.hpp"
 
 namespace {
@@ -29,6 +31,7 @@ using tinyrpc::rpc::make_retry_interceptor;
 using tinyrpc::rpc::Next;
 using tinyrpc::rpc::RetryHooks;
 using tinyrpc::rpc::RetryPolicy;
+using tinyrpc::rpc::WaitMode;
 
 // The state one call would have in a channel or a server: the metadata a link may edit and
 // the request it may read, in this order because the context holds a reference.
@@ -164,6 +167,100 @@ TEST(RetryTest, CapsTheBackoffAtTheCeiling) {
     ASSERT_EQ(scripted.waits.size(), 2U);
     EXPECT_EQ(scripted.waits[0], std::chrono::milliseconds(400));
     EXPECT_EQ(scripted.waits[1], std::chrono::milliseconds(500));
+}
+
+// A link installed where the thread is shared with other work may not park it. Without a
+// wait the repeats leave back to back, which the attempt limit and the budget still bound.
+TEST(RetryTest, RunsWithoutWaitingWhenThePolicyForbidsSleeping) {
+    ScriptedRetry scripted;
+    RetryPolicy policy = three_attempts();
+    policy.wait = WaitMode::none;
+
+    InterceptorChain chain;
+    chain.add(make_retry_interceptor(policy, scripted.hooks()));
+
+    Scope scope;
+    scope.metadata.idempotency_key = key_of(16, 'k');
+    int attempts = 0;
+    const auto outcome = chain.invoke(scope.context, [&attempts] {
+        ++attempts;
+        return Expected<Buffer>(ErrorCode::OVERLOADED);
+    });
+    ASSERT_FALSE(outcome.has_value());
+    EXPECT_EQ(outcome.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(attempts, 3);
+    EXPECT_TRUE(scripted.waits.empty());
+}
+
+// The same rule decided by the thread rather than by the policy: the reactor marks itself
+// while it dispatches, and a retry link that finds itself there does not sleep.
+TEST(RetryTest, DoesNotParkAThreadThatPromisedNotToBlock) {
+    ScriptedRetry scripted;
+    InterceptorChain chain;
+    chain.add(make_retry_interceptor(three_attempts(), scripted.hooks()));
+    const tinyrpc::BlockingForbiddenScope no_blocking;
+
+    Scope scope;
+    scope.metadata.idempotency_key = key_of(16, 'k');
+    int attempts = 0;
+    const auto outcome = chain.invoke(scope.context, [&attempts] {
+        ++attempts;
+        return Expected<Buffer>(ErrorCode::OVERLOADED);
+    });
+    ASSERT_FALSE(outcome.has_value());
+    EXPECT_EQ(attempts, 3);
+    EXPECT_TRUE(scripted.waits.empty());
+}
+
+// A pause that does not fit before the caller's deadline is not waited out: the call has
+// spent its budget, and delaying the error past it only hands the caller a later one.
+TEST(RetryTest, DoesNotWaitPastTheCallersDeadline) {
+    ScriptedRetry scripted;
+    InterceptorChain chain;
+    chain.add(make_retry_interceptor(three_attempts(), scripted.hooks()));
+
+    Scope scope;
+    scope.metadata.idempotency_key = key_of(16, 'k');
+    // The first backoff is 50 ms, so a deadline 10 ms out leaves no room for one repeat.
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    scope.metadata.deadline_unix_ms = static_cast<std::uint64_t>(now) + 10;
+
+    int attempts = 0;
+    const auto outcome = chain.invoke(scope.context, [&attempts] {
+        ++attempts;
+        return Expected<Buffer>(ErrorCode::OVERLOADED);
+    });
+    ASSERT_FALSE(outcome.has_value());
+    EXPECT_EQ(outcome.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(attempts, 1);
+    EXPECT_TRUE(scripted.waits.empty());
+}
+
+// The other end of the same rule: a deadline with room left is not an excuse to stop
+// retrying, and the schedule is the one the policy asked for.
+TEST(RetryTest, WaitsWhileTheDeadlineStillHasRoom) {
+    ScriptedRetry scripted;
+    InterceptorChain chain;
+    chain.add(make_retry_interceptor(three_attempts(), scripted.hooks()));
+
+    Scope scope;
+    scope.metadata.idempotency_key = key_of(16, 'k');
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    scope.metadata.deadline_unix_ms = static_cast<std::uint64_t>(now) + 5000;
+
+    int attempts = 0;
+    (void)chain.invoke(scope.context, [&attempts] {
+        ++attempts;
+        return Expected<Buffer>(ErrorCode::OVERLOADED);
+    });
+    EXPECT_EQ(attempts, 3);
+    ASSERT_EQ(scripted.waits.size(), 2U);
+    EXPECT_EQ(scripted.waits[0], std::chrono::milliseconds(50));
+    EXPECT_EQ(scripted.waits[1], std::chrono::milliseconds(100));
 }
 
 // A read-only call has no key because it needs none: the marker says the same thing, and

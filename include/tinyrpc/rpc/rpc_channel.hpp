@@ -21,6 +21,7 @@
 
 #include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/compress/estimator.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -579,12 +580,14 @@ private:
             codec::FrameHeader header;
             header.type = codec::MessageType::UNARY_REQUEST;
             header.request_id = request_id;
-            // Compressed only when both sides agreed and the payload is big enough for the
-            // block to pay for itself. The uncompressed frame is what a peer without the
-            // feature has always received, so this is invisible on the wire for it.
+            // Compressed only when both sides agreed and the payload looks worth the call:
+            // the estimator rules out the sizes and the shapes a compressor cannot improve,
+            // and the size comparison below still decides. The uncompressed frame is what a
+            // peer without the feature has always received, so this is invisible on the wire
+            // for it.
             Buffer squeezed;
             BufferView payload = request;
-            if (compression_agreed() && request.size() >= RPC_COMPRESSION_MIN_PAYLOAD_SIZE) {
+            if (compression_agreed() && compress::worth_compressing(request)) {
                 const Expected<void> compressed = compressor_->compress(request, squeezed);
                 if (!compressed) {
                     return compressed.error();
@@ -741,7 +744,7 @@ private:
     // the plain message, so the caller only has to set the flag. A compressor that fails
     // leaves the message plain: the call still has to reach the peer.
     bool squeeze_stream_payload(BufferView payload, Buffer& scratch) const {
-        if (!compression_agreed() || payload.size() < RPC_COMPRESSION_MIN_PAYLOAD_SIZE) {
+        if (!compression_agreed() || !compress::worth_compressing(payload)) {
             return false;
         }
         if (!compressor_->compress(payload, scratch)) {
