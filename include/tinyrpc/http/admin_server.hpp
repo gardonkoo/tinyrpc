@@ -1,6 +1,7 @@
 #ifndef TINYRPC_HTTP_ADMIN_SERVER_HPP
 #define TINYRPC_HTTP_ADMIN_SERVER_HPP
 
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -27,6 +28,7 @@
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
+#include "tinyrpc/version.hpp"
 
 namespace tinyrpc::http {
 
@@ -72,6 +74,8 @@ struct AdminServerOptions {
 //   GET  /metrics         Prometheus text from the registry
 //   GET  /admin/config    {"version":n,"config":{...}}
 //   POST /admin/config    applies an allowlisted JSON object, bumps the version
+//   GET  /admin/status    what this process is: build, uptime, counters, drain state
+//   POST /admin/drain     leaves the rotation on purpose; idempotent and audited
 //
 // Only safety relevant parameters are hot updatable. High risk settings (the
 // listen port, frame size limits) are rejected with CONFIG_READ_ONLY, and every
@@ -105,10 +109,10 @@ public:
                 return *denied;
             }
             HttpResponse response;
-            const bool ready = readiness_ == nullptr || readiness_();
-            response.status = ready ? 200 : 503;
+            const bool serving = ready();
+            response.status = serving ? 200 : 503;
             response.content_type = "text/plain; charset=utf-8";
-            response.body = ready ? "ready" : "draining";
+            response.body = serving ? "ready" : "draining";
             return response;
         });
         http_.route(HttpMethod::GET, "/metrics", [this](const HttpRequest& request) {
@@ -144,6 +148,24 @@ public:
             }
             return render_audit(request);
         });
+        // What the process is, answered in one place. Before this route existed an operator
+        // had to read the build off the deployed package, the uptime off the process table and
+        // the configuration version off /admin/config, then work out from /ready whether the
+        // instance had already been asked to leave.
+        http_.route(HttpMethod::GET, "/admin/status", [this](const HttpRequest& request) {
+            if (const auto denied = authorize(request)) {
+                return *denied;
+            }
+            return render_status();
+        });
+        // Leaving the rotation on purpose, without a signal and without closing the socket. A
+        // rolling restart needs those two steps apart: stop being sent work, then die.
+        http_.route(HttpMethod::POST, "/admin/drain", [this](const HttpRequest& request) {
+            if (const auto denied = authorize(request)) {
+                return *denied;
+            }
+            return request_drain(request);
+        });
     }
 
     // Refuses a bind address that would expose the plane beyond the loopback
@@ -174,7 +196,11 @@ public:
                     std::string(ip).c_str());
             }
         }
-        return http_.start(ip, port);
+        const Expected<void> listening = http_.start(ip, port);
+        if (listening.has_value()) {
+            started_ms_.store(monotonic_ms(), std::memory_order_release);
+        }
+        return listening;
     }
 
     void stop() { http_.stop(); }
@@ -185,13 +211,55 @@ public:
     // answering at all.
     void drain(std::chrono::milliseconds grace) { http_.drain(grace); }
 
+    // True once POST /admin/drain was accepted. Deliberately separate from http_.draining():
+    // the plane can have been asked to leave the rotation while the socket it answers on is
+    // still open, and that state is exactly where a rolling restart wants to spend its time.
+    bool drain_requested() const noexcept {
+        return drain_requested_.load(std::memory_order_acquire);
+    }
+
+    // Runs once, on the reactor thread, when a drain request is first accepted. The plane does
+    // not stop itself: it tells the application "stop sending me work", and the application
+    // decides whether that means marking the RPC server draining, failing a load balancer
+    // check, or scheduling a shutdown after `grace`.
+    void set_drain_handler(std::function<void(std::chrono::milliseconds)> handler) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        drain_handler_ = std::move(handler);
+    }
+
+    // Facts only the application knows, rendered under "extra" in GET /admin/status. Values are
+    // strings: the plane does not guess whether "3" is a count or a name, and a supervisor that
+    // wants a number can parse one. Keep the callback a cheap read -- it runs on the reactor
+    // thread while the request is being answered.
+    void set_status_source(std::function<std::map<std::string, std::string>()> source) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_source_ = std::move(source);
+    }
+
+    // Whole seconds since start(); zero before the plane is listening, because a process that
+    // has not bound a port yet has no uptime to report.
+    std::uint32_t uptime_seconds() const noexcept {
+        const long long started = started_ms_.load(std::memory_order_acquire);
+        if (started == 0) {
+            return 0;
+        }
+        const long long elapsed = monotonic_ms() - started;
+        return elapsed <= 0 ? 0U : static_cast<std::uint32_t>(elapsed / 1000);
+    }
+
     // Replaces the readiness verdict. Safe to call before start(); the callback runs on
     // the reactor thread, so it must be a cheap read of state the application publishes.
     void set_readiness(std::function<bool()> readiness) { readiness_ = std::move(readiness); }
 
     // The same verdict /ready answers with, for tests and for a supervisor that wants it
     // without a request.
-    bool ready() const { return !http_.draining() && (readiness_ == nullptr || readiness_()); }
+    bool ready() const {
+        // A drain requested through the plane counts as not ready even though the socket is
+        // still open: a supervisor can take this instance out of rotation before anything
+        // closes it, which is the whole point of having the two steps apart.
+        return !drain_requested_.load(std::memory_order_acquire) && !http_.draining() &&
+               (readiness_ == nullptr || readiness_());
+    }
 
     std::uint16_t port() const noexcept { return http_.port(); }
 
@@ -262,6 +330,12 @@ public:
     }
 
 private:
+    // Default and maximum grace a POST /admin/drain may ask for. Five seconds is long enough for
+    // an in-flight admin request and short enough that a mistake does not hold a pod; the ceiling
+    // keeps a typo from parking an instance in a draining state for days.
+    static constexpr long long DRAIN_DEFAULT_GRACE_MS = 5000;
+    static constexpr long long DRAIN_MAX_GRACE_MS = 300000;
+
     // Wires the plane's byte stream. A TLS context turns the plane into an HTTPS
     // endpoint without any route, parser or keep-alive rule changing underneath it.
     static HttpServer::Options http_options_for(const AdminServerOptions& options) {
@@ -556,6 +630,136 @@ private:
         return response;
     }
 
+    static long long monotonic_ms() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    // One JSON object with the answers an operator asks for first: which build is running, how
+    // long it has been up, which configuration version it is serving, whether it has been asked
+    // to leave the rotation, and how much traffic the plane itself has seen. Counters come from
+    // the HTTP server that serves this request, so `requests_total` includes the status call
+    // itself -- a value that is off by one in a documented, always-positive direction.
+    HttpResponse render_status() const {
+        std::uint64_t config_version = 0;
+        std::shared_ptr<audit::RingLog> log;
+        std::function<std::map<std::string, std::string>()> source;
+        std::string log_level;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            config_version = version_;
+            log = audit_log_;
+            source = status_source_;
+            const auto iterator = config_.find("log.level");
+            if (iterator != config_.end()) {
+                log_level = iterator->second;
+            }
+        }
+        std::map<std::string, std::string> extra;
+        if (source) {
+            extra = source();
+        }
+        const bool draining = drain_requested_.load(std::memory_order_acquire) || http_.draining();
+        HttpResponse response;
+        response.content_type = "application/json";
+        std::string& body = response.body;
+        body = "{\"build\":\"" + json_escape(tinyrpc::version()) + "\"";
+        body += ",\"uptime_seconds\":" + std::to_string(uptime_seconds());
+        body += ",\"config_version\":" + std::to_string(config_version);
+        body += ",\"draining\":";
+        body += draining ? "true" : "false";
+        body += ",\"ready\":";
+        body += ready() ? "true" : "false";
+        body += ",\"requests_total\":" + std::to_string(http_.request_count());
+        body += ",\"errors_total\":" + std::to_string(http_.error_count());
+        body += ",\"connections\":" + std::to_string(http_.connection_count());
+        body += ",\"active_requests\":" + std::to_string(http_.active_requests());
+        if (log != nullptr) {
+            body += ",\"audit_records\":" + std::to_string(log->size());
+            body += ",\"audit_dropped\":" + std::to_string(log->dropped());
+        }
+        // The level this plane last accepted, omitted until something was set through it. That
+        // is a different answer from the level the process started with, and the application
+        // reports the real one through set_status_source().
+        if (!log_level.empty()) {
+            body += ",\"log_level\":" + log_level;
+        }
+        body += ",\"extra\":{";
+        bool first = true;
+        for (const auto& [key, value] : extra) {
+            if (!first) {
+                body += ',';
+            }
+            first = false;
+            body += "\"" + json_escape(key) + "\":\"" + json_escape(value) + "\"";
+        }
+        body += "}}";
+        return response;
+    }
+
+    // POST /admin/drain. Answers 202 before anything else happens to the process: the request is
+    // accepted, the plane records it, and the application decides what draining means for the
+    // components it owns. A second call answers the same way with "already":true and runs
+    // nothing, so a retrying supervisor cannot stack shutdowns.
+    HttpResponse request_drain(const HttpRequest& request) {
+        HttpResponse response;
+        response.content_type = "application/json";
+        std::chrono::milliseconds grace{DRAIN_DEFAULT_GRACE_MS};
+        if (!request.body.empty()) {
+            const Expected<config::JsonValue> parsed = config::JsonParser::parse(request.body);
+            if (!parsed.has_value() || !parsed.value().is_object()) {
+                response.status = 400;
+                response.body = "{\"error\":\"invalid json object\"}";
+                return response;
+            }
+            if (const config::JsonValue* value = parsed.value().find("grace_ms")) {
+                const auto parsed_grace = value->as_int();
+                if (!parsed_grace.has_value()) {
+                    response.status = 400;
+                    response.body = "{\"error\":\"invalid value for grace_ms: " +
+                                    std::string(tinyrpc::to_string(parsed_grace.error())) + "\"}";
+                    return response;
+                }
+                if (parsed_grace.value() < 0 || parsed_grace.value() > DRAIN_MAX_GRACE_MS) {
+                    response.status = 400;
+                    response.body =
+                        "{\"error\":\"invalid value for grace_ms: " +
+                        std::string(tinyrpc::to_string(ErrorCode::CONFIG_VALUE_OUT_OF_RANGE)) +
+                        "\"}";
+                    return response;
+                }
+                grace = std::chrono::milliseconds(parsed_grace.value());
+            }
+        }
+
+        const bool already = drain_requested_.exchange(true, std::memory_order_acq_rel);
+        std::function<void(std::chrono::milliseconds)> handler;
+        audit::Sink sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            handler = drain_handler_;
+            sink = audit_sink_;
+        }
+        if (!already && handler) {
+            handler(grace);
+        }
+        if (!already && sink) {
+            audit::Record record;
+            record.service = "admin";
+            record.method = "POST /admin/drain";
+            record.caller = "admin-plane";
+            record.scope = "admin.drain";
+            record.detail = "grace_ms=" + std::to_string(grace.count());
+            record.outcome = ErrorCode::OK;
+            sink(record);
+        }
+        response.status = 202;
+        response.body = "{\"draining\":true,\"grace_ms\":" + std::to_string(grace.count()) +
+                        ",\"already\":" + (already ? "true" : "false") + "}";
+        return response;
+    }
+
     HttpResponse render_config() const {
         std::lock_guard<std::mutex> lock(mutex_);
         HttpResponse response;
@@ -675,6 +879,11 @@ private:
     std::shared_ptr<governance::ConfigApplier> applier_;
     std::shared_ptr<audit::RingLog> audit_log_;
     audit::Sink audit_sink_;
+    std::function<void(std::chrono::milliseconds)> drain_handler_;
+    std::function<std::map<std::string, std::string>()> status_source_;
+    std::atomic<bool> drain_requested_{false};
+    // Milliseconds on the steady clock when start() succeeded; zero until then.
+    std::atomic<long long> started_ms_{0};
 };
 
 }  // namespace tinyrpc::http

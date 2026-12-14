@@ -73,6 +73,7 @@ add_executable(tinyrpc_tests
     http_message_test.cpp
     http_client_test.cpp
     admin_server_config_test.cpp
+    admin_server_lifecycle_test.cpp
     option_bounds_test.cpp
     examples_config_test.cpp
     graceful_shutdown_test.cpp

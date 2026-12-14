@@ -28,7 +28,7 @@ so it is closed by default:
   only honoured together with a non-empty `AdminServerOptions::auth_token`.
   Either condition missing makes `start()` fail with `INVALID_ARGUMENT` instead of
   opening an unauthenticated admin port.
-- With a token configured, `/metrics` and both `/admin/config` routes require
+- With a token configured, `/metrics` and every `/admin/*` route require
   `Authorization: Bearer <token>`. A missing, malformed or wrong credential
   answers `401` with `WWW-Authenticate: Bearer` and an
   `{"error":"unauthorized"}` body, and the refused request has no side effect.
@@ -154,12 +154,77 @@ Allowed keys and ranges:
 Read only keys (they need a restart): `server.listen_port`,
 `server.max_frame_size`, `server.endpoint`, `rpc.frame_max_size`.
 
+### `GET /ready`
+
+Answers `200` with `ready`, or `503` with `draining` once the readiness callback returns
+false or the plane has been asked to drain. This is the probe a load balancer reads; see
+`POST /admin/drain` for the other way the answer turns negative.
+
+### `GET /admin/status`
+
+One answer to "what is this process", for an operator who does not want to correlate a
+package version, a process table and three other endpoints:
+
+```json
+{"build":"0.9.0","uptime_seconds":41,"config_version":3,"draining":false,"ready":true,
+ "requests_total":128,"errors_total":0,"connections":1,"active_requests":1,
+ "audit_records":12,"audit_dropped":0,"log_level":"debug",
+ "extra":{"rpc_inflight":"2","peer":"10.0.0.7"}}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `build` | `tinyrpc::version()` of the header tree this binary was compiled against |
+| `uptime_seconds` | Whole seconds since `start()` succeeded; `0` before that |
+| `config_version` | The version `POST /admin/config` last bumped |
+| `draining` | Set by `POST /admin/drain`, or by `AdminServer::drain()` |
+| `ready` | The same verdict `GET /ready` answers with |
+| `requests_total`, `errors_total`, `connections`, `active_requests` | The admin plane's own traffic, not the RPC server's |
+| `audit_records`, `audit_dropped` | Omitted when no audit ring is attached: "nothing recorded" and "nothing attached" are different answers |
+| `log_level` | The level this plane last accepted, omitted until one was set through it; the level the process started with is reported through `extra` |
+| `extra` | Whatever `AdminServer::set_status_source` returns, as strings |
+
+The plane counts the status request itself, so `requests_total` is off by one in a
+documented, always-positive direction.
+
+### `POST /admin/drain`
+
+Takes the instance out of rotation without closing the socket:
+
+```bash
+curl -s -X POST http://127.0.0.1:9100/admin/drain -d '{"grace_ms":5000}'
+# {"draining":true,"grace_ms":5000,"already":false}
+```
+
+The body is optional; `grace_ms` defaults to `5000` and may be `0..300000`. The answer is
+`202` and the plane stays up: `/ready` answers `503 draining` from then on, `/health` keeps
+answering `200`, and `/admin/status` reports `"draining":true`. A second call answers
+`{"already":true}` and runs nothing, so a retrying supervisor cannot stack shutdowns.
+
+The plane does not stop itself, because deciding when the process dies belongs to whoever
+wrote the `main`. `AdminServer::set_drain_handler` is the hook: it runs once, on the reactor
+thread, with the requested grace.
+
+```cpp
+admin.set_drain_handler([&](std::chrono::milliseconds grace) {
+    std::thread([&server, grace] {
+        server.shutdown(grace);        // /admin/drain also tells the RPC server to drain
+        reactor.stop();                // after that the owner may stop the loop
+    }).detach();
+});
+```
+
+Drain requests are audited like configuration changes, with scope `admin.drain` and
+`grace_ms` in the detail, so `GET /admin/audit` answers "who took this instance out of the
+rotation".
+
 ## Status codes
 
 | Code | When |
 | --- | --- |
 | 200 | Request served |
-| 400 | Malformed request, invalid JSON, unknown key or out of range |
+| 202 | Drain request accepted (`POST /admin/drain`) |
+| 400 | Malformed request, invalid JSON, unknown key, out of range value or a `grace_ms` outside `0..300000` |
 | 404 | No route for the path |
 | 405 | Method other than `GET`/`POST` |
 | 413 | Body above 64 KiB |

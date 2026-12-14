@@ -34,6 +34,20 @@ numbers themselves are written down once, in
   message type and status numbers, frame size arithmetic, a round trip per type, the shapes
   the version refuses, four byte little endian credit, the eight byte negotiation with its
   four byte fallback, and the constants a peer has to agree on.
+- The admin plane answers two lifecycle questions it did not before. `GET /admin/status`
+  returns the build, the uptime, the configuration version being served, the plane's own
+  request, error, connection and active-request counters, whether a drain has been requested,
+  and whatever the application reports through the new `set_status_source` hook; the audit ring
+  depth appears when a ring is attached and is omitted when none is, because "nothing recorded"
+  and "nothing attached" are different answers. `POST /admin/drain` is the step a signal
+  usually takes, asked for over HTTP: it answers `202`, writes an audit record with scope
+  `admin.drain`, calls the new `set_drain_handler` once with the requested grace (default five
+  seconds, allowed range `0..300000`), and from then on `/ready` answers `503` while `/health`
+  and every other route keep answering -- the instance leaves the rotation without dying, which
+  is what a rolling restart needs the two steps apart for. A repeat call answers
+  `{"already":true}` and runs nothing. The plane never stops itself: deciding when the process
+  dies stays with the code that owns the reactor. `reason_phrase(202)` now says `Accepted`
+  instead of `Unknown`.
 
 ### Changed
 
