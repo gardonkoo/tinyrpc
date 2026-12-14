@@ -81,9 +81,29 @@ numbers themselves are written down once, in
   `{"already":true}` and runs nothing. The plane never stops itself: deciding when the process
   dies stays with the code that owns the reactor. `reason_phrase(202)` now says `Accepted`
   instead of `Unknown`.
+- Payload compression asks an estimator before it asks a compressor
+  (`tinyrpc/compress/estimator.hpp`, `compress::worth_compressing`). A payload that starts
+  with the header of an already compressed container, or whose first
+  `RPC_COMPRESSION_PROBE_BYTES` bytes repeat fewer than
+  `RPC_COMPRESSION_PROBE_REPEAT_PERCENT` of their four byte sequences, travels plain and
+  the compressor is never called. All five call sites go through it -- the unary request,
+  a stream message from the client, the unary reply, a stream message from a handler and
+  the asynchronous reply -- so an encrypted field or a media blob no longer pays for a
+  block that is then thrown away.
+- `RetryPolicy::wait` with `WaitMode::sleep` / `WaitMode::none`, and
+  `tinyrpc/util/blocking.hpp` with `BlockingForbiddenScope`: a retry link can now be
+  installed where the thread is shared. `WaitMode::none` repeats without parking at all,
+  and `EpollReactor` marks its thread while it dispatches events and posted tasks, so a
+  link that finds itself on a loop skips the wait instead of stalling every connection
+  that loop serves.
 
 ### Changed
 
+- The retry backoff no longer spends the caller's deadline. `FrameMetadata::deadline_unix_ms`
+  is compared with the clock before every wait, and a pause that does not fit in the time
+  left ends the retries, so a call with a 100 ms budget answers with its error at 100 ms
+  instead of handing it back 150 ms late. `RetryPolicy::honour_deadline` turns the rule off
+  for a link whose calls never set a deadline.
 - The unit-test matrix compiles through ccache. Six jobs recompile the same 82 translation
   units on every run while a change touches a handful of them, and the sanitizer build was the
   longest job in a round — 353s to 544s across seven consecutive runs of identical work, of

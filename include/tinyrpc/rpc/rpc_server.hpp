@@ -21,6 +21,7 @@
 
 #include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/compress/estimator.hpp"
 #include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -268,7 +269,7 @@ public:
             // flag's whole point is fewer bytes on the wire.
             Buffer squeezed;
             BufferView wire = payload;
-            if (compressor != nullptr && payload.size() >= RPC_COMPRESSION_MIN_PAYLOAD_SIZE &&
+            if (compressor != nullptr && compress::worth_compressing(payload) &&
                 (peer_features & compressor->feature()) != 0U &&
                 compressor->compress(payload, squeezed) && squeezed.size() < payload.size()) {
                 wire = squeezed.view();
@@ -2071,7 +2072,7 @@ private:
     // enough for the block to pay for itself. Returns true when `scratch` holds the bytes
     // to send instead, so the caller only has to set the flag.
     bool compress_reply(const Connection& connection, BufferView payload, Buffer& scratch) const {
-        if (options_.compressor == nullptr || payload.size() < RPC_COMPRESSION_MIN_PAYLOAD_SIZE) {
+        if (options_.compressor == nullptr || !compress::worth_compressing(payload)) {
             return false;
         }
         if ((connection.peer_features() & options_.compressor->feature()) == 0U) {
@@ -2493,7 +2494,7 @@ private:
         // with the completion.
         Buffer squeezed;
         BufferView payload = response.view();
-        if (options_.compressor != nullptr && response.size() >= RPC_COMPRESSION_MIN_PAYLOAD_SIZE &&
+        if (options_.compressor != nullptr && compress::worth_compressing(response.view()) &&
             (peer_features & options_.compressor->feature()) != 0U &&
             options_.compressor->compress(response.view(), squeezed) &&
             squeezed.size() < response.size()) {

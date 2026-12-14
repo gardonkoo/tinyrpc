@@ -94,6 +94,15 @@ inline constexpr std::size_t RPC_COMPRESSION_MIN_PAYLOAD_SIZE = 512;
 // allocation; it is the frame payload bound because that is what a plain payload could
 // have been.
 inline constexpr std::size_t RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE = RPC_FRAME_MAX_PAYLOAD_SIZE;
+// How much of a payload the estimator reads before deciding whether a compressor call is
+// worth making. Four kilobytes covers the framing, the field names and the first records of
+// a batch, which is what tells structured bytes from entropy coded ones, and costs a few
+// microseconds against the compressor call it may avoid.
+inline constexpr std::size_t RPC_COMPRESSION_PROBE_BYTES = 4096;
+// Share of the sampled four byte sequences that must repeat for a payload to be worth a
+// compressor call, in percent. Text, JSON and protobuf repeat at ten percent and above;
+// random and already compressed bytes repeat far below one. One percent sits in the gap.
+inline constexpr std::uint32_t RPC_COMPRESSION_PROBE_REPEAT_PERCENT = 1;
 // Levels are read on the algorithm's own scale, not on a normalized one: an operator who
 // writes 9 for zstd and 9 for gzip means two different efforts, and pretending otherwise
 // would make the configured number lie. The widest range any provider accepts is the one

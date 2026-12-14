@@ -16,6 +16,7 @@
 #include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/codec/endian.hpp"
 #include "tinyrpc/compress/compression_options.hpp"
+#include "tinyrpc/compress/estimator.hpp"
 #include "tinyrpc/compress/gzip_compressor.hpp"
 #include "tinyrpc/compress/lz4_compressor.hpp"
 #include "tinyrpc/compress/registry.hpp"
@@ -57,6 +58,21 @@ std::string repetitive(std::size_t size) {
         out.append(seed);
     }
     out.resize(size);
+    return out;
+}
+
+// Bytes with no structure for a compressor to find: what an encrypted field, a random
+// identifier or a media blob looks like on the wire. A fixed seed, so the case reproduces
+// instead of failing once a month.
+std::string entropy_coded(std::size_t size) {
+    std::string out(size, '\0');
+    std::uint32_t state = 0x1234'5678U;
+    for (char& byte : out) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        byte = static_cast<char>(state & 0xFFU);
+    }
     return out;
 }
 
@@ -477,6 +493,72 @@ TEST_F(GzipCompressorTest, RefusesBytesAfterTheEndOfTheMember) {
     EXPECT_EQ(result.error(), ErrorCode::MALFORMED_FRAME);
 }
 
+// The estimator decides before any compressor is called, so its own decision is what these
+// cases pin: the wire cases below prove the decision reaches the four call sites.
+TEST(CompressionEstimateTest, LikesTextACompressorCanShrink) {
+    EXPECT_TRUE(tinyrpc::compress::worth_compressing(BufferView(repetitive(4096))));
+}
+
+TEST(CompressionEstimateTest, RefusesEntropyCodedBytes) {
+    EXPECT_FALSE(tinyrpc::compress::worth_compressing(BufferView(entropy_coded(4096))));
+}
+
+TEST(CompressionEstimateTest, RefusesAPayloadAlreadyInACompressedContainer) {
+    // The header is the whole evidence: whatever follows it was produced by the compressor
+    // that wrote the container, and no second pass improves on it.
+    std::string gzipped = entropy_coded(4096);
+    gzipped[0] = static_cast<char>(0x1F);
+    gzipped[1] = static_cast<char>(0x8B);
+    EXPECT_FALSE(tinyrpc::compress::worth_compressing(BufferView(gzipped)));
+
+    std::string zstd_block = entropy_coded(4096);
+    zstd_block[0] = static_cast<char>(0x28);
+    zstd_block[1] = static_cast<char>(0xB5);
+    zstd_block[2] = static_cast<char>(0x2F);
+    zstd_block[3] = static_cast<char>(0xFD);
+    EXPECT_FALSE(tinyrpc::compress::worth_compressing(BufferView(zstd_block)));
+}
+
+// Two containers carry their tag a few bytes in, so the match has to be checked at that
+// offset and on the whole tag: a RIFF file is a WebP only when the tag at eight says so,
+// and PCM audio under the same RIFF header is a payload a compressor can halve.
+TEST(CompressionEstimateTest, RefusesAVideoThatCarriesItsBrandInTheHeader) {
+    std::string mp4 = entropy_coded(4096);
+    mp4[4] = 'f';
+    mp4[5] = 't';
+    mp4[6] = 'y';
+    mp4[7] = 'p';
+    EXPECT_FALSE(tinyrpc::compress::worth_compressing(BufferView(mp4)));
+}
+
+TEST(CompressionEstimateTest, KeepsRiffAudioThatIsNotWebp) {
+    std::string wav = repetitive(4096);
+    wav[0] = 'R';
+    wav[1] = 'I';
+    wav[2] = 'F';
+    wav[3] = 'F';
+    wav[8] = 'W';
+    wav[9] = 'A';
+    wav[10] = 'V';
+    wav[11] = 'E';
+    EXPECT_TRUE(tinyrpc::compress::worth_compressing(BufferView(wav)));
+}
+
+// A payload that merely starts with a letter a container header also uses is not a
+// container: the byte after it has to be one the format allows.
+TEST(CompressionEstimateTest, KeepsTextThatOnlyStartsWithALetterAHeaderUses) {
+    std::string text = repetitive(4096);
+    text[0] = 'x';
+    text[1] = 'y';
+    EXPECT_TRUE(tinyrpc::compress::worth_compressing(BufferView(text)));
+}
+
+TEST(CompressionEstimateTest, RefusesAnythingBelowTheMinimum) {
+    EXPECT_FALSE(tinyrpc::compress::worth_compressing(
+        BufferView(repetitive(tinyrpc::RPC_COMPRESSION_MIN_PAYLOAD_SIZE - 1))));
+    EXPECT_FALSE(tinyrpc::compress::worth_compressing(BufferView()));
+}
+
 // The wire behaviour, end to end: a compressed payload is only allowed once both sides
 // have advertised the feature, which is why every case here also asserts what the channel
 // negotiated.
@@ -851,6 +933,29 @@ TEST_F(CompressionWireTest, CompressesTheReplyOnTheAsyncPath) {
     // complete_async, which builds its own header and has its own compression call.
     EXPECT_GE(client->compress_calls(), 1U);
     EXPECT_GE(client->decompress_calls(), 1U);
+}
+
+// Bytes a compressor cannot shrink travel plain, and the compressor is never asked for
+// them: the estimator decides on the payload, before the call. The reply is the same bytes
+// echoed back, so the same decision holds on the server side, which is why the channel's
+// decompressor count stays at zero as well.
+TEST_F(CompressionWireTest, DoesNotAskACompressorForEntropyCodedBytes) {
+    Start(tinyrpc::compress::make_zstd_compressor());
+    const auto spy =
+        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+
+    RpcChannel channel("127.0.0.1", server_->port(), 5000);
+    channel.set_compressor(spy);
+
+    const std::string plain = entropy_coded(8 * 1024);
+    Buffer request;
+    request.append(plain);
+    const auto answer = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(answer.has_value()) << std::string(tinyrpc::to_string(answer.error()));
+    EXPECT_EQ(text_of(answer.value()), plain);
+    EXPECT_TRUE(channel.compression_active());
+    EXPECT_EQ(spy->compress_calls(), 0U);
+    EXPECT_EQ(spy->decompress_calls(), 0U);
 }
 
 TEST_F(CompressionWireTest, ClosesTheConnectionOnACompressedControlFrame) {

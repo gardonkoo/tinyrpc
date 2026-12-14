@@ -17,6 +17,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/util/blocking.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc {
@@ -195,6 +196,10 @@ public:
 
 private:
     void drain_wakeup() {
+        // Posted tasks and event callbacks both run on the loop, so both are told not to park:
+        // a task that sleeps out a retry backoff here would stop the connections this loop is
+        // supposed to be serving.
+        const BlockingForbiddenScope no_blocking;
         std::uint64_t value = 0;
         while (::read(wake_.get(), &value, sizeof(value)) > 0) {
         }
@@ -209,6 +214,7 @@ private:
     }
 
     void dispatch(epoll_event* events, int count) {
+        const BlockingForbiddenScope no_blocking;
         for (int index = 0; index < count; ++index) {
             if (events[index].data.ptr == nullptr) {
                 drain_wakeup();
