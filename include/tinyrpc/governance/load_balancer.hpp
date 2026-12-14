@@ -1,6 +1,7 @@
 #ifndef TINYRPC_GOVERNANCE_LOAD_BALANCER_HPP
 #define TINYRPC_GOVERNANCE_LOAD_BALANCER_HPP
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,20 +26,40 @@ struct HealthPolicy {
     std::uint32_t isolation_window_ms = CLIENT_ISOLATION_WINDOW_MS;
 };
 
+// A zone is where a replica runs: a rack, an availability zone, a region. Preferring the
+// local one is what keeps a call from crossing a region when a neighbour could have taken
+// it, and this is the only place in the framework that reads the distinction.
+struct ZonePolicy {
+    // The zone this client runs in. Empty means no preference, which is what a single-zone
+    // deployment should leave it at.
+    std::string local_zone;
+    // Refuse to leave the zone when it has no healthy node. Off by default: a zone that
+    // isolates itself is a worse failure than a call that crosses a boundary, and a caller
+    // who would rather fail says so.
+    bool strict = false;
+};
+
 // A remote service node the client may call. Health state is updated by the
 // caller after each attempt; the load balancer only reads it.
 class BackendNode {
 public:
-    BackendNode(std::string name, std::string host, std::uint16_t port, std::uint32_t weight = 1)
+    BackendNode(std::string name, std::string host, std::uint16_t port, std::uint32_t weight = 1,
+                std::string zone = {})
         : name_(std::move(name)),
           host_(std::move(host)),
           port_(port),
-          weight_(weight == 0 ? 1 : weight) {}
+          weight_(weight == 0 ? 1 : weight),
+          zone_(std::move(zone)) {}
 
     const std::string& name() const noexcept { return name_; }
     const std::string& host() const noexcept { return host_; }
     std::uint16_t port() const noexcept { return port_; }
     std::uint32_t weight() const noexcept { return weight_; }
+
+    // Where this replica runs, as whoever registered it declared. Empty means unknown, and
+    // an unknown zone is never the local one: a policy that assumed it would send every
+    // call to the nodes that forgot to declare where they are.
+    const std::string& zone() const noexcept { return zone_; }
 
     std::uint32_t consecutive_failures() const noexcept { return consecutive_failures_; }
     bool isolated() const noexcept { return isolated_; }
@@ -141,6 +162,7 @@ private:
     std::string host_;
     std::uint16_t port_ = 0;
     std::uint32_t weight_ = 1;
+    std::string zone_;
     std::uint32_t consecutive_failures_ = 0;
     bool isolated_ = false;
     bool draining_ = false;
@@ -194,6 +216,18 @@ public:
     }
 
     Expected<BackendNode*> select(std::uint64_t now_ms) {
+        return select(now_ms, std::string_view{});
+    }
+
+    // Keyed selection. A strategy that places a key deterministically uses it (see
+    // ConsistentHashLoadBalancer); the others ignore it, so carrying one is never an error.
+    // A retry of one call must carry the same key, or the retry may land on a node the first
+    // attempt never touched.
+    //
+    // The zone preference is applied here rather than inside a strategy, because where a
+    // node is and how a node is chosen are different questions: every strategy answers the
+    // second one about the candidates this leaves it.
+    Expected<BackendNode*> select(std::uint64_t now_ms, std::string_view key) {
         std::vector<BackendNode*> candidates;
         candidates.reserve(nodes_.size());
         for (auto& node : nodes_) {
@@ -205,7 +239,23 @@ public:
             TINYRPC_LOG_WARN("no healthy backend node among %zu", nodes_.size());
             return ErrorCode::NO_AVAILABLE_BACKEND;
         }
-        const std::size_t index = pick(candidates, now_ms);
+        if (!zone_policy_.local_zone.empty()) {
+            std::vector<BackendNode*> local;
+            local.reserve(candidates.size());
+            for (BackendNode* candidate : candidates) {
+                if (candidate->zone() == zone_policy_.local_zone) {
+                    local.push_back(candidate);
+                }
+            }
+            if (!local.empty()) {
+                candidates.swap(local);
+            } else if (zone_policy_.strict) {
+                TINYRPC_LOG_WARN("no healthy backend in zone %s and crossing zones is off",
+                                 zone_policy_.local_zone.c_str());
+                return ErrorCode::NO_AVAILABLE_BACKEND;
+            }
+        }
+        const std::size_t index = pick_with_key(candidates, now_ms, key);
         return candidates[index % candidates.size()];
     }
 
@@ -245,13 +295,27 @@ public:
 
     const HealthPolicy& policy() const noexcept { return policy_; }
 
+    // Where this client prefers to call. Set before the first select(), like the node table,
+    // and read by every strategy.
+    void set_zone_policy(ZonePolicy policy) { zone_policy_ = std::move(policy); }
+
+    const ZonePolicy& zone_policy() const noexcept { return zone_policy_; }
+
     virtual std::string_view name() const noexcept = 0;
 
 protected:
     virtual std::size_t pick(const std::vector<BackendNode*>& candidates, std::uint64_t now_ms) = 0;
 
+    // The keyed variant. The default ignores the key, so a strategy that has nothing to do
+    // with placement behaves exactly as it did before one arrived.
+    virtual std::size_t pick_with_key(const std::vector<BackendNode*>& candidates,
+                                      std::uint64_t now_ms, std::string_view /*key*/) {
+        return pick(candidates, now_ms);
+    }
+
 private:
     HealthPolicy policy_;
+    ZonePolicy zone_policy_;
     std::vector<std::unique_ptr<BackendNode>> nodes_;
     // Nodes discovery removed. Kept alive because published pool tables and the pools
     // themselves still name them.
@@ -392,6 +456,83 @@ private:
     }
 
     std::mt19937 engine_;
+};
+
+// Rendezvous (highest random weight) hashing: the key is scored against every candidate and
+// the highest score wins. No ring is built and no virtual-node count is configured, and the
+// property that matters holds anyway: a node that leaves moves only the keys it owned, so a
+// cache behind this keeps its hit rate when the pool changes size.
+//
+// The score is weighted, so a node with twice the weight takes about twice the keys. That
+// ratio comes out of continuous arithmetic (-weight / ln(u)), which is why the score is a
+// double: one build has to hash a node set consistently, not agree with another build on
+// another architecture.
+class ConsistentHashLoadBalancer : public LoadBalancer {
+public:
+    using LoadBalancer::LoadBalancer;
+
+    std::string_view name() const noexcept override { return "consistent_hash"; }
+
+protected:
+    // A call that carries no routing key has nothing to place. Spreading those across the
+    // candidates is the only honest answer: sending every keyless call to whoever wins the
+    // empty key would be a preference nobody expressed.
+    std::size_t pick(const std::vector<BackendNode*>& candidates,
+                     std::uint64_t /*now_ms*/) override {
+        const std::size_t index = static_cast<std::size_t>(cursor_++ % candidates.size());
+        return index;
+    }
+
+    std::size_t pick_with_key(const std::vector<BackendNode*>& candidates, std::uint64_t now_ms,
+                              std::string_view key) override {
+        if (key.empty()) {
+            return pick(candidates, now_ms);
+        }
+        std::size_t best = 0;
+        double best_score = -1.0;
+        for (std::size_t index = 0; index < candidates.size(); ++index) {
+            const double score = rendezvous_score(*candidates[index], key);
+            if (score > best_score) {
+                best_score = score;
+                best = index;
+            }
+        }
+        return best;
+    }
+
+private:
+    static std::uint64_t mix(std::uint64_t value) noexcept {
+        value ^= value >> 30U;
+        value *= 0xBF58476D1CE4E5B9ULL;
+        value ^= value >> 27U;
+        value *= 0x94D049BB133111EBULL;
+        value ^= value >> 31U;
+        return value;
+    }
+
+    // FNV-1a over one string, seeded with what was hashed before it, so a score is a
+    // function of the key and the node's identity in one pass.
+    static std::uint64_t fold(std::uint64_t hash, std::string_view text) noexcept {
+        for (const char character : text) {
+            hash ^= static_cast<unsigned char>(character);
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    }
+
+    static double rendezvous_score(const BackendNode& node, std::string_view key) noexcept {
+        std::uint64_t hash = fold(1469598103934665603ULL, key);
+        hash = fold(hash, node.name());
+        hash = fold(hash, node.zone());
+        // A uniform draw in (0, 1): 53 bits is what a double holds, and the +1 keeps the
+        // logarithm away from zero.
+        const double draw =
+            (static_cast<double>(mix(hash) >> 11U) + 1.0) * (1.0 / 9007199254740992.0);
+        const double weight = static_cast<double>(node.weight() == 0 ? 1 : node.weight());
+        return -weight / std::log(draw);
+    }
+
+    std::uint64_t cursor_ = 0;
 };
 
 }  // namespace tinyrpc::governance

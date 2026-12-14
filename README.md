@@ -876,6 +876,18 @@ when the breaker is open, or `NO_AVAILABLE_BACKEND` when every node is isolated.
 The breaker is consulted after a lease is taken so that a half-open probe always
 lands on a real attempt instead of being consumed by a call that fails early.
 
+`options.strategy` picks the balancer and `options.zone` is the zone preference
+handed to whichever one is built. A consistent-hash client places calls by the
+routing key, carried as the last argument of `call()` and `open_stream()`:
+
+```cpp
+options.strategy = tinyrpc::rpc::LoadBalanceStrategy::ConsistentHash;
+options.zone.local_zone = "eu-west";        // optional, works with every strategy
+tinyrpc::rpc::RpcClient client(options);
+client.add_node("cache-a", "10.0.0.1", 9000, 1, "eu-west");
+auto reply = client.call("Cache", "Get", request.view(), 0, "tenant-42");
+```
+
 Only backend-side failures (socket, connection closed, timeout, IO error,
 deadline exceeded, `OVERLOADED`, `RESOURCE_EXHAUSTED`, `INTERNAL_ERROR`) isolate
 a node or move the breaker; a rejected request or a missing method does not,
@@ -1033,10 +1045,11 @@ balancer.report_failure(**node, now_ms);             // isolates after the thres
 `BackendNode` tracks consecutive failures and an isolation deadline. Once the
 failure threshold is reached the node is skipped by every strategy; when the
 isolation window elapses it becomes selectable again and that attempt acts as
-the probe, restoring it on success or isolating it again on failure. Four
+the probe, restoring it on success or isolating it again on failure. Five
 strategies are provided: `RoundRobinLoadBalancer`, `RandomLoadBalancer` (seed
-injectable), `WeightedRoundRobinLoadBalancer` (smooth weighted round robin) and
-`P2CLoadBalancer`. The node count is capped by `CLIENT_MAX_BACKEND_NODE_COUNT`.
+injectable), `WeightedRoundRobinLoadBalancer` (smooth weighted round robin),
+`P2CLoadBalancer` and `ConsistentHashLoadBalancer`. The node count is capped by
+`CLIENT_MAX_BACKEND_NODE_COUNT`.
 
 ### Power of two choices over measured latency
 
@@ -1068,6 +1081,40 @@ every client there at once. Reporting the pair `select` / `report_*` is what kee
 permanently busy. The average decays by `CLIENT_LATENCY_EWMA_DECAY_PERCENT` per
 sample and one sample is clamped to `CLIENT_MAX_LATENCY_SAMPLE_US`, which keeps a
 single hung call from defining a node.
+
+### Consistent hashing and zones
+
+`ConsistentHashLoadBalancer` places a call by a routing key instead of by turn.
+The key is scored against every candidate (rendezvous, highest random weight) and
+the highest score wins, weighted by the node weight:
+
+```cpp
+tinyrpc::governance::ConsistentHashLoadBalancer balancer;
+balancer.add_node({"cache-a", "10.0.0.1", 9000, 1, "eu-west"});  // name, host, port, weight, zone
+balancer.add_node({"cache-b", "10.0.0.2", 9000, 3, "us-east"});
+
+auto node = balancer.select(now_ms, "tenant-42");   // the same key keeps the same node
+```
+
+A node that leaves moves only the keys it owned, which is what keeps a cache
+behind the call path from going cold on a deploy; a heavier node takes a
+proportional share of the keys. No ring is built and no virtual-node count is
+configured, so there is nothing to tune when the pool grows. A call that carries
+no key is spread round robin, because placing the empty key would be a preference
+nobody expressed. The other strategies accept a key and ignore it, so a caller can
+pass one without knowing which strategy is installed.
+
+Every strategy also understands zones. `ZonePolicy` prefers nodes that declared
+the client's zone; when that zone has no healthy node the default is to fall back
+to another one, because a zone that isolates itself fails harder than a call that
+crosses a boundary. `strict = true` returns `NO_AVAILABLE_BACKEND` instead, and a
+node that declared no zone is never treated as local.
+
+```cpp
+tinyrpc::governance::ZonePolicy zone;
+zone.local_zone = "eu-west";
+balancer.set_zone_policy(zone);
+```
 
 ### Service discovery
 
