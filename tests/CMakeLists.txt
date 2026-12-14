@@ -33,6 +33,8 @@ add_executable(tinyrpc_tests
     frame_test.cpp
     idl_codec_test.cpp
     idl_parser_test.cpp
+    idl_reserved_test.cpp
+    idl_import_test.cpp
     idl_generator_test.cpp
     idl_stream_test.cpp
     log_test.cpp
@@ -238,4 +240,36 @@ if(TARGET idlc)
         PRIVATE GTest::gmock_main Threads::Threads)
 
     gtest_discover_tests(tinyrpc_idlc_stream_generated_tests DISCOVERY_TIMEOUT 30)
+
+    # End to end check for a schema split across files: echo_split.idl imports base.idl, so
+    # idlc has to resolve the tree before it can emit anything, and the test below reads the
+    # same tree back through parse_idl_file.
+    set(TINYRPC_SPLIT_ROOT_IDL "${CMAKE_CURRENT_SOURCE_DIR}/data/echo_split.idl")
+    set(TINYRPC_SPLIT_IMPORTED_IDL "${CMAKE_CURRENT_SOURCE_DIR}/data/base.idl")
+    set(TINYRPC_SPLIT_HEADER "${TINYRPC_GENERATED_DIR}/echo_split.idl.hpp")
+
+    add_custom_command(
+        OUTPUT "${TINYRPC_SPLIT_HEADER}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${TINYRPC_GENERATED_DIR}"
+        COMMAND $<TARGET_FILE:idlc>
+                --input "${TINYRPC_SPLIT_ROOT_IDL}"
+                --output "${TINYRPC_SPLIT_HEADER}"
+                --namespace demo::split
+                --guard TINYRPC_GENERATED_ECHO_SPLIT_IDL_HPP_
+        DEPENDS idlc "${TINYRPC_SPLIT_ROOT_IDL}" "${TINYRPC_SPLIT_IMPORTED_IDL}"
+        COMMENT "Generating typed headers from a schema split across two files"
+        VERBATIM)
+
+    add_executable(tinyrpc_idlc_split_generated_tests
+        idl_split_generated_test.cpp
+        "${TINYRPC_SPLIT_HEADER}")
+    tinyrpc_apply_build_options(tinyrpc_idlc_split_generated_tests)
+    target_include_directories(tinyrpc_idlc_split_generated_tests
+        PRIVATE "${TINYRPC_GENERATED_DIR}")
+    target_compile_definitions(tinyrpc_idlc_split_generated_tests
+        PRIVATE TINYRPC_TEST_SPLIT_IDL_PATH="${TINYRPC_SPLIT_ROOT_IDL}")
+    target_link_libraries(tinyrpc_idlc_split_generated_tests
+        PRIVATE GTest::gmock_main Threads::Threads)
+
+    gtest_discover_tests(tinyrpc_idlc_split_generated_tests DISCOVERY_TIMEOUT 30)
 endif()

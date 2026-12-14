@@ -459,6 +459,15 @@ inline constexpr std::size_t IDL_MAX_SERVICE_COUNT = 64;
 inline constexpr std::size_t IDL_MAX_METHOD_COUNT_PER_SERVICE = 128;
 inline constexpr std::size_t IDL_MAX_ONEOF_COUNT_PER_MESSAGE = 16;
 inline constexpr std::size_t IDL_MAX_ONEOF_MEMBER_COUNT = 64;
+// `reserved` spans and names one message may declare. A list longer than this is a schema
+// that has outlived its numbering, not a limit anyone reaches on purpose.
+inline constexpr std::size_t IDL_MAX_RESERVED_RANGE_COUNT = 64;
+inline constexpr std::size_t IDL_MAX_RESERVED_NAME_COUNT = 64;
+// Import graph limits: documents pulled in by one root, and how deep the chain may nest.
+// Both are counted per parse, so a diamond import costs one document, not one per path.
+inline constexpr std::size_t IDL_MAX_IMPORT_COUNT = 32;
+inline constexpr std::size_t IDL_MAX_IMPORT_DEPTH = 8;
+inline constexpr std::size_t IDL_MAX_IMPORT_PATH_LENGTH = 256;
 
 }  // namespace tinyrpc
 

@@ -13,6 +13,22 @@ numbers themselves are written down once, in
 
 ### Added
 
+- `reserved` in the IDL: a message or enum can retire a field number, a span of numbers
+  (`9 to 11`, `100 to max`) or a quoted name, and the parser refuses a schema that reuses
+  any of them. A field, oneof or enum value that lands on a reserved number or name is
+  `IDL_RESERVED_CONFLICT`, as are two overlapping spans; a span outside the legal range or
+  with its end before its start is `IDL_INVALID_FIELD_NUMBER`; mixing numbers and names in
+  one statement is `IDL_SYNTAX_ERROR`. The tags reach the runtime through
+  `MessageDescriptor::is_reserved_number()` / `MessageDescriptor::is_reserved_name()`
+  (and the enum equivalents), so a proxy can recognise a retired field rather than forward
+  it blindly.
+- `import "file.idl";` in the IDL, and `tinyrpc/idl/loader.hpp`: `parse_idl_file(path,
+  schema)` reads a document and everything it imports, resolving each path relative to the
+  file that issued it. A document reached twice is read once, a cycle, a missing file and a
+  chain deeper than `IDL_MAX_IMPORT_DEPTH` are `IDL_IMPORT_FAILED`, and two documents with
+  different packages are `IDL_DUPLICATE_SYMBOL`. `parse_idl` keeps its single-document
+  meaning, where an `import` without a loader is `IDL_IMPORT_FAILED`; `idlc` now uses the
+  file entry point, so a schema split across files generates one header like a single file.
 - Per-stream byte window. A peer that advertises `RPC_FEATURE_STREAM_WINDOW` is flow
   controlled: the side that consumes grants credit in `STREAM_WINDOW_UPDATE` frames as it
   reads, and the side that produces waits for that credit in `send()` instead of queueing

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -25,6 +26,9 @@ enum class TokenType : std::uint8_t {
     END,
     IDENTIFIER,
     INTEGER,
+    // A double quoted import path, taken literally: the lexer decodes no escapes, so a path
+    // cannot contain a double quote and the token can stay a view into the source.
+    STRING,
     LBRACE,
     RBRACE,
     LPAREN,
@@ -60,8 +64,8 @@ inline bool is_digit(char character) noexcept {
     return character >= '0' && character <= '9';
 }
 
-// Hand written IDL lexer: identifiers, decimal integers, punctuation, and
-// `//` / `/* */` comments. No string literals are needed by the grammar.
+// Hand written IDL lexer: identifiers, decimal integers, punctuation, double quoted paths and
+// names, and `//` / `/* */` comments.
 class Lexer {
 public:
     explicit Lexer(std::string_view source) noexcept : source_(source) {}
@@ -176,6 +180,24 @@ public:
                 break;
         }
 
+        if (current == '"') {
+            ++offset_;
+            const std::size_t start = offset_;
+            while (offset_ < source_.size() && source_[offset_] != '"') {
+                if (source_[offset_] == '\n') {
+                    return ErrorCode::IDL_SYNTAX_ERROR;
+                }
+                ++offset_;
+            }
+            if (offset_ >= source_.size()) {
+                return ErrorCode::IDL_SYNTAX_ERROR;
+            }
+            token.type = TokenType::STRING;
+            token.text = source_.substr(start, offset_ - start);
+            ++offset_;
+            return token;
+        }
+
         if (is_identifier_start(current)) {
             const std::size_t start = offset_;
             while (offset_ < source_.size() && is_identifier_character(source_[offset_])) {
@@ -240,15 +262,27 @@ inline bool builtin_field_type(std::string_view name, FieldType& type) noexcept 
 
 }  // namespace detail
 
+// Resolves one `import "path";` directive into the text of that document.
+//
+// The parser never touches the file system: `request` is the path as written, `importing` is
+// the resolved path of the document holding the directive, and `resolved_path` is what the
+// loader decided to read. The cycle check and the read-once check both key on that decision,
+// so two spellings of one file have to resolve to one string.
+using ImportLoader = std::function<Expected<std::string>(
+    std::string_view request, std::string_view importing, std::string& resolved_path)>;
+
 // Recursive descent IDL parser.
 //
 // Grammar:
-//   schema  := (package | message | enum | service)*
+//   schema  := (import | package | message | enum | service)*
+//   import  := "import" string ";"
 //   package := "package" dotted_name ";"
-//   message := "message" identifier "{" field* "}"
+//   message := "message" identifier "{" (field | oneof | map_field | reserved)* "}"
 //   field   := label type identifier "=" integer ("[" options "]")? ";"
 //   label   := "optional" | "required" | "repeated"
-//   enum    := "enum" identifier "{" (identifier "=" ("-")? integer ";")* "}"
+//   reserved := "reserved" (range ("," range)* | string ("," string)*) ";"
+//   range   := integer ("to" (integer | "max"))?
+//   enum    := "enum" identifier "{" (identifier "=" ("-")? integer ";" | reserved)* "}"
 //   service := "service" identifier "{" ("rpc" identifier
 //                                        "(" "stream"? type ")" "returns"
 //                                        "(" "stream"? type ")" ";")* "}"
@@ -257,7 +291,7 @@ inline bool builtin_field_type(std::string_view name, FieldType& type) noexcept 
 // either way, so nothing below the signature has to know a method streams.
 class Parser {
 public:
-    Parser(std::string_view source, Schema& schema) : lexer_(source), schema_(schema) {}
+    explicit Parser(std::string_view source) noexcept : lexer_(source) {}
 
     Expected<void> parse() {
         const Expected<detail::Token> first = lexer_.next();
@@ -272,17 +306,25 @@ public:
                 if (!parsed) {
                     return parsed.error();
                 }
+            } else if (at_keyword("import")) {
+                const Expected<void> parsed = parse_import();
+                if (!parsed) {
+                    return parsed.error();
+                }
             } else if (at_keyword("message")) {
+                spec_.saw_declaration = true;
                 const Expected<void> parsed = parse_message();
                 if (!parsed) {
                     return parsed.error();
                 }
             } else if (at_keyword("enum")) {
+                spec_.saw_declaration = true;
                 const Expected<void> parsed = parse_enum();
                 if (!parsed) {
                     return parsed.error();
                 }
             } else if (at_keyword("service")) {
+                spec_.saw_declaration = true;
                 const Expected<void> parsed = parse_service();
                 if (!parsed) {
                     return parsed.error();
@@ -291,7 +333,7 @@ public:
                 return ErrorCode::IDL_SYNTAX_ERROR;
             }
         }
-        return build_schema();
+        return make_ok();
     }
 
 private:
@@ -312,10 +354,38 @@ private:
         std::vector<std::uint32_t> members;
     };
 
+    // One inclusive span a `reserved` statement took out of circulation. Signed because an
+    // enum may reserve negative numbers; message field numbers are checked against 1..max.
+    struct ReservedRangeSpec {
+        std::int64_t first = 0;
+        std::int64_t last = 0;
+    };
+
     struct MessageSpec {
         std::string name;
         std::vector<FieldSpec> fields;
         std::vector<OneofSpec> oneofs;
+        std::vector<ReservedRangeSpec> reserved_ranges;
+        std::vector<std::string> reserved_names;
+
+        bool is_reserved_number(std::uint32_t number) const noexcept {
+            for (const ReservedRangeSpec& range : reserved_ranges) {
+                if (static_cast<std::int64_t>(number) >= range.first &&
+                    static_cast<std::int64_t>(number) <= range.last) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool is_reserved_name(std::string_view candidate) const noexcept {
+            for (const std::string& name : reserved_names) {
+                if (name == candidate) {
+                    return true;
+                }
+            }
+            return false;
+        }
     };
 
     struct EnumValueSpec {
@@ -326,6 +396,27 @@ private:
     struct EnumSpec {
         std::string name;
         std::vector<EnumValueSpec> values;
+        std::vector<ReservedRangeSpec> reserved_ranges;
+        std::vector<std::string> reserved_names;
+
+        bool is_reserved_number(std::int32_t number) const noexcept {
+            for (const ReservedRangeSpec& range : reserved_ranges) {
+                if (static_cast<std::int64_t>(number) >= range.first &&
+                    static_cast<std::int64_t>(number) <= range.last) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool is_reserved_name(std::string_view candidate) const noexcept {
+            for (const std::string& name : reserved_names) {
+                if (name == candidate) {
+                    return true;
+                }
+            }
+            return false;
+        }
     };
 
     struct MethodSpec {
@@ -347,6 +438,12 @@ private:
     struct SchemaSpec {
         std::string package;
         bool has_package = false;
+        // Directives in the order they were written. They are resolved after the document
+        // itself parses, so a syntax error is reported before any file is opened.
+        std::vector<std::string> imports;
+        // Imports have to precede every declaration; that is what keeps a document's
+        // dependency list readable without resolving it.
+        bool saw_declaration = false;
         std::vector<MessageSpec> messages;
         std::vector<EnumSpec> enums;
         std::vector<ServiceSpec> services;
@@ -423,6 +520,23 @@ private:
         return value;
     }
 
+    // `-` immediately followed by digits, which is how an enum reserves a negative number.
+    Expected<std::int64_t> read_signed_integer() {
+        bool negative = false;
+        if (at(detail::TokenType::MINUS)) {
+            negative = true;
+            const Expected<void> consumed = advance();
+            if (!consumed) {
+                return consumed.error();
+            }
+        }
+        Expected<std::int64_t> magnitude = read_integer();
+        if (!magnitude) {
+            return magnitude.error();
+        }
+        return negative ? -magnitude.value() : magnitude.value();
+    }
+
     // -----------------------------------------------------------------------
     // Grammar
     // -----------------------------------------------------------------------
@@ -442,6 +556,138 @@ private:
         spec_.has_package = true;
         spec_.package = std::move(name.value());
         return expect(detail::TokenType::SEMICOLON);
+    }
+
+    // `import "common.idl";` -- a path, never a symbol: what it pulls in is resolved after
+    // this document parses, so a broken directive costs no file read.
+    Expected<void> parse_import() {
+        const Expected<void> consumed = advance();
+        if (!consumed) {
+            return consumed.error();
+        }
+        if (spec_.saw_declaration) {
+            // An import below a declaration would make the dependency order depend on where
+            // the directive sits. Requiring it first keeps every document's dependencies at
+            // its top.
+            return ErrorCode::IDL_SYNTAX_ERROR;
+        }
+        if (!at(detail::TokenType::STRING)) {
+            return ErrorCode::IDL_SYNTAX_ERROR;
+        }
+        if (current_.text.empty() || current_.text.size() > IDL_MAX_IMPORT_PATH_LENGTH) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        if (spec_.imports.size() >= IDL_MAX_IMPORT_COUNT) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        std::string request(current_.text);
+        const Expected<void> advanced = advance();
+        if (!advanced) {
+            return advanced.error();
+        }
+        spec_.imports.push_back(std::move(request));
+        return expect(detail::TokenType::SEMICOLON);
+    }
+
+    // `reserved 2, 9 to 11, 100 to max;` -- `max` is the field number cap for a message and
+    // INT32_MAX for an enum, so one production serves both.
+    Expected<void> parse_reserved_ranges(std::vector<ReservedRangeSpec>& ranges,
+                                         std::int64_t lowest, std::int64_t highest) {
+        while (true) {
+            if (ranges.size() >= IDL_MAX_RESERVED_RANGE_COUNT) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            Expected<std::int64_t> first = read_signed_integer();
+            if (!first) {
+                return first.error();
+            }
+            std::int64_t last = first.value();
+            if (at_keyword("to")) {
+                const Expected<void> consumed_to = advance();
+                if (!consumed_to) {
+                    return consumed_to.error();
+                }
+                if (at_keyword("max")) {
+                    const Expected<void> consumed_max = advance();
+                    if (!consumed_max) {
+                        return consumed_max.error();
+                    }
+                    last = highest;
+                } else {
+                    Expected<std::int64_t> read_last = read_signed_integer();
+                    if (!read_last) {
+                        return read_last.error();
+                    }
+                    last = read_last.value();
+                }
+            }
+            if (first.value() < lowest || last > highest || last < first.value()) {
+                return ErrorCode::IDL_INVALID_FIELD_NUMBER;
+            }
+            ReservedRangeSpec range;
+            range.first = first.value();
+            range.last = last;
+            ranges.push_back(range);
+            if (!at(detail::TokenType::COMMA)) {
+                break;
+            }
+            const Expected<void> comma = advance();
+            if (!comma) {
+                return comma.error();
+            }
+        }
+        return expect(detail::TokenType::SEMICOLON);
+    }
+
+    // `reserved "old_name", "older_name";`
+    Expected<void> parse_reserved_names(std::vector<std::string>& names) {
+        while (true) {
+            if (names.size() >= IDL_MAX_RESERVED_NAME_COUNT) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            if (!at(detail::TokenType::STRING)) {
+                return ErrorCode::IDL_SYNTAX_ERROR;
+            }
+            if (current_.text.empty() || current_.text.size() > IDL_MAX_IDENTIFIER_LENGTH) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            names.emplace_back(current_.text);
+            const Expected<void> advanced = advance();
+            if (!advanced) {
+                return advanced.error();
+            }
+            if (!at(detail::TokenType::COMMA)) {
+                break;
+            }
+            const Expected<void> comma = advance();
+            if (!comma) {
+                return comma.error();
+            }
+        }
+        return expect(detail::TokenType::SEMICOLON);
+    }
+
+    Expected<void> parse_reserved(MessageSpec& message) {
+        const Expected<void> consumed = advance();
+        if (!consumed) {
+            return consumed.error();
+        }
+        if (at(detail::TokenType::STRING)) {
+            return parse_reserved_names(message.reserved_names);
+        }
+        return parse_reserved_ranges(message.reserved_ranges, 1,
+                                     static_cast<std::int64_t>(MESSAGE_MAX_FIELD_NUMBER));
+    }
+
+    Expected<void> parse_reserved_enum(EnumSpec& enumeration) {
+        const Expected<void> consumed = advance();
+        if (!consumed) {
+            return consumed.error();
+        }
+        if (at(detail::TokenType::STRING)) {
+            return parse_reserved_names(enumeration.reserved_names);
+        }
+        return parse_reserved_ranges(enumeration.reserved_ranges, INT32_MIN, INT32_MAX);
     }
 
     Expected<void> parse_message() {
@@ -468,6 +714,13 @@ private:
         while (!at(detail::TokenType::RBRACE)) {
             if (at(detail::TokenType::END)) {
                 return ErrorCode::IDL_SYNTAX_ERROR;
+            }
+            if (at_keyword("reserved")) {
+                const Expected<void> parsed = parse_reserved(message);
+                if (!parsed) {
+                    return parsed.error();
+                }
+                continue;
             }
             if (at_keyword("map")) {
                 const Expected<void> parsed = parse_map_field(message);
@@ -746,6 +999,13 @@ private:
             if (at(detail::TokenType::END)) {
                 return ErrorCode::IDL_SYNTAX_ERROR;
             }
+            if (at_keyword("reserved")) {
+                const Expected<void> parsed = parse_reserved_enum(enumeration);
+                if (!parsed) {
+                    return parsed.error();
+                }
+                continue;
+            }
             if (enumeration.values.size() >= IDL_MAX_ENUM_VALUE_COUNT) {
                 return ErrorCode::LIMIT_EXCEEDED;
             }
@@ -900,9 +1160,9 @@ private:
     // Descriptor construction
     // -----------------------------------------------------------------------
 
-    Expected<void> build_schema() {
-        schema_.clear();
-        schema_.package_ = spec_.package;
+    Expected<void> build(Schema& schema) {
+        schema.clear();
+        schema.package_ = spec_.package;
 
         // Messages, enums and services share one symbol namespace.
         std::unordered_set<std::string_view> symbols;
@@ -924,35 +1184,39 @@ private:
 
         for (std::size_t index = 0; index < spec_.messages.size(); ++index) {
             const MessageSpec& message = spec_.messages[index];
-            if (schema_.message_index_.find(message.name) != schema_.message_index_.end()) {
+            if (schema.message_index_.find(message.name) != schema.message_index_.end()) {
                 return ErrorCode::IDL_DUPLICATE_SYMBOL;
             }
             MessageDescriptor descriptor;
-            descriptor.name = schema_.intern(message.name);
-            schema_.messages_.push_back(descriptor);
-            schema_.field_blocks_.emplace_back();
-            schema_.message_index_.emplace(schema_.messages_.back().name, index);
+            descriptor.name = schema.intern(message.name);
+            schema.messages_.push_back(descriptor);
+            schema.field_blocks_.emplace_back();
+            schema.reserved_range_blocks_.emplace_back();
+            schema.reserved_name_blocks_.emplace_back();
+            schema.message_index_.emplace(schema.messages_.back().name, index);
         }
 
         for (std::size_t index = 0; index < spec_.enums.size(); ++index) {
             const EnumSpec& enumeration = spec_.enums[index];
-            if (schema_.enum_index_.find(enumeration.name) != schema_.enum_index_.end()) {
+            if (schema.enum_index_.find(enumeration.name) != schema.enum_index_.end()) {
                 return ErrorCode::IDL_DUPLICATE_SYMBOL;
             }
             EnumDescriptor descriptor;
-            descriptor.name = schema_.intern(enumeration.name);
-            schema_.enums_.push_back(descriptor);
-            schema_.enum_value_blocks_.emplace_back();
-            schema_.enum_index_.emplace(schema_.enums_.back().name, index);
+            descriptor.name = schema.intern(enumeration.name);
+            schema.enums_.push_back(descriptor);
+            schema.enum_value_blocks_.emplace_back();
+            schema.enum_reserved_range_blocks_.emplace_back();
+            schema.enum_reserved_name_blocks_.emplace_back();
+            schema.enum_index_.emplace(schema.enums_.back().name, index);
         }
 
         for (std::size_t index = 0; index < spec_.enums.size(); ++index) {
             const EnumSpec& enumeration = spec_.enums[index];
-            std::vector<EnumValueDescriptor>& values = schema_.enum_value_blocks_[index];
+            std::vector<EnumValueDescriptor>& values = schema.enum_value_blocks_[index];
             values.reserve(enumeration.values.size());
             std::unordered_set<std::string_view> names;
             for (const EnumValueSpec& value : enumeration.values) {
-                const std::string_view name = schema_.intern(value.name);
+                const std::string_view name = schema.intern(value.name);
                 if (!names.insert(name).second) {
                     return ErrorCode::IDL_DUPLICATE_SYMBOL;
                 }
@@ -961,8 +1225,43 @@ private:
                 descriptor.number = value.number;
                 values.push_back(descriptor);
             }
-            schema_.enums_[index].values = values.data();
-            schema_.enums_[index].value_count = values.size();
+            for (const EnumValueDescriptor& value : values) {
+                if (enumeration.is_reserved_number(value.number) ||
+                    enumeration.is_reserved_name(value.name)) {
+                    return ErrorCode::IDL_RESERVED_CONFLICT;
+                }
+            }
+            std::vector<ReservedEnumRange>& enum_ranges = schema.enum_reserved_range_blocks_[index];
+            enum_ranges.reserve(enumeration.reserved_ranges.size());
+            for (const ReservedRangeSpec& range : enumeration.reserved_ranges) {
+                for (const ReservedEnumRange& known : enum_ranges) {
+                    if (range.first <= static_cast<std::int64_t>(known.last) &&
+                        static_cast<std::int64_t>(known.first) <= range.last) {
+                        return ErrorCode::IDL_RESERVED_CONFLICT;
+                    }
+                }
+                ReservedEnumRange entry;
+                entry.first = static_cast<std::int32_t>(range.first);
+                entry.last = static_cast<std::int32_t>(range.last);
+                enum_ranges.push_back(entry);
+            }
+            std::vector<std::string_view>& enum_names = schema.enum_reserved_name_blocks_[index];
+            enum_names.reserve(enumeration.reserved_names.size());
+            for (const std::string& name : enumeration.reserved_names) {
+                const std::string_view interned = schema.intern(name);
+                if (std::find(enum_names.begin(), enum_names.end(), interned) != enum_names.end()) {
+                    return ErrorCode::IDL_RESERVED_CONFLICT;
+                }
+                enum_names.push_back(interned);
+            }
+            schema.enums_[index].reserved_ranges = schema.enum_reserved_range_blocks_[index].data();
+            schema.enums_[index].reserved_range_count =
+                schema.enum_reserved_range_blocks_[index].size();
+            schema.enums_[index].reserved_names = schema.enum_reserved_name_blocks_[index].data();
+            schema.enums_[index].reserved_name_count =
+                schema.enum_reserved_name_blocks_[index].size();
+            schema.enums_[index].values = values.data();
+            schema.enums_[index].value_count = values.size();
         }
 
         // Resolves a user written type name into a descriptor's type and links
@@ -974,16 +1273,16 @@ private:
                 descriptor.type = builtin;
                 return make_ok();
             }
-            const auto message_it = schema_.message_index_.find(type_name);
-            const auto enum_it = schema_.enum_index_.find(type_name);
-            if (message_it != schema_.message_index_.end()) {
+            const auto message_it = schema.message_index_.find(type_name);
+            const auto enum_it = schema.enum_index_.find(type_name);
+            if (message_it != schema.message_index_.end()) {
                 descriptor.type = FieldType::MESSAGE;
-                descriptor.message_type = &schema_.messages_[message_it->second];
+                descriptor.message_type = &schema.messages_[message_it->second];
                 return make_ok();
             }
-            if (enum_it != schema_.enum_index_.end()) {
+            if (enum_it != schema.enum_index_.end()) {
                 descriptor.type = FieldType::ENUM;
-                descriptor.enum_type = &schema_.enums_[enum_it->second];
+                descriptor.enum_type = &schema.enums_[enum_it->second];
                 return make_ok();
             }
             return ErrorCode::IDL_UNKNOWN_TYPE;
@@ -991,19 +1290,19 @@ private:
 
         for (std::size_t index = 0; index < spec_.messages.size(); ++index) {
             const MessageSpec& message = spec_.messages[index];
-            std::vector<FieldDescriptor>& block = schema_.field_blocks_[index];
+            std::vector<FieldDescriptor>& block = schema.field_blocks_[index];
             block.reserve(message.fields.size());
             std::unordered_set<std::uint32_t> numbers;
             std::unordered_set<std::string_view> names;
 
             for (const FieldSpec& field : message.fields) {
                 FieldDescriptor descriptor;
-                descriptor.name = schema_.intern(field.name);
+                descriptor.name = schema.intern(field.name);
                 descriptor.number = field.number;
                 descriptor.label = field.label;
                 descriptor.packed = field.packed;
                 if (!field.oneof_name.empty()) {
-                    descriptor.oneof_name = schema_.intern(field.oneof_name);
+                    descriptor.oneof_name = schema.intern(field.oneof_name);
                 }
 
                 if (field.is_map) {
@@ -1022,14 +1321,14 @@ private:
 
                     std::vector<FieldDescriptor> entry_fields;
                     FieldDescriptor key_field;
-                    key_field.name = schema_.intern("key");
+                    key_field.name = schema.intern("key");
                     key_field.number = 1;
                     key_field.type = key_builtin;
                     key_field.label = FieldLabel::OPTIONAL;
                     entry_fields.push_back(key_field);
 
                     FieldDescriptor value_field;
-                    value_field.name = schema_.intern("value");
+                    value_field.name = schema.intern("value");
                     value_field.number = 2;
                     value_field.type = value_descriptor.type;
                     value_field.message_type = value_descriptor.message_type;
@@ -1038,11 +1337,11 @@ private:
                     entry_fields.push_back(value_field);
 
                     const std::string entry_name = message.name + "_" + field.name + "_entry";
-                    schema_.map_entry_field_blocks_.push_back(std::move(entry_fields));
-                    schema_.map_entries_.push_back(MessageDescriptor{});
-                    MessageDescriptor& entry = schema_.map_entries_.back();
-                    entry.name = schema_.intern(entry_name);
-                    entry.fields = schema_.map_entry_field_blocks_.back().data();
+                    schema.map_entry_field_blocks_.push_back(std::move(entry_fields));
+                    schema.map_entries_.push_back(MessageDescriptor{});
+                    MessageDescriptor& entry = schema.map_entries_.back();
+                    entry.name = schema.intern(entry_name);
+                    entry.fields = schema.map_entry_field_blocks_.back().data();
                     entry.field_count = 2;
 
                     descriptor.type = FieldType::MAP;
@@ -1073,11 +1372,54 @@ private:
                 block.push_back(descriptor);
             }
 
+            // `reserved` is only worth having if it is enforced here: a field that reuses a
+            // retired number, or a new field that takes a retired name, is exactly the
+            // mistake the list exists to catch.
+            for (const FieldDescriptor& field : block) {
+                if (message.is_reserved_number(field.number) ||
+                    message.is_reserved_name(field.name)) {
+                    return ErrorCode::IDL_RESERVED_CONFLICT;
+                }
+            }
+            for (const OneofSpec& oneof : message.oneofs) {
+                // A group name shares the field namespace, so it is reserved the same way.
+                if (message.is_reserved_name(oneof.name)) {
+                    return ErrorCode::IDL_RESERVED_CONFLICT;
+                }
+            }
+
+            std::vector<ReservedRange>& reserved_ranges = schema.reserved_range_blocks_[index];
+            reserved_ranges.reserve(message.reserved_ranges.size());
+            for (const ReservedRangeSpec& range : message.reserved_ranges) {
+                for (const ReservedRange& known : reserved_ranges) {
+                    if (range.first <= static_cast<std::int64_t>(known.last) &&
+                        static_cast<std::int64_t>(known.first) <= range.last) {
+                        // Two overlapping spans are a list that says one thing twice.
+                        return ErrorCode::IDL_RESERVED_CONFLICT;
+                    }
+                }
+                ReservedRange entry;
+                entry.first = static_cast<std::uint32_t>(range.first);
+                entry.last = static_cast<std::uint32_t>(range.last);
+                reserved_ranges.push_back(entry);
+            }
+
+            std::vector<std::string_view>& reserved_names = schema.reserved_name_blocks_[index];
+            reserved_names.reserve(message.reserved_names.size());
+            for (const std::string& name : message.reserved_names) {
+                const std::string_view interned = schema.intern(name);
+                if (std::find(reserved_names.begin(), reserved_names.end(), interned) !=
+                    reserved_names.end()) {
+                    return ErrorCode::IDL_RESERVED_CONFLICT;
+                }
+                reserved_names.push_back(interned);
+            }
+
             std::vector<OneofDescriptor> oneof_descriptors;
             std::vector<std::uint32_t> member_block;
             for (const OneofSpec& oneof : message.oneofs) {
                 OneofDescriptor descriptor;
-                descriptor.name = schema_.intern(oneof.name);
+                descriptor.name = schema.intern(oneof.name);
                 const std::size_t start = member_block.size();
                 for (const std::uint32_t member_number : oneof.members) {
                     if (block.end() == std::find_if(block.begin(), block.end(),
@@ -1092,80 +1434,198 @@ private:
                 descriptor.member_count = oneof.members.size();
                 oneof_descriptors.push_back(descriptor);
             }
-            schema_.oneof_descriptor_blocks_.push_back(std::move(oneof_descriptors));
-            schema_.oneof_member_blocks_.push_back(std::move(member_block));
+            schema.oneof_descriptor_blocks_.push_back(std::move(oneof_descriptors));
+            schema.oneof_member_blocks_.push_back(std::move(member_block));
 
-            schema_.messages_[index].fields = block.data();
-            schema_.messages_[index].field_count = block.size();
-            schema_.messages_[index].oneofs = schema_.oneof_descriptor_blocks_[index].data();
-            schema_.messages_[index].oneof_count = schema_.oneof_descriptor_blocks_[index].size();
+            schema.messages_[index].reserved_ranges = schema.reserved_range_blocks_[index].data();
+            schema.messages_[index].reserved_range_count =
+                schema.reserved_range_blocks_[index].size();
+            schema.messages_[index].reserved_names = schema.reserved_name_blocks_[index].data();
+            schema.messages_[index].reserved_name_count =
+                schema.reserved_name_blocks_[index].size();
+            schema.messages_[index].fields = block.data();
+            schema.messages_[index].field_count = block.size();
+            schema.messages_[index].oneofs = schema.oneof_descriptor_blocks_[index].data();
+            schema.messages_[index].oneof_count = schema.oneof_descriptor_blocks_[index].size();
         }
 
         for (std::size_t index = 0; index < spec_.services.size(); ++index) {
             const ServiceSpec& service = spec_.services[index];
-            if (schema_.service_index_.find(service.name) != schema_.service_index_.end()) {
+            if (schema.service_index_.find(service.name) != schema.service_index_.end()) {
                 return ErrorCode::IDL_DUPLICATE_SYMBOL;
             }
             ServiceDescriptor descriptor;
-            descriptor.name = schema_.intern(service.name);
-            schema_.services_.push_back(descriptor);
-            schema_.method_blocks_.emplace_back();
-            schema_.service_index_.emplace(schema_.services_.back().name, index);
+            descriptor.name = schema.intern(service.name);
+            schema.services_.push_back(descriptor);
+            schema.method_blocks_.emplace_back();
+            schema.service_index_.emplace(schema.services_.back().name, index);
         }
 
         for (std::size_t index = 0; index < spec_.services.size(); ++index) {
             const ServiceSpec& service = spec_.services[index];
-            std::vector<MethodDescriptor>& methods = schema_.method_blocks_[index];
+            std::vector<MethodDescriptor>& methods = schema.method_blocks_[index];
             methods.reserve(service.methods.size());
             std::unordered_set<std::string_view> names;
 
             for (const MethodSpec& method : service.methods) {
-                const auto request_it = schema_.message_index_.find(method.request);
-                if (request_it == schema_.message_index_.end()) {
+                const auto request_it = schema.message_index_.find(method.request);
+                if (request_it == schema.message_index_.end()) {
                     return ErrorCode::IDL_UNKNOWN_TYPE;
                 }
-                const auto response_it = schema_.message_index_.find(method.response);
-                if (response_it == schema_.message_index_.end()) {
+                const auto response_it = schema.message_index_.find(method.response);
+                if (response_it == schema.message_index_.end()) {
                     return ErrorCode::IDL_UNKNOWN_TYPE;
                 }
-                const std::string_view name = schema_.intern(method.name);
+                const std::string_view name = schema.intern(method.name);
                 if (!names.insert(name).second) {
                     return ErrorCode::IDL_DUPLICATE_SYMBOL;
                 }
                 MethodDescriptor descriptor;
                 descriptor.name = name;
-                descriptor.request = &schema_.messages_[request_it->second];
-                descriptor.response = &schema_.messages_[response_it->second];
+                descriptor.request = &schema.messages_[request_it->second];
+                descriptor.response = &schema.messages_[response_it->second];
                 descriptor.client_streaming = method.client_streaming;
                 descriptor.server_streaming = method.server_streaming;
                 methods.push_back(descriptor);
             }
-            schema_.services_[index].methods = methods.data();
-            schema_.services_[index].method_count = methods.size();
+            schema.services_[index].methods = methods.data();
+            schema.services_[index].method_count = methods.size();
         }
 
         return make_ok();
     }
 
+    // One document plus everything it imported, kept in dependency order: a document's
+    // imports merge before the document itself, so a descriptor in the merged schema may
+    // point at a type another file declared.
+    struct LoadState {
+        SchemaSpec merged;
+        // Resolved paths on the current include stack: a repeat here is a cycle.
+        std::unordered_set<std::string> on_stack;
+        // Resolved paths already merged: a diamond import is read once.
+        std::unordered_set<std::string> loaded;
+        std::size_t documents = 0;
+    };
+
+    static Expected<void> load(std::string_view source, std::string_view origin,
+                               const ImportLoader& loader, LoadState& state, std::size_t depth) {
+        if (depth > IDL_MAX_IMPORT_DEPTH) {
+            return ErrorCode::IDL_IMPORT_FAILED;
+        }
+        if (origin.empty() || source.size() > IDL_MAX_SOURCE_SIZE) {
+            return ErrorCode::IDL_IMPORT_FAILED;
+        }
+        const std::string key(origin);
+        if (state.on_stack.find(key) != state.on_stack.end()) {
+            return ErrorCode::IDL_IMPORT_FAILED;
+        }
+        if (state.loaded.find(key) != state.loaded.end()) {
+            return make_ok();
+        }
+        if (state.documents >= IDL_MAX_IMPORT_COUNT) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        ++state.documents;
+
+        Parser parser(source);
+        const Expected<void> parsed = parser.parse();
+        if (!parsed) {
+            return parsed.error();
+        }
+
+        // Imports run before the document merges, which is what puts a dependency ahead of
+        // the file that needs it.
+        state.on_stack.insert(key);
+        for (const std::string& request : parser.spec_.imports) {
+            if (!loader) {
+                // A document with imports needs a loader: without one the import is an
+                // error rather than a silent hole in the schema.
+                return ErrorCode::IDL_IMPORT_FAILED;
+            }
+            std::string resolved;
+            Expected<std::string> text = loader(request, origin, resolved);
+            if (!text) {
+                return text.error();
+            }
+            const Expected<void> nested = load(text.value(), resolved, loader, state, depth + 1);
+            if (!nested) {
+                return nested.error();
+            }
+        }
+        state.on_stack.erase(key);
+
+        if (parser.spec_.has_package) {
+            // One schema has one package: two documents that disagree are two schemas.
+            if (state.merged.has_package && state.merged.package != parser.spec_.package) {
+                return ErrorCode::IDL_DUPLICATE_SYMBOL;
+            }
+            state.merged.has_package = true;
+            state.merged.package = parser.spec_.package;
+        }
+        for (MessageSpec& message : parser.spec_.messages) {
+            if (state.merged.messages.size() >= IDL_MAX_MESSAGE_COUNT) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            state.merged.messages.push_back(std::move(message));
+        }
+        for (EnumSpec& enumeration : parser.spec_.enums) {
+            if (state.merged.enums.size() >= IDL_MAX_ENUM_COUNT) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            state.merged.enums.push_back(std::move(enumeration));
+        }
+        for (ServiceSpec& service : parser.spec_.services) {
+            if (state.merged.services.size() >= IDL_MAX_SERVICE_COUNT) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            state.merged.services.push_back(std::move(service));
+        }
+        state.loaded.insert(key);
+        return make_ok();
+    }
+
+public:
+    // Multi-document entry point: parses `source`, pulls in every import through `loader`,
+    // and builds one schema from all of them. On failure the schema is left cleared.
+    static Expected<void> parse_document(std::string_view source, std::string_view origin,
+                                         const ImportLoader& loader, Schema& schema) {
+        schema.clear();
+        if (source.size() > IDL_MAX_SOURCE_SIZE) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        LoadState state;
+        const Expected<void> loaded = load(source, origin, loader, state, 0);
+        if (!loaded) {
+            return loaded.error();
+        }
+        Parser builder{std::string_view()};
+        builder.spec_ = std::move(state.merged);
+        const Expected<void> built = builder.build(schema);
+        if (!built) {
+            schema.clear();
+            return built.error();
+        }
+        return make_ok();
+    }
+
+private:
     detail::Lexer lexer_;
-    Schema& schema_;
     detail::Token current_;
     SchemaSpec spec_;
 };
 
-// Parses one IDL document into schema. On failure the schema is left cleared.
+// Parses one IDL document into schema. An `import` directive has nowhere to resolve without
+// a loader, so a document that carries one fails with IDL_IMPORT_FAILED here; the overload
+// below, or `parse_idl_file` in `tinyrpc/idl/loader.hpp`, reads a tree of files.
 inline Expected<void> parse_idl(std::string_view source, Schema& schema) {
-    if (source.size() > IDL_MAX_SOURCE_SIZE) {
-        schema.clear();
-        return ErrorCode::LIMIT_EXCEEDED;
-    }
-    Parser parser(source, schema);
-    const Expected<void> parsed = parser.parse();
-    if (!parsed) {
-        schema.clear();
-        return parsed.error();
-    }
-    return make_ok();
+    return Parser::parse_document(source, std::string_view("inline.idl"), ImportLoader{}, schema);
+}
+
+// Parses `source` and everything it imports. `origin` names this document for the cycle check
+// and is what the loader sees as the importing path.
+inline Expected<void> parse_idl(std::string_view source, std::string_view origin,
+                                const ImportLoader& loader, Schema& schema) {
+    return Parser::parse_document(source, origin, loader, schema);
 }
 
 }  // namespace tinyrpc::idl

@@ -84,6 +84,13 @@ enum class ErrorCode : std::uint16_t {
     IDL_CYCLIC_MESSAGE = 145,
     IDL_INVALID_MAP_KEY_TYPE = 146,
     IDL_INVALID_ONEOF_MEMBER = 147,
+    // A field took a number or a name an earlier revision reserved. Kept apart from
+    // IDL_DUPLICATE_FIELD because the fix differs: the clash is between a live field and
+    // the reserved list, not between two live fields.
+    IDL_RESERVED_CONFLICT = 148,
+    // An import could not be resolved: the loader refused the path, the chain is a cycle,
+    // or the document carries imports and the call provided no loader.
+    IDL_IMPORT_FAILED = 149,
 
     // Async logger errors.
     LOG_SINK_OPEN_FAILED = 160,
@@ -231,6 +238,10 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "IDL_INVALID_MAP_KEY_TYPE";
         case ErrorCode::IDL_INVALID_ONEOF_MEMBER:
             return "IDL_INVALID_ONEOF_MEMBER";
+        case ErrorCode::IDL_RESERVED_CONFLICT:
+            return "IDL_RESERVED_CONFLICT";
+        case ErrorCode::IDL_IMPORT_FAILED:
+            return "IDL_IMPORT_FAILED";
         case ErrorCode::HTTP_CONNECTION_REFUSED:
             return "HTTP_CONNECTION_REFUSED";
         case ErrorCode::HTTP_PROTOCOL_UNSUPPORTED:
