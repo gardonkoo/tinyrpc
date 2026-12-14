@@ -89,7 +89,8 @@ add_executable(tinyrpc_tests
     scheduling_test.cpp
     config_apply_test.cpp
     admin_readiness_test.cpp
-    dns_registry_test.cpp)
+    dns_registry_test.cpp
+    fault_injection_test.cpp)
 
 # Payload compression is an optional component, so its tests come with it: a build that
 # does not carry zstd would otherwise fail to link a test that exercises it.

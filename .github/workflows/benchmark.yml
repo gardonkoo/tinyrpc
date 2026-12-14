@@ -1,6 +1,9 @@
-# Benchmarks are a refresh, not a gate: the numbers depend on the runner, so they
-# are published for the About page and compared between runs by hand rather than
-# asserted.
+# Benchmarks are a gate against a recorded baseline. A number on its own says more
+# about the runner than about the code, so the baseline is what this project measured
+# on this image, and the check asks a narrower question: did anything get more than a
+# quarter worse than that? A benchmark with no baseline entry is printed and not
+# judged, which is how a new one is added in the same change that measures it, and a
+# benchmark that is no longer measured only shows up in the report.
 #
 # They live in their own workflow because a path filter can only be expressed per
 # workflow, and this is the one job whose input is the library itself: a
@@ -52,32 +55,25 @@ jobs:
           restore-keys: |
             deps-${{ runner.os }}-bench-
 
-      - name: Build and run benchmarks
-        run: |
-          set -o pipefail
-          bash scripts/build.sh bench 2>&1 | tee bench.log
+      - name: Build the benchmarks
+        env:
+          # The gate runs them itself, with JSON output and repetitions; building only keeps
+          # the job from measuring everything twice.
+          TINYRPC_BENCH_RUN: '0'
+        run: bash scripts/build.sh bench
 
-      - name: Publish the headline numbers
+      - name: Measure against the baseline
         run: |
-          {
-            echo "## Benchmark"
-            echo
-            echo "| Benchmark | Time | CPU | Iterations | Counters |"
-            echo "| --- | --- | --- | --- | --- |"
-            # google-benchmark prints lower case names; matching ^BM_ silently
-            # produced an empty table, so match what is actually on the wire.
-            grep -E '^bm_' bench.log |
-              awk '{
-                counters = "";
-                for (i = 7; i <= NF; i++) counters = counters (i > 7 ? " " : "") $i;
-                printf "| %s | %s %s | %s %s | %s | %s |\n",
-                       $1, $2, $3, $4, $5, $6, counters;
-              }'
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/bench_gate.py run \
+            --tree build/gcc/bench \
+            --report bench-report.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+          python3 scripts/bench_gate.py check --report bench-report.json
 
-      - name: Upload the full benchmark log
+      - name: Upload the benchmark report
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: benchmark-log
-          path: bench.log
-          if-no-files-found: error
+          name: benchmark-report
+          path: bench-report.json
+          if-no-files-found: warn

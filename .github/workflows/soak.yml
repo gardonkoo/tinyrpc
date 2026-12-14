@@ -1,0 +1,98 @@
+# A repeated run of the suite with a resource watch.
+#
+# The gates answer whether a change is correct in one pass. This one asks a different
+# question, and one a single pass cannot answer: does the process stay the same size while the
+# suite runs over and over? A descriptor kept per connection, a buffer never released, a node
+# retained forever -- each is invisible in one pass and a straight line upwards in twenty.
+#
+# It runs nightly rather than per change because it takes as long as it is given: the value is
+# in the minutes, and a review round cannot pay them. The job is also dispatchable with a
+# shorter budget, which is what a change that touches the read path or the pool uses to get an
+# answer before the night is over.
+
+name: Soak
+
+on:
+  schedule:
+    # 03:17 rather than 03:00: a round number is what every other project picks, and the
+    # queue at :00 is what that costs.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'How long to run the suite'
+        required: false
+        default: '10'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  soak:
+    name: soak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make python3 ccache
+
+      # The key matches the release entry ci.yml keeps, so the nightly build reuses the tree
+      # the last pull request already fetched instead of paying for it again.
+      - name: Cache fetched dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/gcc/release/_deps
+          key: deps-${{ runner.os }}-gcc-release-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-gcc-release-
+
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-gcc-release-v1-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-gcc-release-v1-
+
+      - name: Build and run one pass
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: '1'
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
+          CCACHE_MAXSIZE: 500M
+        # build.sh runs the suite once after building it, which proves the binary works before
+        # the soak script starts repeating it.
+        run: bash scripts/build.sh release
+
+      - name: Soak
+        run: |
+          bash scripts/soak.sh \
+            --minutes "${{ github.event.inputs.minutes || '10' }}" \
+            --out soak-report
+
+      - name: Publish the growth table
+        if: always()
+        run: |
+          if [ -f soak-report/summary.md ]; then
+            cat soak-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The soak run ended before it had enough samples to judge." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-report
+          path: soak-report
+          if-no-files-found: warn

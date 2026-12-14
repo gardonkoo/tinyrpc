@@ -8,7 +8,8 @@
 #   scripts/build.sh tsan            # ThreadSanitizer build with unit tests
 #   scripts/build.sh ubsan           # UndefinedBehaviorSanitizer build with unit tests
 #   scripts/build.sh san             # ASAN and UBSAN in one build with unit tests
-#   scripts/build.sh bench           # Release build with benchmarks
+#   scripts/build.sh bench           # Release build with benchmarks, and run them
+#                                    # (TINYRPC_BENCH_RUN=0 builds only)
 #   scripts/build.sh fuzz            # ASan+UBSan build with the honggfuzz targets
 #   scripts/build.sh iwyu            # Release build that fails on an unused include
 #
@@ -149,7 +150,10 @@ if [ "${MODE}" = "release" ] || [ "${MODE}" = "asan" ] || [ "${MODE}" = "san" ] 
     ctest --test-dir "${BUILD_DIR}" --output-on-failure --parallel "$(nproc)"
 fi
 
-if [ "${MODE}" = "bench" ]; then
+# The bench mode runs its binaries by default so a developer gets numbers from one command.
+# The gate sets TINYRPC_BENCH_RUN=0 and runs them itself, with JSON output and repetitions,
+# because a second run would measure the same thing twice and cost the time of both.
+if [ "${MODE}" = "bench" ] && [ "${TINYRPC_BENCH_RUN:-1}" != "0" ]; then
     "${BUILD_DIR}/bench/tinyrpc_bench" --benchmark_min_time=0.1s
     "${BUILD_DIR}/bench/tinyrpc_rpc_bench" --benchmark_min_time=0.1s
 fi
