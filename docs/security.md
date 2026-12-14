@@ -9,11 +9,14 @@ partial protections are collected in section 6, explicitly marked as
 
 ## 1. Scope
 
-The framework covers a unary RPC over TCP, a bounded HTTP/1.x admin
-endpoint, the INI/JSON config parsers, the descriptor-driven message codec
-and the process-side governance components (circuit breaker, token bucket,
-load balancer). It does not provide TLS, authentication, authorization or
-a sandbox for decoded payloads.
+The framework covers unary and streaming RPC over a TCP or TLS stream, a
+bounded HTTP/1.x admin endpoint, the INI/JSON config parsers, the
+descriptor-driven message codec, the server-side interceptor chain
+(authentication, authorization, per-identity quota, call audit) and the
+process-side governance components (circuit breaker, token bucket, load
+balancer, retry budget). None of it is a sandbox: a decoded payload is ordinary
+in-process memory, and the gaps under section 6 are what this document asks a
+deployment to compensate for.
 
 ## 2. Boundary checkpoints
 
@@ -228,13 +231,24 @@ Hot-updatable governance keys are limited to the circuit breaker threshold
 and open window, the token bucket rate and burst, and the load balancer
 failure threshold and isolation window (ranges in `docs/config_spec.md`).
 
-## 6. Known gaps (not implemented in this revision)
+## 6. Known gaps and what each one stops short of
 
-The following are **not** mitigations in the base code. They are listed so
-they are not mistaken for existing protection:
+This revision implements part of what a production gateway needs and stops
+somewhere short of the rest. Each item below states both halves — what is in the
+tree and what it does not cover — so neither half is mistaken for the other:
 
-1. **No transport encryption.** RPC and admin HTTP run over plain TCP; there
-   is no TLS, no certificate verification and no encrypted channel.
+1. **TLS is optional and is not bound to call identity.** With
+   `TINYRPC_ENABLE_TLS` (off by default) the build links one or both provider
+   adapters (`TINYRPC_TLS_BACKENDS` = `both`, `openssl` or `mbedtls`), and
+   `tls::make_transport_factory` wraps an accepted or dialled descriptor so the
+   record layer sits below framing, write backlog and backpressure without any
+   of them knowing. Server and client both use it, `verify_peer` and
+   `require_client_certificate` are available, and `Session::peer_identity()`
+   reports the authenticated name. What is still missing: a default build
+   speaks plaintext; nothing ties the certificate subject to the credential a
+   call carries, so an authenticated transport and an authenticated call are two
+   independent facts; and there is no rotation or reload of trust material
+   while the process runs.
 2. **The admin endpoint has a single shared bearer token and no identity.** The
    token is checked on `/metrics` and both `/admin/config` routes, a request
    without it is refused with `401`, and the plane refuses to bind beyond the
@@ -251,16 +265,27 @@ they are not mistaken for existing protection:
    minimum read rate. (A client-side `ConnectionBudget` caps the summed
    outbound channels across pools, which is a different concern: it protects
    the local process's file descriptors, not the server from a peer.)
-4. **No server-side handler isolation or request deadline.** A registered
-   service handler runs on the reactor thread. A blocking or long-running
-   handler stalls that reactor loop for all its connections; the base
-   revision does not automatically dispatch handlers to a business thread
-   pool, and there is no per-call server-side deadline that preempts a
-   handler.
-5. **Streaming RPC and ping are not implemented.** `STREAM_START`,
-   `STREAM_MESSAGE`, `STREAM_END`, `STREAM_CANCEL` and `PING` are
-   recognized but rejected with `UNSUPPORTED_FRAME_TYPE`; no server
-   streaming, client streaming, bidi streaming or keepalive probe exists.
+4. **Handler isolation is opt-in, and a deadline does not preempt a handler.**
+   `RpcServer::Options::worker_count` (default `0`) moves async handlers to a
+   bounded pool, and `service_workers` gives a named service a pool of its own,
+   capped by `SERVER_MAX_SERVICE_POOL_COUNT`; with the default `0` every handler
+   runs inline on the reactor thread that received the frame, and one blocking
+   handler still stalls the connections that share that reactor. Deadlines are
+   enforced around the handler rather than inside it: a request that arrives
+   expired is answered `DEADLINE_EXCEEDED` without being dispatched, and one that
+   expires while its async handler runs is answered by a wheel timer, its
+   in-flight slot returns, and the answer the handler eventually produces is
+   dropped. Nothing interrupts the handler itself — a slow one keeps its worker
+   until it returns.
+5. **Streaming is implemented; keepalive is negotiated but never probed.**
+   `STREAM_START`, `STREAM_MESSAGE`, `STREAM_END` and `STREAM_CANCEL` are served
+   on both sides, with server, client and bidi streams, a per-stream byte window
+   when the peer advertises `RPC_FEATURE_STREAM_WINDOW`, per-connection and
+   per-stream caps, a deadline timer and cancellation that wakes a handler parked
+   in `recv`. What is missing: `PING` only exchanges the version range and feature
+   bits when a connection opens or re-negotiates, and nothing sends a periodic
+   probe, so a half-open peer is noticed by the idle deadline or a failed write
+   rather than by a keepalive timeout.
 6. **Dynamic config is not auto-applied to existing components.** A valid
    POST only updates the admin snapshot and invokes the change callback.
    Already-constructed circuit breakers, limiters and balancers do not
@@ -279,9 +304,16 @@ they are not mistaken for existing protection:
    handed to reactors in accept order, so a reactor slowed by a long handler
    still queues behind its own peers; established connections are never
    rebalanced.
-10. **No audit trail for admin changes.** The config version increments and
-    the change callback fires, but there is no persistent audit log of who
-    changed which key.
+10. **The audit trail is in memory and does not name a principal.** Every
+    mutating `/admin/*` route appends a record — route, key, the value that was
+    written, the peer, the config version and the outcome — to an `audit::RingLog`
+    that `GET /admin/audit` pages over, and `set_audit_sink` sends those records
+    wherever an application wants them instead. What is missing: the default ring
+    is process memory, so it is lost on restart and its retention is its capacity
+    (`AUDIT_RING_CAPACITY`); records carry no principal because the plane has one
+    token, so "who" is unavailable rather than merely unauthenticated; and a
+    deployment that wants durability has to attach a sink and ship the records
+    itself.
 11. **Deduplication is bounded, and not exactly-once.** The idempotency store
     replays the first answer for a repeated key within its TTL on the process
     that answered it: an evicted entry, a retry that arrives after the TTL, or a
