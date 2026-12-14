@@ -117,6 +117,8 @@ scripts/build.sh fuzz
 
 #Fuzz the entry points(honggfuzz with its wrappers has to be installed first)
 scripts/fuzz.sh --toolchain gcc --seconds 60
+#What the fuzz tree declares, one per line; CI builds its matrix from this
+scripts/fuzz.sh --list-targets
 
 #Header hygiene : unused includes fail the compile
 scripts/build.sh iwyu

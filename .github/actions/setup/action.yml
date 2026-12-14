@@ -1,0 +1,28 @@
+name: Install build toolchain
+description: >-
+  The apt block every job in ci.yml repeats. Two third-party repositories answer
+  403 often enough that `apt-get update` exits 100 before a package is fetched, so
+  they are dropped first and the rest of the index is tolerated: the Ubuntu lists
+  arrive first, so an install still works, and a genuinely broken index fails
+  loudly at the install instead of here.
+
+inputs:
+  packages:
+    description: >-
+      Packages to install, space separated, exactly as `apt-get install` would take
+      them. Each job names the set it needs; nothing is installed that a job did not
+      ask for.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: apt-get install ${{ inputs.packages }}
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+        sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+        read -r -a packages <<<"${PACKAGES}"
+        sudo apt-get install -y --no-install-recommends "${packages[@]}"

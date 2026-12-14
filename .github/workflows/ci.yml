@@ -15,6 +15,11 @@
 # Actions are pinned to commit SHAs (the trailing comment names the release they
 # belong to) and .github/dependabot.yml moves them: a tag can be repointed, a SHA
 # cannot.
+#
+# Every job installs its packages through .github/actions/setup, which takes the
+# package list as its input: what a job needs is stated once, in that job, and the
+# apt incantation (drop the two volatile repositories, tolerate a flaky index,
+# install without recommends) is stated once, in the action.
 
 name: CI
 
@@ -58,16 +63,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install clang-format
-        run: |
-          # Neither of these repositories is needed here, and one of them answers
-          # 403 often enough that apt-get update exits 100 before a package is
-          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
-          # lists arrive first, so an install still works, and a genuinely broken
-          # index fails loudly at the install instead of here.
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
-          sudo apt-get install -y --no-install-recommends clang-format-18
+      # The major is pinned because a different one reflows unrelated lines.
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: clang-format-18
 
       - name: Check formatting
         run: |
@@ -95,16 +95,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        run: |
-          # Neither of these repositories is needed here, and one of them answers
-          # 403 often enough that apt-get update exits 100 before a package is
-          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
-          # lists arrive first, so an install still works, and a genuinely broken
-          # index fails loudly at the install instead of here.
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
-          sudo apt-get install -y --no-install-recommends \
-            g++ clang cmake make util-linux
+        uses: ./.github/actions/setup
+        with:
+          # util-linux is what `setarch -R` comes from, and TSAN is unusable
+          # without it on current kernels.
+          packages: g++ clang cmake make util-linux
 
       # The fetched test dependency is small, but it is fetched over the network on
       # every run; keeping the source tree of a completed fetch removes that from
@@ -135,6 +130,32 @@ jobs:
               ;;
           esac
 
+  # The entry points are declared in fuzz/CMakeLists.txt, so that is where this reads
+  # them: a new target reaches the matrix by being added to the file that builds it,
+  # with no second list to keep in step. A parse that yields nothing fails here
+  # instead of producing an empty matrix, because an empty matrix is a gate that
+  # quietly checks nothing.
+  fuzz-targets:
+    name: fuzz targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      names: ${{ steps.list.outputs.names }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read the entry points the fuzz tree declares
+        id: list
+        run: |
+          mapfile -t names < <(bash scripts/fuzz.sh --list-targets)
+          if [ "${#names[@]}" -eq 0 ]; then
+            echo "::error::scripts/fuzz.sh --list-targets printed no target"
+            exit 1
+          fi
+          printf 'targets: %s\n' "${names[*]}"
+          joined=$(printf '"%s",' "${names[@]}")
+          echo "names=[${joined%,}]" >>"${GITHUB_OUTPUT}"
+
   # The engine is honggfuzz, not libFuzzer (issue 39, item 2). libFuzzer lives
   # inside the Clang runtime, so a libFuzzer job can only ever run under one
   # compiler; honggfuzz drives an ordinary executable through its ___FILE___
@@ -145,30 +166,33 @@ jobs:
   # The engine is built from a pinned tag instead of installed from the
   # distribution: what a finding is judged by should be a property of this
   # repository, not of whatever the image's mirror happens to carry.
+  #
+  # One job per entry point rather than one job looping over them. Running the loop
+  # concurrently inside a single job would have been one line, but a target is given
+  # four engine threads today, and five targets sharing four cores would each get a
+  # fifth of that: the wall clock would drop while the fuzzing done for every target
+  # dropped with it. A job per target keeps the budget exactly as it was -- four
+  # threads, sixty seconds, one target's worth of CPU -- and pays for it in runner
+  # minutes instead.
   fuzz:
-    name: fuzz (${{ matrix.toolchain }})
+    name: fuzz (${{ matrix.toolchain }} / ${{ matrix.target }})
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    needs: fuzz-targets
     strategy:
       fail-fast: false
       matrix:
         toolchain: [gcc, clang]
+        target: ${{ fromJSON(needs.fuzz-targets.outputs.names) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        run: |
-          # Neither of these repositories is needed here, and one of them answers
-          # 403 often enough that apt-get update exits 100 before a package is
-          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
-          # lists arrive first, so an install still works, and a genuinely broken
-          # index fails loudly at the install instead of here.
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+        uses: ./.github/actions/setup
+        with:
           # libunwind and bfd are what honggfuzz unwinds and resolves stacks with;
           # clang is the other compiler it has to wrap.
-          sudo apt-get install -y --no-install-recommends \
-            g++ clang cmake make libunwind-dev binutils-dev
+          packages: g++ clang cmake make libunwind-dev binutils-dev
 
       # The same reasoning as the test jobs: the fetched dependency is small, but every
       # run fetches it again, and the fuzz mode builds the same dependency tree the test
@@ -211,8 +235,8 @@ jobs:
           # feedback, and the build picks one by toolchain.
           command -v honggfuzz hfuzz-g++ hfuzz-clang++
 
-      - name: Fuzz every entry point
-        run: bash scripts/fuzz.sh --toolchain "${{ matrix.toolchain }}" --seconds 60
+      - name: Fuzz ${{ matrix.target }}
+        run: bash scripts/fuzz.sh --toolchain "${{ matrix.toolchain }}" --seconds 60 "${{ matrix.target }}"
 
   includes:
     name: include-what-you-use
@@ -222,19 +246,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        run: |
-          # Neither of these repositories is needed here, and one of them answers
-          # 403 often enough that apt-get update exits 100 before a package is
-          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
-          # lists arrive first, so an install still works, and a genuinely broken
-          # index fails loudly at the install instead of here.
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+        uses: ./.github/actions/setup
+        with:
           # Both come from the distribution, the way clang-format does: the gate is
           # the 0.21 release Ubuntu packages, and clang provides the resource
           # headers IWYU parses against. Nothing is downloaded by the build itself.
-          sudo apt-get install -y --no-install-recommends \
-            g++ cmake make clang iwyu
+          packages: g++ cmake make clang iwyu
 
       - name: Check for unused includes
         run: bash scripts/build.sh iwyu
@@ -254,15 +271,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        run: |
-          # Neither of these repositories is needed here, and one of them answers
-          # 403 often enough that apt-get update exits 100 before a package is
-          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
-          # lists arrive first, so an install still works, and a genuinely broken
-          # index fails loudly at the install instead of here.
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
-          sudo apt-get install -y --no-install-recommends g++ clang
+        uses: ./.github/actions/setup
+        with:
+          # Both compilers: this is the gate where a header one of them refuses
+          # shows up first.
+          packages: g++ clang
 
       # A consumer includes one header. The unit tests include several in an order
       # that hides a missing include, so this compiles each public header as the
@@ -288,17 +301,11 @@ jobs:
           fetch-depth: 0
 
       - name: Install toolchain
-        run: |
-          # Neither of these repositories is needed here, and one of them answers
-          # 403 often enough that apt-get update exits 100 before a package is
-          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
-          # lists arrive first, so an install still works, and a genuinely broken
-          # index fails loudly at the install instead of here.
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+        uses: ./.github/actions/setup
+        with:
           # clang-tidy 18, the same major as clang-format: a newer major carries
           # checks this configuration has never been measured against.
-          sudo apt-get install -y --no-install-recommends g++ cmake make clang-tidy-18
+          packages: g++ cmake make clang-tidy-18
 
       - name: Cache fetched dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -334,16 +341,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        run: |
-          # Neither of these repositories is needed here, and one of them answers
-          # 403 often enough that apt-get update exits 100 before a package is
-          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
-          # lists arrive first, so an install still works, and a genuinely broken
-          # index fails loudly at the install instead of here.
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
-          sudo apt-get install -y --no-install-recommends \
-            g++ cmake make gcovr python3
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make gcovr python3
 
       - name: Cache fetched dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -377,15 +377,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        run: |
-          # Neither of these repositories is needed here, and one of them answers
-          # 403 often enough that apt-get update exits 100 before a package is
-          # fetched. Drop what can be dropped, then tolerate the rest: the Ubuntu
-          # lists arrive first, so an install still works, and a genuinely broken
-          # index fails loudly at the install instead of here.
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
-          sudo apt-get install -y --no-install-recommends g++ cmake make
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make
 
       # Builds in-tree prove nothing about what gets installed: the export can be
       # missing its config file, and an INSTALL_INTERFACE can expand to nothing.
@@ -410,12 +404,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        run: |
-          # Same two repository quirks as the other jobs: drop the ones this job never
-          # needs, then tolerate a flaky index instead of failing before an install.
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
-          sudo apt-get install -y --no-install-recommends g++ cmake make python3-venv
+        uses: ./.github/actions/setup
+        with:
+          # python3-venv, because Conan goes into a throwaway virtualenv rather
+          # than the runner's externally managed Python.
+          packages: g++ cmake make python3-venv
 
       - name: Install Conan
         run: |
@@ -447,12 +440,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchain
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update || echo "::warning::apt-get update reported a failure; continuing"
+        uses: ./.github/actions/setup
+        with:
           # perl is not decoration here: OpenSSL has no CMake build of its own, so it
           # is configured through a perl script.
-          sudo apt-get install -y --no-install-recommends g++ cmake make perl util-linux
+          packages: g++ cmake make perl util-linux
 
       # A whole OpenSSL and a whole mbedTLS are the expensive part of this job, so a
       # re-run should not pay for both again.

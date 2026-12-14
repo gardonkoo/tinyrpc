@@ -2,6 +2,12 @@
 # Run the fuzz entry points under Honggfuzz.
 #
 #   scripts/fuzz.sh [--toolchain gcc|clang] [--seconds N] [target...]
+#   scripts/fuzz.sh --list-targets
+#
+# --list-targets prints the entry points declared in fuzz/CMakeLists.txt, one per
+# line, and does nothing else: no compiler, no engine, no build. That is what lets
+# the CI matrix be read from the file that defines the targets instead of a second
+# copy that drifts the first time someone adds one.
 #
 # The engine is honggfuzz, not libFuzzer: libFuzzer lives inside the Clang runtime,
 # and that made fuzzing the one gate that could not run under both compilers. Each
@@ -25,6 +31,7 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 TOOLCHAIN="gcc"
 SECONDS_PER_TARGET="${FUZZ_SECONDS:-60}"
+LIST_ONLY=0
 TARGETS=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -36,6 +43,10 @@ while [ $# -gt 0 ]; do
             SECONDS_PER_TARGET="${2:?--seconds needs a number}"
             shift 2
             ;;
+        --list-targets)
+            LIST_ONLY=1
+            shift
+            ;;
         -*)
             echo "unknown option: $1" >&2
             exit 2
@@ -46,6 +57,13 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "${LIST_ONLY}" = 1 ]; then
+    sed -n 's/.*IN ITEMS *\([^)]*\)).*/\1/p' "${PROJECT_DIR}/fuzz/CMakeLists.txt" |
+        tr -s ' ' '\n' |
+        sed '/^$/d; s/^/fuzz_/'
+    exit 0
+fi
 
 case "${TOOLCHAIN}" in
     gcc) WRAPPER=hfuzz-g++ ;;
