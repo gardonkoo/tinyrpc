@@ -67,6 +67,7 @@ add_executable(tinyrpc_tests
     rpc_client_stream_test.cpp
     rpc_channel_test.cpp
     interceptor_test.cpp
+    retry_budget_test.cpp
     resilience_test.cpp
     connection_pool_test.cpp
     multi_reactor_test.cpp
