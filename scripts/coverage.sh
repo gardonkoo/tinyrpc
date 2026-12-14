@@ -13,6 +13,13 @@
 # The report always lists the files with the most uncovered lines, because that
 # list is the work queue: a floor nobody can see the distance to is just a red X.
 #
+# The build type stays Debug, deliberately. Coverage is counted over executable
+# lines, and -O2 inlines and folds enough of a header-only library that the measured
+# set itself changes; the last Debug measurement was 90.37% against a 90 floor, so
+# switching the codegen today would fail the gate for a reason that has nothing to do
+# with the tests. RelWithDebInfo (with asserts left live, so `-DNDEBUG` is not added)
+# is the right target once the floor has headroom to spare.
+#
 # Environment:
 #   BUILD_DIR          build tree to use (default: build/gcc/coverage)
 #   MIN_COVERAGE       library-wide floor (default: 90)

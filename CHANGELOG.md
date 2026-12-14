@@ -84,6 +84,22 @@ numbers themselves are written down once, in
 
 ### Changed
 
+- The unit-test matrix compiles through ccache. Six jobs recompile the same 82 translation
+  units on every run while a change touches a handful of them, and the sanitizer build was the
+  longest job in a round — 353s to 544s across seven consecutive runs of identical work, of
+  which the tests themselves are 30s to 40s. A cache entry per `(toolchain, mode)` is restored
+  by every run and written only by a push to main, so a review round restores and uploads
+  nothing; `scripts/build.sh` puts the launcher in front of the compiler whenever ccache is
+  installed and stays a no-op elsewhere, and `iwyu` and `fuzz` keep their own front ends
+  because theirs are not the compiler's.
+- A documentation-only pull request no longer builds anything. A new `changes` job
+  classifies the diff — Markdown, `docs/`, `LICENSE` and `THIRD_PARTY_NOTICES.md` are
+  documentation, everything else is code — and the build gates skip their build steps when
+  only documentation moved. The jobs still run and still report, which is the difference
+  between this and `paths-ignore`: a workflow that never starts produces no check run, and
+  a required check that never reports keeps a pull request unmergeable forever. The
+  classification is pessimistic on purpose: an unrecognized path counts as code, and a diff
+  that cannot be taken, or comes back empty, builds everything.
 - clang-tidy runs as two shards, `clang-tidy (1/2)` and `clang-tidy (2/2)`. `scripts/tidy.sh
   --shard i/n` keeps the units where `cksum(path) % n == i-1`, a partition that is stable
   across runs and independent of the order the compile database lists the units in, so the two

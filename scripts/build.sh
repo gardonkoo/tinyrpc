@@ -114,6 +114,18 @@ case "${MODE}" in
         ;;
 esac
 
+# ccache, when it is installed, goes in front of the compiler. Every mode recompiles the
+# same eighty-odd translation units, and a change touches a handful of them, so a cache
+# is what turns the second build of a tree into a link. Two modes are left out because
+# their front end is not a compiler: iwyu puts its own launcher on each target, and fuzz
+# goes through honggfuzz's wrapper, whose instrumentation is the point of that build and
+# must never be answered from a cache. Nothing here is required — a machine without
+# ccache configures exactly as it did before.
+if [ "${MODE}" != "iwyu" ] && [ "${MODE}" != "fuzz" ] && command -v ccache >/dev/null 2>&1; then
+    CONFIGURE_ARGS+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+    echo "ccache: in front of ${TOOLCHAIN}"
+fi
+
 BUILD_DIR="${PROJECT_DIR}/build/${TOOLCHAIN}/${MODE}"
 cmake "${CONFIGURE_ARGS[@]}" -B "${BUILD_DIR}"
 
