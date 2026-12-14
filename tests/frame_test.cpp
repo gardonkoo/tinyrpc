@@ -548,6 +548,39 @@ TEST(FrameTest, ChildMetadataKeepsTheTraceAndReplacesTheSpan) {
     EXPECT_FALSE(child.deadline_unix_ms.has_value());
 }
 
+TEST(FrameWindowUpdateTest, RoundTripsOneNumberOfCredit) {
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::STREAM_WINDOW_UPDATE;
+    header.request_id = 9;
+    std::uint8_t credit[tinyrpc::RPC_STREAM_WINDOW_UPDATE_PAYLOAD_SIZE];
+    tinyrpc::codec::encode_window_update(65536, credit);
+    tinyrpc::Buffer encoded;
+    const auto framed =
+        tinyrpc::codec::encode_frame(header, tinyrpc::BufferView{}, tinyrpc::BufferView{},
+                                     tinyrpc::BufferView(credit, sizeof(credit)), encoded);
+    ASSERT_TRUE(framed.has_value());
+
+    const auto decoded = tinyrpc::codec::decode_frame(encoded.view());
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded.value().header.type, tinyrpc::codec::MessageType::STREAM_WINDOW_UPDATE);
+    EXPECT_TRUE(decoded.value().service_name.empty());
+    EXPECT_EQ(tinyrpc::codec::decode_window_update(decoded.value().payload), 65536U);
+}
+
+// The frame is a number: a route or a body of another width is not a smaller version of it,
+// it is a different frame, and both ends refuse it.
+TEST(FrameWindowUpdateTest, RefusesARouteOrABodyOfTheWrongWidth) {
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::STREAM_WINDOW_UPDATE;
+    tinyrpc::Buffer encoded;
+    EXPECT_FALSE(tinyrpc::codec::encode_frame(header, "svc", "method",
+                                              tinyrpc::BufferView(std::string_view("abc")), encoded)
+                     .has_value());
+    EXPECT_FALSE(tinyrpc::codec::encode_frame(header, tinyrpc::BufferView{}, tinyrpc::BufferView{},
+                                              tinyrpc::BufferView(std::string_view("abc")), encoded)
+                     .has_value());
+}
+
 }  // namespace
 
 // ---- merged from tests/frame_error_test.cpp ----

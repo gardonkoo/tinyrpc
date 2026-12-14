@@ -1,3 +1,5 @@
+#include "tinyrpc/codec/compression.hpp"
+#include "tinyrpc/compress/zstd_compressor.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -341,6 +343,190 @@ TEST_F(RpcStreamTest, CapsTheStreamsOneConnectionMayHold) {
     const Expected<RpcChannel::Stream> refused = channel.open_stream("Held", "Hold");
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+}
+
+// Compression on the stream path: the same agreement the unary calls make, applied to
+// messages travelling both ways. Counting the calls is what proves the frames really
+// carried squeezed bytes, because a payload that arrives intact only proves both sides
+// agree on the format.
+class CountingCompressor final : public tinyrpc::codec::Compressor {
+public:
+    explicit CountingCompressor(const std::shared_ptr<const tinyrpc::codec::Compressor>& inner)
+        : inner_(inner) {}
+
+    Expected<void> compress(BufferView input, Buffer& output) const override {
+        squeezed_.fetch_add(1);
+        return inner_->compress(input, output);
+    }
+
+    Expected<void> decompress(BufferView input, std::size_t bound, Buffer& output) const override {
+        expanded_.fetch_add(1);
+        return inner_->decompress(input, bound, output);
+    }
+
+    std::uint32_t feature() const noexcept override { return inner_->feature(); }
+
+    std::size_t squeezed() const { return squeezed_.load(); }
+    std::size_t expanded() const { return expanded_.load(); }
+
+private:
+    std::shared_ptr<const tinyrpc::codec::Compressor> inner_;
+    // The interface is const, and the counters are read after the calls return, so they
+    // are mutable on purpose.
+    mutable std::atomic<std::size_t> squeezed_{0};
+    mutable std::atomic<std::size_t> expanded_{0};
+};
+
+class StreamCompressionTest : public ::testing::Test {
+protected:
+    void Start(std::shared_ptr<const tinyrpc::codec::Compressor> compressor) {
+        RpcServer::Options options;
+        // A stream handler blocks between messages, so it needs a worker of its own.
+        options.worker_count = 2;
+        options.compressor = std::move(compressor);
+        server_ = std::make_unique<RpcServer>(reactor_, std::move(options));
+        echo_.attach(*server_);
+        ASSERT_TRUE(echo_.registered());
+        ASSERT_TRUE(reactor_.open().has_value());
+        ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        if (server_ != nullptr) {
+            server_->stop();
+        }
+    }
+
+    std::uint16_t port() const { return server_->port(); }
+
+    EchoStreamService echo_;
+    EpollReactor reactor_;
+    std::unique_ptr<RpcServer> server_;
+    std::thread loop_;
+};
+
+TEST_F(StreamCompressionTest, MessagesTravelCompressedBothWays) {
+    const auto server_spy =
+        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+    Start(server_spy);
+
+    RpcChannel channel("127.0.0.1", port(), 5000);
+    const auto client_spy =
+        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+    channel.set_compressor(client_spy);
+
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Echo", "Chat");
+    ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
+    RpcChannel::Stream stream = std::move(opened.value());
+    // The bit is part of the negotiation that opens the connection, so this reads true only
+    // once the stream is open.
+    ASSERT_TRUE(channel.compression_active());
+
+    // Big enough to be worth squeezing, and repetitive so that it really is smaller on the
+    // wire than off it.
+    const std::string unit(8 * 1024, 'k');
+    for (std::size_t index = 0; index < 3; ++index) {
+        Buffer payload;
+        payload.append(unit);
+        ASSERT_TRUE(stream.send(payload.view()).has_value());
+        Buffer answer;
+        const Expected<bool> next = stream.recv(answer);
+        ASSERT_TRUE(next.has_value()) << std::string(tinyrpc::to_string(next.error()));
+        ASSERT_TRUE(next.value());
+        EXPECT_EQ(view_of(answer), std::string("echo:") + unit);
+    }
+    ASSERT_TRUE(stream.finish().has_value());
+
+    // Both sides squeezed what they wrote and expanded what they read, in both directions.
+    EXPECT_GE(client_spy->squeezed(), 3U);
+    EXPECT_GE(server_spy->expanded(), 3U);
+    EXPECT_GE(server_spy->squeezed(), 3U);
+    EXPECT_GE(client_spy->expanded(), 3U);
+}
+
+TEST_F(StreamCompressionTest, StaysPlainWhenTheServerHasNoCompressor) {
+    Start(nullptr);
+
+    RpcChannel channel("127.0.0.1", port(), 5000);
+    const auto client_spy =
+        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+    channel.set_compressor(client_spy);
+
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Echo", "Chat");
+    ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
+    RpcChannel::Stream stream = std::move(opened.value());
+    // The server advertised no feature bit, so nothing may travel compressed: the flag is
+    // a promise both sides made, not a local optimization.
+    ASSERT_FALSE(channel.compression_active());
+
+    Buffer payload;
+    payload.append(std::string(8 * 1024, 'k'));
+    ASSERT_TRUE(stream.send(payload.view()).has_value());
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_TRUE(next.has_value());
+    ASSERT_TRUE(next.value());
+    EXPECT_EQ(answer.view().size(), 8U * 1024 + 5U);
+    EXPECT_EQ(client_spy->squeezed(), 0U);
+    EXPECT_EQ(client_spy->expanded(), 0U);
+}
+
+// Compression must not change what the window counts: a sender still pays credit for the
+// bytes it wrote rather than for the bytes that survived the compressor. Eight hundred
+// kilobytes of repetitive messages therefore still cross a 256 KiB window one grant at a
+// time, and a mismatch between the two sides' units would end in a deadline instead.
+TEST_F(StreamCompressionTest, CompressionDoesNotChangeWhatTheWindowCounts) {
+    const auto server_spy =
+        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+    Start(server_spy);
+    const Expected<void> registered =
+        server_->register_stream_service("Burst", [](RpcServer::ServerStream stream) {
+            const std::string unit(4096, 'y');
+            for (std::size_t index = 0; index < 200; ++index) {
+                Buffer message;
+                message.append(unit);
+                if (!stream.send(message.view())) {
+                    return;
+                }
+            }
+        });
+    ASSERT_TRUE(registered.has_value());
+
+    RpcChannel channel("127.0.0.1", port(), 5000);
+    const auto client_spy =
+        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+    channel.set_compressor(client_spy);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Burst", "Go");
+    ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
+    RpcChannel::Stream stream = std::move(opened.value());
+
+    Buffer message;
+    ASSERT_TRUE(stream.recv(message).has_value());
+    EXPECT_EQ(message.view().size(), 4096U);
+    // Not reading for a moment lets the server fill its window and block in send().
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    std::size_t count = 1;
+    std::size_t bytes = message.view().size();
+    while (true) {
+        const Expected<bool> received = stream.recv(message);
+        ASSERT_TRUE(received.has_value()) << std::string(tinyrpc::to_string(received.error()));
+        if (!received.value()) {
+            break;
+        }
+        ++count;
+        bytes += message.view().size();
+    }
+    EXPECT_EQ(count, 200U);
+    EXPECT_EQ(bytes, 200U * 4096U);
+    // Every message still went through the compressor, so this was a compressed run.
+    EXPECT_GE(server_spy->squeezed(), 200U);
+    stream.cancel();
 }
 
 TEST_F(RpcStreamTest, RefusesMessagesOnceTheStreamIsOver) {

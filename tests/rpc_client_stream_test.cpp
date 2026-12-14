@@ -4,9 +4,11 @@
 // and not at idlc.
 #include "tinyrpc/rpc/rpc_client.hpp"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -14,6 +16,7 @@
 
 #include "collecting_exporter.hpp"
 #include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/trace/sampler.hpp"
@@ -185,6 +188,93 @@ TEST_F(RpcClientStreamTest, AnOpenThatFailsIsolatesTheNode) {
     const Expected<RpcClient::ClientStream> second = client.open_stream("Stream", "Echo");
     ASSERT_FALSE(second.has_value());
     EXPECT_EQ(second.error(), ErrorCode::NO_AVAILABLE_BACKEND);
+}
+
+// A producer that outruns its reader has to wait rather than queue. The handler pushes five
+// times what one window holds, the client pauses before draining, and everything still
+// arrives in one piece: with the window the server blocks in send(), and without it this
+// would only work because the client queue has no bound.
+void burst_stream(RpcServer::ServerStream stream) {
+    const std::string unit(4096, 'y');
+    for (std::size_t index = 0; index < 200; ++index) {
+        Buffer message;
+        message.append(unit);
+        if (!stream.send(message.view())) {
+            return;
+        }
+    }
+}
+
+// A single message larger than the whole window goes through when nothing is in flight,
+// because splitting it would be the only alternative and a message is never split.
+void oversized_stream(RpcServer::ServerStream stream) {
+    Buffer message;
+    message.append(std::string(tinyrpc::RPC_STREAM_WINDOW_BYTES + 4096, 'z'));
+    (void)stream.send(message.view());
+}
+
+TEST_F(RpcClientStreamTest, WaitsForCreditInsteadOfOutrunningTheReader) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    RpcServer server(1, options);
+    ASSERT_TRUE(server.register_stream_service("Burst", burst_stream).has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("node", "127.0.0.1", server.port()).has_value());
+    Expected<RpcClient::ClientStream> opened = client.open_stream("Burst", "Go");
+    ASSERT_TRUE(opened.has_value());
+    RpcClient::ClientStream stream = std::move(opened.value());
+
+    Buffer message;
+    ASSERT_TRUE(stream.recv(message).has_value());
+    EXPECT_EQ(message.view().size(), 4096U);
+    // Not reading for a moment lets the server fill its window and block in send().
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    std::size_t count = 1;
+    std::size_t bytes = message.view().size();
+    while (true) {
+        const Expected<bool> received = stream.recv(message);
+        ASSERT_TRUE(received.has_value()) << tinyrpc::to_string(received.error());
+        if (!received.value()) {
+            break;
+        }
+        ++count;
+        bytes += message.view().size();
+    }
+    // 800 KiB through a 256 KiB window: every message arrived, and the ones that had to
+    // wait were the credit, not a queue.
+    EXPECT_EQ(count, 200U);
+    EXPECT_EQ(bytes, 200U * 4096U);
+    stream.cancel();
+    server.stop();
+}
+
+TEST_F(RpcClientStreamTest, SendsOneMessageLargerThanTheWindow) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    RpcServer server(1, options);
+    ASSERT_TRUE(server.register_stream_service("Big", oversized_stream).has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("node", "127.0.0.1", server.port()).has_value());
+    Expected<RpcClient::ClientStream> opened = client.open_stream("Big", "Go");
+    ASSERT_TRUE(opened.has_value());
+    RpcClient::ClientStream stream = std::move(opened.value());
+
+    Buffer message;
+    ASSERT_TRUE(stream.recv(message).has_value());
+    EXPECT_EQ(message.view().size(), tinyrpc::RPC_STREAM_WINDOW_BYTES + 4096);
+    Buffer next;
+    const Expected<bool> end = stream.recv(next);
+    ASSERT_TRUE(end.has_value()) << tinyrpc::to_string(end.error());
+    EXPECT_FALSE(end.value());
+    stream.cancel();
+    server.stop();
 }
 
 }  // namespace

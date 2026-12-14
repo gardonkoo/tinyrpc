@@ -756,8 +756,10 @@ TEST(RpcServerPingTest, AnswersWithItsOwnRange) {
     ASSERT_TRUE(remote.has_value()) << std::string(tinyrpc::to_string(remote.error()));
     EXPECT_EQ(remote->range.min, tinyrpc::RPC_PROTOCOL_VERSION_MIN);
     EXPECT_EQ(remote->range.max, tinyrpc::RPC_PROTOCOL_VERSION_MAX);
-    // Nothing installed on this server, so it promises nothing on top of the version.
-    EXPECT_EQ(remote->features, 0U);
+    // Nothing installed on this server, so it adds no compressor; the stream window is
+    // part of the protocol this build always speaks, so it is there whether or not
+    // anything else is.
+    EXPECT_EQ(remote->features, tinyrpc::RPC_FEATURE_STREAM_WINDOW);
     // A PING is not a request: it must not move the request counters.
     EXPECT_EQ(server.request_count(), 0U);
 
