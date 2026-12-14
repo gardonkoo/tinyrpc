@@ -4,6 +4,7 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -246,6 +247,92 @@ public:
             return make_ok();
         }
         return flush_writes();
+    }
+
+    // Queues one frame and writes its body from the caller's storage whenever the socket can
+    // take it, which is the normal case: the reply path builds its body in a buffer it already
+    // holds, so that buffer goes on the wire next to the queued prefix instead of being copied
+    // behind it. A blocked or short write falls back to copying the rest into the backlog, and
+    // congestion is the one case where the bytes have to outlive this call.
+    Expected<void> send_frame_scattered(const codec::FrameHeader& header, BufferView service_name,
+                                        BufferView method_name, BufferView payload) {
+        if (closed()) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        const std::size_t start = write_.size();
+        const auto encoded =
+            codec::encode_frame_prefix(header, service_name, method_name, payload.size(), write_);
+        if (!encoded.has_value()) {
+            return encoded.error();
+        }
+        if (write_.size() > CONNECTION_MAX_WRITE_BACKLOG_SIZE) {
+            write_.resize(start);
+            TINYRPC_LOG_WARN("connection id=%llu write backlog limit reached (%zu)", id_,
+                             CONNECTION_MAX_WRITE_BACKLOG_SIZE);
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        ++frames_sent_;
+        // Something is already owed, or a read burst is being decoded: the frame has to wait
+        // behind it, and waiting means its body has to be copied.
+        if (batch_depth_ != 0 || start != 0) {
+            const Expected<void> queued = append_to_backlog(payload);
+            if (!queued.has_value()) {
+                write_.resize(start);
+                return queued.error();
+            }
+            if (batch_depth_ != 0) {
+                return make_ok();
+            }
+            return flush_writes();
+        }
+        const std::size_t prefix = write_.size();
+        const std::array<BufferView, 2> parts{write_.view(), payload};
+        const std::ptrdiff_t accepted = transport_->write_scatter(parts.data(), parts.size());
+        if (accepted < 0 && errno != EINTR) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        if (accepted < 0) {
+            // Interrupted before a byte moved: the frame waits like any other backlog.
+            const Expected<void> queued = append_to_backlog(payload);
+            if (!queued.has_value()) {
+                write_.resize(start);
+                return queued.error();
+            }
+            return flush_writes();
+        }
+        if (accepted == 0) {
+            // The socket cannot take more right now, so the frame waits behind its prefix.
+            const Expected<void> queued = append_to_backlog(payload);
+            if (!queued.has_value()) {
+                write_.resize(start);
+                return queued.error();
+            }
+            return set_write_interest(true);
+        }
+        const std::size_t moved = static_cast<std::size_t>(accepted);
+        const std::size_t prefix_sent = moved < prefix ? moved : prefix;
+        write_.consume(prefix_sent);
+        // Only the tail the socket could not take is copied; the common case copies nothing.
+        const std::size_t body_sent = moved - prefix_sent;
+        if (body_sent < payload.size()) {
+            const Expected<void> queued = append_to_backlog(payload.drop(body_sent));
+            if (!queued.has_value()) {
+                return queued.error();
+            }
+        }
+        return flush_writes();
+    }
+
+    // Appends bytes that have to outlive the call to the backlog, refusing rather than
+    // growing past this connection's limit.
+    Expected<void> append_to_backlog(BufferView bytes) {
+        if (write_.size() + bytes.size() > CONNECTION_MAX_WRITE_BACKLOG_SIZE) {
+            TINYRPC_LOG_WARN("connection id=%llu write backlog limit reached (%zu)", id_,
+                             CONNECTION_MAX_WRITE_BACKLOG_SIZE);
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        write_.append(bytes);
+        return make_ok();
     }
 
     // Queues raw bytes, used for management traffic that is not framed.

@@ -301,8 +301,10 @@ public:
             return ErrorCode::NOT_FOUND;
         }
         Connection& connection = *iterator->second;
+        // The payload is the caller's to hold for the length of this call — a stream message
+        // that was posted to the reactor, with its own buffer — so it is written from there.
         const Expected<void> sent =
-            connection.send_frame(header, service_name, method_name, payload);
+            connection.send_frame_scattered(header, service_name, method_name, payload);
         if (connection.finish_request() && !connection.closed()) {
             (void)connection.pump_frames();
         }

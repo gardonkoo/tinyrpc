@@ -20,6 +20,8 @@ public:
     MOCK_METHOD(int, fd, (), (const, noexcept, override));
     MOCK_METHOD(std::ptrdiff_t, read, (tinyrpc::MutableBufferView), (override));
     MOCK_METHOD(std::ptrdiff_t, write, (tinyrpc::BufferView), (override));
+    MOCK_METHOD(std::ptrdiff_t, write_scatter,
+                (const tinyrpc::BufferView* parts, std::size_t count), (override));
     MOCK_METHOD(std::size_t, pending_output, (), (const, noexcept, override));
 };
 

@@ -2442,8 +2442,11 @@ private:
             header.flags |= static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED);
             payload = squeezed.view();
         }
+        // The body already lives in a buffer this call holds — the connection's reply
+        // scratch, or the buffer the handler returned — so it goes out next to the prefix
+        // instead of being copied into the backlog first.
         const Expected<void> sent =
-            connection.send_frame(header, frame.service_name, frame.method_name, payload);
+            connection.send_frame_scattered(header, frame.service_name, frame.method_name, payload);
         EndpointCounters& counters = *endpoint.counters;
         counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) - 1,
                                 std::memory_order_relaxed);

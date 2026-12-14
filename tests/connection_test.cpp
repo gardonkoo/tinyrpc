@@ -440,6 +440,14 @@ protected:
         ON_CALL(*transport_, write(_)).WillByDefault([this](tinyrpc::BufferView source) {
             return take_write(source);
         });
+        ON_CALL(*transport_, write_scatter(_, _))
+            .WillByDefault([](const tinyrpc::BufferView* parts, std::size_t count) {
+                std::ptrdiff_t total = 0;
+                for (std::size_t index = 0; index < count; ++index) {
+                    total += static_cast<std::ptrdiff_t>(parts[index].size());
+                }
+                return total;
+            });
         transport_holder_ = std::move(transport);
     }
 
@@ -777,6 +785,101 @@ TEST_F(ConnectionScriptedTest, DropsBufferedFramesWhenTheHandlerSaysStop) {
     EXPECT_FALSE(connection.handle_read());
     EXPECT_TRUE(connection.closed());
     EXPECT_EQ(connection.frames_received(), 1U);
+}
+
+// A reply is written from where the caller built it: the prefix the connection just
+// encoded and the body it was handed leave as two buffers in one call.
+TEST_F(ConnectionScriptedTest, WritesTheBodyFromTheCallersStorage) {
+    tinyrpc::Connection& connection =
+        make_connection([](tinyrpc::Connection&, const Frame&) { return true; });
+    const std::string body = "a reply body that is never copied";
+    const tinyrpc::BufferView body_view(body);
+    FrameHeader header;
+    header.type = MessageType::UNARY_RESPONSE;
+    header.request_id = 21;
+    header.status = RpcStatus::OK;
+
+    EXPECT_CALL(*transport_, write_scatter(_, _))
+        .WillOnce([&](const tinyrpc::BufferView* parts, std::size_t count) {
+            EXPECT_EQ(count, 2U);
+            EXPECT_GE(parts[0].size(), tinyrpc::RPC_FRAME_HEADER_SIZE);
+            EXPECT_EQ(parts[1].data(), body_view.data());
+            EXPECT_EQ(parts[1].size(), body_view.size());
+            std::ptrdiff_t total = 0;
+            for (std::size_t index = 0; index < count; ++index) {
+                total += static_cast<std::ptrdiff_t>(parts[index].size());
+            }
+            return total;
+        });
+
+    EXPECT_TRUE(connection.send_frame_scattered(header, "echo", "say", body_view).has_value());
+    EXPECT_EQ(connection.frames_sent(), 1U);
+    // No single buffer write ran, so the body never entered the backlog.
+    EXPECT_EQ(write_calls_, 0);
+}
+
+// A socket that takes the prefix and part of the body leaves exactly that tail to be
+// copied, and the frame still leaves byte for byte as one encode would have.
+TEST_F(ConnectionScriptedTest, CopiesOnlyTheTailTheSocketCouldNotTake) {
+    tinyrpc::Connection& connection =
+        make_connection([](tinyrpc::Connection&, const Frame&) { return true; });
+    const std::string body(120, 'x');
+    const tinyrpc::BufferView body_view(body);
+    FrameHeader header;
+    header.type = MessageType::UNARY_RESPONSE;
+    header.request_id = 22;
+    header.status = RpcStatus::OK;
+
+    EXPECT_CALL(*transport_, write_scatter(_, _))
+        .WillOnce([&](const tinyrpc::BufferView* parts, std::size_t count) {
+            EXPECT_EQ(count, 2U);
+            const std::size_t body_taken = 20;
+            written_.append(reinterpret_cast<const char*>(parts[0].data()), parts[0].size());
+            written_.append(reinterpret_cast<const char*>(parts[1].data()), body_taken);
+            return static_cast<std::ptrdiff_t>(parts[0].size() + body_taken);
+        });
+
+    EXPECT_TRUE(connection.send_frame_scattered(header, "echo", "say", body_view).has_value());
+    // The backlog holds the unwritten tail, and the next write event completes the frame.
+    EXPECT_TRUE(connection.handle_write());
+
+    tinyrpc::Buffer expected;
+    EXPECT_TRUE(
+        tinyrpc::codec::encode_frame(header, "echo", "say", body_view, expected).has_value());
+    EXPECT_EQ(written_, expected.to_string());
+}
+
+// A frame that is still owed keeps its place: the next frame is copied behind it rather
+// than written ahead of it.
+TEST_F(ConnectionScriptedTest, KeepsTheQueueOrderWhenAnEarlierFrameIsStillOwed) {
+    tinyrpc::Connection& connection =
+        make_connection([](tinyrpc::Connection&, const Frame&) { return true; });
+    FrameHeader first;
+    first.type = MessageType::UNARY_RESPONSE;
+    first.request_id = 31;
+    first.status = RpcStatus::OK;
+    FrameHeader second = first;
+    second.request_id = 32;
+    const tinyrpc::BufferView first_body("first");
+    const tinyrpc::BufferView second_body("second");
+
+    // The first frame finds a socket that cannot take anything: it stays queued whole.
+    writes_.push_back(WriteStep{0, EAGAIN});
+    EXPECT_TRUE(connection.send_frame(first, "echo", "say", first_body).has_value());
+    EXPECT_EQ(written_, "");
+
+    EXPECT_CALL(*transport_, write_scatter(_, _)).Times(0);
+    EXPECT_TRUE(connection.send_frame_scattered(second, "echo", "say", second_body).has_value());
+    EXPECT_TRUE(connection.handle_write());
+
+    tinyrpc::Buffer expected;
+    EXPECT_TRUE(
+        tinyrpc::codec::encode_frame(first, "echo", "say", first_body, expected).has_value());
+    tinyrpc::Buffer second_encoded;
+    EXPECT_TRUE(tinyrpc::codec::encode_frame(second, "echo", "say", second_body, second_encoded)
+                    .has_value());
+    expected.append(second_encoded.view());
+    EXPECT_EQ(written_, expected.to_string());
 }
 
 }  // namespace connection_scripted_test
