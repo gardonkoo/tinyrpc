@@ -84,6 +84,18 @@ numbers themselves are written down once, in
 
 ### Changed
 
+- The apt block every job repeated is one composite action, `.github/actions/setup`, which takes
+  the package list as its input. The two third-party repositories are still dropped before
+  `apt-get update`, a flaky index is still tolerated, and each job still names only what it
+  needs; ten copies of the same six lines became ten one-line calls, so changing a package or
+  moving off the `ubuntu-24.04` image is one edit instead of ten.
+- The fuzz gate runs one job per entry point instead of one job looping over all of them.
+  `fuzz-targets` reads the names through `scripts/fuzz.sh --list-targets`, which parses them out
+  of `fuzz/CMakeLists.txt`, and the matrix is `toolchain × target`. Each target keeps its four
+  engine threads and its sixty seconds, so what a target is given per run is unchanged and the
+  wall clock becomes one window instead of the sum of five; the trade is runner minutes, not
+  fuzzing done. A matrix that parsed to nothing fails the job that builds it rather than
+  checking nothing.
 - A pull request now runs clang-tidy over the translation units it reaches rather than over
   all of them. `scripts/tidy.sh --changed --base <sha>` walks the include graph: a unit is
   kept when its own source changed, when it includes a changed header, or when it reaches a
