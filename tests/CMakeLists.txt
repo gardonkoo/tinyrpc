@@ -5,6 +5,19 @@ find_package(Threads REQUIRED)
 
 tinyrpc_fetch_googletest()
 
+# The frame fuzz corpus is generated, not committed: a seed is a binary file, and a binary
+# file in a diff cannot be reviewed, while the script that writes every byte can be. One
+# target turns fuzz/corpus/generate_frame_seeds.py into the files the corpus test and the
+# fuzzer read, so there is a single copy of the truth and it is the script.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(TINYRPC_FUZZ_CORPUS_DIR "${CMAKE_CURRENT_BINARY_DIR}/fuzz-corpus")
+add_custom_target(tinyrpc_fuzz_corpus
+    COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/fuzz/corpus/generate_frame_seeds.py"
+            --output "${TINYRPC_FUZZ_CORPUS_DIR}"
+    COMMENT "Generating the frame fuzz corpus"
+    VERBATIM)
+
 add_executable(tinyrpc_tests
     expected_test.cpp
     socket_helper_test.cpp
@@ -46,6 +59,7 @@ add_executable(tinyrpc_tests
     rate_limiter_test.cpp
     rpc_server_test.cpp
     protocol_session_test.cpp
+    fuzz_corpus_test.cpp
     streaming_test.cpp
     rpc_client_test.cpp
     rpc_client_stream_test.cpp
@@ -87,6 +101,7 @@ endif()
 
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_FUZZ_CORPUS_DIR="${TINYRPC_FUZZ_CORPUS_DIR}")
 #The tests are the build that carries reflection: the core target keeps the option off,
 #so a consumer that does not ask for it never compiles the handler.
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_ENABLE_REFLECTION=1)
@@ -100,6 +115,16 @@ endif()
 
 include(GoogleTest)
 gtest_discover_tests(tinyrpc_tests DISCOVERY_TIMEOUT 30)
+add_dependencies(tinyrpc_tests tinyrpc_fuzz_corpus)
+
+# The conformance target: the wire contract an external implementation has to reproduce.
+# Its translation unit includes only the public headers, so it sees exactly what a
+# consumer that installed the package sees, and it is built as its own binary so the
+# contract is checked under every test mode without widening the unit test binary.
+add_executable(tinyrpc_conformance conformance_test.cpp)
+tinyrpc_apply_build_options(tinyrpc_conformance)
+target_link_libraries(tinyrpc_conformance PRIVATE GTest::gmock_main Threads::Threads)
+gtest_discover_tests(tinyrpc_conformance DISCOVERY_TIMEOUT 30)
 
 # End to end check for the IDL compiler: idlc turns tests/data/echo.idl into a
 # typed header at build time, and the test below compiles and exercises it.
