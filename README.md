@@ -1516,6 +1516,19 @@ plaintext and over the record layer.
 tinyrpc::http::HttpClient client("gateway.internal", 443, HttpClientOptions{}, tls_context);
 ```
 
+The RPC path takes the same factory rather than a context, so the channel keeps
+knowing nothing about certificates: `RpcChannel::set_transport_factory` on the
+client and `ConnectionManager::Options::transport_factory` on the server both
+accept `tinyrpc::tls::make_transport_factory(context)`. Server and client TLS are
+the same code path, and `TINYRPC_ENABLE_TLS` (off by default) with
+`TINYRPC_TLS_BACKENDS` = `both | openssl | mbedtls` decides which adapters are
+linked.
+
+```cpp
+tinyrpc::net::ConnectionManager::Options connections;
+connections.transport_factory = tinyrpc::tls::make_transport_factory(server_context);
+```
+
 ### Timeouts
 
 `HttpClientOptions` keeps the connect, write and read budgets separate:
@@ -1571,7 +1584,8 @@ Two caveats worth knowing:
 
 - A synchronous handler that outlives the grace window is logged
   (`graceful shutdown timed out with N request(s) in flight`) and still delays
-  the join, because it runs on the reactor thread and cannot be interrupted.
+  the join, because nothing can interrupt it: it owns the thread it started on,
+  reactor or worker.
 - The reactor now arms its running flag in `open()`, so a `stop()` that races the
   `run()` thread's start can no longer be lost. That race used to leave a
   reactor parked in `epoll_wait()` forever, which is what made test runs
@@ -1634,6 +1648,15 @@ Two caveats worth knowing:
   closing the stream, connection cap, timer wheel driven per-connection idle
   deadlines and closed-peer reaping, and atomic accepted / rejected / idle-closed
   counters. Lifecycle events are logged.
+- Transport seam and TLS (`include/tinyrpc/net/transport.hpp`,
+  `include/tinyrpc/net/tls`): `Connection` reads and writes through one
+  `Transport`, so a plain socket and a TLS session differ only in the factory;
+  `TINYRPC_ENABLE_TLS` (off by default) with `TINYRPC_TLS_BACKENDS` =
+  `both | openssl | mbedtls` links one adapter per provider through
+  `net/tls/provider_abi.h`, `verify_peer`, `require_client_certificate` and
+  `peer_identity()` are available, and `tls::make_transport_factory` serves the
+  RPC channel, the RPC server, the HTTP client and the admin plane. No header
+  outside `net/tls/` names either library.
 - Timing wheel (`include/tinyrpc/timer/timer_wheel.hpp`): hashed wheel with an
   explicit millisecond clock, carry-over for delays spanning multiple rounds,
   full-round scan on large clock jumps, cancellation, callback driven
@@ -1689,6 +1712,21 @@ Two caveats worth knowing:
   them too, and they export a span with `messages_in` / `messages_out` counts
   plus `tinyrpc_rpc_active_streams`, `tinyrpc_rpc_stream_seconds` and
   `tinyrpc_rpc_stream_messages_total`.
+- Server-side interceptor chain (`include/tinyrpc/rpc/interceptor.hpp`,
+  `authorization.hpp`, `identity_limit.hpp`, `include/tinyrpc/audit`):
+  authentication against a credential table, method-scoped authorization, a
+  per-identity quota, per-method rate limiting and a call audit record, each a
+  link that runs in the order it was added and may answer instead of calling
+  next. Streams run the same chain, so a stream is authenticated, authorized and
+  audited exactly as a call is.
+- Handler dispatch pools (`include/tinyrpc/rpc/rpc_server.hpp`): async handlers
+  run on a pool of exactly `worker_count` threads; a service named in
+  `service_workers` gets a pool of its own, so one slow service cannot crowd the
+  others; a full queue answers `OVERLOADED` instead of growing the thread count
+  behind the operator's back; a per-connection in-flight window turns a burst
+  into TCP backpressure; and a request that expires while it waits or runs is
+  answered `DEADLINE_EXCEEDED`, with the answer its handler eventually produces
+  dropped.
 - Multi reactor server (`include/tinyrpc/rpc/rpc_server.hpp`): the server can own
   a reactor pool, accepts on one listener and hands each connection to the next
   reactor round-robin, runs one `run()` thread per reactor, shares one immutable
@@ -1701,10 +1739,13 @@ Two caveats worth knowing:
 - Metrics and HTTP admin service (`include/tinyrpc/metrics`,
   `include/tinyrpc/http`): counter / gauge / histogram registry with labels and
   Prometheus rendering, bounded HTTP/1.x request parsing and serialization, a
-  reactor served admin endpoint with `/health`, `/ready`, `/metrics` and `GET`/`POST`
-  `/admin/config`, allowlist and range validation with read only keys, version
-  bumped snapshots and a change callback, a bearer token guard plus a
-  loopback-only default for the admin plane, an optional TLS context for that
+  reactor served admin endpoint with `/health`, `/ready`, `/metrics`,
+  `GET`/`POST` `/admin/config`, `GET` `/admin/status`, `POST` `/admin/drain` and
+  `GET` `/admin/audit`, allowlist and range validation with read only keys,
+  version bumped snapshots and a change callback, a bearer token guard plus a
+  loopback-only default for the admin plane, an audit record per mutating route
+  into a `RingLog` (paged by `/admin/audit`, redirectable through
+  `set_audit_sink`), an optional TLS context for that
   plane (a remote bind needs either TLS or an explicit plaintext opt-in), a
   `/ready` probe that turns `503` as soon as `drain()` begins, and
   `RpcServer::set_metrics` / `publish_metrics` wiring request, failure, status,

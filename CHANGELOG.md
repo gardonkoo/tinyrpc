@@ -102,6 +102,16 @@ numbers themselves are written down once, in
 
 ### Fixed
 
+- The documents no longer describe a tree that is two releases old. `docs/security.md`
+  said there was no TLS, that streaming and ping were unimplemented, that handlers only
+  ever ran on the reactor thread and that admin changes left no audit trail; all four are
+  in the tree, and each entry now says what exists and what it still does not cover — TLS
+  is opt-in and is not bound to the credential a call carries, keepalive is negotiated but
+  never probed, the handler pool is opt-in and cannot preempt a slow handler, and the audit
+  ring is in memory and names no principal. `docs/design.md` had the same drift (TLS "not
+  planned", `HttpClient` without reuse, resolution or TLS), and the README inventory
+  listed neither the transport seam, the server-side interceptor chain, the dispatch
+  pools, nor `/admin/status`, `/admin/drain` and `/admin/audit`.
 - A second `STREAM_START` for an id that is still open is ignored. The server used to
   replace the entry for that id, so the first stream kept running with nobody left to
   answer it and the id silently pointed at the new state. The id now belongs to the

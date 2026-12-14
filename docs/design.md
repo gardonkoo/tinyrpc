@@ -19,14 +19,14 @@ downward: a layer may use the layers below it, but never the ones above.
 | Base | `constants.hpp`, `error_code.hpp`, `expected.hpp`, `util/fd_guard.hpp`, `util/buffer.hpp`, `util/buffer_view.hpp`, `util/mpsc_queue.hpp` | Protocol constants, hard limits, `ErrorCode`, `Expected<T,E>`, RAII fd, byte buffers and views, bounded lock-free MPSC queue | — |
 | Codec | `codec/endian.hpp`, `codec/varint.hpp`, `codec/zigzag.hpp`, `codec/frame.hpp` | Little-endian load/store, LEB128 varint, ZigZag, frame header and body encode/decode | Base |
 | Config | `config/ini.hpp`, `config/json.hpp` | Bounded INI parser and restricted recursive-descent JSON parser | Base, `log` |
-| Governance | `governance/circuit_breaker.hpp`, `governance/rate_limiter.hpp`, `governance/load_balancer.hpp` | Circuit breaker, token bucket limiter, backend health isolation and load balancing | Base, `log` |
+| Governance | `governance/circuit_breaker.hpp`, `governance/rate_limiter.hpp`, `governance/load_balancer.hpp`, `rpc/retry.hpp` | Circuit breaker, token bucket limiter, backend health isolation, latency measurement and P2C / round-robin balancing, retry policy and retry budget | Base, `log` |
 | Memory | `memory/memory_pool.hpp` | Fixed-block pool with tagged free list and RAII blocks | Base |
 | Timer | `timer/timer_wheel.hpp` | Single-threaded hashed timing wheel with explicit clock | Base |
 | Concurrency | `concurrency/thread_pool.hpp` | Business thread pool with bounded queue, soft growth, idle reclaim | Base, `log`, `mpsc_queue` |
 | Log | `log/logger.hpp` | Asynchronous logger: caller-side formatting, one background writer thread | Base, `mpsc_queue` |
-| Net | `net/socket.hpp`, `net/epoll_reactor.hpp`, `net/connection.hpp`, `net/connection_manager.hpp` | Non-blocking socket helpers, epoll reactor, framed connection, connection lifecycle manager | Base, Codec, Timer, Log |
-| HTTP | `http/http_message.hpp`, `http/http_server.hpp`, `http/admin_server.hpp`, `http/http_client.hpp` | Bounded HTTP/1.x request/response parsing, admin routes and dynamic config, plus a synchronous one-shot HTTP client | Net, Config, Metrics |
-| RPC | `rpc/rpc_channel.hpp`, `rpc/connection_pool.hpp`, `rpc/rpc_client.hpp`, `rpc/rpc_server.hpp` | Synchronous client channel, per-node channel pool with optional global budget, client facade composing the governance layer, unary RPC server | Codec, Net, Governance, Log, Metrics |
+| Net | `net/socket.hpp`, `net/epoll_reactor.hpp`, `net/transport.hpp`, `net/tls`, `net/connection.hpp`, `net/connection_manager.hpp` | Non-blocking socket helpers, epoll reactor, framed connection over a pluggable transport (plain TCP or TLS), connection lifecycle manager | Base, Codec, Timer, Log |
+| HTTP | `http/http_message.hpp`, `http/http_server.hpp`, `http/admin_server.hpp`, `http/http_client.hpp` | Bounded HTTP/1.x request/response parsing, admin routes and dynamic config, plus a synchronous HTTP client with keep-alive reuse, resolution and an optional TLS context | Net, Config, Metrics |
+| RPC | `rpc/rpc_channel.hpp`, `rpc/connection_pool.hpp`, `rpc/rpc_client.hpp`, `rpc/rpc_server.hpp`, `rpc/interceptor.hpp` | Synchronous client channel, per-node channel pool with optional global budget, client facade composing the governance layer, unary and streaming server with an opt-in dispatch pool, server-side interceptor chain | Codec, Net, Governance, Log, Metrics |
 | IDL | `idl/field_type.hpp`, `idl/descriptor.hpp`, `idl/schema.hpp`, `idl/dynamic_message.hpp`, `idl/parser.hpp`, `idl/loader.hpp`, `idl/binary_codec.hpp`, `idl/generator.hpp` | Schema model, descriptor-driven message codec, IDL parser and multi-file loader, code generator | Codec, Base |
 | Metrics | `metrics/registry.hpp` | Counter/gauge/histogram registry with labels and Prometheus rendering | Base |
 
@@ -50,9 +50,20 @@ The seam is deliberately one interface and one option:
 - Nothing in framing, the read buffer, the write backlog, backpressure or the
   timer wheel knows that transports exist.
 
-TLS itself is **not** implemented and is not planned as part of this phase: no
-OpenSSL dependency, no `TINYRPC_ENABLE_TLS`. What exists is the place it would go,
-so that adding it does not mean rewriting the connection.
+TLS is one adapter per provider behind that seam. `TINYRPC_ENABLE_TLS` is off
+by default; when it is on, `TINYRPC_TLS_BACKENDS` selects `openssl`, `mbedtls`
+or `both`, and each adapter is its own translation unit
+(`src/tls_openssl.cpp`, `src/tls_mbedtls.cpp`) picked at run time through
+`net/tls/registry.hpp`. `tls::make_context()` builds a `Context` from
+`TlsSettings`, `Context::create(fd)` returns a `Session`, and
+`tls::make_transport_factory()` turns a context into the
+`std::function<std::unique_ptr<Transport>(FdGuard)>` that
+`ConnectionManager::Options::transport_factory` and
+`RpcChannel::set_transport_factory()` both take. No header outside
+`net/tls/` names OpenSSL or mbedTLS: the adapters reach the libraries through
+`net/tls/provider_abi.h`, so a build without the option links neither. The
+record layer is therefore a transport, not a protocol feature — framing,
+backpressure, the write backlog and the timer wheel are untouched by it.
 
 ### 1.2 Dependency rules
 
@@ -105,10 +116,12 @@ so that adding it does not mean rewriting the connection.
   pointer. Readers load the pointer and scan it without taking a lock; a
   registration builds a new table and retires the previous one, so
   registration stays possible while the pool serves traffic.
-- **Handler thread**: in this revision a registered handler is invoked
-  directly on the reactor thread that received the frame. The handler must
-  not block for long; see "Known gaps" in `docs/security.md` for the
-  server-side dispatch model.
+- **Handler thread**: with `RpcServer::Options::worker_count == 0`, the
+  default, a registered handler is invoked directly on the reactor thread that
+  received the frame. The handler must not block for long in that mode. Setting
+  `worker_count`, or naming a service in `service_workers`, moves the handlers
+  of that registration onto a bounded pool — see 2.3 and 2.3.1, and "Known
+  gaps" in `docs/security.md` for what the pool does not solve.
 
 ### 2.3 Business thread pool
 
@@ -227,10 +240,12 @@ The HTTP layer has two sides:
   synchronous, blocking call: one request owns one dialed connection, the
   socket is kept non-blocking and every wait (connect, write, read) is bounded
   by its own deadline in `HttpClientOptions`. Failures travel through
-  `Expected<T, ErrorCode>`; the client never throws. It refuses chunked
-  transfer bodies and `101 Switching Protocols` answers with
-  `HTTP_PROTOCOL_UNSUPPORTED`, has no connection reuse, no TLS and no DNS
-  resolution (the host must be an IPv4 literal).
+  `Expected<T, ErrorCode>`; the client never throws. It refuses request bodies
+  it cannot frame with a `Content-Length` and `101 Switching Protocols` answers
+  with `HTTP_PROTOCOL_UNSUPPORTED`; it reuses a kept-alive connection
+  (`reused_request_count()`), resolves the host through the shared `Resolver`
+  and tries every dialable address in order, and takes an optional TLS context
+  that wraps the socket without changing any HTTP code above it.
 
 ## 3. Ownership and RAII conventions
 
