@@ -15,14 +15,21 @@ namespace {
 using tinyrpc::CLIENT_ATTEMPT_IDLE_RESET_MS;
 using tinyrpc::ErrorCode;
 using tinyrpc::governance::BackendNode;
+using tinyrpc::governance::ConsistentHashLoadBalancer;
 using tinyrpc::governance::HealthPolicy;
 using tinyrpc::governance::P2CLoadBalancer;
 using tinyrpc::governance::RandomLoadBalancer;
 using tinyrpc::governance::RoundRobinLoadBalancer;
 using tinyrpc::governance::WeightedRoundRobinLoadBalancer;
+using tinyrpc::governance::ZonePolicy;
 
 BackendNode make_node(const std::string& name, std::uint32_t weight = 1) {
     return BackendNode(name, "127.0.0.1", 9000, weight);
+}
+
+BackendNode make_zoned_node(const std::string& name, const std::string& zone,
+                            std::uint32_t weight = 1) {
+    return BackendNode(name, "127.0.0.1", 9000, weight, zone);
 }
 
 TEST(LoadBalancerTest, RoundRobinCyclesThroughNodes) {
@@ -276,6 +283,155 @@ TEST(P2CTest, SkipsIsolatedNodes) {
         ASSERT_TRUE(selected.has_value());
         EXPECT_EQ(selected.value()->name(), "b");
         balancer.report_success(*selected.value());
+    }
+}
+
+TEST(ConsistentHashTest, KeepsOneKeyOnOneNode) {
+    ConsistentHashLoadBalancer balancer;
+    ASSERT_TRUE(balancer.add_node(make_node("a")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_node("b")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_node("c")).has_value());
+    EXPECT_EQ(balancer.name(), "consistent_hash");
+
+    const std::string key = "user-42";
+    const std::string placed = balancer.select(0, key).value()->name();
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        EXPECT_EQ(balancer.select(0, key).value()->name(), placed);
+    }
+
+    // The placement is a function of the key and the node set, not of the order the
+    // balancer happened to be built in: a second deployment answers the same way.
+    ConsistentHashLoadBalancer twin;
+    ASSERT_TRUE(twin.add_node(make_node("a")).has_value());
+    ASSERT_TRUE(twin.add_node(make_node("b")).has_value());
+    ASSERT_TRUE(twin.add_node(make_node("c")).has_value());
+    EXPECT_EQ(twin.select(0, key).value()->name(), placed);
+}
+
+TEST(ConsistentHashTest, SpreadsTheCallsThatCarryNoKey) {
+    ConsistentHashLoadBalancer balancer;
+    ASSERT_TRUE(balancer.add_node(make_node("a")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_node("b")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_node("c")).has_value());
+
+    std::map<std::string, int> seen;
+    for (int call = 0; call < 30; ++call) {
+        ++seen[balancer.select(0).value()->name()];
+    }
+    EXPECT_EQ(seen.size(), 3U);
+    EXPECT_EQ(seen["a"], 10);
+}
+
+TEST(ConsistentHashTest, MovesOnlyTheKeysOfTheNodeThatLeft) {
+    ConsistentHashLoadBalancer before;
+    ASSERT_TRUE(before.add_node(make_node("a")).has_value());
+    ASSERT_TRUE(before.add_node(make_node("b")).has_value());
+    ASSERT_TRUE(before.add_node(make_node("c")).has_value());
+
+    std::map<std::string, std::string> placed;
+    for (int index = 0; index < 2000; ++index) {
+        const std::string key = "key-" + std::to_string(index);
+        placed[key] = before.select(0, key).value()->name();
+    }
+
+    ConsistentHashLoadBalancer after;
+    ASSERT_TRUE(after.add_node(make_node("a")).has_value());
+    ASSERT_TRUE(after.add_node(make_node("c")).has_value());
+
+    std::size_t moved = 0;
+    for (const auto& entry : placed) {
+        const std::string now = after.select(0, entry.first).value()->name();
+        if (now == entry.second) {
+            continue;
+        }
+        ++moved;
+        // A key that moved has to be one that was on the node that left. Anything else
+        // would mean the surviving nodes were reshuffled, which is the cost rendezvous
+        // hashing exists to avoid.
+        EXPECT_EQ(entry.second, "b");
+    }
+    EXPECT_GT(moved, 0U);
+    EXPECT_LT(moved, placed.size() / 2);
+}
+
+TEST(ConsistentHashTest, GivesAHeavierNodeProportionallyMoreKeys) {
+    ConsistentHashLoadBalancer balancer;
+    ASSERT_TRUE(balancer.add_node(make_node("light", 1)).has_value());
+    ASSERT_TRUE(balancer.add_node(make_node("heavy", 3)).has_value());
+
+    int heavy = 0;
+    const int keys = 4000;
+    for (int index = 0; index < keys; ++index) {
+        if (balancer.select(0, "k" + std::to_string(index)).value()->name() == "heavy") {
+            ++heavy;
+        }
+    }
+    const double share = static_cast<double>(heavy) / keys;
+    // Three to one is 0.75. A hash is not a quota, so the band is wide enough to be honest
+    // about sampling noise and narrow enough to catch a weight that is ignored.
+    EXPECT_GT(share, 0.68);
+    EXPECT_LT(share, 0.82);
+}
+
+TEST(ZoneTest, PrefersTheLocalReplica) {
+    RoundRobinLoadBalancer balancer;
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("local-1", "eu-west")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("far-1", "us-east")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("far-2", "us-east")).has_value());
+    balancer.set_zone_policy(ZonePolicy{"eu-west", false});
+    EXPECT_EQ(balancer.zone_policy().local_zone, "eu-west");
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        EXPECT_EQ(balancer.select(0).value()->name(), "local-1");
+    }
+}
+
+TEST(ZoneTest, FallsBackToAnotherZoneWhenTheLocalOneIsGone) {
+    RoundRobinLoadBalancer balancer;
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("local-1", "eu-west")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("far-1", "us-east")).has_value());
+    balancer.set_zone_policy(ZonePolicy{"eu-west", false});
+
+    BackendNode* local = balancer.select(0).value();
+    ASSERT_EQ(local->name(), "local-1");
+    balancer.retire(local);
+    EXPECT_EQ(balancer.select(0).value()->name(), "far-1");
+}
+
+TEST(ZoneTest, StrictZoneRefusesToCross) {
+    RoundRobinLoadBalancer balancer(HealthPolicy{1, 1000});
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("local-1", "eu-west")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("far-1", "us-east")).has_value());
+    balancer.set_zone_policy(ZonePolicy{"eu-west", true});
+
+    BackendNode* local = balancer.select(0).value();
+    ASSERT_EQ(local->name(), "local-1");
+    balancer.report_failure(*local, 10);
+
+    const auto selected = balancer.select(0);
+    ASSERT_FALSE(selected.has_value());
+    EXPECT_EQ(selected.error(), ErrorCode::NO_AVAILABLE_BACKEND);
+}
+
+TEST(ZoneTest, AnUndeclaredZoneIsNeverTheLocalOne) {
+    RoundRobinLoadBalancer balancer;
+    ASSERT_TRUE(balancer.add_node(make_node("unzoned")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("local-1", "eu-west")).has_value());
+    balancer.set_zone_policy(ZonePolicy{"eu-west", false});
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        EXPECT_EQ(balancer.select(0).value()->name(), "local-1");
+    }
+}
+
+TEST(ZoneTest, AppliesToTheKeyedStrategyToo) {
+    ConsistentHashLoadBalancer balancer;
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("local-1", "eu-west")).has_value());
+    ASSERT_TRUE(balancer.add_node(make_zoned_node("far-1", "us-east")).has_value());
+    balancer.set_zone_policy(ZonePolicy{"eu-west", false});
+
+    for (int index = 0; index < 64; ++index) {
+        EXPECT_EQ(balancer.select(0, "key-" + std::to_string(index)).value()->name(), "local-1");
     }
 }
 

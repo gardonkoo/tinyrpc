@@ -37,13 +37,17 @@
 
 namespace tinyrpc::rpc {
 
-// Strategy the facade builds for itself. All three share the same health
+// Strategy the facade builds for itself. All four share the same health
 // isolation and failure feedback; only the choice of a healthy node differs.
 // Anything outside this list can be supplied through set_balancer().
 enum class LoadBalanceStrategy : std::uint8_t {
     RoundRobin,
     Random,
     WeightedRoundRobin,
+    // Places a call by the routing key the caller hands to call() or open_stream(), so the
+    // same key keeps arriving at the same node while the pool changes size. A call that
+    // carries no key is spread like round robin.
+    ConsistentHash,
 };
 
 // Composition knobs for RpcClient. Plain aggregate so a caller can brace
@@ -59,6 +63,10 @@ struct RpcClientOptions {
     LoadBalanceStrategy strategy = LoadBalanceStrategy::RoundRobin;
     // Seed for the random strategy; ignored by the others.
     std::uint32_t random_seed = 0;
+    // Where this client runs, for the strategies that know about zones: a node in
+    // local_zone is preferred, and `strict` refuses to cross when that zone has no healthy
+    // node. Empty means no preference.
+    governance::ZonePolicy zone{};
     // Optional process wide channel ceiling, shared with the other pools of the
     // same process.
     std::shared_ptr<ConnectionBudget> budget;
@@ -113,9 +121,9 @@ public:
     // places allowed to resolve, the other being a registry delta -- both run on a
     // caller's thread, never on a reactor.
     Expected<void> add_node(std::string name, std::string host, std::uint16_t port,
-                            std::uint32_t weight = 1) {
+                            std::uint32_t weight = 1, std::string zone = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
-        return add_node_locked(std::move(name), host, port, weight);
+        return add_node_locked(std::move(name), host, port, weight, std::move(zone));
     }
 
     // Attaches a registry and takes its first snapshot. Effective before the first call:
@@ -246,8 +254,12 @@ public:
     }
 
     // Issues one unary call through the whole governance chain, as one traced attempt.
+    // The optional routing key is what a consistent-hash balancer places a call by: two
+    // calls carrying the same key reach the same node while the pool keeps its shape, and
+    // the strategies that do not place by key ignore it. A retry of one call passes the same
+    // key, or the retry would land on a node the first attempt never touched.
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
-                          std::uint32_t timeout_ms = 0) {
+                          std::uint32_t timeout_ms = 0, std::string_view routing_key = {}) {
         // Registry changes are applied here so a caller that only calls never has to poll.
         // The work is bounded, and resolution happens on this thread, which is not a
         // reactor.
@@ -269,7 +281,7 @@ public:
         // the call was rejected after the choice instead of on the wire.
         const BackendNode* node = nullptr;
         Expected<Buffer> result =
-            call_once(service, method, request, timeout_ms, trace_id, span_id, node);
+            call_once(service, method, request, timeout_ms, trace_id, span_id, routing_key, node);
         export_span(pipeline, span, service, method, result, node);
         return result;
     }
@@ -459,7 +471,8 @@ public:
     // stream is over.
     Expected<ClientStream> open_stream(std::string_view service, std::string_view method,
                                        BufferView first = BufferView{},
-                                       std::uint32_t timeout_ms = 0) {
+                                       std::uint32_t timeout_ms = 0,
+                                       std::string_view routing_key = {}) {
         (void)apply_registry_deltas();
         const TracePipeline* pipeline = pipeline_.load(std::memory_order_acquire);
         const bool traced = pipeline != nullptr && pipeline->exporter != nullptr;
@@ -476,7 +489,7 @@ public:
             return ErrorCode::OVERLOADED;
         }
 
-        const Expected<BackendNode*> selected = balancer_->select(now_ms);
+        const Expected<BackendNode*> selected = balancer_->select(now_ms, routing_key);
         if (!selected) {
             emit_span(pipeline, span, service, method, codec::to_rpc_status(selected.error()),
                       nullptr);
@@ -595,14 +608,14 @@ private:
     Expected<Buffer> call_once(std::string_view service, std::string_view method,
                                BufferView request, std::uint32_t timeout_ms,
                                const codec::TraceId& trace_id, std::uint64_t span_id,
-                               const BackendNode*& node_out) {
+                               std::string_view routing_key, const BackendNode*& node_out) {
         const std::uint64_t now_ms = now_millis();
 
         if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
             return ErrorCode::OVERLOADED;
         }
 
-        const Expected<BackendNode*> selected = balancer_->select(now_ms);
+        const Expected<BackendNode*> selected = balancer_->select(now_ms, routing_key);
         if (!selected) {
             return selected.error();
         }
@@ -721,8 +734,11 @@ private:
     // address keeps the name the caller gave it; a name with several suffixes each node
     // with its address, because "alpha" naming three endpoints would make the metrics and
     // the logs unable to say which one failed.
+    // The zone is defaulted because the registry grammar has no field for it yet: a node
+    // that arrives through a table is registered without one, and an empty zone is never
+    // treated as the client's local zone by any strategy.
     Expected<void> add_node_locked(std::string name, const std::string& host, std::uint16_t port,
-                                   std::uint32_t weight) {
+                                   std::uint32_t weight, std::string zone = {}) {
         const Expected<EndpointSet> resolved = resolver_.resolve(host, port);
         if (!resolved) {
             TINYRPC_LOG_WARN("cannot resolve %s for node %s: %s", host.c_str(), name.c_str(),
@@ -756,7 +772,7 @@ private:
                 node_name.append(endpoint->address);
             }
             const Expected<void> added =
-                add_resolved_locked(std::move(node_name), *endpoint, weight);
+                add_resolved_locked(std::move(node_name), *endpoint, weight, zone);
             if (!added) {
                 return added;
             }
@@ -766,10 +782,10 @@ private:
     }
 
     Expected<void> add_resolved_locked(std::string name, const Endpoint& endpoint,
-                                       std::uint32_t weight) {
+                                       std::uint32_t weight, const std::string& zone) {
         const std::size_t index = balancer_->node_count();
         Expected<void> added = balancer_->add_node(
-            BackendNode(std::move(name), endpoint.address, endpoint.port, weight));
+            BackendNode(std::move(name), endpoint.address, endpoint.port, weight, zone));
         if (!added) {
             return added;
         }
@@ -870,16 +886,28 @@ private:
     // Builds the strategy named in the options. Health isolation is shared by
     // every strategy because they all derive from LoadBalancer.
     static std::unique_ptr<LoadBalancer> make_balancer(const Options& options) {
+        std::unique_ptr<LoadBalancer> balancer;
         switch (options.strategy) {
             case LoadBalanceStrategy::Random:
-                return std::make_unique<governance::RandomLoadBalancer>(options.random_seed,
-                                                                        options.health);
+                balancer = std::make_unique<governance::RandomLoadBalancer>(options.random_seed,
+                                                                            options.health);
+                break;
             case LoadBalanceStrategy::WeightedRoundRobin:
-                return std::make_unique<governance::WeightedRoundRobinLoadBalancer>(options.health);
+                balancer =
+                    std::make_unique<governance::WeightedRoundRobinLoadBalancer>(options.health);
+                break;
+            case LoadBalanceStrategy::ConsistentHash:
+                balancer = std::make_unique<governance::ConsistentHashLoadBalancer>(options.health);
+                break;
             case LoadBalanceStrategy::RoundRobin:
             default:
-                return std::make_unique<governance::RoundRobinLoadBalancer>(options.health);
+                balancer = std::make_unique<governance::RoundRobinLoadBalancer>(options.health);
+                break;
         }
+        // The zone preference belongs to the client, not to a strategy: setting it on the way
+        // out is what keeps one code path from learning about it and four from forgetting it.
+        balancer->set_zone_policy(options.zone);
+        return balancer;
     }
 
     Options options_;
