@@ -93,6 +93,20 @@ write_seeds() {
     printf 'service Echo {\n  void call();\n}\n' > "${dir}/text"
 }
 
+# A generated corpus, when a target has one, replaces guessing at what its input looks like
+# from what the generic seeds happen to be. fuzz/corpus/generate_<name>_seeds.py writes the
+# shapes the parser must accept and the ones it must refuse into the same input directory,
+# because a rejection branch is as worth mutating around as an acceptance one. The same
+# script runs in the test build, so a seed that drifts from the format fails a test rather
+# than here.
+add_corpus() {
+    local target="$1" seeds="$2"
+    local generator="${PROJECT_DIR}/fuzz/corpus/generate_${target#fuzz_}_seeds.py"
+    if [ -f "${generator}" ]; then
+        python3 "${generator}" --output "${seeds}"
+    fi
+}
+
 FAILURES=0
 for target in "${TARGETS[@]}"; do
     binary="${TARGET_DIR}/${target}"
@@ -107,6 +121,7 @@ for target in "${TARGETS[@]}"; do
     out="${work}/out"
     rm -rf "${work}"
     write_seeds "${seeds}"
+    add_corpus "${target}" "${seeds}"
     mkdir -p "${out}"
 
     # Replay one seed first: a target that cannot survive its own seed is a broken

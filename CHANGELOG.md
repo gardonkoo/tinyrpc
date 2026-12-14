@@ -21,6 +21,19 @@ numbers themselves are written down once, in
   nothing is in flight, because a message is never split. A peer without the bit sees no
   new frame and keeps the older behaviour, where the receiver's message queue is the only
   bound. `tinyrpc_rpc_stream_window_stalls_total` counts the sends that waited.
+- A frame fuzz corpus, written down as a script instead of committed as blobs.
+  `fuzz/corpus/generate_frame_seeds.py` produces thirteen shapes the decoder must accept,
+  one per message type plus the metadata and compression variants, and ten it must refuse.
+  The test build generates them into the build tree (`tinyrpc_fuzz_corpus`), and
+  `scripts/fuzz.sh` seeds the fuzzer from the same script; `tests/fuzz_corpus_test.cpp`
+  decodes every generated file on each test run, so a seed that stops matching the wire
+  format fails a test instead of quietly widening the fuzzer's starting point.
+- A conformance target: `tests/conformance_test.cpp`, built as its own executable
+  (`tinyrpc_conformance`) from the public headers only. It states the wire contract an
+  external implementation has to reproduce — the twenty byte header byte for byte, the
+  message type and status numbers, frame size arithmetic, a round trip per type, the shapes
+  the version refuses, four byte little endian credit, the eight byte negotiation with its
+  four byte fallback, and the constants a peer has to agree on.
 
 ### Changed
 
