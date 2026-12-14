@@ -296,6 +296,9 @@ inline constexpr std::uint32_t REGISTRY_DNS_POLL_MS = 5'000U;
 // A registry is a client side table, so it is bounded like one: the same ceiling the
 // balancer enforces, checked before a delta is applied rather than after.
 inline constexpr std::size_t REGISTRY_MAX_NODES = CLIENT_MAX_BACKEND_NODE_COUNT;
+// Longest zone label a registry row may declare. A zone is a rack or a region name, not a
+// free form note, and the bound keeps one row from growing the parsed table without limit.
+inline constexpr std::size_t REGISTRY_MAX_ZONE_LENGTH = 64;
 // Size of a registry document this framework is willing to read. A node line is a few
 // dozen bytes, so 64 KiB covers a table far larger than REGISTRY_MAX_NODES allows.
 inline constexpr std::size_t REGISTRY_MAX_FILE_SIZE = 64U * 1024U;

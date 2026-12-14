@@ -16,6 +16,7 @@
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/governance/load_balancer.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/registry/registry.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
@@ -116,6 +117,12 @@ BackendNodeSpec spec_of(std::string name, std::uint16_t port) {
     return spec;
 }
 
+BackendNodeSpec spec_of(std::string name, std::uint16_t port, std::string zone) {
+    BackendNodeSpec spec = spec_of(std::move(name), port);
+    spec.zone = std::move(zone);
+    return spec;
+}
+
 Buffer payload_of(std::string_view text) {
     Buffer buffer;
     buffer.append(text);
@@ -192,6 +199,42 @@ TEST(RpcDiscoveryTest, ApplyingAWeightChangeUpdatesTheNodeInPlace) {
     // removed + added because the pool is bound to an address.
     EXPECT_EQ(client.balancer().node_at(0)->weight(), 5U);
     EXPECT_EQ(client.node_count(), 1U);
+}
+
+TEST(RpcDiscoveryTest, TheTableDecidesTheZoneAndTheCallStaysInIt) {
+    EchoServer local;
+    EchoServer far;
+
+    RpcClient::Options options;
+    options.zone.local_zone = "eu-west";
+    RpcClient client(options);
+    auto table = std::make_unique<ScriptedRegistry>(std::vector<BackendNodeSpec>{
+        spec_of("local", local.port(), "eu-west"), spec_of("far", far.port(), "us-east")});
+    ASSERT_TRUE(client.set_registry(std::move(table)).has_value());
+
+    // The zone a row declares is the zone the balancer holds, not a string the client kept
+    // to itself: carrying it in the grammar is only worth anything if it lands on the node.
+    std::vector<std::string> zones;
+    for (std::size_t index = 0; index < client.node_count(); ++index) {
+        zones.push_back(client.balancer().node_at(index)->zone());
+    }
+    ASSERT_EQ(zones.size(), 2U);
+    EXPECT_EQ(zones[0], "eu-west");
+    EXPECT_EQ(zones[1], "us-east");
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const Expected<tinyrpc::governance::BackendNode*> selected = client.balancer().select(0);
+        ASSERT_TRUE(selected.has_value());
+        EXPECT_EQ(selected.value()->name(), "local");
+    }
+
+    Buffer payload;
+    payload.append(std::string_view("hi"));
+    const Expected<Buffer> answered = client.call("Echo", "Echo", payload.view());
+    ASSERT_TRUE(answered.has_value());
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(answered.value().data()),
+                               answered.value().size()),
+              "hi");
 }
 
 TEST(RpcDiscoveryTest, RefusesATableWithNothingDialableInIt) {
