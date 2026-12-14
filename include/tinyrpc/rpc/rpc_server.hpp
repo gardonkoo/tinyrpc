@@ -1712,11 +1712,22 @@ private:
             state->bytes_in = frame.payload.size();
             state->incoming.emplace_back(frame.payload);
         }
-        if (!register_stream(state)) {
-            note_failure(counters);
-            TINYRPC_LOG_WARN("connection id=%llu is at its stream limit of %zu", connection.id(),
-                             RPC_STREAM_MAX_PER_CONNECTION);
-            return send_stream_end(connection, request_id, codec::RpcStatus::OVERLOADED);
+        switch (register_stream(state)) {
+            case StreamRegistration::admitted:
+                break;
+            case StreamRegistration::duplicate:
+                note_failure(counters);
+                TINYRPC_LOG_WARN("connection id=%llu opened stream id=%llu, which is already open",
+                                 connection.id(), request_id);
+                // Nothing is answered: an END would name an id that still has a live
+                // stream on it, and a peer that crossed a retry with its own START is
+                // better served by the stream that is already running.
+                return true;
+            case StreamRegistration::over_limit:
+                note_failure(counters);
+                TINYRPC_LOG_WARN("connection id=%llu is at its stream limit of %zu",
+                                 connection.id(), RPC_STREAM_MAX_PER_CONNECTION);
+                return send_stream_end(connection, request_id, codec::RpcStatus::OVERLOADED);
         }
         note_request(counters);
         note_stream_start(counters);
@@ -1841,19 +1852,27 @@ private:
         return stream == connection->second.end() ? nullptr : stream->second;
     }
 
-    // Adds a stream to the registry, unless the connection already holds its share. The
-    // cap is per connection, so one peer cannot fill the registry on its own.
-    bool register_stream(const std::shared_ptr<ServerStream::State>& state) {
+    enum class StreamRegistration { admitted, duplicate, over_limit };
+
+    // Adds a stream to the registry, unless the connection already holds its share or
+    // already holds this id. The cap is per connection, so one peer cannot fill the
+    // registry on its own. An id that is already open is refused instead of replaced:
+    // replacing it would drop the stream that owns the id and leave its handler running
+    // with nothing left to answer.
+    StreamRegistration register_stream(const std::shared_ptr<ServerStream::State>& state) {
         std::lock_guard<std::mutex> lock(streams_mutex_);
         auto& per_connection = streams_[state->connection_id];
+        if (per_connection.find(state->request_id) != per_connection.end()) {
+            return StreamRegistration::duplicate;
+        }
         if (per_connection.size() >= RPC_STREAM_MAX_PER_CONNECTION) {
             if (per_connection.empty()) {
                 streams_.erase(state->connection_id);
             }
-            return false;
+            return StreamRegistration::over_limit;
         }
         per_connection[state->request_id] = state;
-        return true;
+        return StreamRegistration::admitted;
     }
 
     // Removes a stream from the registry and ends it, telling the peer `error`. Any thread:

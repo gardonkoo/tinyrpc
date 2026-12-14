@@ -45,6 +45,7 @@ add_executable(tinyrpc_tests
     circuit_breaker_test.cpp
     rate_limiter_test.cpp
     rpc_server_test.cpp
+    protocol_session_test.cpp
     streaming_test.cpp
     rpc_client_test.cpp
     rpc_client_stream_test.cpp
