@@ -7,14 +7,21 @@
 # with their own style).
 #
 # Usage:
-#   scripts/tidy.sh                  every translation unit; this is the gate
-#   scripts/tidy.sh --changed [ref]  only what the working tree touches, for the
-#                                    edit-compile loop (ref defaults to HEAD)
+#   scripts/tidy.sh                     every translation unit; this is the gate
+#   scripts/tidy.sh --changed           what the working tree touches, for the
+#                                       edit-compile loop and for the pull
+#                                       request pass (base defaults to HEAD)
+#   scripts/tidy.sh --changed --base X  the same, measured against commit X
 #
-# --changed is a shortcut, not a verdict: it selects the TUs whose own source
-# changed plus the TUs that include a changed header directly. A header that is
-# only reached through another header will not drag its dependents in, so the
-# full run is still what the CI job executes.
+# --changed keeps a translation unit when its own source changed, when it includes
+# a changed header, or when it reaches one through another header: the tree is
+# walked as the include graph it is, so moving an implementation into a new nested
+# header does not hide its includers from the check. A change to the build
+# definition, to the check set, to this script or to an IDL document re-aims every
+# translation unit at once and falls back to the full run, so the narrowed pass can
+# narrow the work but not the coverage it stands for. Every push to main takes the
+# full pass, which is the backstop for a header whose dependents the graph does not
+# name.
 #
 # Environment:
 #   TIDY        the clang-tidy binary (default: clang-tidy from PATH)
@@ -84,43 +91,106 @@ if [ "${#units[@]}" -eq 0 ]; then
     exit 1
 fi
 
+# tidy-select: begin
 if [ "${only_changed}" = 1 ]; then
+    if ! base_commit=$(git rev-parse --verify --quiet "${base}^{commit}"); then
+        echo "tidy: --base ${base} is not a commit in this clone; run the full check" >&2
+        exit 2
+    fi
+
     mapfile -t touched < <(
         {
-            git diff --name-only "${base}"
+            git diff --name-only "${base_commit}"
             git status --porcelain | sed 's/^...//'
-        } | sort -u
+        } | sed '/^$/d' | sort -u
     )
-    picked=()
-    for unit in "${units[@]}"; do
-        # The compile database stores absolute paths, git reports repository
-        # relative ones; compare in the repository's terms.
-        rel=${unit#"${PWD}"/}
-        keep=0
+    echo "tidy: ${#touched[@]} path(s) changed against ${base}"
+
+    # Each of these re-aims every translation unit at once: the build definition,
+    # the check set, the driver itself, and the IDL documents, whose fixtures are
+    # generated headers no include in the tree names.
+    full=0
+    for path in "${touched[@]}"; do
+        case ${path} in
+            .clang-tidy | CMakeLists.txt | cmake/* | scripts/* | tests/CMakeLists.txt | *.idl)
+                echo "tidy: ${path} re-aims every translation unit, running the full check"
+                full=1
+                ;;
+        esac
+    done
+
+    if [ "${full}" -eq 0 ]; then
+        # The compile database stores absolute paths and git reports repository
+        # relative ones; the graph is built in the repository's terms.
+        declare -A edges=()
+        declare -A dirty=()
+        graph=()
+        for unit in "${units[@]}"; do
+            graph+=("${unit#"${PWD}"/}")
+        done
+        while IFS= read -r header; do
+            graph+=("${header}")
+        done < <(find include -name '*.hpp' -o -name '*.h' | sort)
+
+        for file in "${graph[@]}"; do
+            edges["${file}"]=$(
+                grep -o '#include[[:space:]]*"[^"]*"' "${file}" 2>/dev/null |
+                    sed 's/.*"\(.*\)"$/\1/' |
+                    sort -u | tr '\n' ' '
+            )
+        done
+
         for path in "${touched[@]}"; do
-            case ${path} in
-                "${rel}")
-                    keep=1
-                    ;;
-                include/*)
-                    # Direct include only: one grep per header the tree touched,
-                    # which is what the edit loop needs and cheap enough to run
-                    # on every save.
-                    if grep -q "tinyrpc/${path#include/}" "${unit}"; then
-                        keep=1
-                    fi
+            dirty["${path}"]=1
+        done
+
+        # A public header is named tinyrpc/x.hpp and lives at include/tinyrpc/x.hpp;
+        # a header next to its includer is named bare and git reports it with a
+        # directory. Both resolve to the same key here.
+        depends_on_touched() {
+            case $1 in
+                tinyrpc/*) [ "${dirty["include/$1"]:-0}" -eq 1 ] ;;
+                *)
+                    for path in "${touched[@]}"; do
+                        case ${path} in
+                            "$1" | */"$1") return 0 ;;
+                        esac
+                    done
+                    return 1
                     ;;
             esac
-            [ "${keep}" -eq 1 ] && break
+        }
+
+        # A header included through another header still drags its includers in,
+        # which one direct grep per changed header would miss.
+        again=1
+        while [ "${again}" -eq 1 ]; do
+            again=0
+            for file in "${graph[@]}"; do
+                [ "${dirty[${file}]:-0}" -eq 1 ] && continue
+                for dep in ${edges[${file}]:-}; do
+                    if depends_on_touched "${dep}"; then
+                        dirty["${file}"]=1
+                        again=1
+                        break
+                    fi
+                done
+            done
         done
-        [ "${keep}" -eq 1 ] && picked+=("${unit}")
-    done
-    units=("${picked[@]}")
+
+        picked=()
+        for unit in "${units[@]}"; do
+            [ "${dirty[${unit#"${PWD}"/}]:-0}" -eq 1 ] && picked+=("${unit}")
+        done
+        units=("${picked[@]}")
+    fi
+
     if [ "${#units[@]}" -eq 0 ]; then
-        echo "tidy: nothing to check, no translation unit is touched by the working tree"
+        echo "tidy: nothing to check, no translation unit reaches what changed"
         exit 0
     fi
 fi
+# tidy-select: end
 
 echo "tidy: ${#units[@]} translation units, ${JOBS} in parallel, $(date -u +%H:%M:%S)"
 

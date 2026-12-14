@@ -84,6 +84,15 @@ numbers themselves are written down once, in
 
 ### Changed
 
+- A pull request now runs clang-tidy over the translation units it reaches rather than over
+  all of them. `scripts/tidy.sh --changed --base <sha>` walks the include graph: a unit is
+  kept when its own source changed, when it includes a changed header, or when it reaches a
+  changed header through another header, so editing `include/tinyrpc/util/buffer_view.hpp`
+  still brings in the units that only inherit it two headers down. A change to
+  `CMakeLists.txt`, `.clang-tidy`, the script itself or an IDL document makes the script
+  report the full pass instead, because each of those re-aims every unit at once. A push to
+  main, and a pull request whose base commit is not in the clone, also take the full pass,
+  so the narrowing costs wall clock and never coverage.
 - A reply and a stream message now leave from the buffer the handler already filled. The
   frame is written as a prefix queued in the connection plus the body where it lives, in one
   scatter write, so the common path copies no payload at all; only a blocked or short write

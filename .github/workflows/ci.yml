@@ -272,13 +272,20 @@ jobs:
 
   # The check set lives in .clang-tidy, next to the count each disabled family
   # reported when it was excluded. A diagnostic is a failure there, so this job
-  # only has to run the script: no threshold or filter is restated here.
+  # only has to run the script: no threshold or filter is restated here, and the
+  # rule for which translation units a pull request reaches lives in the script
+  # too, next to the include graph it walks.
   tidy:
     name: clang-tidy
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The narrowed pass diffs against the base commit of the pull request,
+          # so that commit and the merge it is compared with both have to be here;
+          # the default single commit clone holds neither.
+          fetch-depth: 0
 
       - name: Install toolchain
         run: |
@@ -301,8 +308,21 @@ jobs:
           restore-keys: |
             deps-${{ runner.os }}-tidy-
 
-      - name: Run clang-tidy over every translation unit
-        run: TIDY=clang-tidy-18 bash scripts/tidy.sh
+      # A pull request is checked on what it reaches: the base commit is in the
+      # clone, so the script picks every translation unit that includes a changed
+      # header, directly or through another header, and returns to the full pass by
+      # itself when the change is to the build definition, the check set or an IDL
+      # document. A push to main takes the full pass, and so does anything whose
+      # base commit is not here -- the narrowing can lose time, never coverage.
+      - name: Run clang-tidy over what this change reaches
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            TIDY=clang-tidy-18 bash scripts/tidy.sh --changed --base "${BASE_SHA}"
+          else
+            TIDY=clang-tidy-18 bash scripts/tidy.sh
+          fi
 
   # Coverage is a gate on the library, not a badge: the two floors in the script
   # fail the job instead of uploading a number nobody acts on.
