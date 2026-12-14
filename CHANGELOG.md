@@ -40,6 +40,18 @@ numbers themselves are written down once, in
   controlled exactly like a plain one; a message that does not shrink is sent as it is, and
   a compressed frame of any other type on a stream is refused.
 
+### Fixed
+
+- A second `STREAM_START` for an id that is still open is ignored. The server used to
+  replace the entry for that id, so the first stream kept running with nobody left to
+  answer it and the id silently pointed at the new state. The id now belongs to the
+  first start until it ends, which is what the peer's own view of the ids assumes.
+- The frames a version does not allow at this point in a session are now pinned by
+  tests instead of by convention: an unknown message type, a compressed control frame
+  and a stream message that carries routing all close the connection, while a
+  `STREAM_MESSAGE`, `STREAM_END`, `STREAM_WINDOW_UPDATE` or `STREAM_CANCEL` for an id
+  that was never opened is dropped and the session keeps serving.
+
 ## [0.9.0] - 2026-12-14
 
 The first release a consumer can pin. Before this the tree carried `0.1.0` in CMake
