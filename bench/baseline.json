@@ -1,0 +1,284 @@
+{
+  "anchor_ns": 41.929163113657744,
+  "benchmarks": {
+    "bm_frame_decode": {
+      "bytes_per_second": 6928389563.847948,
+      "cpu_time_ns": 43.01143826481002,
+      "ratio": 1.025811990289874,
+      "real_time_ns": 43.05271509322637
+    },
+    "bm_frame_encode": {
+      "bytes_per_second": 7290676712.953715,
+      "cpu_time_ns": 40.87412070686501,
+      "ratio": 0.9748375038172638,
+      "real_time_ns": 40.90244779961922
+    },
+    "bm_unary_echo/payload_bytes:1048576": {
+      "bytes_per_second": 3247719945.484349,
+      "cpu_time_ns": 645730.5541125534,
+      "ratio": 15400.511390178859,
+      "real_time_ns": 779977.6147186236,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo/payload_bytes:16": {
+      "bytes_per_second": 1541858.7956139445,
+      "cpu_time_ns": 20754.170285261494,
+      "ratio": 494.98174406684404,
+      "real_time_ns": 39106.11117274158,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo/payload_bytes:256": {
+      "bytes_per_second": 24352429.565535996,
+      "cpu_time_ns": 21024.596277842924,
+      "ratio": 501.4313360095304,
+      "real_time_ns": 39339.34429953063,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo/payload_bytes:4096": {
+      "bytes_per_second": 345607640.89945704,
+      "cpu_time_ns": 23703.17964811197,
+      "ratio": 565.3148760412785,
+      "real_time_ns": 43795.15773227627,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo/payload_bytes:524288": {
+      "bytes_per_second": 3411801901.531182,
+      "cpu_time_ns": 307337.89072847686,
+      "ratio": 7329.931434485668,
+      "real_time_ns": 368547.3289183157,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo/payload_bytes:65536": {
+      "bytes_per_second": 2139339799.9520411,
+      "cpu_time_ns": 61267.49944208879,
+      "ratio": 1461.214460112415,
+      "real_time_ns": 98785.91675965097,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_concurrent/threads:1": {
+      "bytes_per_second": 24439872.659722023,
+      "cpu_time_ns": 20949.372655439336,
+      "ratio": 499.6372715251123,
+      "real_time_ns": 39180.49748583293,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_concurrent/threads:2": {
+      "bytes_per_second": 23821724.63609638,
+      "cpu_time_ns": 21492.98624769514,
+      "ratio": 512.6023190454318,
+      "real_time_ns": 41171.61255377908,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_concurrent/threads:4": {
+      "bytes_per_second": 26700938.443978168,
+      "cpu_time_ns": 19175.355992608223,
+      "ratio": 457.32742007345627,
+      "real_time_ns": 71141.38542766774,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_concurrent/threads:8": {
+      "bytes_per_second": 25589388.880099732,
+      "cpu_time_ns": 20008.29337500007,
+      "ratio": 477.1927672575629,
+      "real_time_ns": 129398.38450000173,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:1024/4/threads:8": {
+      "bytes_per_second": 2267168924.761442,
+      "cpu_time_ns": 231252.28750000047,
+      "ratio": 5515.308924080905,
+      "real_time_ns": 1506469.4625000106,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:1024/8/threads:16": {
+      "bytes_per_second": 2091401084.0281115,
+      "cpu_time_ns": 250687.44776119315,
+      "ratio": 5978.832610649836,
+      "real_time_ns": 2883335.0624999725,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:1024/8/threads:8": {
+      "bytes_per_second": 2361439158.0535936,
+      "cpu_time_ns": 222020.54124999864,
+      "ratio": 5295.13409671845,
+      "real_time_ns": 1438779.1862500163,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:128/1/threads:4": {
+      "bytes_per_second": 1615555591.4564242,
+      "cpu_time_ns": 40565.61120309037,
+      "ratio": 967.4796297061503,
+      "real_time_ns": 250665.33333333154,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:128/2/threads:4": {
+      "bytes_per_second": 1377376204.6427817,
+      "cpu_time_ns": 47580.31958087772,
+      "ratio": 1134.7786611409663,
+      "real_time_ns": 162190.51555337425,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:128/4/threads:4": {
+      "bytes_per_second": 1513642348.3798902,
+      "cpu_time_ns": 43296.885866166274,
+      "ratio": 1032.6198438256692,
+      "real_time_ns": 140501.52016885715,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:128/8/threads:4": {
+      "bytes_per_second": 1486943216.6412096,
+      "cpu_time_ns": 44074.31250000009,
+      "ratio": 1051.1612736111015,
+      "real_time_ns": 147115.29490740536,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:512/1/threads:4": {
+      "bytes_per_second": 2405846608.0157747,
+      "cpu_time_ns": 108961.227672035,
+      "ratio": 2598.6978890247074,
+      "real_time_ns": 769454.2814787681,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:512/2/threads:4": {
+      "bytes_per_second": 1954653588.4114442,
+      "cpu_time_ns": 134112.76635111883,
+      "ratio": 3198.5557638624505,
+      "real_time_ns": 486245.7117039597,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:512/4/threads:4": {
+      "bytes_per_second": 2076611453.0189195,
+      "cpu_time_ns": 126236.42213804724,
+      "ratio": 3010.7069343563353,
+      "real_time_ns": 452325.6351010068,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:512/4/threads:8": {
+      "bytes_per_second": 2070302595.7602882,
+      "cpu_time_ns": 126621.10386029416,
+      "ratio": 3019.881496729645,
+      "real_time_ns": 812706.2504595678,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:512/8/threads:4": {
+      "bytes_per_second": 2101459893.4398136,
+      "cpu_time_ns": 124743.75590909076,
+      "ratio": 2975.1072200259946,
+      "real_time_ns": 431082.1068181784,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth,reactors:512/8/threads:8": {
+      "bytes_per_second": 2081248552.376076,
+      "cpu_time_ns": 125955.16268382313,
+      "ratio": 3003.9989670768146,
+      "real_time_ns": 737179.2693014696,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth:1/0/threads:1": {
+      "bytes_per_second": 26410998.728355847,
+      "cpu_time_ns": 19385.86288485552,
+      "ratio": 462.34795653579096,
+      "real_time_ns": 37728.44918803742,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth:1024/0/threads:1": {
+      "bytes_per_second": 3078332202.524605,
+      "cpu_time_ns": 170315.60127591828,
+      "ratio": 4061.984276057271,
+      "real_time_ns": 439030.11244019144,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth:128/0/threads:1": {
+      "bytes_per_second": 1690287127.6462839,
+      "cpu_time_ns": 38772.11092014795,
+      "ratio": 924.7050988126821,
+      "real_time_ns": 97537.72897937725,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth:32/0/threads:1": {
+      "bytes_per_second": 631575424.6605457,
+      "cpu_time_ns": 25941.478025060816,
+      "ratio": 618.6977296623123,
+      "real_time_ns": 55559.68141013606,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth:512/0/threads:1": {
+      "bytes_per_second": 2276718468.9121566,
+      "cpu_time_ns": 115141.1575824988,
+      "ratio": 2746.087663862612,
+      "real_time_ns": 267455.2543566893,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pipelined/depth:8/0/threads:1": {
+      "bytes_per_second": 199547889.5691451,
+      "cpu_time_ns": 20526.401000000045,
+      "ratio": 489.54950387058653,
+      "real_time_ns": 41578.91899999981,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pooled/payload_bytes:256": {
+      "bytes_per_second": 25056992.860104267,
+      "cpu_time_ns": 20433.417643471745,
+      "ratio": 487.3318741917816,
+      "real_time_ns": 38721.25984145293,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pooled/payload_bytes:4096": {
+      "bytes_per_second": 356620383.473369,
+      "cpu_time_ns": 22971.20517961572,
+      "ratio": 547.8574689732652,
+      "real_time_ns": 42884.81470342512,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_pooled/payload_bytes:65536": {
+      "bytes_per_second": 2197549482.683982,
+      "cpu_time_ns": 59644.6182590232,
+      "ratio": 1422.5091518603417,
+      "real_time_ns": 89594.97664543583,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_reactor_pool/reactors:1/threads:4": {
+      "bytes_per_second": 27588224.284979623,
+      "cpu_time_ns": 18558.64280031817,
+      "ratio": 442.6189654682851,
+      "real_time_ns": 71747.43158313377,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_reactor_pool/reactors:2/threads:4": {
+      "bytes_per_second": 25593714.84149406,
+      "cpu_time_ns": 20004.91148592134,
+      "ratio": 477.11211005318313,
+      "real_time_ns": 46254.12210760924,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_reactor_pool/reactors:4/threads:4": {
+      "bytes_per_second": 30266523.341295335,
+      "cpu_time_ns": 16916.379665629862,
+      "ratio": 403.4514025422946,
+      "real_time_ns": 33772.63945049287,
+      "tolerance_percent": 250.0
+    },
+    "bm_unary_echo_reactor_pool/reactors:8/threads:4": {
+      "bytes_per_second": 30599872.13123273,
+      "cpu_time_ns": 16732.096062499913,
+      "ratio": 399.0562849333309,
+      "real_time_ns": 33015.89812499994,
+      "tolerance_percent": 250.0
+    },
+    "bm_varint_decode": {
+      "bytes_per_second": 2482059367.9042563,
+      "cpu_time_ns": 2.0144562473627627,
+      "ratio": 0.0480442751004154,
+      "real_time_ns": 2.014420415831052,
+      "tolerance_percent": 75.0
+    },
+    "bm_varint_encode": {
+      "bytes_per_second": 2144899634.604694,
+      "cpu_time_ns": 2.3311114046236026,
+      "ratio": 0.05559642099949953,
+      "real_time_ns": 2.3310667081396668,
+      "tolerance_percent": 75.0
+    }
+  },
+  "schema": 2
+}

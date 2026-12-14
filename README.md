@@ -1116,6 +1116,29 @@ zone.local_zone = "eu-west";
 balancer.set_zone_policy(zone);
 ```
 
+### What the numbers are worth
+
+`scripts/bench_gate.py` runs both benchmark binaries with JSON output and three repetitions,
+keeps the median, and divides it by an anchor measured in the same run: the geometric mean of
+the codec benchmarks, whose work does not depend on when the peer thread got a core. The ratio,
+not the time, is what `bench/baseline.json` records and what the gate compares, because two
+runs of the same commit on the same runner differ by up to twofold in absolute terms while the
+ratio stays put. A ratio more than a quarter worse than the recorded one fails the job; the
+benchmarks that round trip through a peer keep a wider band, because the anchor cancels the
+host but not the luck of the scheduler. A benchmark with no entry is printed without being
+judged, which is how a new one is added in the same change that measures it.
+
+```bash
+scripts/bench_gate.py run --tree build/gcc/bench --report bench-report.json
+scripts/bench_gate.py check --report bench-report.json
+scripts/bench_gate.py record --report bench-report.json   # after a deliberate change
+```
+
+`scripts/soak.sh` repeats the suite for a given number of minutes and samples the resident set
+and the open descriptor count while it runs, because a descriptor kept per connection or a
+buffer never released is invisible in one pass. It runs nightly rather than per change; the
+job prints the growth table and keeps every sample as an artifact.
+
 ### Service discovery
 
 `include/tinyrpc/registry/registry.hpp` feeds the balancer from a source of

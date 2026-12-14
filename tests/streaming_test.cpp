@@ -138,6 +138,13 @@ TEST_F(RpcStreamTest, AnswersEveryMessageOfAStream) {
     const Expected<bool> end = stream.recv(answer);
     ASSERT_TRUE(end.has_value()) << std::string(tinyrpc::to_string(end.error()));
     EXPECT_FALSE(end.value());
+    // The handler writes END and only then records that it left its loop, so the frame can be
+    // in hand while the counter still reads zero. Wait for that hand-off rather than reading
+    // the counter at the instant END lands; the deadline matches the one the channel uses.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (echo_.finished() == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     EXPECT_EQ(echo_.finished(), 1);
 }
 
