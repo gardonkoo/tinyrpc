@@ -170,11 +170,43 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             g++ clang cmake make libunwind-dev binutils-dev
 
-      - name: Build honggfuzz
+      # The same reasoning as the test jobs: the fetched dependency is small, but every
+      # run fetches it again, and the fuzz mode builds the same dependency tree the test
+      # modes do. The key carries the mode so a fuzz entry never restores a tree configured
+      # for something else.
+      - name: Cache fetched dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/${{ matrix.toolchain }}/fuzz/_deps
+          key: deps-${{ runner.os }}-${{ matrix.toolchain }}-fuzz-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-${{ matrix.toolchain }}-fuzz-
+
+      # The engine is cloned from a pinned tag, so the tree is immutable: caching the
+      # clone together with the objects `make` produced for it turns "configure and
+      # compile the whole engine" into "walk an up-to-date tree". The key is the tag
+      # alone, not this repository's commit, because the engine does not change when the
+      # code does -- every branch and every run of it shares one entry.
+      - name: Restore honggfuzz
+        id: honggfuzz
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .fuzz/honggfuzz
+          key: honggfuzz-${{ runner.os }}-2.6
+
+      - name: Fetch honggfuzz
+        if: steps.honggfuzz.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch 2.6 https://github.com/google/honggfuzz
-          make -C honggfuzz -j "$(nproc)"
-          sudo make -C honggfuzz install
+          git clone --depth 1 --branch 2.6 https://github.com/google/honggfuzz .fuzz/honggfuzz
+
+      - name: Build and install honggfuzz
+        run: |
+          # `make` still runs on a cache hit: over an up-to-date tree it is a no-op walk
+          # that costs a second, and skipping it would let a half-written cache stay wrong
+          # with nothing to notice. `install` is what puts the binary and the wrappers in
+          # /usr/local/bin, which is not cached because it is outside the workspace.
+          make -C .fuzz/honggfuzz -j "$(nproc)"
+          sudo make -C .fuzz/honggfuzz install
           # The wrappers are the part the gate depends on: they add the coverage
           # feedback, and the build picks one by toolchain.
           command -v honggfuzz hfuzz-g++ hfuzz-clang++
