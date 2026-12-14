@@ -7,6 +7,7 @@
 #   scripts/build.sh asan            # AddressSanitizer build with unit tests
 #   scripts/build.sh tsan            # ThreadSanitizer build with unit tests
 #   scripts/build.sh ubsan           # UndefinedBehaviorSanitizer build with unit tests
+#   scripts/build.sh san             # ASAN and UBSAN in one build with unit tests
 #   scripts/build.sh bench           # Release build with benchmarks
 #   scripts/build.sh fuzz            # ASan+UBSan build with the honggfuzz targets
 #   scripts/build.sh iwyu            # Release build that fails on an unused include
@@ -80,6 +81,14 @@ case "${MODE}" in
     ubsan)
         CONFIGURE_ARGS+=(-DTINYRPC_ENABLE_UBSAN=ON -DTINYRPC_ENABLE_DEBUG=ON)
         ;;
+    san)
+        # ASAN and UBSAN compose in one binary: they instrument different things and
+        # neither owns the address space TSAN needs. The fuzz mode has always built
+        # that way, so one tree can report a bounds violation and an arithmetic one
+        # without a second configure.
+        CONFIGURE_ARGS+=(-DTINYRPC_ENABLE_ASAN=ON -DTINYRPC_ENABLE_UBSAN=ON
+                         -DTINYRPC_ENABLE_DEBUG=ON)
+        ;;
     bench)
         CONFIGURE_ARGS=(-S "${PROJECT_DIR}" -DCMAKE_BUILD_TYPE=Release
                         -DTINYRPC_BUILD_BENCHMARK=ON
@@ -118,17 +127,14 @@ else
     cmake --build "${BUILD_DIR}" -j "$(nproc)"
 fi
 
-if [ "${MODE}" = "release" ] || [ "${MODE}" = "asan" ] || [ "${MODE}" = "tsan" ] \
-    || [ "${MODE}" = "ubsan" ]; then
+if [ "${MODE}" = "release" ] || [ "${MODE}" = "asan" ] || [ "${MODE}" = "san" ] \
+    || [ "${MODE}" = "tsan" ] || [ "${MODE}" = "ubsan" ]; then
     # One binary per test file, so the suite parallelises cleanly: every server in
-    # the tests binds port 0. The Release run is the long one and takes all cores;
-    # the sanitizer runs stay serial, because their failures are the ones read by
-    # hand and a concurrent run only blurs which case produced the report.
-    if [ "${MODE}" = "release" ]; then
-        ctest --test-dir "${BUILD_DIR}" --output-on-failure --parallel "$(nproc)"
-    else
-        ctest --test-dir "${BUILD_DIR}" --output-on-failure
-    fi
+    # the tests binds port 0 and no two cases share state. That holds under a
+    # sanitizer as well — a report names the case that made it, and ctest keeps a
+    # failing test's output whole even when the run is concurrent — so every mode
+    # takes all cores instead of leaving the slowest ones serial.
+    ctest --test-dir "${BUILD_DIR}" --output-on-failure --parallel "$(nproc)"
 fi
 
 if [ "${MODE}" = "bench" ]; then
