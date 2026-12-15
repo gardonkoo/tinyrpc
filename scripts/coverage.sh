@@ -2,10 +2,15 @@
 # Build the test suite with coverage instrumentation, run it and report which lines
 # of the public headers it reached.
 #
-# Coverage is measured on the library, not on the tests: the filter keeps
-# `include/tinyrpc`, and the tests are the instrument, not the subject. Data is
-# collected per test process, so `ctest` runs one binary per file and gcovr merges
-# the .gcda files afterwards.
+# Coverage is measured on the library, not on the tests: the filter keeps the public
+# headers and the units that carry their bodies, and the tests are the instrument, not
+# the subject. `src/config/` is here because a body that moved out of a header is still
+# the library's code: leaving it out would make moving one improve the number by
+# forgetting it, which is the opposite of what a coverage floor is for. The list grows
+# with the compiled core.
+#
+# Data is collected per test process, so `ctest` runs one binary per file and gcovr
+# merges the .gcda files afterwards.
 #
 # Two floors are enforced, both percentages of executable lines:
 #   MIN_COVERAGE       the whole library together (90)
@@ -44,7 +49,7 @@ ctest --test-dir "${BUILD_DIR}" --output-on-failure --parallel "$(nproc)"
 # treats that as a parse error and exits; the counts are still usable, so the line
 # is downgraded to a warning instead of failing the gate on a tool bug.
 gcovr --root . \
-    --filter 'include/tinyrpc/' \
+    --filter '(include/tinyrpc/|src/config/)' \
     --exclude '.*_test\.cpp' \
     --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
     --print-summary \

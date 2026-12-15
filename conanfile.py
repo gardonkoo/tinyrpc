@@ -1,11 +1,16 @@
 """Conan 2 recipe for tinyrpc.
 
-What is packaged: the `include/` tree, the CMake package files the project installs
-(`tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`, `tinyrpcTargets.cmake`,
-`tinyrpcVendored.cmake`), the license and the changelog. With `compression=True` and/or
-`tls=True` it also carries the component archives and the third-party statics they were
-built against, so a Conan consumer gets the same self-contained package a `cmake --install`
-produces. What is never packaged: `idlc`, the tests, the benchmarks and the fuzz targets.
+What is packaged: the `include/` tree, `libtinyrpc.a` (the compiled core), the CMake package
+files the project installs (`tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`,
+`tinyrpcTargets.cmake`, `tinyrpcVendored.cmake`), the license and the changelog. With
+`compression=True` and/or `tls=True` it also carries the component archives and the
+third-party statics they were built against, so a Conan consumer gets the same
+self-contained package a `cmake --install` produces. What is never packaged: `idlc`, the
+tests, the benchmarks and the fuzz targets.
+
+The header-only delivery mode is a build-from-source choice (`-DTINYRPC_HEADER_ONLY=ON`),
+not a package shape: a package carries one binary, and which mode produced it would be a
+second thing a consumer has to match against the rest of its build.
 
 The components are off by default because they are what makes this package slow to build
 (OpenSSL alone is a full configure-and-make) and because a consumer that only wants the
@@ -26,7 +31,7 @@ required_conan_version = ">=2.0"
 
 class TinyrpcConan(ConanFile):
     name = "tinyrpc"
-    description = "Lightweight header-only C++17 RPC framework"
+    description = "Lightweight C++17 RPC framework with a compiled core and a header-only switch"
     license = "MIT"
     url = "https://github.com/gardonkoo/tinyrpc"
     homepage = "https://github.com/gardonkoo/tinyrpc"
@@ -47,18 +52,18 @@ class TinyrpcConan(ConanFile):
         "tls_backends": "both",
     }
 
-    # The package is the header tree plus the CMake package files the project already
-    # installs. Everything the configure step reads has to be exported, or `conan create`
-    # configures a directory that is missing a file and fails with a CMake error that
-    # says nothing about packaging. `src/` is not here on purpose: every translation unit
-    # in it belongs to TLS or compression, and both are switched off two methods below.
+    # The package is the header tree, the core archive and the CMake package files the
+    # project already installs. Everything the configure step reads has to be exported, or
+    # `conan create` configures a directory that is missing a file and fails with a CMake
+    # error that says nothing about packaging. `src/` is exported because the core is
+    # compiled now, not only because a build with `compression=True` or `tls=True` has
+    # something to compile: the two `src/config/` units belong to the default package.
     exports_sources = (
         "CMakeLists.txt",
         "cmake/*",
         "include/*",
-        # Only the components compile these; `src/` is exported because a build with
-        # `compression=True` or `tls=True` has nothing to compile without it.
         "src/*",
+        "src/config/*",
         "LICENSE",
         "README.md",
         "CHANGELOG.md",
@@ -119,9 +124,9 @@ class TinyrpcConan(ConanFile):
     def build(self):
         cmake = CMake(self)
         cmake.configure()
-        # With the components off the core is an INTERFACE target, so this builds nothing;
-        # with either on it compiles those archives. It stays unconditional because
-        # `conan create` should exercise the same configure step a consumer's CMake will.
+        # Unconditional, and now it builds the core archive even with every component off:
+        # the default package carries `libtinyrpc.a`, so a recipe that skipped this would
+        # install a package whose target names an archive that was never compiled.
         cmake.build()
 
     def package(self):
@@ -141,16 +146,18 @@ class TinyrpcConan(ConanFile):
         copy(self, "THIRD_PARTY_NOTICES.md", src=self.source_folder, dst=self.package_folder)
 
     def package_id(self):
-        # A package that carries only headers has no binary whose ABI could depend on the
-        # settings, so its id collapses to the version (plus the options, which are part of
-        # the id anyway). With a component on there really are archives, and then the
-        # compiler and build type are exactly what a consumer must not mix.
+        # Nothing is collapsed any more. The package used to carry only headers when the
+        # components were off, and a header has no ABI, so its id could collapse to the
+        # version. The core is a compiled archive now, and an archive is exactly the kind of
+        # binary a consumer must not mix across compilers or build types: an id without the
+        # settings would hand a Debug GCC build to a Release Clang consumer and call it a
+        # match.
         #
         # `self.info.options`, not `self.options`: Conan 2 forbids touching the recipe's own
         # options inside package_id(), because the id describes a binary that another
-        # configuration may build.
-        if str(self.info.options.compression) == "False" and str(self.info.options.tls) == "False":
-            self.info.clear()
+        # configuration may build. The options themselves are still part of the id, which is
+        # what keeps a compression build from answering a request for the plain one.
+        pass
 
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "tinyrpc")
@@ -162,7 +169,11 @@ class TinyrpcConan(ConanFile):
         # tinyrpcConfig.cmake defines.
         core = self.cpp_info.components["core"]
         core.set_property("cmake_target_name", "tinyrpc::tinyrpc")
-        # The header-only core still needs a thread: the async logger, the thread pool and
+        # The archive itself. Without this line CMakeDeps produces an imported target that
+        # names no library, and the consumer's link fails on the first `tinyrpc::` symbol
+        # while the recipe still looks correct.
+        core.libs = ["tinyrpc"]
+        # The compiled core still needs a thread: the async logger, the thread pool and
         # the reactor wakeup all create one, and the imported CMake target in the project
         # links Threads::Threads for the same reason. CMakeDeps expresses that with
         # find_dependency, and a plain -pthread is what a consumer outside CMake needs.

@@ -319,6 +319,59 @@ jobs:
         if: always() && needs.changes.outputs.code == 'true'
         run: ccache --show-stats || true
 
+  # The other delivery mode. TINYRPC_HEADER_ONLY inlines what libtinyrpc.a would define,
+  # from the same detail headers, so a change that only compiles one way breaks the other
+  # silently -- and the people who ask for the include tree are the ones who never run the
+  # archive build themselves.
+  #
+  # Only two targets are built, and both are why this is a job rather than a comment. The
+  # link test is two translation units on purpose: a definition that lost its `inline`
+  # links fine inside one unit and only collides in the second. The conformance target
+  # proves the public surface still stands on its own with no archive behind it, which is
+  # exactly the claim the header-only mode makes. Running the rest of the suite here would
+  # compile the same code a second time to test what the matrix already tests.
+  header-only:
+    name: header-only build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [changes]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install toolchain
+        if: needs.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make
+
+      - name: Configure with the header-only switch on
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          cmake -S . -B build/header-only \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_HEADER_ONLY=ON \
+            -DTINYRPC_BUILD_TESTS=ON \
+            -DTINYRPC_BUILD_IDLC=OFF
+
+      - name: Build the two targets that prove the mode
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          cmake --build build/header-only -j "$(nproc)" \
+            --target tinyrpc_header_only_link tinyrpc_conformance
+
+      - name: Test
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          ctest --test-dir build/header-only --output-on-failure -R 'HeaderOnlyLinkTest'
+          ./build/header-only/tests/tinyrpc_conformance
+
+      # Printed, not judged: a wall clock number that fails a build fails it for reasons
+      # that have nothing to do with the change. What the number is for is the pull request
+      # that moves a body out of a header -- it says whether the move bought anything.
+      - name: Report what each header costs to include
+        if: needs.changes.outputs.code == 'true'
+        run: bash scripts/compile_cost.sh
+
   # The entry points are declared in fuzz/CMakeLists.txt, so that is where this reads
   # them: a new target reaches the matrix by being added to the file that builds it,
   # with no second list to keep in step. A parse that yields nothing fails here
