@@ -15,10 +15,14 @@ consumer="$(mktemp -d)"
 trap 'rm -rf "${prefix}" "${consumer}"' EXIT
 
 echo "package: installing into ${prefix}"
+# Compression is off on purpose: this gate covers the header core on its own — the package
+# a consumer gets from `find_package(tinyrpc)` with no components — and the component
+# package has its own gate (check_components.sh) because it needs a whole OpenSSL build.
 cmake -S . -B build/gcc/package \
     -DCMAKE_BUILD_TYPE=Release \
     -DTINYRPC_BUILD_TESTS=OFF \
     -DTINYRPC_BUILD_IDLC=OFF \
+    -DTINYRPC_ENABLE_COMPRESSION=OFF \
     -DCMAKE_INSTALL_PREFIX="${prefix}" >/dev/null
 cmake --build build/gcc/package --target install >/dev/null
 
@@ -50,3 +54,22 @@ cmake --build "${consumer}/build" >/dev/null
 "${consumer}/build/consumer"
 
 echo "package: find_package(tinyrpc) works and the installed target links"
+
+# A core-only install must also say so. The components are separate archives, and a
+# request for one that this package does not carry has to fail at configure time with the
+# component's name in it — a consumer that finds out at link time gets an unresolved
+# symbol and no idea which package decided to leave the component out.
+components="$(mktemp -d)"
+trap 'rm -rf "${prefix}" "${consumer}" "${components}"' EXIT
+cat > "${components}/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.20)
+project(component_probe LANGUAGES CXX)
+find_package(tinyrpc 0.1 REQUIRED COMPONENTS tls)
+CMAKE
+
+if cmake -S "${components}" -B "${components}/build" -DCMAKE_PREFIX_PATH="${prefix}" >/dev/null 2>&1; then
+    echo "package: a core-only package claimed the tls component" >&2
+    exit 1
+fi
+
+echo "package: find_package(tinyrpc COMPONENTS tls) fails on a core-only package, as it should"
