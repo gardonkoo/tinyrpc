@@ -1,0 +1,238 @@
+#ifndef TINYRPC_HTTP2_GRPC_HPP
+#define TINYRPC_HTTP2_GRPC_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/http2/hpack.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+
+namespace tinyrpc::http2 {
+
+// gRPC over HTTP/2, the part that is not frame plumbing: the five byte message prefix, the
+// status codes, and the mapping between our own ErrorCode and theirs.
+//
+// A gRPC unary call is one HTTP/2 stream: HEADERS naming `:path /service/method` and
+// `content-type application/grpc`, one DATA frame whose body is the length prefixed
+// message, then the server's HEADERS (200 + content-type), one DATA with the length
+// prefixed reply, and a trailing HEADERS carrying `grpc-status`. A call that fails before
+// producing a message answers Trailers-Only: a single HEADERS with the status and
+// END_STREAM, which is what every client understands without a body to skip.
+
+inline constexpr std::string_view kGrpcContentType = "application/grpc";
+
+// Largest message either direction, the payload behind the prefix.
+inline constexpr std::size_t kGrpcMaxMessageSize = GRPC_MAX_MESSAGE_SIZE;
+
+// The status numbers are gRPC's own: a client reads them by number, so they are spelled out
+// here rather than derived from our error enum.
+enum class GrpcStatus : std::uint32_t {
+    Ok = 0,
+    Cancelled = 1,
+    Unknown = 2,
+    InvalidArgument = 3,
+    DeadlineExceeded = 4,
+    NotFound = 5,
+    AlreadyExists = 6,
+    PermissionDenied = 7,
+    ResourceExhausted = 8,
+    FailedPrecondition = 9,
+    Aborted = 10,
+    OutOfRange = 11,
+    Unimplemented = 12,
+    Internal = 13,
+    Unavailable = 14,
+    DataLoss = 15,
+    Unauthenticated = 16,
+};
+
+inline std::string_view grpc_status_name(GrpcStatus status) noexcept {
+    switch (status) {
+        case GrpcStatus::Ok:
+            return "OK";
+        case GrpcStatus::Cancelled:
+            return "CANCELLED";
+        case GrpcStatus::Unknown:
+            return "UNKNOWN";
+        case GrpcStatus::InvalidArgument:
+            return "INVALID_ARGUMENT";
+        case GrpcStatus::DeadlineExceeded:
+            return "DEADLINE_EXCEEDED";
+        case GrpcStatus::NotFound:
+            return "NOT_FOUND";
+        case GrpcStatus::AlreadyExists:
+            return "ALREADY_EXISTS";
+        case GrpcStatus::PermissionDenied:
+            return "PERMISSION_DENIED";
+        case GrpcStatus::ResourceExhausted:
+            return "RESOURCE_EXHAUSTED";
+        case GrpcStatus::FailedPrecondition:
+            return "FAILED_PRECONDITION";
+        case GrpcStatus::Aborted:
+            return "ABORTED";
+        case GrpcStatus::OutOfRange:
+            return "OUT_OF_RANGE";
+        case GrpcStatus::Unimplemented:
+            return "UNIMPLEMENTED";
+        case GrpcStatus::Internal:
+            return "INTERNAL";
+        case GrpcStatus::Unavailable:
+            return "UNAVAILABLE";
+        case GrpcStatus::DataLoss:
+            return "DATA_LOSS";
+        case GrpcStatus::Unauthenticated:
+            return "UNAUTHENTICATED";
+    }
+    return "UNKNOWN";
+}
+
+// The status a caller sees for one of our failures. The two vocabularies overlap where it
+// matters: a caller that got RESOURCE_EXHAUSTED back retries with backoff, exactly as it
+// would for OVERLOADED on the native protocol.
+inline GrpcStatus grpc_status_from_error(ErrorCode error) noexcept {
+    switch (error) {
+        case ErrorCode::OK:
+            return GrpcStatus::Ok;
+        case ErrorCode::INVALID_ARGUMENT:
+        case ErrorCode::OUT_OF_RANGE:
+        case ErrorCode::MALFORMED_FRAME:
+        case ErrorCode::PARSE_ERROR:
+        case ErrorCode::MESSAGE_INVALID_TAG:
+        case ErrorCode::MESSAGE_INVALID_WIRE_TYPE:
+        case ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH:
+        case ErrorCode::GRPC_INVALID_MESSAGE:
+        // A body that stops before its own length prefix is complete: the peer sent it, so
+        // the fault is the caller's, not ours.
+        case ErrorCode::TRUNCATED:
+            return GrpcStatus::InvalidArgument;
+        case ErrorCode::NOT_FOUND:
+        case ErrorCode::SERVICE_NOT_FOUND:
+        case ErrorCode::METHOD_NOT_FOUND:
+        case ErrorCode::CONFIG_KEY_NOT_FOUND:
+            return GrpcStatus::NotFound;
+        case ErrorCode::ALREADY_EXISTS:
+        case ErrorCode::IDL_DUPLICATE_SYMBOL:
+        case ErrorCode::IDL_DUPLICATE_FIELD:
+            return GrpcStatus::AlreadyExists;
+        case ErrorCode::UNAUTHENTICATED:
+            return GrpcStatus::Unauthenticated;
+        case ErrorCode::PERMISSION_DENIED:
+        case ErrorCode::CONFIG_READ_ONLY:
+            return GrpcStatus::PermissionDenied;
+        case ErrorCode::RESOURCE_EXHAUSTED:
+        case ErrorCode::LIMIT_EXCEEDED:
+        case ErrorCode::OVERLOADED:
+        case ErrorCode::BUFFER_TOO_SMALL:
+            return GrpcStatus::ResourceExhausted;
+        case ErrorCode::DEADLINE_EXCEEDED:
+        case ErrorCode::CONNECTION_TIMEOUT:
+            return GrpcStatus::DeadlineExceeded;
+        case ErrorCode::RPC_CANCELLED:
+            return GrpcStatus::Cancelled;
+        case ErrorCode::CIRCUIT_OPEN:
+        case ErrorCode::NO_AVAILABLE_BACKEND:
+        case ErrorCode::CONNECTION_CLOSED:
+        case ErrorCode::HTTP_CONNECTION_REFUSED:
+            return GrpcStatus::Unavailable;
+        case ErrorCode::NOT_SUPPORTED:
+        case ErrorCode::UNSUPPORTED_FRAME_TYPE:
+        case ErrorCode::UNSUPPORTED_VERSION:
+        case ErrorCode::GRPC_UNSUPPORTED_CONTENT_TYPE:
+            return GrpcStatus::Unimplemented;
+        default:
+            return GrpcStatus::Internal;
+    }
+}
+
+inline constexpr std::size_t kGrpcPrefixSize = 5;
+
+// The five byte prefix: one compressed flag, then the message length in four bytes. A
+// compressed flag of 1 would mean the payload is in an encoding the message does not name
+// in a way this endpoint decodes, so it is refused rather than guessed at.
+struct GrpcPrefix {
+    bool compressed = false;
+    std::uint32_t length = 0;
+};
+
+inline Expected<GrpcPrefix> parse_grpc_prefix(BufferView bytes) {
+    if (bytes.size() < kGrpcPrefixSize) {
+        return ErrorCode::TRUNCATED;
+    }
+    GrpcPrefix prefix;
+    prefix.compressed = bytes[0] != 0;
+    prefix.length = (static_cast<std::uint32_t>(bytes[1]) << 24U) |
+                    (static_cast<std::uint32_t>(bytes[2]) << 16U) |
+                    (static_cast<std::uint32_t>(bytes[3]) << 8U) |
+                    static_cast<std::uint32_t>(bytes[4]);
+    if (prefix.compressed) {
+        return ErrorCode::GRPC_INVALID_MESSAGE;
+    }
+    if (prefix.length > kGrpcMaxMessageSize) {
+        return ErrorCode::LIMIT_EXCEEDED;
+    }
+    return prefix;
+}
+
+// Prefixes `message` the way a gRPC peer expects to find it in DATA.
+inline std::string encode_grpc_message(BufferView message) {
+    std::string out;
+    out.reserve(kGrpcPrefixSize + message.size());
+    out.push_back(0);
+    const std::uint32_t length = static_cast<std::uint32_t>(message.size());
+    out.push_back(static_cast<char>((length >> 24U) & 0xFFU));
+    out.push_back(static_cast<char>((length >> 16U) & 0xFFU));
+    out.push_back(static_cast<char>((length >> 8U) & 0xFFU));
+    out.push_back(static_cast<char>(length & 0xFFU));
+    out.append(message.as_string_view());
+    return out;
+}
+
+// One call, as the handler sees it. `path` is the raw `:path` value, so a handler that
+// serves `/tinyrpc.Echo/Once` can dispatch on it; `message` is the payload with the prefix
+// already removed.
+struct GrpcRequest {
+    std::string path;
+    std::string message;
+    std::vector<HeaderField> metadata;
+};
+
+// What the handler answers. A non-OK status with an empty message is a Trailers-Only reply;
+// a non-OK status with a message sends the message and then the status, which is what a
+// handler that already started producing output would do.
+struct GrpcReply {
+    GrpcStatus status = GrpcStatus::Ok;
+    std::string message;
+    std::string status_message;
+    std::vector<std::pair<std::string, std::string>> metadata;
+};
+
+// The two headers a Trailers-Only reply carries beyond `:status` and `content-type`.
+inline std::vector<std::pair<std::string, std::string>> grpc_trailers(GrpcStatus status,
+                                                                      std::string_view message) {
+    std::vector<std::pair<std::string, std::string>> trailers;
+    trailers.emplace_back("grpc-status", std::to_string(static_cast<std::uint32_t>(status)));
+    if (!message.empty()) {
+        // The header is a byte string; a message with a newline in it would break the field
+        // on the wire, so anything outside printable ASCII is folded to '?'.
+        std::string safe(message.substr(0, 128));
+        for (char& character : safe) {
+            const auto byte = static_cast<unsigned char>(character);
+            if (byte < 0x20U || byte > 0x7EU) {
+                character = '?';
+            }
+        }
+        trailers.emplace_back("grpc-message", std::move(safe));
+    }
+    return trailers;
+}
+
+}  // namespace tinyrpc::http2
+
+#endif  // TINYRPC_HTTP2_GRPC_HPP

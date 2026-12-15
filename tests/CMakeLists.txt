@@ -79,6 +79,11 @@ add_executable(tinyrpc_tests
     admin_server_config_test.cpp
     admin_server_lifecycle_test.cpp
     admin_identity_test.cpp
+    http2_frame_test.cpp
+    http2_grpc_test.cpp
+    http2_hpack_test.cpp
+    http2_server_test.cpp
+    tls_transport_test.cpp
     option_bounds_test.cpp
     examples_config_test.cpp
     graceful_shutdown_test.cpp

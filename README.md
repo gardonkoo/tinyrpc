@@ -1797,6 +1797,82 @@ connections.transport_factory = tinyrpc::tls::make_transport_factory(server_cont
 - Streaming request bodies and response bodies with no known framing: the
   response still has to be complete before it is handed back.
 
+## HTTP/2 and gRPC interop
+
+`include/tinyrpc/http2/server.hpp` serves gRPC over HTTP/2, so the services an
+application already implements are reachable from something that speaks gRPC:
+`grpcurl` for a look at what is on a port, Envoy or a service mesh for traffic
+management, or any of the language SDKs for a client the native protocol does
+not cover.
+
+```cpp
+#include "tinyrpc/http2/server.hpp"
+
+tinyrpc::EpollReactor reactor;
+tinyrpc::http2::Http2Server grpc(reactor);
+grpc.route("/tinyrpc.Echo/Once", [](const tinyrpc::http2::GrpcRequest& request) {
+    tinyrpc::http2::GrpcReply reply;
+    reply.message = request.message;  // a proto payload travels as opaque bytes
+    return reply;
+});
+grpc.start("0.0.0.0", 9100);
+```
+
+The layers are separate files, because each one is worth reading on its own:
+
+- `http2/frame.hpp` -- the nine byte frame header, and the frames the endpoint
+  builds or reads: SETTINGS, WINDOW_UPDATE, RST_STREAM, PING, GOAWAY, plus the
+  padding and priority prefixes a HEADERS fragment may carry. Pure functions
+  over bytes, so the tests drive them without a socket.
+- `http2/hpack.hpp` -- header compression, RFC 7541. The decoder is complete:
+  all four field representations, the dynamic table with eviction and the size
+  update, and Huffman coded strings, which is what makes it able to read a
+  grpcurl or Go client's headers. The encoder writes literals without indexing
+  and indexes only the static table, so nothing it sends can grow a peer's
+  table.
+- `http2/grpc.hpp` -- the five byte length prefix, the sixteen gRPC statuses,
+  the mapping from `ErrorCode` to one of them, and the `grpc-status` /
+  `grpc-message` trailer pair.
+
+A unary call arrives as HEADERS naming `:path` and `content-type:
+application/grpc`, one DATA frame with the length prefixed message, and then
+END_STREAM. The handler runs once the whole message is in, and the reply is
+HEADERS, one (or more) DATA with the length prefixed message, and a trailing
+HEADERS carrying `grpc-status`. A call refused before it produces a message
+answers Trailers-Only: a single HEADERS frame with both the HTTP status and the
+gRPC status and END_STREAM. A request that is not gRPC at all -- the wrong
+`content-type` -- gets `415`, because its sender is not reading gRPC statuses.
+
+Flow control is respected in both directions. Every DATA frame the endpoint
+consumes returns its window on the stream and on the connection, so a body
+larger than the 64 KiB a peer starts with still arrives; a reply larger than
+the peer's window is held per stream and released by WINDOW_UPDATE, chunked to
+the peer's `SETTINGS_MAX_FRAME_SIZE`. `HTTP2_MAX_STREAM_BODY_SIZE` and
+`GRPC_MAX_MESSAGE_SIZE` (both 4 MiB) bound what one call may carry, a header
+list is bounded by `HTTP2_MAX_HEADER_LIST_SIZE` after decoding rather than
+before -- the peer picks the compression ratio, so only the expanded size means
+anything.
+
+A connection that neither side says anything on for `Options::idle_timeout_ms`
+(60 seconds by default, zero to keep it open) is closed. The endpoint sweeps its
+connections once per `TIMER_WHEEL_TICK_MS` against the timestamp of the last byte
+it moved, which is what stops a client that vanished from holding a slot for the
+life of the process.
+
+Handlers run on the reactor thread and must not block: the endpoint is a bridge
+onto work that is already in the process, not a queue. Four things it
+deliberately does not do, each of which would be its own piece of work:
+
+- ALPN. The protocol is h2c by preface detection; put it behind TLS on a port
+  that only speaks HTTP/2 and it works, but a port that mixes HTTP/1 clients
+  with HTTP/2 ones needs the negotiation this endpoint does not perform.
+- Streaming RPCs. One message in, one message out. Server and bidi streaming
+  need the handler signature to be a stream, not a call.
+- The HTTP/1 fallback for `grpcurl -plaintext` probing with a plain GET, and
+  gRPC-Web, which is a different framing in front of the same handlers.
+- Reflection. A `grpcurl` that is asked for a method list needs the descriptor
+  set; the IDL compiler has the information, the wiring is not there yet.
+
 ## Graceful shutdown
 
 `RpcServer::shutdown(grace)` marks the server as draining, waits up to `grace`
@@ -2033,7 +2109,19 @@ Two caveats worth knowing:
   `make_trace_pipeline` assembling sampler, batcher and OTLP sink from it. A
   document without the section is a disabled pipeline whose accessors are null,
   which is what keeps an untraced deployment at its old request-path cost.
-- Unit tests (807 cases across four binaries: 779 in `tinyrpc_tests`, 9 in the
+- HTTP/2 gRPC interop (`include/tinyrpc/http2`): an h2c endpoint that answers
+  unary gRPC calls, so `grpcurl`, Envoy and the language SDKs can reach a
+  service the native protocol does not cover. A complete frame layer
+  (`frame.hpp`), RFC 7541 header compression with the full decoder -- all four
+  representations, the dynamic table with eviction, Huffman strings -- and a
+  conservative encoder (`hpack.hpp`), the length prefix and the sixteen statuses
+  with their `ErrorCode` mapping (`grpc.hpp`), and the server itself
+  (`server.hpp`): preface detection, SETTINGS with ack, PING, WINDOW_UPDATE,
+  RST_STREAM, GOAWAY, HEADERS plus CONTINUATION reassembly, Trailers-Only
+  replies for a call refused before it produces a message, `415` for a request
+  that is not gRPC, and flow control in both directions so a body or a reply
+  larger than the initial 64 KiB window still moves.
+- Unit tests (1037 cases across four binaries: 1009 in `tinyrpc_tests`, 9 in the
   echo idlc generated target, 14 in the map/oneof features generated target and
   5 in the streaming stubs generated target) including end to end
   idlc tests that generate message,

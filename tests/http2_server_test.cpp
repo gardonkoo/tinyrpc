@@ -1,0 +1,946 @@
+// The HTTP/2 gRPC endpoint, exercised over a real socket by a client that speaks h2c by
+// hand: preface, SETTINGS, HEADERS with an HPACK block, one DATA frame. That is the shape
+// grpcurl and Envoy arrive in, so the tests drive the same path a foreign client would.
+#include "tinyrpc/http2/server.hpp"
+
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+
+#include <cerrno>  // IWYU pragma: keep
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "tinyrpc/http2/frame.hpp"
+#include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/hpack.hpp"
+#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
+
+namespace {
+
+using tinyrpc::BufferView;
+using tinyrpc::EpollReactor;
+using tinyrpc::Expected;
+using tinyrpc::http2::append_frame;
+using tinyrpc::http2::encode_grpc_message;
+using tinyrpc::http2::FrameError;
+using tinyrpc::http2::FrameHeader;
+using tinyrpc::http2::FrameType;
+using tinyrpc::http2::GoAway;
+using tinyrpc::http2::GrpcReply;
+using tinyrpc::http2::GrpcRequest;
+using tinyrpc::http2::GrpcStatus;
+using tinyrpc::http2::has_flag;
+using tinyrpc::http2::header_fragment;
+using tinyrpc::http2::HpackDecoder;
+using tinyrpc::http2::HpackEncoder;
+using tinyrpc::http2::Http2Server;
+using tinyrpc::http2::kClientPreface;
+using tinyrpc::http2::kFlagAck;
+using tinyrpc::http2::kFlagEndHeaders;
+using tinyrpc::http2::kFlagEndStream;
+using tinyrpc::http2::kFlagPadded;
+using tinyrpc::http2::kFrameHeaderSize;
+using tinyrpc::http2::kGrpcPrefixSize;
+using tinyrpc::http2::kSettingInitialWindowSize;
+using tinyrpc::http2::kSettingMaxFrameSize;
+using tinyrpc::http2::make_goaway;
+using tinyrpc::http2::make_ping;
+using tinyrpc::http2::make_rst_stream;
+using tinyrpc::http2::make_settings_ack;
+using tinyrpc::http2::make_settings_frame;
+using tinyrpc::http2::make_window_update;
+using tinyrpc::http2::parse_frame_header;
+using tinyrpc::http2::parse_goaway;
+using tinyrpc::http2::parse_rst_stream;
+using tinyrpc::http2::Setting;
+
+using Fields = std::vector<std::pair<std::string, std::string>>;
+
+// What one call came back with. Trailers-Only replies land in `headers`, because that is
+// all the peer sent: one HEADERS frame carrying both the status and the gRPC status.
+struct CallResult {
+    Fields headers;
+    Fields trailers;
+    std::string data;
+    std::size_t largest_data_frame = 0;
+    std::size_t data_frames = 0;
+    bool reset = false;
+    int reset_code = -1;
+    bool goaway = false;
+    bool readable = false;
+};
+
+const std::string* field_value(const Fields& fields, std::string_view name) {
+    for (const auto& [field_name, field_value_text] : fields) {
+        if (field_name == name) {
+            return &field_value_text;
+        }
+    }
+    return nullptr;
+}
+
+std::string field_or(const Fields& fields, std::string_view name, std::string_view fallback) {
+    const std::string* value = field_value(fields, name);
+    return value == nullptr ? std::string(fallback) : *value;
+}
+
+// One frame on its own, for the tests that answer a frame with a verdict instead of a call.
+std::string frame_bytes(FrameType type, std::uint8_t flags, std::uint32_t stream,
+                        std::string_view payload) {
+    std::string out;
+    append_frame(out, type, flags, stream, payload);
+    return out;
+}
+
+// A gRPC client small enough to keep in a test, complete enough to be a peer: it acks
+// SETTINGS, returns flow control credit, and decodes the reply with the HPACK decoder the
+// unit tests already checked against the RFC vectors.
+class H2Client {
+public:
+    explicit H2Client(std::uint16_t port)
+        : socket_(tinyrpc::connect_tcp("127.0.0.1", port, 1000)) {}
+
+    bool connected() const { return socket_.has_value(); }
+
+    int fd() const { return socket_.has_value() ? socket_->get() : -1; }
+
+    bool write_raw(std::string_view bytes) {
+        std::size_t offset = 0;
+        while (offset < bytes.size()) {
+            const ssize_t sent =
+                ::send(fd(), bytes.data() + offset, bytes.size() - offset, MSG_NOSIGNAL);
+            if (sent > 0) {
+                offset += static_cast<std::size_t>(sent);
+                continue;
+            }
+            if (sent < 0 && errno == EINTR) {
+                continue;
+            }
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                // The connection is non blocking, so a request larger than the socket buffer
+                // waits here instead of failing the test that sent it.
+                pollfd writable{};
+                writable.fd = fd();
+                writable.events = POLLOUT;
+                if (::poll(&writable, 1, 2000) <= 0) {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    bool handshake(std::vector<Setting> settings = {}) {
+        std::string bytes(kClientPreface);
+        bytes += make_settings_frame(settings, 0);
+        if (!write_raw(bytes)) {
+            return false;
+        }
+        FrameHeader header;
+        std::string payload;
+        if (!read_frame(header, payload)) {
+            return false;
+        }
+        if (header.type != FrameType::Settings || has_flag(header, kFlagAck)) {
+            return false;
+        }
+        return write_raw(make_settings_ack());
+    }
+
+    bool read_frame(FrameHeader& header, std::string& payload) {
+        if (!fill(kFrameHeaderSize)) {
+            return false;
+        }
+        const auto parsed = parse_frame_header(BufferView(buffer_));
+        if (!parsed.has_value()) {
+            return false;
+        }
+        header = parsed.value();
+        if (!fill(kFrameHeaderSize + header.length)) {
+            return false;
+        }
+        payload = buffer_.substr(kFrameHeaderSize, header.length);
+        buffer_.erase(0, kFrameHeaderSize + header.length);
+        return true;
+    }
+
+    // One unary call. `body` is the raw DATA payload, so a test can send a message that is
+    // not a well formed length prefixed one.
+    CallResult call(std::string_view path, std::string_view body,
+                    std::string_view content_type = "application/grpc") {
+        const std::uint32_t stream = next_stream_;
+        next_stream_ += 2;
+        std::string request;
+        const std::string block = encoder_.encode(request_fields(path, content_type));
+        append_frame(request, FrameType::Headers, kFlagEndHeaders, stream, block);
+        append_frame(request, FrameType::Data, kFlagEndStream, stream, body);
+        CallResult result;
+        if (!write_raw(request)) {
+            return result;
+        }
+        return drain(stream);
+    }
+
+    // The same call with the header block split across HEADERS and CONTINUATION, which is
+    // what a client does when its header list outgrows one frame.
+    CallResult call_with_split_headers(std::string_view path, std::string_view body) {
+        const std::uint32_t stream = next_stream_;
+        next_stream_ += 2;
+        const std::string block = encoder_.encode(request_fields(path, "application/grpc"));
+        const std::size_t half = block.size() / 2;
+        std::string request;
+        append_frame(request, FrameType::Headers, 0, stream, block.substr(0, half));
+        append_frame(request, FrameType::Continuation, kFlagEndHeaders, stream, block.substr(half));
+        append_frame(request, FrameType::Data, kFlagEndStream, stream, body);
+        CallResult result;
+        if (!write_raw(request)) {
+            return result;
+        }
+        return drain(stream);
+    }
+
+    // A stream id nothing has used yet, for a test that builds its own HEADERS or DATA.
+    std::uint32_t next_stream() {
+        const std::uint32_t stream = next_stream_;
+        next_stream_ += 2;
+        return stream;
+    }
+
+    // The HPACK block a gRPC request would carry, so a hand built HEADERS frame names a
+    // method the way a real client does.
+    std::string header_block(std::string_view path,
+                             std::string_view content_type = "application/grpc",
+                             std::string_view method = "POST") {
+        return encoder_.encode(request_fields(path, content_type, method));
+    }
+
+    // Reads the answer to a hand built request the way call() does.
+    CallResult await_reply(std::uint32_t stream) { return drain(stream); }
+
+    // Sends a PING and reports whether the answer was an ACK with the same eight bytes.
+    bool ping_round_trip() {
+        const std::string ping = make_ping(false, {1, 2, 3, 4, 5, 6, 7, 8});
+        if (!write_raw(ping)) {
+            return false;
+        }
+        for (;;) {
+            FrameHeader header;
+            std::string payload;
+            if (!read_frame(header, payload)) {
+                return false;
+            }
+            // The server acks our own SETTINGS somewhere after the handshake, and a real
+            // client carries on past that rather than mistaking it for the ping answer.
+            if (header.type == FrameType::Settings) {
+                continue;
+            }
+            return header.type == FrameType::Ping && has_flag(header, kFlagAck) &&
+                   payload == std::string("\x01\x02\x03\x04\x05\x06\x07\x08", 8);
+        }
+    }
+
+    // Reads until the peer hangs up, and reports the GOAWAY that came first: the reason is
+    // the assertion in most of the refusal tests, and a bare EOF without one is a finding.
+    std::optional<GoAway> wait_for_goaway() {
+        for (;;) {
+            FrameHeader header;
+            std::string payload;
+            if (!read_frame(header, payload)) {
+                return std::nullopt;
+            }
+            if (header.type != FrameType::GoAway) {
+                continue;
+            }
+            const auto parsed = parse_goaway(BufferView(payload));
+            if (!parsed.has_value()) {
+                return std::nullopt;
+            }
+            return parsed.value();
+        }
+    }
+
+    // True when the peer closed the connection: recv reports EOF within the budget.
+    bool saw_eof() {
+        for (;;) {
+            char chunk[64];
+            const ssize_t received = ::recv(fd(), chunk, sizeof(chunk), 0);
+            if (received == 0) {
+                return true;
+            }
+            if (received > 0) {
+                continue;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                pollfd pending{};
+                pending.fd = fd();
+                pending.events = POLLIN;
+                if (::poll(&pending, 1, 2000) <= 0) {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+    }
+
+private:
+    static Fields request_fields(std::string_view path, std::string_view content_type,
+                                 std::string_view method = "POST") {
+        return Fields{{":method", std::string(method)},
+                      {":scheme", "http"},
+                      {":path", std::string(path)},
+                      {":authority", "127.0.0.1"},
+                      {"content-type", std::string(content_type)},
+                      {"te", "trailers"}};
+    }
+
+    CallResult drain(std::uint32_t stream) {
+        CallResult result;
+        for (;;) {
+            FrameHeader header;
+            std::string payload;
+            if (!read_frame(header, payload)) {
+                return result;
+            }
+            result.readable = true;
+            switch (header.type) {
+                case FrameType::Settings:
+                    if (!has_flag(header, kFlagAck)) {
+                        (void)write_raw(make_settings_ack());
+                    }
+                    continue;
+                case FrameType::WindowUpdate:
+                    continue;
+                case FrameType::GoAway:
+                    result.goaway = true;
+                    return result;
+                case FrameType::RstStream: {
+                    result.reset = true;
+                    const auto code = parse_rst_stream(BufferView(payload));
+                    if (code.has_value()) {
+                        result.reset_code = static_cast<int>(code.value());
+                    }
+                    return result;
+                }
+                case FrameType::Headers: {
+                    const auto fragment = header_fragment(header, BufferView(payload));
+                    if (!fragment.has_value()) {
+                        return result;
+                    }
+                    const auto decoded = decoder_.decode(fragment.value().bytes);
+                    if (!decoded.has_value()) {
+                        return result;
+                    }
+                    Fields fields;
+                    for (const auto& field : decoded.value()) {
+                        fields.emplace_back(field.name, field.value);
+                    }
+                    if (result.headers.empty()) {
+                        result.headers = std::move(fields);
+                    } else {
+                        result.trailers = std::move(fields);
+                    }
+                    if (has_flag(header, kFlagEndStream)) {
+                        return result;
+                    }
+                    continue;
+                }
+                case FrameType::Data: {
+                    if (header.stream_id != stream) {
+                        continue;
+                    }
+                    result.data.append(payload);
+                    ++result.data_frames;
+                    result.largest_data_frame = std::max(result.largest_data_frame, payload.size());
+                    // Return the credit we just spent, so a reply larger than the initial
+                    // 64 KiB window can finish.
+                    if (!has_flag(header, kFlagEndStream)) {
+                        (void)write_raw(
+                            make_window_update(stream, static_cast<std::uint32_t>(payload.size())));
+                        (void)write_raw(
+                            make_window_update(0, static_cast<std::uint32_t>(payload.size())));
+                        continue;
+                    }
+                    return result;
+                }
+                default:
+                    continue;
+            }
+        }
+    }
+
+    bool fill(std::size_t want) {
+        while (buffer_.size() < want) {
+            char chunk[4096];
+            const ssize_t received = ::recv(fd(), chunk, sizeof(chunk), 0);
+            if (received > 0) {
+                buffer_.append(chunk, static_cast<std::size_t>(received));
+                continue;
+            }
+            if (received == 0) {
+                return false;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                pollfd pending{};
+                pending.fd = fd();
+                pending.events = POLLIN;
+                if (::poll(&pending, 1, 2000) <= 0) {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    Expected<tinyrpc::FdGuard> socket_;
+    HpackDecoder decoder_;
+    HpackEncoder encoder_;
+    std::string buffer_;
+    std::uint32_t next_stream_ = 1;
+};
+
+// The reason the server gave before hanging up. A peer that dies without a GOAWAY fails the
+// calling test right here, because that missing frame is the finding in every case that uses
+// this: the error code is what the peer is supposed to learn.
+FrameError goaway_error(H2Client& client) {
+    const auto goaway = client.wait_for_goaway();
+    if (!goaway.has_value()) {
+        ADD_FAILURE() << "the server closed the connection without a GOAWAY";
+        return FrameError::Internal;
+    }
+    return goaway.value().error;
+}
+
+std::string grpc_body(std::string_view message) {
+    return encode_grpc_message(BufferView(message));
+}
+
+class Http2ServerTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        server_ = std::make_unique<Http2Server>(reactor_);
+        server_->route("/echo/Echo", [](const GrpcRequest& request) {
+            GrpcReply reply;
+            reply.message = "echo:" + request.message;
+            return reply;
+        });
+        server_->route("/echo/Fails", [](const GrpcRequest&) {
+            GrpcReply reply;
+            reply.status = GrpcStatus::PermissionDenied;
+            reply.status_message = "not allowed";
+            return reply;
+        });
+        server_->route("/echo/Large", [](const GrpcRequest&) {
+            GrpcReply reply;
+            reply.message = std::string(100U * 1024U, 'z');
+            return reply;
+        });
+        server_->route("/echo/Meta", [](const GrpcRequest& request) {
+            GrpcReply reply;
+            reply.message = request.message;
+            reply.metadata.emplace_back("x-trace-id", "abc123");
+            return reply;
+        });
+        ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_->stop();
+    }
+
+    std::uint16_t port() const { return server_->port(); }
+
+    EpollReactor reactor_;
+    std::unique_ptr<Http2Server> server_;
+    std::thread loop_;
+};
+
+TEST_F(Http2ServerTest, AnswersAUnaryCallWithAMessageAndATrailer) {
+    H2Client client(port());
+    ASSERT_TRUE(client.connected());
+    ASSERT_TRUE(client.handshake()) << "the server must answer the preface with SETTINGS";
+
+    const CallResult result = client.call("/echo/Echo", grpc_body("ping"));
+    EXPECT_EQ(field_or(result.headers, ":status", ""), "200");
+    EXPECT_EQ(field_or(result.headers, "content-type", ""), "application/grpc");
+    ASSERT_GE(result.data.size(), kGrpcPrefixSize);
+    EXPECT_EQ(result.data.substr(kGrpcPrefixSize), "echo:ping");
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0")
+        << "the status belongs in the trailer, not in the headers";
+    EXPECT_EQ(server_->request_count(), 1U);
+}
+
+TEST_F(Http2ServerTest, RefusesAPathNoHandlerOwns) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult result = client.call("/missing/Method", grpc_body("ping"));
+    EXPECT_TRUE(result.reset || !result.trailers.empty() || !result.headers.empty());
+    const std::string status =
+        field_or(result.trailers, "grpc-status", field_or(result.headers, "grpc-status", ""));
+    EXPECT_EQ(status, "12") << "UNIMPLEMENTED is what a gRPC client reads for an unknown method";
+    EXPECT_TRUE(result.data.empty());
+}
+
+TEST_F(Http2ServerTest, RefusesARequestThatIsNotGrpc) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult result = client.call("/echo/Echo", grpc_body("ping"), "text/plain");
+    EXPECT_EQ(field_or(result.headers, ":status", ""), "415");
+    EXPECT_TRUE(result.data.empty());
+    EXPECT_TRUE(result.trailers.empty());
+}
+
+TEST_F(Http2ServerTest, ReportsAFailingHandlerThroughItsStatus) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult result = client.call("/echo/Fails", grpc_body("ping"));
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "7")
+        << "an empty message makes the reply Trailers-Only";
+    EXPECT_EQ(field_or(result.headers, "grpc-message", ""), "not allowed");
+    EXPECT_TRUE(result.data.empty());
+}
+
+TEST_F(Http2ServerTest, RejectsAMessageShorterThanItsPrefix) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult result = client.call("/echo/Echo", std::string("\0\0", 2));
+    const std::string status =
+        field_or(result.trailers, "grpc-status", field_or(result.headers, "grpc-status", ""));
+    EXPECT_EQ(status, "3") << "INVALID_ARGUMENT, because the prefix cannot be read";
+}
+
+TEST_F(Http2ServerTest, ServesSeveralCallsOnOneConnection) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    for (int index = 0; index < 3; ++index) {
+        const CallResult result =
+            client.call("/echo/Echo", grpc_body("call" + std::to_string(index)));
+        EXPECT_EQ(result.data.substr(kGrpcPrefixSize), "echo:call" + std::to_string(index));
+        EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+    }
+    EXPECT_EQ(server_->request_count(), 3U);
+}
+
+TEST_F(Http2ServerTest, AcceptsAHeaderBlockSplitAcrossContinuation) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult result = client.call_with_split_headers("/echo/Echo", grpc_body("split"));
+    EXPECT_EQ(result.data.substr(kGrpcPrefixSize), "echo:split");
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+TEST_F(Http2ServerTest, AnswersAPingWithAnAck) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    EXPECT_TRUE(client.ping_round_trip());
+}
+
+TEST_F(Http2ServerTest, SendsGoAwayWhenThePrefaceIsWrong) {
+    H2Client client(port());
+    ASSERT_TRUE(client.connected());
+    ASSERT_TRUE(client.write_raw("GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol)
+        << "the peer must be told why, not left with a bare EOF";
+    EXPECT_TRUE(client.saw_eof());
+}
+
+TEST_F(Http2ServerTest, WritesALargeReplyWithinTheWindowAndTheFrameSize) {
+    H2Client client(port());
+    // The client asks for 32 KiB frames, so anything above that is the server ignoring the
+    // peer's SETTINGS.
+    ASSERT_TRUE(client.handshake({{kSettingMaxFrameSize, 32768}}));
+    const CallResult result = client.call("/echo/Large", grpc_body("go"));
+    ASSERT_GE(result.data.size(), kGrpcPrefixSize);
+    EXPECT_EQ(result.data.substr(kGrpcPrefixSize), std::string(100U * 1024U, 'z'));
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+    EXPECT_GT(result.data_frames, 1U) << "100 KiB cannot fit in one window's worth of frames";
+    EXPECT_LE(result.largest_data_frame, 32768U);
+}
+
+// A request that never names a method gRPC defines still gets an answer, not a hang.
+TEST_F(Http2ServerTest, AnswersAMethodThatIsNotPostWithUnimplemented) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(FrameType::Headers, kFlagEndHeaders | kFlagEndStream, stream,
+                    client.header_block("/echo/Echo", "application/grpc", "GET"))));
+
+    const CallResult result = client.await_reply(stream);
+    EXPECT_EQ(field_or(result.headers, ":status", ""), "200");
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "12");
+    EXPECT_EQ(field_or(result.headers, "grpc-message", ""), "gRPC methods answer POST");
+    EXPECT_TRUE(result.data.empty());
+}
+
+// The prefix is read before the body is measured: the two failures are different statuses.
+TEST_F(Http2ServerTest, ReportsAMessageShorterThanItsPrefix) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    std::string body = grpc_body("0123456789");
+    body.resize(kGrpcPrefixSize + 3U);  // the prefix promises ten bytes, three arrive
+    const CallResult result = client.call("/echo/Echo", body);
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "3");
+    EXPECT_EQ(field_or(result.headers, "grpc-message", ""),
+              "message shorter than its prefix claims");
+    EXPECT_TRUE(result.data.empty());
+}
+
+// Whatever a handler puts in the reply metadata reaches the peer as a header.
+TEST_F(Http2ServerTest, PassesHandlerMetadataIntoTheReplyHeaders) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult result = client.call("/echo/Meta", grpc_body("payload"));
+    EXPECT_EQ(field_or(result.headers, "x-trace-id", ""), "abc123");
+    EXPECT_EQ(result.data.substr(kGrpcPrefixSize), "payload");
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+// From here down: frames that are legal HTTP/2 but wrong for this endpoint. Each one is
+// answered with GOAWAY carrying the reason, then a close -- a peer that guessed wrong
+// should learn why from the frame rather than from a bare EOF.
+TEST_F(Http2ServerTest, RefusesDataOnStreamZero) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Data, 0, 0, "abc")));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+    EXPECT_TRUE(client.saw_eof());
+}
+
+TEST_F(Http2ServerTest, RefusesSettingsOnAStream) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Settings, 0, 3, std::string(6, '\0'))));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, RefusesASettingsAckThatCarriesAPayload) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(
+        client.write_raw(frame_bytes(FrameType::Settings, kFlagAck, 0, std::string(6, '\0'))));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, RefusesASettingsPayloadThatIsNotAFixedMultiple) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Settings, 0, 0, "abc")));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, RefusesAPingThatIsNotEightBytes) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Ping, 0, 0, "abcd")));
+    EXPECT_EQ(goaway_error(client), FrameError::FrameSize) << "a PING is eight bytes by definition";
+}
+
+TEST_F(Http2ServerTest, IgnoresAPingAckItDidNotAskFor) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(make_ping(true, {9, 9, 9, 9, 9, 9, 9, 9})));
+    EXPECT_TRUE(client.ping_round_trip()) << "an unsolicited ack must not be echoed back";
+}
+
+TEST_F(Http2ServerTest, RefusesAWindowUpdateWithoutItsIncrement) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::WindowUpdate, 0, 0, "")));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, RefusesARstStreamWithoutItsCode) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::RstStream, 0, 3, "ab")));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, DropsAStreamThePeerResets) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, kFlagEndHeaders, stream,
+                                             client.header_block("/echo/Echo"))));
+    ASSERT_TRUE(client.write_raw(make_rst_stream(stream, FrameError::Cancel)));
+
+    const CallResult after = client.call("/echo/Echo", grpc_body("still here"));
+    EXPECT_EQ(after.data.substr(kGrpcPrefixSize), "echo:still here")
+        << "the reset took one stream, not the session";
+    EXPECT_EQ(server_->error_count(), 1U) << "a stream the peer abandoned is an error to count";
+}
+
+TEST_F(Http2ServerTest, RefusesHeadersOnStreamZero) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(FrameType::Headers, kFlagEndHeaders, 0, client.header_block("/echo/Echo"))));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, RefusesAHeadersFrameWhileAHeaderBlockIsOpen) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    const std::string block = client.header_block("/echo/Echo");
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, 0, stream, block.substr(0, 2))));
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(FrameType::Headers, kFlagEndHeaders, stream, block.substr(2))));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol) << "only CONTINUATION may follow HEADERS";
+}
+
+TEST_F(Http2ServerTest, RefusesAStrayContinuation) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Continuation, kFlagEndHeaders, 1, "")));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, RefusesAHeaderBlockSplitIntoTooManyFragments) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, 0, stream, "")));
+    std::string fragments;
+    for (std::size_t index = 0; index < 17; ++index) {
+        fragments += frame_bytes(FrameType::Continuation, 0, stream, "");
+    }
+    ASSERT_TRUE(client.write_raw(fragments));
+    EXPECT_EQ(goaway_error(client), FrameError::EnhanceYourCalm)
+        << "a block dribbled in one byte per frame is a memory attack, not a header";
+}
+
+TEST_F(Http2ServerTest, RefusesAHeaderBlockLargerThanTheLimit) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, 0, stream, "")));
+    const std::string fragment(16384, 'a');
+    std::string fragments;
+    for (std::size_t index = 0; index < 5; ++index) {
+        fragments += frame_bytes(FrameType::Continuation, 0, stream, fragment);
+    }
+    ASSERT_TRUE(client.write_raw(fragments));
+    EXPECT_EQ(goaway_error(client), FrameError::EnhanceYourCalm)
+        << "80 KiB is past what we assemble";
+}
+
+TEST_F(Http2ServerTest, RefusesAHeaderBlockThatCannotBeDecoded) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    // 0x80 is an indexed header field with index zero, and there is no entry zero.
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(FrameType::Headers, kFlagEndHeaders, stream, std::string("\x80", 1))));
+    EXPECT_EQ(goaway_error(client), FrameError::Compression);
+}
+
+TEST_F(Http2ServerTest, RefusesHeadersWhosePaddingEatsTheBlock) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    // The padding length byte says nine, and only one more byte follows it.
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, kFlagEndHeaders | kFlagPadded,
+                                             stream, std::string("\x09x", 2))));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, RefusesPushPromiseFromAClient) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::PushPromise, 0, 3, std::string(4, '\0'))));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol)
+        << "pushing is the server's half of the wire";
+}
+
+TEST_F(Http2ServerTest, SkipsFramesItDoesNotImplement) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Priority, 0, 1, std::string(5, '\0'))));
+    ASSERT_TRUE(client.write_raw(frame_bytes(static_cast<FrameType>(0x63), 0, 1, "abc")));
+    const CallResult result = client.call("/echo/Echo", grpc_body("after"));
+    EXPECT_EQ(result.data.substr(kGrpcPrefixSize), "echo:after")
+        << "a frame this endpoint does not care about is skipped, not fatal";
+}
+
+TEST_F(Http2ServerTest, ClosesTheConnectionWhenThePeerSaysGoAway) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(make_goaway(1, FrameError::NoError, "done")));
+    EXPECT_TRUE(client.saw_eof()) << "a peer that is leaving is not kept on the books";
+}
+
+// A body is buffered per stream until the call is complete, so there has to be a ceiling.
+TEST_F(Http2ServerTest, RefusesABodyLargerThanAStreamMayCarry) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, kFlagEndHeaders, stream,
+                                             client.header_block("/echo/Echo"))));
+
+    const std::string chunk(16384, 'x');
+    std::string body;
+    for (std::size_t sent = 0; sent <= 4U * 1024U * 1024U; sent += chunk.size()) {
+        append_frame(body, FrameType::Data, 0, stream, chunk);
+    }
+    ASSERT_TRUE(client.write_raw(body));
+
+    const CallResult result = client.await_reply(stream);
+    EXPECT_TRUE(result.reset) << "the stream is dropped rather than buffered without a ceiling";
+    EXPECT_EQ(result.reset_code, static_cast<int>(FrameError::EnhanceYourCalm));
+}
+
+// A SETTINGS frame that raises the initial window applies to every stream already open.
+TEST_F(Http2ServerTest, AppliesAnInitialWindowSizeChangeToOpenStreams) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, kFlagEndHeaders, stream,
+                                             client.header_block("/echo/Echo"))));
+    ASSERT_TRUE(client.write_raw(make_settings_frame({{kSettingInitialWindowSize, 131072}}, 0)));
+
+    std::string request;
+    append_frame(request, FrameType::Data, kFlagEndStream, stream, grpc_body("wider"));
+    ASSERT_TRUE(client.write_raw(request));
+
+    const CallResult result = client.await_reply(stream);
+    EXPECT_EQ(result.data.substr(kGrpcPrefixSize), "echo:wider")
+        << "the stream opened before the SETTINGS still gets its reply";
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+TEST_F(Http2ServerTest, RefusesAContinuationWhosePaddingEatsTheBlock) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, 0, stream, "")));
+    // The padding length byte says nine, with no block bytes left behind it.
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(FrameType::Continuation, kFlagEndHeaders | kFlagPadded, stream, "\x09")));
+    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, AnswersARequestThatNeverSendsABody) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, kFlagEndHeaders | kFlagEndStream,
+                                             stream, client.header_block("/echo/Echo"))));
+
+    const CallResult result = client.await_reply(stream);
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "3")
+        << "an empty body has no five byte prefix, which is INVALID_ARGUMENT";
+    EXPECT_TRUE(result.data.empty());
+}
+
+TEST_F(Http2ServerTest, RefusesAFrameLargerThanTheAdvertisedSize) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Data, 0, 1, std::string(16385, 'x'))));
+    EXPECT_EQ(goaway_error(client), FrameError::FrameSize)
+        << "one byte over the 16 KiB this endpoint advertises";
+}
+
+// The idle clock is the only source of time on this endpoint, so it gets its own server: the
+// fixture's default is the deployment value, and a test cannot wait sixty seconds.
+TEST(Http2ServerIdleTest, ClosesAConnectionThatGoesQuiet) {
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    Http2Server::Options options;
+    options.idle_timeout_ms = 200;
+    Http2Server server(reactor, options);
+    server.route("/echo/Echo", [](const GrpcRequest& request) {
+        GrpcReply reply;
+        reply.message = request.message;
+        return reply;
+    });
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    H2Client client(server.port());
+    ASSERT_TRUE(client.handshake());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    EXPECT_TRUE(client.saw_eof()) << "a quiet connection is closed, not left parked";
+    std::size_t live = server.connection_count();
+    for (int attempt = 0; attempt < 50 && live != 0; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        live = server.connection_count();
+    }
+    EXPECT_EQ(live, 0U);
+
+    reactor.stop();
+    if (loop.joinable()) {
+        loop.join();
+    }
+    server.stop();
+}
+
+// The stream ceiling is negotiated per server, so it gets its own instance: the fixture
+// advertises the deployment value.
+TEST(Http2ServerStreamLimitTest, RefusesAStreamBeyondTheConcurrencyLimit) {
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    Http2Server::Options options;
+    options.max_concurrent_streams = 1;
+    Http2Server server(reactor, options);
+    server.route("/echo/Echo", [](const GrpcRequest& request) {
+        GrpcReply reply;
+        reply.message = request.message;
+        return reply;
+    });
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    H2Client client(server.port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t first = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, kFlagEndHeaders, first,
+                                             client.header_block("/echo/Echo"))));
+    const std::uint32_t second = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, kFlagEndHeaders, second,
+                                             client.header_block("/echo/Echo"))));
+
+    const CallResult refused = client.await_reply(second);
+    EXPECT_TRUE(refused.reset) << "the second stream is refused, not queued behind the first";
+    EXPECT_EQ(refused.reset_code, static_cast<int>(FrameError::RefusedStream));
+    EXPECT_EQ(server.error_count(), 1U);
+    EXPECT_EQ(server.connection_count(), 1U) << "refusing a stream is not a reason to hang up";
+
+    reactor.stop();
+    if (loop.joinable()) {
+        loop.join();
+    }
+    server.stop();
+}
+
+}  // namespace

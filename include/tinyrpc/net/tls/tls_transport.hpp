@@ -46,8 +46,7 @@ public:
 
     std::ptrdiff_t read(MutableBufferView destination) override {
         if (!advance_handshake()) {
-            errno = EAGAIN;
-            return -1;
+            return cannot_flow(-1);
         }
         const std::ptrdiff_t moved = session_->read(destination);
         if (moved > 0) {
@@ -65,8 +64,7 @@ public:
         if (!advance_handshake()) {
             // Nothing may go out before the handshake finished, and the rest of the
             // backlog stays in the connection until the record layer can take it.
-            errno = EAGAIN;
-            return 0;
+            return cannot_flow(0);
         }
         if (!flush_owed()) {
             return -1;
@@ -88,8 +86,7 @@ public:
     // copying the body is exactly what this path exists to avoid.
     std::ptrdiff_t write_scatter(const BufferView* parts, std::size_t count) override {
         if (!advance_handshake()) {
-            errno = EAGAIN;
-            return 0;
+            return cannot_flow(0);
         }
         if (!flush_owed()) {
             return -1;
@@ -144,9 +141,13 @@ public:
     std::string peer_identity() const { return session_->peer_identity(); }
 
 private:
-    // Drives the handshake one step. False means plaintext cannot flow yet, which the caller
-    // turns into EAGAIN rather than into a closed connection.
+    // Drives the handshake one step. False means plaintext cannot flow, either because the
+    // handshake is still in progress or because it went wrong; cannot_flow() turns the two
+    // apart for the caller.
     bool advance_handshake() {
+        if (broken_) {
+            return false;
+        }
         if (handshake_ == HandshakeStatus::Done) {
             return true;
         }
@@ -154,8 +155,26 @@ private:
             return false;
         }
         handshake_ = session_->handshake();
-        (void)flush_owed();
+        if (!flush_owed()) {
+            // The socket died while the handshake was producing bytes. Keep the verdict so
+            // every later call answers it, instead of telling the caller to try again and
+            // handing the next frame to a peer that is gone.
+            broken_ = true;
+            broken_errno_ = errno != 0 ? errno : EPIPE;
+            return false;
+        }
         return handshake_ == HandshakeStatus::Done;
+    }
+
+    // The answer while plaintext cannot flow: a socket that died is an error that reaches the
+    // connection, a handshake still in progress is "try later". `waiting` is that second answer.
+    std::ptrdiff_t cannot_flow(std::ptrdiff_t waiting) {
+        if (broken_) {
+            errno = broken_errno_;
+            return -1;
+        }
+        errno = EAGAIN;
+        return waiting;
     }
 
     // Pushes what the engine owes. False only for a broken socket: EAGAIN is "try later",
@@ -184,6 +203,9 @@ private:
     // Reused across calls so a merged record does not allocate per frame.
     Buffer scratch_;
     HandshakeStatus handshake_ = HandshakeStatus::InProgress;
+    // Set when a send failed for good, so the failure outlives the call that found it.
+    bool broken_ = false;
+    int broken_errno_ = 0;
 };
 
 // Builds the factory ConnectionManager::Options::transport_factory expects. The context is
