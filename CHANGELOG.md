@@ -247,6 +247,20 @@ numbers themselves are written down once, in
   sampler kept, so the correlation exists without an application change. Prometheus scrapes
   are untouched -- exemplars belong to OpenMetrics and the renderer still emits Prometheus
   text.
+- `scripts/tidy.sh` and `scripts/iwyu_check.sh` now refuse an analyser from a release line
+  other than the one the gates were measured against (clang-tidy 18, include-what-you-use
+  0.21) instead of judging by another rule book. `.clang-tidy` turns every check into an
+  error, so a newer clang-tidy reported hundreds of findings in code a change never
+  touched, and a newer IWYU still ships the gcc mappings the launcher demands while judging
+  by different rules — a red run that said nothing about the change under review. The
+  expected line is what Ubuntu 24.04 packages, which is what CI installs and what a
+  developer's `apt install clang-tidy-18 iwyu` gives them.
+- CI builds and runs the suite on arm64 as well, on the same terms as x86-64: every
+  toolchain and mode that runs on x86-64 runs once more on arm64. The reactor is epoll and
+  the sockets are POSIX, so arm64 is supported on the same terms as x86-64: a header one of
+  the two refuses, or an atomic that stops being lock-free on one of them, is a defect for
+  half the callers. The dependency and ccache keys name the architecture, so the two legs run
+  the same steps without handing each other object bytes.
 
 ### Changed
 - `TINYRPC_ENABLE_REFLECTION` defaults to on. The first question a new server is asked is

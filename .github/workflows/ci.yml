@@ -25,7 +25,11 @@
 # deliberate rather than accidental. The project is Linux-only: the reactor is epoll,
 # the sockets are POSIX, and conanfile.py refuses a non-Linux `os`, so a macOS or
 # Windows job could only prove that an unsupported platform stays unsupported. The
-# image is pinned to ubuntu-24.04 instead of -latest because the checks are measured
+# same distribution ships the same packages for arm64, so both Linux architectures are
+# supported and both are built: arm64 is a leg of the `test` matrix rather than a job
+# of its own, so the two architectures are listed side by side and named by the
+# architecture they run on. The image is
+# pinned to ubuntu-24.04 instead of -latest because the checks are measured
 # against the versions it ships (clang 18, clang-tidy 18, iwyu 0.21); moving the
 # distro or a self-hosted runner breaks every package name here at once, and that is
 # why the names live in one file rather than in twelve jobs.
@@ -152,9 +156,22 @@ jobs:
           echo "checking ${#files[@]} file(s)"
           clang-format-18 --dry-run -Werror "${files[@]}"
 
+  # Both Linux architectures, the same matrix on each. arm64 is a supported platform on the same
+  # terms as x86-64 rather than a platform this happens to work on: an inline function or a
+  # header that only one of the two accepts is a defect for half the people who would link the
+  # library, and a `std::atomic` whose lock-free property differs between them changes a hot
+  # path's cost. Every combination therefore runs twice, once per architecture, and the job name
+  # says which one it ran on.
+  #
+  # Six combinations and not one: a sanitizer is a property of the architecture as much as of the
+  # compiler -- alignment, the atomics a lock-free queue leans on and the timing TSAN judges all
+  # differ between the two -- so "it builds on arm64" is not the same claim as "it builds and
+  # passes on arm64". A separate `test-arm` job was the alternative and it made the second
+  # architecture look like an appendix: it restated checkout, install and build, and it could not
+  # express a matrix at all.
   test:
-    name: ${{ matrix.toolchain }} / ${{ matrix.mode }}
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.toolchain }} / ${{ matrix.mode }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     needs: [changes]
     # ccache is configured here rather than in scripts/build.sh: the script stays usable
@@ -183,13 +200,29 @@ jobs:
       matrix:
         # The library is header-only, so a header that only GCC accepts is a
         # defect for half the users; both compilers run every mode.
-        toolchain: [gcc, clang]
+        #
         # ASAN and UBSAN compose in one binary, which is how the fuzz mode has always
         # built and what proj.rules allows, so they are one mode: six jobs carry the
         # same four variants that used to need eight. The tests inside every mode run
         # in parallel (scripts/build.sh), and TSAN stays on its own because it is the
         # one sanitizer that cannot be combined with ASAN.
+        #
+        # `arch` is crossed with the other two axes rather than appended to it: the
+        # label picks the runner through the include list below, and every combination
+        # is a leg on both architectures. A sanitizer run is the one that catches an
+        # atomic that stops being lock-free on arm64 or a `char` signedness assumption in
+        # a decoder, so "the same matrix on each" is the claim worth making.
+        toolchain: [gcc, clang]
         mode: [release, san, tsan]
+        arch: [x86-64, arm64]
+        # An include entry is merged into the combinations whose keys it agrees with, so
+        # this maps the label to its runner without listing twelve legs by hand; adding an
+        # architecture is one more pair here plus one more label above.
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -200,7 +233,17 @@ jobs:
           # util-linux is what `setarch -R` comes from, and TSAN is unusable
           # without it on current kernels. ccache is what makes the second build of a
           # commit a link instead of eighty compiles.
+          #
+          # The list is the same on both architectures: the arm64 image answers to the
+          # same package names, which is why the action needed no arm64 branch and why
+          # the arm64 legs need no list of their own.
           packages: g++ clang cmake make util-linux ccache
+
+      # Both cache keys carry `matrix.arch`, and that is not a detail: an entry holds object
+      # bytes, `runner.os` is `Linux` on both architectures, and a key without the label
+      # would hand an arm64 leg a tree configured by an x86-64 one -- a FetchContent
+      # subbuild records the absolute paths of the machine that produced it, so the restore
+      # would look successful and then refetch.
 
       # The fetched test dependency is small, but it is fetched over the network on
       # every run; keeping the source tree of a completed fetch removes that from
@@ -215,9 +258,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/${{ matrix.toolchain }}/${{ matrix.mode }}/_deps
-          key: deps-${{ runner.os }}-${{ matrix.toolchain }}-${{ matrix.mode }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          key: deps-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ matrix.mode }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
           restore-keys: |
-            deps-${{ runner.os }}-${{ matrix.toolchain }}-${{ matrix.mode }}-
+            deps-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ matrix.mode }}-
 
       # A warm compiler cache is the difference between a repeat build and a link. Every
       # mode compiles the same eighty-odd units and a pull request usually changes a
@@ -233,9 +276,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ matrix.toolchain }}-${{ matrix.mode }}-v1-${{ github.sha }}
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ matrix.mode }}-v1-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-${{ matrix.toolchain }}-${{ matrix.mode }}-v1-
+            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ matrix.mode }}-v1-
 
       - name: Build and test
         if: needs.changes.outputs.code == 'true'
@@ -266,7 +309,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-${{ matrix.toolchain }}-${{ matrix.mode }}-v1-${{ github.sha }}
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ matrix.mode }}-v1-${{ github.sha }}
 
       # The hit rate is the number that decides whether the cache earns its place, so it
       # is printed on every run instead of living in a dashboard nobody opens. It runs

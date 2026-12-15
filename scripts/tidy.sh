@@ -117,6 +117,27 @@ if ! command -v "${TIDY}" >/dev/null 2>&1; then
     exit 2
 fi
 
+# The verdict is the gate only when it comes from the line the gate was measured
+# against. A newer clang-tidy adds checks the tree has never been judged by, and
+# .clang-tidy turns every one of them into an error, so a newer binary reports
+# hundreds of findings in code the change never touched: the run looks red while
+# saying nothing about the pull request. Ubuntu 24.04 packages that line as
+# clang-tidy-18, which is the binary ci.yml drives, so another line is refused
+# here rather than used to judge by another rule book.
+expected_series=18
+reported_version="$("${TIDY}" --version 2>/dev/null |
+    sed -n 's/^.*LLVM version \([0-9][0-9.]*\).*$/\1/p' | head -1)"
+case "${reported_version}" in
+    "${expected_series}".*) ;;
+    *)
+        echo "tidy: ${TIDY} is not the ${expected_series} line this gate is measured against" >&2
+        echo "tidy: it reports: ${reported_version:-<no LLVM version>}" >&2
+        echo "tidy: apt install clang-tidy-${expected_series} and then run" >&2
+        echo "tidy: TIDY=clang-tidy-${expected_series} scripts/tidy.sh" >&2
+        exit 2
+        ;;
+esac
+
 # The tests are part of the subject: they include the public headers, which is how
 # a header-only library gets analysed at all. What the run needs from the build is
 # narrower than a build: the compile database, which configure writes, and the IDL

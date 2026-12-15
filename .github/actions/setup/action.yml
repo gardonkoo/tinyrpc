@@ -4,7 +4,9 @@ description: >-
   403 often enough that `apt-get update` exits 100 before a package is fetched, so
   they are dropped first and the rest of the index is tolerated: the Ubuntu lists
   arrive first, so an install still works, and a genuinely broken index fails
-  loudly at the install instead of here.
+  loudly at the install instead of here. The package names are the same on both
+  runner architectures, so this action needs no arm64 branch: which versions are
+  installed is a property of the image, not of the machine under it.
 
 inputs:
   packages:

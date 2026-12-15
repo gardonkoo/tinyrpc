@@ -36,6 +36,24 @@ if [ -z "${IWYU_BIN}" ]; then
     exit 2
 fi
 
+# The mapping set is not the only thing that decides what this gate reports: a
+# newer include-what-you-use still ships gcc.stl.headers.imp and gcc.symbols.imp
+# while judging by a rule book the tree has never been measured against, so the
+# file checks below cannot catch it. Ubuntu 24.04 packages the 0.21 line, which is
+# what ci.yml installs, so another line is refused here rather than analysed with.
+expected_series=0.21
+reported_version="$("${IWYU_BIN}" --version 2>/dev/null |
+    sed -n 's/^include-what-you-use \([0-9][0-9.]*\).*$/\1/p' | head -1)"
+case "${reported_version}" in
+    "${expected_series}" | "${expected_series}".*) ;;
+    *)
+        echo "iwyu: ${IWYU_BIN} is not the ${expected_series} line this gate is measured against" >&2
+        echo "iwyu: it reports: ${reported_version:-<no version>}" >&2
+        echo "iwyu: Ubuntu 24.04 packages 0.21 as iwyu; point IWYU_BIN at that binary" >&2
+        exit 2
+        ;;
+esac
+
 if [ -z "${IWYU_MAPPING_DIR:-}" ]; then
     IWYU_MAPPING_DIR="$(cd "$(dirname "${IWYU_BIN}")/../share/include-what-you-use" 2>/dev/null && pwd || true)"
 fi
