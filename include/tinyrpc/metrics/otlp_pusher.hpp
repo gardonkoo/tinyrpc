@@ -19,6 +19,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_client.hpp"
+#include "tinyrpc/metrics/exemplar.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/util/json_text.hpp"
 
@@ -49,11 +50,15 @@ inline void append_double(std::string& out, double value) {
     }
 }
 
-// Epoch nanoseconds from the system clock, the unit every OTLP timestamp is in.
-inline std::uint64_t now_unix_nanoseconds() noexcept {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                          std::chrono::system_clock::now().time_since_epoch())
-                                          .count());
+// Lowercase hex, which is how the OTLP JSON mapping spells the byte fields a collector decodes
+// as ids -- the same spelling the trace exporter uses, because both are read by the same
+// protobuf message.
+inline void append_lower_hex(std::string& out, const std::uint8_t* bytes, std::size_t count) {
+    char pair[3];
+    for (std::size_t index = 0; index < count; ++index) {
+        std::snprintf(pair, sizeof(pair), "%02x", bytes[index]);
+        out += pair;
+    }
 }
 
 // The attribute list every data point starts with. An unlabeled series still has to write an
@@ -65,6 +70,49 @@ inline void append_attributes(std::string& out, const Registry::Sample& sample) 
             out += ',';
         }
         append_attribute(out, sample.labels[index].first, sample.labels[index].second);
+    }
+    out += ']';
+}
+
+// The Exemplar messages of one data point, or nothing at all: the field is optional in the
+// protocol, and an untraced deployment should not pay an empty array per series.
+//
+// `filteredAttributes` is left out on purpose -- nothing is filtered, because the exemplar is
+// the whole label set of the series it sits next to, and repeating it would double the payload
+// of every push. The value goes out on the same arm the data point itself uses: asInt for a
+// counter's increment, asDouble for a histogram's seconds or a gauge's value.
+inline void append_exemplars(std::string& out, const Registry::Sample& sample) {
+    if (sample.exemplars.empty()) {
+        return;
+    }
+    out += R"(,"exemplars":[)";
+    for (std::size_t index = 0; index < sample.exemplars.size(); ++index) {
+        const Exemplar& exemplar = sample.exemplars[index];
+        if (index != 0) {
+            out += ',';
+        }
+        out += '{';
+        out += R"("timeUnixNano":)";
+        json_text::append_uint64_as_string(out, exemplar.time_unix_ns);
+        if (sample.type == Registry::Type::Counter) {
+            out += R"(,"asInt":)";
+            json_text::append_uint64_as_string(out, exemplar.delta);
+        } else {
+            out += R"(,"asDouble":)";
+            append_double(out, exemplar.value);
+        }
+        // Big endian, the order the field has on the wire: an id written little endian would
+        // decode into a different span and the link would open the wrong trace.
+        std::uint8_t span_bytes[8];
+        for (std::size_t byte = 0; byte < sizeof(span_bytes); ++byte) {
+            span_bytes[byte] =
+                static_cast<std::uint8_t>((exemplar.context.span_id >> (8 * (7 - byte))) & 0xFFU);
+        }
+        out += R"(,"spanId":")";
+        append_lower_hex(out, span_bytes, sizeof(span_bytes));
+        out += R"(","traceId":")";
+        append_lower_hex(out, exemplar.context.trace_id.data(), exemplar.context.trace_id.size());
+        out += R"("})";
     }
     out += ']';
 }
@@ -92,6 +140,7 @@ inline void append_number_point(std::string& out, const Registry::Sample& sample
         out += R"(,"asDouble":)";
         append_double(out, sample.gauge);
     }
+    append_exemplars(out, sample);
     out += '}';
 }
 
@@ -122,7 +171,9 @@ inline void append_histogram_point(std::string& out, const Registry::Sample& sam
         }
         append_double(out, kDefaultHistogramBounds[index]);
     }
-    out += "]}";
+    out += ']';
+    append_exemplars(out, sample);
+    out += '}';
 }
 
 }  // namespace detail
@@ -139,6 +190,10 @@ inline void append_histogram_point(std::string& out, const Registry::Sample& sam
 // `start_time_unix_nano` is therefore the moment the exporter started rather than the moment
 // the series was created -- the registry does not track that, and the difference only matters
 // to a collector that computes rates over a window it chooses itself.
+//
+// A data point carries its exemplars when the registry was fed trace contexts, which is what
+// turns a spike in a latency chart into a link to one of the requests behind it. One per
+// histogram bucket, so the slow tail keeps its own link even while most traffic is fast.
 inline std::string encode_otlp_metrics_json(const std::vector<Registry::Sample>& samples,
                                             std::string_view service_name,
                                             std::uint64_t start_unix_nano,

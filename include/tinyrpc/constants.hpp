@@ -491,6 +491,12 @@ inline constexpr std::size_t METRICS_MAX_LABEL_COUNT = 16;
 inline constexpr std::size_t METRICS_MAX_METRIC_COUNT = 4096;
 inline constexpr std::size_t METRICS_MAX_NAME_LENGTH = 128;
 inline constexpr std::size_t METRICS_MAX_HELP_LENGTH = 256;
+// Exemplars kept per series: one per histogram bucket, one for a counter or a gauge, whose
+// data point has nothing to bucket. Per bucket because a burst of fast requests must not evict
+// the one slow request an operator would want to open a trace for, and a bucket is the
+// granularity a latency chart already has. Storage is allocated on the first traced
+// observation, so a series that never sees a trace pays a pointer and nothing else.
+inline constexpr std::size_t METRICS_MAX_EXEMPLARS_PER_SERIES = 22;
 
 // How often a pushed deployment sends the registry to a collector. The OpenTelemetry SDKs
 // default a periodic metric reader to sixty seconds, and a collector's own default scrape
