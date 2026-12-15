@@ -137,6 +137,40 @@ numbers themselves are written down once, in
   with `INVALID_ARGUMENT` and the previous table keeps serving. `AdminServerOptions::auth_token`
   remains as one identity named `default` with the `admin` role; setting both it and
   `identities` makes `start()` refuse.
+- gRPC over HTTP/2 (`include/tinyrpc/http2`): a service implemented for the native protocol
+  is reachable from `grpcurl`, from Envoy or a service mesh, and from any of the language
+  SDKs -- the clients the native protocol never covered. `http2/frame.hpp` is the frame
+  layer as pure functions over bytes: the nine byte header, SETTINGS with its six
+  identifiers and the five entry table this endpoint advertises (server push off, table
+  size, stream cap, frame size, header list size), WINDOW_UPDATE, RST_STREAM, PING, GOAWAY
+  with a debugging string capped at 256 bytes, and the padding and priority prefixes a
+  HEADERS fragment may carry. `http2/hpack.hpp` is RFC 7541: the decoder implements all
+  four field representations, the dynamic table with its eviction and the size update a peer
+  may send, and Huffman coded strings, which is what a grpcurl or Go client sends and
+  therefore not optional; the encoder writes literals without indexing and only indexes the
+  static table, so nothing it emits can grow a peer's table. A header list is bounded by
+  `HTTP2_MAX_HEADER_LIST_SIZE` after decoding rather than before, because the peer chooses
+  the compression ratio and only the expanded size means anything. `http2/grpc.hpp` carries
+  the five byte length prefix, the sixteen statuses, the `ErrorCode` to status mapping, and
+  the `grpc-status` / `grpc-message` trailer pair with a message folded to printable ASCII
+  and capped at 128 bytes. `http2/server.hpp` is the endpoint: h2c by preface detection,
+  SETTINGS acknowledged and applied (including a changed `INITIAL_WINDOW_SIZE` applied to
+  the streams already open), PING echoed, HEADERS reassembled across CONTINUATION, the
+  message decoded from DATA, the handler called once the message is whole, the reply written
+  as HEADERS, DATA and a trailing HEADERS, Trailers-Only for a call refused before it
+  produces a message, and `415` for a request whose `content-type` is not gRPC. Flow control
+  is respected in both directions: credit is returned for every DATA frame consumed, and a
+  reply larger than the peer's window is held per stream and released by WINDOW_UPDATE in
+  frames no larger than the peer's `SETTINGS_MAX_FRAME_SIZE`. A connection that neither side
+  speaks on for `Options::idle_timeout_ms` (60 seconds by default) is closed, swept against
+  the timestamp of the last byte it moved once per `TIMER_WHEEL_TICK_MS`, so a client that
+  vanished cannot hold a slot for the life of the process.
+- Six error codes for the HTTP/2 layer, so a failure in it reads as itself in a log instead
+  of `UNKNOWN_ERROR`: `HTTP2_MALFORMED_FRAME` (220), `HTTP2_PROTOCOL_ERROR` (221),
+  `HTTP2_COMPRESSION_ERROR` (222), `HTTP2_STREAM_ERROR` (223), `GRPC_INVALID_MESSAGE` (224)
+  and `GRPC_UNSUPPORTED_CONTENT_TYPE` (225), with `TRUNCATED` now mapping to
+  `INVALID_ARGUMENT` on the gRPC side because a body that stops inside its own prefix is the
+  caller's fault.
 
 ### Changed
 - `DnsRegistry::snapshot()` answers the table as of the last poll instead of re-resolving on
@@ -236,6 +270,12 @@ numbers themselves are written down once, in
   and a stream message that carries routing all close the connection, while a
   `STREAM_MESSAGE`, `STREAM_END`, `STREAM_WINDOW_UPDATE` or `STREAM_CANCEL` for an id
   that was never opened is dropped and the session keeps serving.
+
+- `TlsTransport` answered "try later" for a socket that had already died. A send failure
+  while the handshake was producing bytes was dropped instead of being recorded, so the
+  connection kept its write interest and handed the next frame to the same dead peer. The
+  failure and its `errno` are now kept, and every later `read()`, `write()` and
+  `write_scatter()` reports it as an error rather than as back pressure.
 
 ## [0.9.0] - 2026-12-14
 

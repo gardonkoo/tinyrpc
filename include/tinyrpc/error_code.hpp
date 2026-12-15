@@ -116,6 +116,25 @@ enum class ErrorCode : std::uint16_t {
     HTTP_PROTOCOL_UNSUPPORTED = 216,
     HTTP_PARTIAL_RESPONSE = 217,
     HTTP_MALFORMED_RESPONSE = 218,
+
+    // HTTP/2 and gRPC interop errors.
+    // A frame the protocol does not allow: a bad length, a stream id in a frame that
+    // cannot carry one, a padding field longer than the payload.
+    HTTP2_MALFORMED_FRAME = 220,
+    // The peer broke a connection level rule -- a missing or wrong preface, a
+    // CONTINUATION that does not follow its HEADERS, a settings ack carrying a payload.
+    HTTP2_PROTOCOL_ERROR = 221,
+    // The HPACK block could not be decoded: a bad index, a truncated string, a Huffman
+    // code that never resolves into a symbol.
+    HTTP2_COMPRESSION_ERROR = 222,
+    // A frame arrived for a stream that is not open, or a stream was reset by the peer.
+    HTTP2_STREAM_ERROR = 223,
+    // The five byte gRPC prefix described a message this endpoint cannot accept: a
+    // compressed flag it does not decode, or a length past the message budget.
+    GRPC_INVALID_MESSAGE = 224,
+    // The request named a path but not `application/grpc`, so it is an HTTP request to
+    // a gRPC service and is answered with 415 instead of a status code.
+    GRPC_UNSUPPORTED_CONTENT_TYPE = 225,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -250,6 +269,18 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "HTTP_PARTIAL_RESPONSE";
         case ErrorCode::HTTP_MALFORMED_RESPONSE:
             return "HTTP_MALFORMED_RESPONSE";
+        case ErrorCode::HTTP2_MALFORMED_FRAME:
+            return "HTTP2_MALFORMED_FRAME";
+        case ErrorCode::HTTP2_PROTOCOL_ERROR:
+            return "HTTP2_PROTOCOL_ERROR";
+        case ErrorCode::HTTP2_COMPRESSION_ERROR:
+            return "HTTP2_COMPRESSION_ERROR";
+        case ErrorCode::HTTP2_STREAM_ERROR:
+            return "HTTP2_STREAM_ERROR";
+        case ErrorCode::GRPC_INVALID_MESSAGE:
+            return "GRPC_INVALID_MESSAGE";
+        case ErrorCode::GRPC_UNSUPPORTED_CONTENT_TYPE:
+            return "GRPC_UNSUPPORTED_CONTENT_TYPE";
     }
     return "UNKNOWN_ERROR";
 }

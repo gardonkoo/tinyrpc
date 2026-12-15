@@ -394,6 +394,41 @@ inline constexpr std::uint32_t HTTP_KEEP_ALIVE_TIMEOUT_SECONDS = 10;
 inline constexpr std::size_t HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION = 1000;
 
 // ---------------------------------------------------------------------------
+// HTTP/2 and gRPC interop limits
+// ---------------------------------------------------------------------------
+// Largest frame payload a peer may send. The protocol's own default: a frame above
+// it is a FRAME_SIZE_ERROR rather than something to buffer and look at.
+inline constexpr std::uint32_t HTTP2_MAX_FRAME_SIZE = 16'384;
+// We advertise this in SETTINGS and accept nothing larger. One setting is six bytes,
+// so a settings frame at the default size holds 2730 of them; a peer that sends more
+// than this is not configuring anything a server understands.
+inline constexpr std::size_t HTTP2_MAX_SETTINGS_COUNT = 64;
+// Decoded header list a request may carry. A grpcurl request is about 300 bytes; this
+// leaves room for a long :path, a large bearer token and a couple of trace headers
+// while still bounding what one peer can make the decoder allocate.
+inline constexpr std::size_t HTTP2_MAX_HEADER_LIST_SIZE = 16U * 1024U;
+inline constexpr std::size_t HTTP2_MAX_HEADER_COUNT = 64;
+// The HPACK decoder's dynamic table, in bytes. The RFC's default, and the value we
+// put in SETTINGS: a client that indexes aggressively sizes its table to this.
+inline constexpr std::size_t HTTP2_HEADER_TABLE_SIZE = 4U * 1024U;
+// Header block fragments one request may span. A block is allowed to cross as many
+// CONTINUATION frames as it needs; a client that needs more than this is streaming a
+// header set, not naming a method.
+inline constexpr std::size_t HTTP2_MAX_CONTINUATION_COUNT = 16;
+// Streams one connection may have open at a time, advertised in SETTINGS. gRPC clients
+// multiplex per connection, and 64 concurrent calls is what the RPC server already
+// allows in flight on one connection.
+inline constexpr std::size_t HTTP2_MAX_CONCURRENT_STREAMS = 64;
+// Request body one stream may receive before it is reset with ENHANCE_YOUR_CALM. A gRPC
+// unary message is length prefixed inside one DATA stream, so this bounds one call.
+inline constexpr std::size_t HTTP2_MAX_STREAM_BODY_SIZE = 4U * 1024U * 1024U;
+// Largest gRPC message, the payload behind the five byte prefix. Kept under the stream
+// budget so a message that fits the prefix always fits the stream.
+inline constexpr std::size_t GRPC_MAX_MESSAGE_SIZE = 4U * 1024U * 1024U;
+// Idle gap after which a connection with no open stream is closed.
+inline constexpr std::uint32_t HTTP2_IDLE_TIMEOUT_SECONDS = 60;
+
+// ---------------------------------------------------------------------------
 // Runtime component limits
 // ---------------------------------------------------------------------------
 inline constexpr std::size_t LOG_RING_BUFFER_CAPACITY = 8192;  // power of two
