@@ -1,0 +1,41 @@
+# vcpkg overlay port
+
+This directory is an **overlay port**, not a port tree entry. It builds the checkout it sits
+in, and is meant to be used from a clone:
+
+```sh
+vcpkg install tinyrpc --overlay-ports=path/to/tinyrpc/vcpkg/ports
+```
+
+## Why an overlay rather than a registry entry
+
+A registry port downloads a release archive and pins its SHA512. This project has no release
+tag yet, so a portfile written that way would name a tag that does not exist and fail to
+install. The portfile therefore points `SOURCE_PATH` at the repository root; when the first
+tag is cut, replacing that line with `vcpkg_from_github(...)` and its SHA512 is the only
+change needed, and the rest of the file — the options, the feature mapping, the config
+fixup — stays as it is.
+
+## Features
+
+| feature | what it adds | dependencies |
+| --- | --- | --- |
+| *(none)* | the header core: `tinyrpc::tinyrpc` | — |
+| `compression` | `tinyrpc::compress` — zstd, gzip, lz4 | `zlib`, `zstd`, `lz4` |
+| `tls` | `tinyrpc::tls` — OpenSSL and mbedTLS backends | `openssl`, `mbedtls` |
+
+```sh
+vcpkg install "tinyrpc[compression,tls]" --overlay-ports=path/to/tinyrpc/vcpkg/ports
+```
+
+Both features are off by default for the same reason they are off in the CMake project: the
+core is a header-only library with no dependencies, and a consumer that never compresses or
+speaks TLS should not pay for either.
+
+## What the port relies on
+
+`TINYRPC_DEPS_USE_SYSTEM=ON` is what makes this a vcpkg package rather than a source build:
+with it, the project resolves zlib, zstd, lz4, OpenSSL and mbedTLS through `find_package`
+instead of fetching pinned sources, so the vcpkg graph decides the versions. The same switch
+is what `scripts/check_system_deps.sh` gates in CI, which is why this port does not carry its
+own (untested) build recipe.

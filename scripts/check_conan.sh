@@ -117,4 +117,100 @@ if [ -n "${libraries}" ]; then
     fail "header-only package carries libraries:"$'\n'"${libraries}"
 fi
 
-echo "check_conan: tinyrpc/${version} packages, installs and compiles"
+echo "check_conan: tinyrpc/${version} packages, installs and compresses"
+
+# The components are a package shape of their own, and the recipe reaches them through
+# options. Compression is the one built here: TLS is the same path through the same code,
+# but it costs a full OpenSSL build that the `tls` job and check_components.sh already pay
+# for, and a gate that duplicates a ten-minute build to re-test the same recipe lines is a
+# gate people start skipping.
+echo "check_conan: creating tinyrpc/${version} with compression=True"
+"${conan}" create "${root}" --build=missing -o "tinyrpc/*:compression=True"
+
+component_consumer="${work}/consumer-components"
+mkdir -p "${component_consumer}"
+cat > "${component_consumer}/conanfile.txt" <<EOF
+[requires]
+tinyrpc/${version}
+
+[options]
+tinyrpc/*:compression=True
+
+[generators]
+CMakeDeps
+CMakeToolchain
+EOF
+
+cat > "${component_consumer}/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.20)
+project(component_consumer LANGUAGES CXX)
+
+# The component target, not just the archive: a package that carries `libtinyrpc_compress.a`
+# but never names `tinyrpc::compress` is one a consumer cannot link what it asked for. The
+# CMake gates ask for it through `COMPONENTS`, which is the project's own config file; here
+# the target name is the assertion, because Conan generates the config file and the question
+# this check answers is whether the recipe describes the same components.
+find_package(tinyrpc CONFIG REQUIRED)
+if(NOT TARGET tinyrpc::compress)
+    message(FATAL_ERROR "the Conan package does not offer tinyrpc::compress")
+endif()
+
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE tinyrpc::tinyrpc tinyrpc::compress)
+CMAKE
+
+cat > "${component_consumer}/main.cpp" <<'CPP'
+#include <cstddef>
+#include <cstdio>
+#include <string>
+
+#include "tinyrpc/codec/compression.hpp"
+#include "tinyrpc/compress/registry.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/version.hpp"
+
+int main() {
+    std::string payload(4096, 'x');
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>('a' + (i % 26));
+    }
+    const tinyrpc::BufferView view(payload.data(), payload.size());
+    for (const auto& provider : tinyrpc::compress::providers()) {
+        auto compressor = tinyrpc::compress::make_compressor(provider.name, provider.level_min);
+        if (!compressor) {
+            std::fprintf(stderr, "%s missing\n", std::string(provider.name).c_str());
+            return 1;
+        }
+        tinyrpc::Buffer packed;
+        if (!compressor->compress(view, packed)) {
+            return 2;
+        }
+        tinyrpc::Buffer restored;
+        if (!compressor->decompress(packed.view(), payload.size(), restored)) {
+            return 3;
+        }
+        if (restored.size() != payload.size()) {
+            return 4;
+        }
+    }
+    std::printf("tinyrpc %s with %zu compressors\n", TINYRPC_VERSION_STRING,
+                tinyrpc::compress::providers().size());
+    return 0;
+}
+CPP
+
+"${conan}" install "${component_consumer}" --output-folder="${component_consumer}/build" --build=missing
+cmake -S "${component_consumer}" -B "${component_consumer}/build" \
+    -DCMAKE_TOOLCHAIN_FILE="${component_consumer}/build/conan_toolchain.cmake" \
+    -DCMAKE_PREFIX_PATH="${component_consumer}/build" \
+    -DCMAKE_BUILD_TYPE=Release
+cmake --build "${component_consumer}/build" -j "$(nproc 2>/dev/null || echo 2)"
+component_output="$("${component_consumer}/build/consumer")"
+echo "check_conan: component consumer says: ${component_output}"
+case "${component_output}" in
+    *"3 compressors"*) ;;
+    *) fail "the component consumer did not see every compressor: ${component_output}" ;;
+esac
+
+echo "check_conan: tinyrpc/${version} carries its components when asked"

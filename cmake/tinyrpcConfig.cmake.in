@@ -6,6 +6,30 @@
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
 
+# The optional components this package was configured with.
+#
+# `check_required_components` at the bottom turns these into behaviour: a consumer asking
+# for `find_package(tinyrpc COMPONENTS tls)` on a core-only package fails here, at
+# configure time, with a message naming the component — instead of failing at link time
+# with an unresolved symbol table. The backend flags are not components of their own: they
+# exist so the vendored-link file knows which crypto libraries to resolve.
+set(tinyrpc_compression_FOUND @TINYRPC_COMPONENT_COMPRESSION@)
+set(tinyrpc_tls_FOUND @TINYRPC_COMPONENT_TLS@)
+set(tinyrpc_tls_openssl_FOUND @TINYRPC_BACKEND_OPENSSL@)
+set(tinyrpc_tls_mbedtls_FOUND @TINYRPC_BACKEND_MBEDTLS@)
+
+if(tinyrpc_compression_FOUND OR tinyrpc_tls_FOUND)
+    # Defines the tinyrpc::vendor_* names the component targets link through. It has to
+    # come before the targets file, and it clears tinyrpc_vendored_ok when a package would
+    # need a dependency the host does not have — a package whose archives are resolvable
+    # only on the machine that built it is worse than a package that says no.
+    include("${CMAKE_CURRENT_LIST_DIR}/tinyrpcVendored.cmake")
+    if(NOT tinyrpc_vendored_ok)
+        set(tinyrpc_FOUND FALSE)
+        return()
+    endif()
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/tinyrpcTargets.cmake")
 
 check_required_components(tinyrpc)

@@ -45,6 +45,84 @@ set(TINYRPC_LZ4_SHA256
 option(TINYRPC_DEPS_USE_MIRROR
        "Fetch googletest from the gitcode mirror instead of github.com" OFF)
 
+# TINYRPC_DEPS_USE_SYSTEM: take the optional components' third-party libraries from the
+# environment instead of fetching pinned sources.
+#
+# This is the packager's switch, not a consumer convenience. A distribution package, a
+# Conan or vcpkg port and an air-gapped build all need the same three things: no network
+# at configure time, the dependency versions the packaging system already decided on, and
+# a link line that names libraries the runtime already has. Fetching is right for a
+# developer and wrong for every one of those, so the choice is a switch rather than a
+# rewrite of this file.
+#
+# Fallbacks rather than hard failures on `find_package(... CONFIG)`: Ubuntu 24.04's
+# libzstd-dev ships no CMake config at all, and a packager should not have to know which
+# of its dependencies happen to export one. Each resolver therefore tries the config
+# package first and then falls back to header + archive lookup.
+option(TINYRPC_DEPS_USE_SYSTEM
+       "Resolve zlib/zstd/lz4/OpenSSL/mbedTLS with find_package instead of fetching them" OFF)
+
+# Records the archive a fetched library produced, so the install rules can bundle it.
+# Empty in system mode: those archives belong to the packaging system, not to this build.
+#
+# A cache entry rather than only PARENT_SCOPE: the recorder is called from inside the fetch
+# functions, so its parent is that function and not the top-level CMakeLists that installs
+# from this value. Reaching up a fixed number of frames would break the next time one is
+# added; cache scope is where "the configure phase decided this" already lives.
+function(tinyrpc_record_vendor_archive variable path)
+    set(${variable} "${path}" CACHE INTERNAL "Vendored archive recorded during configure" FORCE)
+    set(${variable} "${path}" PARENT_SCOPE)
+endfunction()
+
+# Wraps an already-resolved library in a target this tree owns, so every call site links
+# one name (`tinyrpc::zstd_static` and friends) whether it came from a fetch or from the
+# environment. An imported target cannot be aliased directly on every CMake version this
+# project supports, and a wrapper costs one interface target.
+function(tinyrpc_wrap_system_library our_name system_target)
+    # The namespaced spelling cannot be a target name, so `tinyrpc::openssl_static` wraps
+    # `tinyrpc_openssl_static_imported`: the `::` is what makes a name an alias for CMake,
+    # and a real target that merely looks like one is an error at add_library.
+    string(REPLACE "::" "_" _wrapper "${our_name}_imported")
+    add_library(${_wrapper} INTERFACE)
+    target_link_libraries(${_wrapper} INTERFACE ${system_target})
+    add_library(${our_name} ALIAS ${_wrapper})
+endfunction()
+
+# Adds a fetched subproject without letting its install rules reach our prefix.
+#
+# zstd, zlib and mbedTLS ship `install(...)` of their own, and a subproject added with
+# FetchContent_MakeAvailable inherits this build's CMAKE_INSTALL_PREFIX: a plain
+# `cmake --install` of tinyrpc would then drop zstd.h into the consumer's include/ and a
+# zstdConfig.cmake into its lib/cmake/. That is somebody else's package leaking out of
+# ours, and it stays silent until it shadows the consumer's own copy.
+# CMAKE_SKIP_INSTALL_RULES is not the answer: CMake still emits the
+# `include(.../cmake_install.cmake)` line for the subdirectory, and the install step then
+# fails on the file it did not generate.
+#
+# So the destinations are redirected, and the variables are directory scoped: the
+# subproject inherits these values, the root CMakeLists — where they still hold `include`
+# and `lib` — installs the real package. Archives and data go to a staging directory inside
+# the build tree. Headers stay *relative* on purpose: zstd passes the include destination to
+# `install(TARGETS ... INCLUDES DESTINATION ...)`, and an absolute path there is a build-tree
+# path in an exported interface, which CMake rejects at generate time. They land in
+# `lib/tinyrpc/vendor/include` instead — inside the package, and nowhere a consumer's
+# include path reaches. The archives this tree actually links are installed by absolute name
+# further down, not through these rules.
+#
+# This only reaches dependencies that use the GNUInstallDirs variables. zlib has install
+# variables of its own (redirected in its fetch), lz4 has no install rules because its
+# sources are compiled here, and mbedTLS hardcodes `include/mbedtls` — that one is switched
+# off with the library's own `INSTALL_MBEDTLS_HEADERS`.
+function(tinyrpc_fetch_dependency name)
+    set(_staging "${CMAKE_CURRENT_BINARY_DIR}/${name}-staging")
+    set(CMAKE_INSTALL_BINDIR "${_staging}/bin")
+    set(CMAKE_INSTALL_LIBDIR "${_staging}/lib")
+    set(CMAKE_INSTALL_INCLUDEDIR "lib/tinyrpc/vendor/include")
+    set(CMAKE_INSTALL_DATADIR "${_staging}/share")
+    set(CMAKE_INSTALL_DOCDIR "${_staging}/share/doc")
+    FetchContent_MakeAvailable(${name})
+endfunction()
+
 # Fetches googletest and exposes GTest::gtest_main and GTest::gmock_main.
 function(tinyrpc_fetch_googletest)
     if(TARGET GTest::gtest_main AND TARGET GTest::gmock_main)
@@ -104,6 +182,29 @@ function(tinyrpc_fetch_zstd)
         return()
     endif()
 
+    if(TINYRPC_DEPS_USE_SYSTEM)
+        find_package(zstd CONFIG QUIET)
+        foreach(_zstd_candidate zstd::libzstd_static zstd::libzstd_shared zstd::libzstd)
+            if(TARGET ${_zstd_candidate})
+                tinyrpc_wrap_system_library(tinyrpc::zstd_static ${_zstd_candidate})
+                return()
+            endif()
+        endforeach()
+        find_path(TINYRPC_ZSTD_INCLUDE_DIR NAMES zstd.h)
+        find_library(TINYRPC_ZSTD_LIBRARY NAMES zstd libzstd)
+        if(NOT TINYRPC_ZSTD_INCLUDE_DIR OR NOT TINYRPC_ZSTD_LIBRARY)
+            message(FATAL_ERROR
+                "TINYRPC_DEPS_USE_SYSTEM=ON could not find zstd. Install the development "
+                "package (Debian/Ubuntu: libzstd-dev) or turn the switch off to fetch it.")
+        endif()
+        add_library(tinyrpc_zstd_system STATIC IMPORTED GLOBAL)
+        set_target_properties(tinyrpc_zstd_system PROPERTIES
+            IMPORTED_LOCATION "${TINYRPC_ZSTD_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${TINYRPC_ZSTD_INCLUDE_DIR}")
+        tinyrpc_wrap_system_library(tinyrpc::zstd_static tinyrpc_zstd_system)
+        return()
+    endif()
+
     set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
     set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
     set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
@@ -131,7 +232,7 @@ function(tinyrpc_fetch_zstd)
             SOURCE_SUBDIR build/cmake)
     endif()
 
-    FetchContent_MakeAvailable(zstd)
+    tinyrpc_fetch_dependency(zstd)
 
     # A configure that silently got the shared library would ship a binary that needs
     # libzstd.so at run time, which is exactly the deployment surprise this component
@@ -143,6 +244,7 @@ function(tinyrpc_fetch_zstd)
     endif()
     add_library(tinyrpc::zstd_static ALIAS libzstd_static)
     set_target_properties(libzstd_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    tinyrpc_record_vendor_archive(TINYRPC_ZSTD_ARCHIVE "$<TARGET_FILE:libzstd_static>")
 endfunction()
 
 # Fetches zlib and exposes tinyrpc::zlib_static.
@@ -156,6 +258,12 @@ endfunction()
 # archive.
 function(tinyrpc_fetch_zlib)
     if(TARGET tinyrpc::zlib_static)
+        return()
+    endif()
+
+    if(TINYRPC_DEPS_USE_SYSTEM)
+        find_package(ZLIB REQUIRED)
+        tinyrpc_wrap_system_library(tinyrpc::zlib_static ZLIB::ZLIB)
         return()
     endif()
 
@@ -180,7 +288,7 @@ function(tinyrpc_fetch_zlib)
             URL_HASH SHA256=${TINYRPC_ZLIB_SHA256})
     endif()
 
-    FetchContent_MakeAvailable(zlib)
+    tinyrpc_fetch_dependency(zlib)
 
     if(NOT TARGET zlibstatic)
         message(FATAL_ERROR
@@ -189,6 +297,7 @@ function(tinyrpc_fetch_zlib)
     endif()
     add_library(tinyrpc::zlib_static ALIAS zlibstatic)
     set_target_properties(zlibstatic PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    tinyrpc_record_vendor_archive(TINYRPC_ZLIB_ARCHIVE "$<TARGET_FILE:zlibstatic>")
 endfunction()
 
 # Fetches lz4 and exposes tinyrpc::lz4_static.
@@ -200,6 +309,29 @@ endfunction()
 # neutralise. `lib/` on the include path is all lz4 needs to be built.
 function(tinyrpc_fetch_lz4)
     if(TARGET tinyrpc::lz4_static)
+        return()
+    endif()
+
+    if(TINYRPC_DEPS_USE_SYSTEM)
+        find_package(lz4 CONFIG QUIET)
+        foreach(_lz4_candidate lz4::lz4_static lz4::lz4)
+            if(TARGET ${_lz4_candidate})
+                tinyrpc_wrap_system_library(tinyrpc::lz4_static ${_lz4_candidate})
+                return()
+            endif()
+        endforeach()
+        find_path(TINYRPC_LZ4_INCLUDE_DIR NAMES lz4frame.h)
+        find_library(TINYRPC_LZ4_LIBRARY NAMES lz4 liblz4)
+        if(NOT TINYRPC_LZ4_INCLUDE_DIR OR NOT TINYRPC_LZ4_LIBRARY)
+            message(FATAL_ERROR
+                "TINYRPC_DEPS_USE_SYSTEM=ON could not find lz4. Install the development "
+                "package (Debian/Ubuntu: liblz4-dev) or turn the switch off to fetch it.")
+        endif()
+        add_library(tinyrpc_lz4_system STATIC IMPORTED GLOBAL)
+        set_target_properties(tinyrpc_lz4_system PROPERTIES
+            IMPORTED_LOCATION "${TINYRPC_LZ4_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${TINYRPC_LZ4_INCLUDE_DIR}")
+        tinyrpc_wrap_system_library(tinyrpc::lz4_static tinyrpc_lz4_system)
         return()
     endif()
 
@@ -227,6 +359,7 @@ function(tinyrpc_fetch_lz4)
     target_include_directories(tinyrpc_lz4_static PUBLIC ${lz4_SOURCE_DIR}/lib)
     set_target_properties(tinyrpc_lz4_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
     add_library(tinyrpc::lz4_static ALIAS tinyrpc_lz4_static)
+    tinyrpc_record_vendor_archive(TINYRPC_LZ4_ARCHIVE "$<TARGET_FILE:tinyrpc_lz4_static>")
 endfunction()
 
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
@@ -261,6 +394,15 @@ function(tinyrpc_fetch_openssl)
         return()
     endif()
 
+    if(TINYRPC_DEPS_USE_SYSTEM)
+        # A packager has already decided which OpenSSL the platform ships; second-guessing
+        # it with the archive-only rule below would make this switch useless on any
+        # distribution that builds OpenSSL as a shared object.
+        find_package(OpenSSL REQUIRED)
+        tinyrpc_wrap_system_library(tinyrpc::openssl_static OpenSSL::SSL)
+        return()
+    endif()
+
     if(TINYRPC_TLS_USE_SYSTEM)
         # Escape hatch for a consumer that already has static archives. The .a is required,
         # not preferred: linking the shared one would put libssl.so back on the host.
@@ -287,6 +429,8 @@ function(tinyrpc_fetch_openssl)
             INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
             INTERFACE_LINK_LIBRARIES "${_openssl_crypto};dl")
         add_library(tinyrpc::openssl_static ALIAS tinyrpc_openssl_static)
+        tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_SSL_ARCHIVE "${_openssl_ssl}")
+        tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_CRYPTO_ARCHIVE "${_openssl_crypto}")
         return()
     endif()
 
@@ -314,6 +458,8 @@ function(tinyrpc_fetch_openssl)
         INTERFACE_LINK_LIBRARIES "${_openssl_prefix}/lib/libcrypto.a;Threads::Threads;dl")
     add_dependencies(tinyrpc_openssl_static tinyrpc_openssl_build)
     add_library(tinyrpc::openssl_static ALIAS tinyrpc_openssl_static)
+    tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_SSL_ARCHIVE "${_openssl_prefix}/lib/libssl.a")
+    tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_CRYPTO_ARCHIVE "${_openssl_prefix}/lib/libcrypto.a")
 endfunction()
 
 #Fetches mbedTLS and exposes tinyrpc::mbedtls_static.
@@ -327,11 +473,62 @@ function(tinyrpc_fetch_mbedtls)
         return()
     endif()
 
+    if(TINYRPC_DEPS_USE_SYSTEM)
+        # `mbedtls/build_info.h` is a 3.x file and the one this backend includes, so asking
+        # for it is both the lookup and the version check. It matters: distributions still
+        # ship mbedTLS 2.28, whose headers would satisfy a plain `mbedtls/ssl.h` lookup and
+        # then fail at compile time with a missing include nobody can trace back to the
+        # dependency. 2.x cannot do TLS 1.3 at all, which is the same reason the fetch below
+        # pins 3.x.
+        find_path(TINYRPC_MBEDTLS_INCLUDE_DIR NAMES mbedtls/build_info.h)
+        if(NOT TINYRPC_MBEDTLS_INCLUDE_DIR)
+            message(FATAL_ERROR
+                "TINYRPC_DEPS_USE_SYSTEM=ON found no mbedTLS 3.x headers (mbedtls/"
+                "build_info.h). The backend needs 3.x for TLS 1.3; install a 3.x "
+                "development package, build with -DTINYRPC_TLS_BACKENDS=openssl, or turn "
+                "the switch off to fetch a pinned mbedTLS.")
+        endif()
+
+        find_package(MbedTLS CONFIG QUIET)
+        if(TARGET MbedTLS::mbedtls AND TARGET MbedTLS::mbedx509 AND TARGET MbedTLS::mbedcrypto)
+            # Three archives, one logical provider: the registry links a single name.
+            add_library(tinyrpc_mbedtls_system INTERFACE)
+            target_include_directories(tinyrpc_mbedtls_system INTERFACE
+                "${TINYRPC_MBEDTLS_INCLUDE_DIR}")
+            target_link_libraries(tinyrpc_mbedtls_system INTERFACE
+                MbedTLS::mbedtls MbedTLS::mbedx509 MbedTLS::mbedcrypto)
+            add_library(tinyrpc::mbedtls_static ALIAS tinyrpc_mbedtls_system)
+            return()
+        endif()
+        find_library(TINYRPC_MBEDTLS_LIBRARY NAMES mbedtls)
+        find_library(TINYRPC_MBEDX509_LIBRARY NAMES mbedx509)
+        find_library(TINYRPC_MBEDCRYPTO_LIBRARY NAMES mbedcrypto)
+        if(NOT TINYRPC_MBEDTLS_LIBRARY OR NOT TINYRPC_MBEDX509_LIBRARY
+           OR NOT TINYRPC_MBEDCRYPTO_LIBRARY)
+            message(FATAL_ERROR
+                "TINYRPC_DEPS_USE_SYSTEM=ON could not find mbedTLS. Install the development "
+                "package (Debian/Ubuntu: libmbedtls-dev) or turn the switch off to fetch it.")
+        endif()
+        add_library(tinyrpc_mbedtls_system INTERFACE)
+        target_include_directories(tinyrpc_mbedtls_system INTERFACE "${TINYRPC_MBEDTLS_INCLUDE_DIR}")
+        target_link_libraries(tinyrpc_mbedtls_system INTERFACE
+            "${TINYRPC_MBEDTLS_LIBRARY}" "${TINYRPC_MBEDX509_LIBRARY}" "${TINYRPC_MBEDCRYPTO_LIBRARY}")
+        add_library(tinyrpc::mbedtls_static ALIAS tinyrpc_mbedtls_system)
+        return()
+    endif()
+
     set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
     set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
     set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "" FORCE)
     set(USE_STATIC_MBEDTLS_LIBRARY ON CACHE BOOL "" FORCE)
     set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+    # mbedTLS installs its headers into a hardcoded `include/mbedtls` and `include/psa`, so
+    # redirecting CMAKE_INSTALL_INCLUDEDIR — which is what keeps zstd out of a consumer's
+    # include path — does nothing here. The two switches are the library's own answer: no
+    # headers, and no package config or target export (that one already defaults to off
+    # because this is a subproject). The archives are installed by absolute name below.
+    set(INSTALL_MBEDTLS_HEADERS OFF CACHE BOOL "" FORCE)
+    set(DISABLE_PACKAGE_CONFIG_AND_INSTALL ON CACHE BOOL "" FORCE)
 
     if(TINYRPC_MBEDTLS_SHA256 STREQUAL "")
         FetchContent_Declare(
@@ -343,7 +540,7 @@ function(tinyrpc_fetch_mbedtls)
             URL https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/v${TINYRPC_MBEDTLS_VERSION}
             URL_HASH SHA256=${TINYRPC_MBEDTLS_SHA256})
     endif()
-    FetchContent_MakeAvailable(mbedtls)
+    tinyrpc_fetch_dependency(mbedtls)
 
     if(NOT TARGET mbedtls)
         message(FATAL_ERROR
@@ -351,4 +548,7 @@ function(tinyrpc_fetch_mbedtls)
             "component needs USE_STATIC_MBEDTLS_LIBRARY=ON and USE_SHARED_MBEDTLS_LIBRARY=OFF.")
     endif()
     add_library(tinyrpc::mbedtls_static ALIAS mbedtls)
+    tinyrpc_record_vendor_archive(TINYRPC_MBEDTLS_ARCHIVE "$<TARGET_FILE:mbedtls>")
+    tinyrpc_record_vendor_archive(TINYRPC_MBEDX509_ARCHIVE "$<TARGET_FILE:mbedx509>")
+    tinyrpc_record_vendor_archive(TINYRPC_MBEDCRYPTO_ARCHIVE "$<TARGET_FILE:mbedcrypto>")
 endfunction()

@@ -61,7 +61,10 @@ Public, and covered by the versioning rules:
 - The admin HTTP routes and payloads in [`http_admin_api.md`](http_admin_api.md).
 - Metric and span names — they are what dashboards and alerts are written against.
 - The CMake package contract: `find_package(tinyrpc <version>)` works with
-  `SameMajorVersion` compatibility, and the exported target stays `tinyrpc::tinyrpc`.
+  `SameMajorVersion` compatibility, the exported target stays `tinyrpc::tinyrpc`, and the
+  component names `tinyrpc::compress` and `tinyrpc::tls` mean the same thing in every
+  package shape (bundled statics, system dependency, Conan, vcpkg). A component that a
+  package does not carry is reported as not found at configure time.
 
 Not covered:
 
@@ -105,29 +108,38 @@ changing behavior.
    `TINYRPC_BUILD_TESTS=ON`, run `scripts/check_package.sh` and `scripts/check_conan.sh`,
    and confirm `tinyrpc::version()` prints the tag without the `v`.
 
-## Distribution through Conan
+## Distribution through Conan and vcpkg
 
-[`conanfile.py`](../conanfile.py) is a Conan 2 recipe for the header-only core. It reads
-its version from `include/tinyrpc/version.hpp` — the same header CMake parses — so a
-`tinyrpc/0.9.0` reference and a `find_package(tinyrpc 0.9)` in the same build cannot
-disagree about what release they are using.
+[`conanfile.py`](../conanfile.py) is a Conan 2 recipe. It reads its version from
+`include/tinyrpc/version.hpp` — the same header CMake parses — so a `tinyrpc/0.9.0`
+reference and a `find_package(tinyrpc 0.9)` in the same build cannot disagree about what
+release they are using.
 
 - **Package.** The `include/` tree, `tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`,
-  `tinyrpcTargets.cmake` (installed by the project's own rules, not copied by the recipe),
-  `LICENSE` under `licenses/`, and the README, changelog and third-party notices.
-- **Not packaged.** Payload compression, TLS, `idlc`, the tests, the benchmarks and the
-  fuzz targets. Compression and TLS build their archives from pinned upstream sources
-  through the project's own CMake, and no recipe can substitute a Conan-provided zlib or
-  OpenSSL for those. A consumer that wants either builds from the tag with
-  `TINYRPC_ENABLE_COMPRESSION` or `TINYRPC_ENABLE_TLS` — the recipe says so in its own
-  docstring so this is not a surprise discovered at link time.
+  `tinyrpcTargets.cmake`, `tinyrpcVendored.cmake` (installed by the project's own rules,
+  not copied by the recipe), `LICENSE` under `licenses/`, and the README, changelog and
+  third-party notices. The core is `tinyrpc::tinyrpc`.
+- **Components.** `compression=True` and `tls=True` are options, off by default. With either
+  on, the package also carries that component's archive and the third-party statics it was
+  built against, and offers `tinyrpc::compress` / `tinyrpc::tls` as Conan components. The
+  package is self-contained either way: a Conan consumer of a component needs no
+  `conanfile.txt` entry for zlib, zstd, lz4, OpenSSL or mbedTLS.
+- **Not packaged.** `idlc`, the tests, the benchmarks and the fuzz targets.
 - **Platform.** Linux only. `validate()` rejects any other `os` setting rather than
   shipping a package whose epoll reactor cannot compile.
 
+[vcpkg/](../vcpkg/README.md) carries an overlay port with the same two features, built
+against vcpkg's own zlib/zstd/lz4/openssl/mbedtls through `TINYRPC_DEPS_USE_SYSTEM=ON`. It
+is an overlay rather than a registry entry because a registry portfile pins a release
+archive and its SHA512, and there is no tag to pin yet.
+
 `scripts/check_conan.sh` is what keeps this honest: it creates the package, then resolves
 it from a generated `conanfile.txt`, builds a consumer against `find_package(tinyrpc 0.9
-CONFIG)`, runs it, and checks the installed layout and that the package carries no
-archives. CI runs it on every change.
+CONFIG)`, runs it, and checks the installed layout and that the default package carries no
+archives. It then creates a second package with `compression=True` and builds a consumer
+that asks for the component by name. `scripts/check_components.sh` and
+`scripts/check_system_deps.sh` cover the two `cmake --install` shapes. CI runs all three on
+every change.
 
 **Not published.** The recipe lives in this repository; there is no Conan Center entry
 and no private remote. Consumers therefore `conan create` against the tag themselves, or
@@ -137,5 +149,7 @@ implied by the recipe existing.
 
 ## What is not promised yet
 
-A vcpkg port, and a Windows build. Both would need work that has not been done, and
-neither is in the release checklist above.
+A Windows (or macOS) build: the reactor is epoll and the sockets are POSIX, so a port is a
+platform abstraction this tree does not have yet, and it is not in the release checklist
+above. The vcpkg port is an overlay port only — it has no registry entry, which is a separate
+decision with its own review.

@@ -1,18 +1,16 @@
-"""Conan 2 recipe for the header-only core.
+"""Conan 2 recipe for tinyrpc.
 
 What is packaged: the `include/` tree, the CMake package files the project installs
-(`tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`, `tinyrpcTargets.cmake`), the
-license and the changelog. What is not packaged: payload compression (zstd, zlib, lz4),
-TLS (OpenSSL, mbedTLS), `idlc`, the tests, the benchmarks and the fuzz targets.
+(`tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`, `tinyrpcTargets.cmake`,
+`tinyrpcVendored.cmake`), the license and the changelog. With `compression=True` and/or
+`tls=True` it also carries the component archives and the third-party statics they were
+built against, so a Conan consumer gets the same self-contained package a `cmake --install`
+produces. What is never packaged: `idlc`, the tests, the benchmarks and the fuzz targets.
 
-That is a deliberate boundary, not an oversight. Compression and TLS pull static
-archives the project builds from pinned upstream sources through its own CMake
-(FetchContent and an ExternalProject around `perl Configure`), and there is no CMake
-path that would let a Conan-provided zlib or OpenSSL take their place — well, TLS has
-one (`TINYRPC_TLS_USE_SYSTEM`, static archives only), but a package that depends on
-where libssl.a happens to sit on the host is not a package. Until those options are
-wired to a saner dependency story, a consumer that wants them builds from the tag,
-which docs/release_policy.md says out loud. `tinyrpc/0.9.0` on Conan is the core.
+The components are off by default because they are what makes this package slow to build
+(OpenSSL alone is a full configure-and-make) and because a consumer that only wants the
+protocol should not pay for a TLS stack it never loads. `tls_backends` chooses how many
+backends that build carries; both is the same default the CMake project uses.
 """
 
 import os
@@ -33,8 +31,21 @@ class TinyrpcConan(ConanFile):
     url = "https://github.com/gardonkoo/tinyrpc"
     homepage = "https://github.com/gardonkoo/tinyrpc"
     topics = ("rpc", "header-only", "cpp17", "epoll", "protobuf-free")
-    package_type = "header-library"
+    # static-library, not header-library, because the optional components put archives in
+    # the package. The package_id below is what makes the header-only configuration collapse
+    # back to a settings-free id, so the default package stays one package per version.
+    package_type = "static-library"
     settings = "os", "arch", "compiler", "build_type"
+    options = {
+        "compression": [True, False],
+        "tls": [True, False],
+        "tls_backends": ["both", "openssl", "mbedtls"],
+    }
+    default_options = {
+        "compression": False,
+        "tls": False,
+        "tls_backends": "both",
+    }
 
     # The package is the header tree plus the CMake package files the project already
     # installs. Everything the configure step reads has to be exported, or `conan create`
@@ -45,6 +56,9 @@ class TinyrpcConan(ConanFile):
         "CMakeLists.txt",
         "cmake/*",
         "include/*",
+        # Only the components compile these; `src/` is exported because a build with
+        # `compression=True` or `tls=True` has nothing to compile without it.
+        "src/*",
         "LICENSE",
         "README.md",
         "CHANGELOG.md",
@@ -90,11 +104,12 @@ class TinyrpcConan(ConanFile):
         toolchain.variables["TINYRPC_BUILD_BENCHMARK"] = False
         toolchain.variables["TINYRPC_BUILD_FUZZ"] = False
         toolchain.variables["TINYRPC_BUILD_IDLC"] = False
-        # Compression and TLS are not packaged, and the reason is in the recipe docstring.
-        # Turning them off here is what keeps `conan create` from reaching for zstd, zlib,
-        # lz4, OpenSSL and mbedTLS sources over the network.
-        toolchain.variables["TINYRPC_ENABLE_COMPRESSION"] = False
-        toolchain.variables["TINYRPC_ENABLE_TLS"] = False
+        # The components are options rather than fixed choices: a consumer that wants them
+        # asks for them, and the recipe then builds and packages the archives the same way
+        # a `cmake --install` would.
+        toolchain.variables["TINYRPC_ENABLE_COMPRESSION"] = bool(self.options.compression)
+        toolchain.variables["TINYRPC_ENABLE_TLS"] = bool(self.options.tls)
+        toolchain.variables["TINYRPC_TLS_BACKENDS"] = str(self.options.tls_backends)
         # Pinned so the installed CMake config lands in `lib/cmake/tinyrpc` on every
         # distribution. GNUInstallDirs picks `lib64` on some of them, and a package whose
         # layout depends on the host is a package a consumer has to guess at.
@@ -104,9 +119,9 @@ class TinyrpcConan(ConanFile):
     def build(self):
         cmake = CMake(self)
         cmake.configure()
-        # The core library is an INTERFACE target, so this builds nothing. It stays
-        # because `conan create` should exercise the same configure step a consumer's
-        # CMake will, and a configure failure is worth catching here rather than there.
+        # With the components off the core is an INTERFACE target, so this builds nothing;
+        # with either on it compiles those archives. It stays unconditional because
+        # `conan create` should exercise the same configure step a consumer's CMake will.
         cmake.build()
 
     def package(self):
@@ -126,19 +141,53 @@ class TinyrpcConan(ConanFile):
         copy(self, "THIRD_PARTY_NOTICES.md", src=self.source_folder, dst=self.package_folder)
 
     def package_id(self):
-        # Header-only: there is no binary whose ABI could depend on the settings. The
-        # platform check in validate() is the only setting that matters, and it fails the
-        # build rather than producing a package.
-        self.info.clear()
+        # A package that carries only headers has no binary whose ABI could depend on the
+        # settings, so its id collapses to the version (plus the options, which are part of
+        # the id anyway). With a component on there really are archives, and then the
+        # compiler and build type are exactly what a consumer must not mix.
+        #
+        # `self.info.options`, not `self.options`: Conan 2 forbids touching the recipe's own
+        # options inside package_id(), because the id describes a binary that another
+        # configuration may build.
+        if str(self.info.options.compression) == "False" and str(self.info.options.tls) == "False":
+            self.info.clear()
 
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "tinyrpc")
-        self.cpp_info.set_property("cmake_target_name", "tinyrpc::tinyrpc")
         self.cpp_info.set_property("pkg_config_name", "tinyrpc")
         self.cpp_info.bindirs = []
-        self.cpp_info.libdirs = []
+        # Components, not one lumped target: a consumer that links tinyrpc::tinyrpc must not
+        # silently inherit a TLS stack, and one that links tinyrpc::tls must get the archives
+        # it asked for. CMakeDeps turns these into the same names the project's own
+        # tinyrpcConfig.cmake defines.
+        core = self.cpp_info.components["core"]
+        core.set_property("cmake_target_name", "tinyrpc::tinyrpc")
         # The header-only core still needs a thread: the async logger, the thread pool and
         # the reactor wakeup all create one, and the imported CMake target in the project
         # links Threads::Threads for the same reason. CMakeDeps expresses that with
         # find_dependency, and a plain -pthread is what a consumer outside CMake needs.
-        self.cpp_info.system_libs = ["pthread"]
+        core.system_libs = ["pthread"]
+
+        if self.options.compression:
+            compress = self.cpp_info.components["compress"]
+            compress.set_property("cmake_target_name", "tinyrpc::compress")
+            compress.requires = ["core"]
+            # The vendored archives travel inside the package, next to the component's own
+            # archive rather than in `lib/`: they are named `libzstd.a` and friends, and a
+            # package that put them in the default libdir would hand a `-lzstd` to every
+            # consumer of the prefix. `libdirs` therefore has to name both directories.
+            compress.libdirs = ["lib", "lib/tinyrpc/vendor"]
+            compress.libs = ["tinyrpc_compress", "zstd", "z", "lz4"]
+
+        if self.options.tls:
+            tls = self.cpp_info.components["tls"]
+            tls.set_property("cmake_target_name", "tinyrpc::tls")
+            tls.requires = ["core"]
+            tls.libdirs = ["lib", "lib/tinyrpc/vendor"]
+            libs = ["tinyrpc_tls"]
+            if self.options.tls_backends in ("both", "openssl"):
+                libs += ["tinyrpc_tls_openssl", "ssl", "crypto"]
+                tls.system_libs = ["dl"]
+            if self.options.tls_backends in ("both", "mbedtls"):
+                libs += ["tinyrpc_tls_mbedtls", "mbedtls", "mbedx509", "mbedcrypto"]
+            tls.libs = libs
