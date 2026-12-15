@@ -171,6 +171,24 @@ numbers themselves are written down once, in
   and `GRPC_UNSUPPORTED_CONTENT_TYPE` (225), with `TRUNCATED` now mapping to
   `INVALID_ARGUMENT` on the gRPC side because a body that stops inside its own prefix is the
   caller's fault.
+- Packaging the optional components: `cmake --install` now exports `tinyrpc::compress` and
+  `tinyrpc::tls` next to `tinyrpc::tinyrpc`, installs the archives built for them together
+  with the zstd/zlib/lz4/OpenSSL/mbedTLS statics they were linked against
+  (`lib/tinyrpc/vendor/`), and generates `tinyrpcVendored.cmake` so `find_package(tinyrpc
+  COMPONENTS tls compression)` links in a project that has none of those libraries
+  installed. A core-only package reports the components as not found at configure time
+  instead of failing at link time. `-DTINYRPC_DEPS_USE_SYSTEM=ON` produces the other
+  package shape a packager needs: nothing vendored, dependencies resolved by
+  `find_dependency` in the consumer's build.
+- `conanfile.py` gained `compression` and `tls` options (off by default) that package the
+  same components as Conan components, so a Conan consumer of `tinyrpc::compress` needs no
+  separate `zlib`/`zstd`/`lz4` requirement; `vcpkg/` carries an overlay port with the same
+  two features built against vcpkg's own copies.
+- `scripts/check_components.sh` and `scripts/check_system_deps.sh`: install a component
+  build into a throwaway prefix, assert the layout (archives, vendored statics, no
+  third-party headers in `include/`), then build and run a separate project against it.
+  `scripts/check_package.sh` additionally asserts that a core-only package refuses
+  `COMPONENTS tls`. CI runs the second shape as its own `packaging (system deps)` job.
 
 ### Changed
 - `DnsRegistry::snapshot()` answers the table as of the last poll instead of re-resolving on

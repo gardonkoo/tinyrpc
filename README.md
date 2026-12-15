@@ -7,7 +7,7 @@ reactor and the connection pools are all implemented in-house.
 ## Layout
 
 ```
-conanfile.py            Conan 2 recipe for the header-only core
+conanfile.py            Conan 2 recipe (core, or core plus the optional components)
 include/tinyrpc/        public headers (the whole core library)
   constants.hpp         protocol constants and hard limits
   version.hpp           the release number, read out of here by CMake
@@ -32,6 +32,10 @@ fuzz/                   fuzz entry points, driven by honggfuzz
 cmake/Dependencies.cmake pinned third-party downloads
 scripts/build.sh        build helper
 scripts/check_conan.sh  build the Conan package and consume it
+scripts/check_package.sh        install and consume the header core
+scripts/check_components.sh     install and consume the compression and TLS components
+scripts/check_system_deps.sh    install and consume a system-dependency build
+vcpkg/                  overlay port with compression and tls features
 ```
 
 ## Documentation
@@ -2136,6 +2140,63 @@ Two caveats worth knowing:
   behavior, plus codec benchmarks, an end to end unary RPC benchmark (payload
   scaling, pooled channels, 1 to 8 concurrent clients) and five fuzz entry
   points (varint, frame, message, IDL parser, HTTP request parser).
+
+## Packaging
+
+`cmake --install` produces a package a consumer reaches with `find_package` alone, and the
+optional components are part of it: they are exported under their own names, not left as
+archives a consumer has to find by hand.
+
+```cmake
+find_package(tinyrpc 0.1 REQUIRED)                              # header core only
+find_package(tinyrpc 0.1 REQUIRED COMPONENTS compression tls)   # with the components
+target_link_libraries(app PRIVATE tinyrpc::tinyrpc tinyrpc::compress tinyrpc::tls)
+```
+
+What an install contains, per configuration:
+
+| configure | exported targets | archives |
+| --- | --- | --- |
+| default | `tinyrpc::tinyrpc` | none |
+| `-DTINYRPC_ENABLE_COMPRESSION=ON` | `tinyrpc::compress` | `libtinyrpc_compress.a`, plus the zstd/zlib/lz4 statics in `lib/tinyrpc/vendor/` |
+| `-DTINYRPC_ENABLE_TLS=ON` | `tinyrpc::tls`, plus one archive per backend | `libtinyrpc_tls*.a`, `libssl.a`, `libcrypto.a`, `libmbed*.a` in `lib/tinyrpc/vendor/` |
+
+Two details that make this a package rather than a directory of files. A component that was
+not configured is reported as not found: `find_package(tinyrpc COMPONENTS tls)` on a
+core-only install fails at configure time with the component's name in the message, instead
+of failing at link time with an unresolved symbol. And the third-party statics the
+components were linked against travel with them, so a program that links a component needs
+nothing extra installed on the host — the same promise the header core makes.
+
+What an install does *not* contain is just as deliberate: no zstd, zlib, lz4, OpenSSL or
+mbedTLS headers in `include/`, and none of their CMake packages in `lib/cmake/`. Those
+libraries sit behind the components' own API, so a consumer's `#include <zstd.h>` cannot
+silently pick up the copy that happens to be inside this package and shadow the one it
+chose.
+
+**Packagers.** `-DTINYRPC_DEPS_USE_SYSTEM=ON` resolves zlib, zstd, lz4, OpenSSL and mbedTLS
+with `find_package` instead of fetching pinned sources: no network at configure time, and the
+versions the packaging system already chose. Nothing is vendored in that configuration; the
+installed package config resolves those libraries with `find_dependency` in the consumer's
+build instead.
+
+The mbedTLS backend needs **3.x**: 2.x cannot negotiate TLS 1.3, so a system-dependency build
+asks for `mbedtls/build_info.h` — a 3.x file — and refuses 2.x at configure time with a message
+naming the requirement, instead of failing later on a missing include. Debian and Ubuntu still
+ship 2.28, where `-DTINYRPC_TLS_BACKENDS=openssl` is the build a distribution package wants.
+
+**Conan** ([conanfile.py](conanfile.py)): the components are options, off by default.
+`conan create . -o "tinyrpc/*:compression=True" -o "tinyrpc/*:tls=True"` builds and packages
+the archives and exposes `tinyrpc::compress` / `tinyrpc::tls` as Conan components.
+
+**vcpkg**: [vcpkg/](vcpkg/README.md) carries an overlay port with `compression` and `tls`
+features, built against vcpkg's own zlib/zstd/lz4/openssl/mbedtls.
+
+The gates for all of this install into a throwaway prefix and build a separate project
+against it, because a build inside the tree proves nothing about what leaves it:
+`scripts/check_package.sh` (core), `scripts/check_components.sh <build-dir>` (installed
+components, consumed by another project), `scripts/check_system_deps.sh` (the packager
+shape) and `scripts/check_conan.sh`.
 
 ## Versioning
 
