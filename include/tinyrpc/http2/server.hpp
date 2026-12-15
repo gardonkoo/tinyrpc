@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/frame.hpp"
 #include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/headers.hpp"
 #include "tinyrpc/http2/hpack.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
@@ -86,7 +88,25 @@ public:
         routes_.insert_or_assign(std::move(path), std::move(handler));
     }
 
+    // One handler for every path under `prefix`, so a gateway that answers every method of a
+    // service registers one entry instead of enumerating methods it does not know. The longest
+    // matching prefix wins, and an exact route always beats a prefix, which is what lets
+    // `/healthz` stay a plain route next to `/tinyrpc.Echo/`.
+    void route_prefix(std::string prefix, Handler handler) {
+        for (auto& entry : prefix_routes_) {
+            if (entry.first == prefix) {
+                entry.second = std::move(handler);
+                return;
+            }
+        }
+        prefix_routes_.emplace_back(std::move(prefix), std::move(handler));
+    }
+
     Expected<void> start(std::string_view ip, std::uint16_t port) {
+        const Expected<void> prepared = prepare();
+        if (!prepared) {
+            return prepared.error();
+        }
         auto listener = create_tcp_listener(ip, port);
         if (!listener.has_value()) {
             return listener.error();
@@ -104,29 +124,65 @@ public:
             return added.error();
         }
         port_ = bound.value();
-
-        if (options_.idle_timeout_ms > 0) {
-            clock_ = std::make_unique<PeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS,
-                                                     [this] { on_tick(); });
-            if (!clock_->valid()) {
-                (void)reactor_.remove(acceptor_->fd());
-                acceptor_.reset();
-                clock_.reset();
-                port_ = 0;
-                return ErrorCode::SOCKET_ERROR;
-            }
-            const auto clock_added =
-                reactor_.add(clock_->fd(), clock_.get(), EpollReactor::READ_EVENTS | EPOLLET);
-            if (!clock_added.has_value()) {
-                (void)reactor_.remove(acceptor_->fd());
-                acceptor_.reset();
-                clock_.reset();
-                port_ = 0;
-                return clock_added.error();
-            }
-        }
         TINYRPC_LOG_INFO("http2 server listening on %s:%u", std::string(ip).c_str(), port_);
         return make_ok();
+    }
+
+    // The idle clock, for a server whose socket someone else accepts (ProtocolMux). A zero
+    // idle timeout is a configuration, not a missing step, so this succeeds and creates
+    // nothing in that case. Idempotent.
+    Expected<void> prepare() {
+        if (clock_ != nullptr || options_.idle_timeout_ms == 0) {
+            return make_ok();
+        }
+        auto clock =
+            std::make_unique<PeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
+        if (!clock->valid()) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        const auto clock_added =
+            reactor_.add(clock->fd(), clock.get(), EpollReactor::READ_EVENTS | EPOLLET);
+        if (!clock_added.has_value()) {
+            return clock_added.error();
+        }
+        clock_ = std::move(clock);
+        return make_ok();
+    }
+
+    // Takes a connection another listener accepted and already identified as HTTP/2, with the
+    // bytes it read before deciding -- usually the client preface's first four bytes. The
+    // transport arrives past any handshake, and the peer may or may not have finished its
+    // preface when this returns.
+    bool adopt(std::unique_ptr<Transport> transport, std::string_view preloaded) {
+        if (transport == nullptr) {
+            return false;
+        }
+        if (!prepare().has_value()) {
+            return false;
+        }
+        if (connections_.size() >= SERVER_MAX_CONNECTION_COUNT) {
+            return false;
+        }
+        const std::uint64_t id = next_id_++;
+        auto connection = std::make_unique<H2Connection>(*this, id, std::move(transport));
+        H2Connection* raw = connection.get();
+        const auto added = reactor_.add(raw->fd(), raw, EpollReactor::READ_EVENTS | EPOLLET);
+        if (!added.has_value()) {
+            TINYRPC_LOG_DEBUG("http2 reactor add failed fd=%d", raw->fd());
+            return false;
+        }
+        connections_.emplace(id, std::move(connection));
+        live_connections_.fetch_add(1, std::memory_order_relaxed);
+        // The connection is adopted once it is on the reactor, whatever the preloaded bytes turn
+        // out to be: `feed` answers whether the connection is still open, and a peer whose
+        // preface was already refused has been answered by this server, not refused by the
+        // caller. Reporting that as a refusal would make the mux drop a connection it handed
+        // over correctly.
+        (void)raw->feed(preloaded);
+        // Our SETTINGS were queued by the constructor; a peer that is waiting to read before it
+        // writes must not wait for an event that its own silence would postpone.
+        (void)raw->flush_pending();
+        return true;
     }
 
     // Reactor thread only, or after the loop has stopped: it unregisters descriptors.
@@ -145,10 +201,50 @@ public:
         }
         connections_.clear();
         live_connections_.store(0, std::memory_order_relaxed);
+        open_streams_.store(0, std::memory_order_relaxed);
         port_ = 0;
     }
 
     std::uint16_t port() const noexcept { return port_; }
+
+    // The protocol's own goodbye: GOAWAY names the last stream this endpoint will answer, so a
+    // peer learns to send no more calls and which of the ones it already sent may be moved
+    // elsewhere. The listener goes first, then every connection is told, and the calls still in
+    // flight -- the reply held by flow control, the body still arriving -- are allowed to finish
+    // before this returns. `grace` bounds the wait, because a peer that stops reading must not
+    // hold the process open; when it runs out the streams left open are logged rather than
+    // silently dropped.
+    //
+    // The sockets themselves stay for `stop()`, the same division of labour HttpServer::drain
+    // makes: a drain announces and waits, the reactor owner closes. Call it from off the reactor
+    // thread, because it sleeps. Idempotent.
+    void drain(std::chrono::milliseconds grace) {
+        if (shutdown_started_.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        draining_.store(true, std::memory_order_release);
+        // The announcement belongs to the reactor: it owns the listener's registration and the
+        // write buffers, and this thread owns neither.
+        reactor_.post([this] { begin_draining(); });
+        const auto deadline = std::chrono::steady_clock::now() + grace;
+        while (open_stream_count() > 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const std::size_t remaining = open_stream_count();
+        if (remaining > 0) {
+            TINYRPC_LOG_WARN("http2 drain timed out with %zu stream(s) open", remaining);
+        } else {
+            TINYRPC_LOG_INFO("http2 server drained on port %u", port_);
+        }
+    }
+
+    bool draining() const noexcept { return draining_.load(std::memory_order_acquire); }
+
+    // Streams accepted but not finished: a call whose body is still arriving, or whose reply
+    // flow control has not let out yet. What drain() waits for.
+    std::size_t open_stream_count() const noexcept {
+        return open_streams_.load(std::memory_order_acquire);
+    }
 
     std::uint64_t request_count() const noexcept {
         return requests_.load(std::memory_order_relaxed);
@@ -163,6 +259,27 @@ public:
     std::size_t route_count() const noexcept { return routes_.size(); }
 
 private:
+    // The handler for one path: exact first, then the longest prefix, then nothing. Called on
+    // the reactor thread, where the route tables are the only writers' neighbour.
+    const Handler* resolve(std::string_view path) const {
+        const auto exact = routes_.find(std::string(path));
+        if (exact != routes_.end()) {
+            return &exact->second;
+        }
+        const Handler* best = nullptr;
+        std::size_t best_length = 0;
+        for (const auto& entry : prefix_routes_) {
+            if (entry.first.size() <= best_length || entry.first.size() > path.size()) {
+                continue;
+            }
+            if (path.compare(0, entry.first.size(), entry.first) != 0) {
+                continue;
+            }
+            best = &entry.second;
+            best_length = entry.first.size();
+        }
+        return best;
+    }
     // A timerfd as an event handler: the reactor's only source of time, since everything
     // else here is edge triggered and would never wake up on its own.
     class PeriodicTimer : public EventHandler {
@@ -242,6 +359,20 @@ private:
         }
     }
 
+    // Reactor thread. The listener goes first, so no connection can appear while the ones
+    // already here are being told the endpoint is closing. A connection with nothing in flight
+    // has nothing to wait for, so a peer that is only holding the socket open is told and left
+    // to close it; the descriptor itself goes with stop().
+    void begin_draining() {
+        if (acceptor_ != nullptr) {
+            (void)reactor_.remove(acceptor_->fd());
+            acceptor_.reset();
+        }
+        for (auto& entry : connections_) {
+            entry.second->announce_goaway(entry.second->last_peer_stream());
+        }
+    }
+
     void on_idle_timeout(std::uint64_t id) {
         const auto iterator = connections_.find(id);
         if (iterator == connections_.end()) {
@@ -284,11 +415,17 @@ private:
         std::string path;
         std::string body;
         std::string pending;
+        // The request's regular fields, which the handler sees as gRPC metadata: an
+        // `authorization` bearer token arrives this way, and so does a trace header.
+        std::vector<std::pair<std::string, std::string>> metadata;
         std::vector<std::pair<std::string, std::string>> trailers;
-        std::int64_t send_window = kDefaultInitialWindowSize;
+        std::int64_t send_window = DEFAULT_INITIAL_WINDOW_SIZE;
         bool headers_done = false;
         bool remote_closed = false;
         bool trailers_sent = false;
+        // The declared message size has been read from the prefix and judged once. A flag
+        // rather than a recomputation per frame: the prefix does not change.
+        bool size_checked = false;
     };
 
     class H2Connection : public EventHandler {
@@ -304,9 +441,22 @@ private:
 
         std::uint64_t last_activity_ms() const noexcept { return last_activity_ms_; }
 
+        // The highest stream this peer opened and this endpoint accepted: what GOAWAY promises
+        // to answer, and the line above which a later stream is refused.
+        std::uint32_t last_peer_stream() const noexcept { return last_peer_stream_; }
+
         int fd() const override { return transport_ != nullptr ? transport_->fd() : -1; }
 
         void close() noexcept {
+            if (closed_) {
+                return;
+            }
+            // Streams die with the connection, and the count drain() waits on must not leak
+            // when they do.
+            if (!streams_.empty()) {
+                server_.open_streams_.fetch_sub(streams_.size(), std::memory_order_acq_rel);
+                streams_.clear();
+            }
             transport_.reset();
             closed_ = true;
         }
@@ -366,6 +516,29 @@ private:
 
         void handle_error() override { close(); }
 
+        // Bytes that arrived before this connection existed, from a listener that read them to
+        // learn which protocol the peer speaks. They are the preface's beginning, so they take
+        // exactly the path a socket read would: matched, consumed, then frames.
+        bool feed(std::string_view bytes) {
+            if (closed_) {
+                return false;
+            }
+            if (!bytes.empty()) {
+                incoming_.append(bytes.data(), bytes.size());
+            }
+            if (!process_frames()) {
+                return false;
+            }
+            if (!flush()) {
+                close();
+                return false;
+            }
+            if (out_offset_ < outgoing_.size()) {
+                reactor_modify_write();
+            }
+            return true;
+        }
+
         // Writes what the constructor queued -- our SETTINGS -- without waiting for the peer
         // to speak first, so a client that reads before it writes is not left waiting.
         bool flush_pending() {
@@ -377,6 +550,20 @@ private:
                 reactor_modify_write();
             }
             return true;
+        }
+
+        // Queues GOAWAY and remembers the id it promised, so a stream above it is refused rather
+        // than half served. Reactor thread: only it owns the write buffer.
+        void announce_goaway(std::uint32_t last_stream_id) {
+            if (closed_) {
+                return;
+            }
+            goaway_last_stream_ = last_stream_id;
+            outgoing_ += make_goaway(last_stream_id, FrameError::NoError, "server shutting down");
+            (void)flush();
+            if (out_offset_ < outgoing_.size()) {
+                reactor_modify_write();
+            }
         }
 
     private:
@@ -432,28 +619,39 @@ private:
             return false;
         }
 
+        // The one place a stream leaves the map, so the server's open-stream count -- what
+        // drain() waits on -- cannot drift from it however the stream ended.
+        void erase_stream(std::uint32_t stream_id) {
+            const auto found = streams_.find(stream_id);
+            if (found == streams_.end()) {
+                return;
+            }
+            streams_.erase(found);
+            server_.open_streams_.fetch_sub(1, std::memory_order_acq_rel);
+        }
+
         bool process_frames() {
             for (;;) {
                 if (!preface_done_) {
-                    const std::size_t needed = kClientPreface.size() - preface_matched_;
+                    const std::size_t needed = CLIENT_PREFACE.size() - preface_matched_;
                     const BufferView pending = incoming_.view();
                     const std::size_t take = std::min(pending.size(), needed);
                     if (take > 0) {
-                        if (std::memcmp(pending.data(), kClientPreface.data() + preface_matched_,
+                        if (std::memcmp(pending.data(), CLIENT_PREFACE.data() + preface_matched_,
                                         take) != 0) {
                             return fail_connection(FrameError::Protocol, "bad client preface");
                         }
                         preface_matched_ += take;
                         incoming_.consume(take);
                     }
-                    if (preface_matched_ < kClientPreface.size()) {
+                    if (preface_matched_ < CLIENT_PREFACE.size()) {
                         return true;
                     }
                     preface_done_ = true;
                     continue;
                 }
                 const BufferView pending = incoming_.view();
-                if (pending.size() < kFrameHeaderSize) {
+                if (pending.size() < FRAME_HEADER_SIZE) {
                     return true;
                 }
                 const auto parsed = parse_frame_header(pending);
@@ -461,18 +659,18 @@ private:
                     return fail_connection(FrameError::Protocol, "unreadable frame header");
                 }
                 const FrameHeader frame = parsed.value();
-                if (frame.length > kDefaultMaxFrameSize) {
+                if (frame.length > DEFAULT_MAX_FRAME_SIZE) {
                     return fail_connection(FrameError::FrameSize,
                                            "frame larger than SETTINGS allows");
                 }
-                if (pending.size() < kFrameHeaderSize + frame.length) {
+                if (pending.size() < FRAME_HEADER_SIZE + frame.length) {
                     return true;
                 }
-                const BufferView payload = pending.subview(kFrameHeaderSize, frame.length);
+                const BufferView payload = pending.subview(FRAME_HEADER_SIZE, frame.length);
                 // Handle before consuming: the payload is a view into the buffer, and
                 // consume() reclaims the storage when the frame is the whole of it.
                 const bool keep = handle_frame(frame, payload);
-                incoming_.consume(kFrameHeaderSize + frame.length);
+                incoming_.consume(FRAME_HEADER_SIZE + frame.length);
                 if (!keep) {
                     return false;
                 }
@@ -514,7 +712,7 @@ private:
             if (frame.stream_id != 0) {
                 return fail_connection(FrameError::Protocol, "SETTINGS on a stream");
             }
-            if (has_flag(frame, kFlagAck)) {
+            if (has_flag(frame, FLAG_ACK)) {
                 if (!payload.empty()) {
                     return fail_connection(FrameError::Protocol, "SETTINGS ack with a payload");
                 }
@@ -545,7 +743,7 @@ private:
             if (payload.size() != 8) {
                 return fail_connection(FrameError::FrameSize, "PING without eight bytes");
             }
-            if (has_flag(frame, kFlagAck)) {
+            if (has_flag(frame, FLAG_ACK)) {
                 return true;
             }
             std::array<std::uint8_t, 8> echoed{};
@@ -581,6 +779,12 @@ private:
             if (found != streams_.end()) {
                 found->second.send_window += delta;
                 flush_stream(found->first, found->second);
+                return true;
+            }
+            if (!is_client_stream_id(frame.stream_id) || frame.stream_id > last_peer_stream_) {
+                // Flow control for a stream that does not exist says nothing about a window
+                // this server keeps, so it is a framing mistake rather than a stale update.
+                return fail_connection(FrameError::Protocol, "WINDOW_UPDATE on an idle stream");
             }
             // A window update for a stream we already finished is harmless and ignored.
             return true;
@@ -591,8 +795,12 @@ private:
             if (!error.has_value()) {
                 return fail_connection(FrameError::Protocol, "RST_STREAM with a bad payload");
             }
+            if (frame.stream_id == 0 || !is_client_stream_id(frame.stream_id) ||
+                frame.stream_id > last_peer_stream_) {
+                return fail_connection(FrameError::Protocol, "RST_STREAM on an idle stream");
+            }
             server_.errors_.fetch_add(1, std::memory_order_relaxed);
-            streams_.erase(frame.stream_id);
+            erase_stream(frame.stream_id);
             return true;
         }
 
@@ -600,19 +808,30 @@ private:
             if (frame.stream_id == 0) {
                 return fail_connection(FrameError::Protocol, "HEADERS on stream 0");
             }
+            if (!is_client_stream_id(frame.stream_id)) {
+                return fail_connection(FrameError::Protocol,
+                                       "HEADERS on a server initiated stream");
+            }
+            if (frame.stream_id <= last_peer_stream_) {
+                // Two causes, one verdict: a stream identifier that went backwards, or a second
+                // HEADERS on a stream already open. A unary call carries no trailers, so the
+                // second HEADERS is not something this endpoint can act on either way.
+                return fail_connection(FrameError::Protocol, "stream identifier did not increase");
+            }
             if (header_block_open_) {
                 return fail_connection(FrameError::Protocol, "HEADERS inside a header block");
             }
+            last_peer_stream_ = frame.stream_id;
             const auto fragment = header_fragment(frame, payload);
             if (!fragment.has_value()) {
                 return fail_connection(FrameError::Protocol, "malformed HEADERS");
             }
             header_block_open_ = true;
             header_block_stream_ = frame.stream_id;
-            header_block_end_stream_ = has_flag(frame, kFlagEndStream);
+            header_block_end_stream_ = has_flag(frame, FLAG_END_STREAM);
             header_block_.assign(fragment.value().bytes.as_string_view());
             continuations_ = 0;
-            if (!has_flag(frame, kFlagEndHeaders)) {
+            if (!has_flag(frame, FLAG_END_HEADERS)) {
                 return true;
             }
             return finish_header_block();
@@ -630,10 +849,10 @@ private:
                 return fail_connection(FrameError::Protocol, "malformed CONTINUATION");
             }
             header_block_.append(fragment.value().bytes.as_string_view());
-            if (header_block_.size() > kMaxHeaderBlockBytes) {
+            if (header_block_.size() > MAX_HEADER_BLOCK_BYTES) {
                 return fail_connection(FrameError::EnhanceYourCalm, "header block too large");
             }
-            if (!has_flag(frame, kFlagEndHeaders)) {
+            if (!has_flag(frame, FLAG_END_HEADERS)) {
                 return true;
             }
             return finish_header_block();
@@ -650,35 +869,44 @@ private:
             }
             if (streams_.size() >= server_.options_.max_concurrent_streams) {
                 server_.errors_.fetch_add(1, std::memory_order_relaxed);
-                streams_.erase(stream_id);
+                erase_stream(stream_id);
                 outgoing_ += make_rst_stream(stream_id, FrameError::RefusedStream);
                 return true;
             }
-            std::string path;
-            std::string method;
-            std::string content_type;
-            for (const HeaderField& field : decoded.value()) {
-                if (field.name == ":path") {
-                    path = field.value;
-                } else if (field.name == ":method") {
-                    method = field.value;
-                } else if (field.name == "content-type") {
-                    content_type = field.value;
-                }
+            // A stream this endpoint promised not to answer, in the GOAWAY of a shutdown. It is
+            // refused rather than opened and dropped later, because REFUSED_STREAM is what tells
+            // the peer the call never ran and may be sent somewhere else.
+            if (server_.draining_.load(std::memory_order_acquire) &&
+                stream_id > goaway_last_stream_) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                outgoing_ += make_rst_stream(stream_id, FrameError::RefusedStream);
+                return true;
             }
+            // The decoded list is not yet a request: `parse_request_head` is where a repeated
+            // `:path`, a field name with a capital letter or a `connection` header is refused,
+            // and a peer that sends one has broken the protocol rather than made a bad call.
+            const auto head = parse_request_head(decoded.value());
+            if (!head.has_value()) {
+                return fail_connection(FrameError::Protocol, "header list is not a request");
+            }
+            const bool created = streams_.find(stream_id) == streams_.end();
             Stream& stream = streams_[stream_id];
-            stream.path = std::move(path);
+            if (created) {
+                server_.open_streams_.fetch_add(1, std::memory_order_acq_rel);
+            }
+            stream.path = head.value().path;
+            stream.metadata = head.value().metadata;
             stream.headers_done = true;
             stream.remote_closed = end_stream;
             stream.send_window = peer_.initial_window_size;
             last_peer_stream_ = std::max(last_peer_stream_, stream_id);
 
-            if (method != "POST") {
+            if (head.value().method != "POST") {
                 write_trailers_only(stream_id, GrpcStatus::Unimplemented,
                                     "gRPC methods answer POST");
                 return true;
             }
-            if (content_type.rfind(kGrpcContentType, 0) != 0) {
+            if (head.value().content_type.rfind(GRPC_CONTENT_TYPE, 0) != 0) {
                 write_http_error(stream_id, 415);
                 return true;
             }
@@ -692,6 +920,11 @@ private:
             if (frame.stream_id == 0) {
                 return fail_connection(FrameError::Protocol, "DATA on stream 0");
             }
+            if (!is_client_stream_id(frame.stream_id) || frame.stream_id > last_peer_stream_) {
+                // A stream this endpoint never opened: the peer is sending a body for a call
+                // that does not exist, and there is no stream to attribute it to.
+                return fail_connection(FrameError::Protocol, "DATA on an idle stream");
+            }
             const auto found = streams_.find(frame.stream_id);
             if (found == streams_.end()) {
                 // A frame for a stream we closed: the peer will learn from our RST_STREAM.
@@ -702,10 +935,18 @@ private:
             if (!stream.headers_done) {
                 return fail_connection(FrameError::Protocol, "DATA before HEADERS");
             }
+            if (stream.remote_closed) {
+                // The peer already said END_STREAM on this stream; a body after that belongs to
+                // no call, so the stream ends with the protocol's own verdict.
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                outgoing_ += make_rst_stream(frame.stream_id, FrameError::StreamClosed);
+                erase_stream(frame.stream_id);
+                return true;
+            }
             if (stream.body.size() + payload.size() > HTTP2_MAX_STREAM_BODY_SIZE) {
                 server_.errors_.fetch_add(1, std::memory_order_relaxed);
                 outgoing_ += make_rst_stream(frame.stream_id, FrameError::EnhanceYourCalm);
-                streams_.erase(found);
+                erase_stream(frame.stream_id);
                 return true;
             }
             stream.body.append(payload.as_string_view());
@@ -716,7 +957,21 @@ private:
                     make_window_update(frame.stream_id, static_cast<std::uint32_t>(payload.size()));
                 outgoing_ += make_window_update(0, static_cast<std::uint32_t>(payload.size()));
             }
-            if (has_flag(frame, kFlagEndStream)) {
+            // Once the five byte prefix is in, the message's size is known. A message above the
+            // limit is refused here with a gRPC status rather than reset, and rather than after
+            // the stream has buffered the extra bytes its own, larger, budget allows: the peer
+            // learns what is wrong while it still has a chance to send a smaller call.
+            if (!stream.size_checked && stream.body.size() >= GRPC_PREFIX_SIZE) {
+                stream.size_checked = true;
+                const auto declared = peek_grpc_length(BufferView(stream.body));
+                if (declared.has_value() && declared.value() > GRPC_MESSAGE_LIMIT) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    write_trailers_only(frame.stream_id, GrpcStatus::ResourceExhausted,
+                                        "message larger than the endpoint accepts");
+                    return true;
+                }
+            }
+            if (has_flag(frame, FLAG_END_STREAM)) {
                 stream.remote_closed = true;
                 dispatch(frame.stream_id);
             }
@@ -731,27 +986,39 @@ private:
                 return;
             }
             server_.requests_.fetch_add(1, std::memory_order_relaxed);
+            // The server's own verdict on size, independent of the prefix parser: the stream
+            // budget is larger than the message budget, so a body can legitimately reach here
+            // with more bytes than one message may carry, and the answer must not depend on a
+            // helper that some later frame type stops calling.
+            if (found->second.body.size() > GRPC_MESSAGE_LIMIT + GRPC_PREFIX_SIZE) {
+                write_trailers_only(stream_id, GrpcStatus::ResourceExhausted,
+                                    "message larger than the endpoint accepts");
+                return;
+            }
             const auto prefix = parse_grpc_prefix(BufferView(found->second.body));
             if (!prefix.has_value()) {
                 write_trailers_only(stream_id, grpc_status_from_error(prefix.error()),
                                     to_string(prefix.error()));
                 return;
             }
-            if (found->second.body.size() < kGrpcPrefixSize + prefix.value().length) {
+            if (found->second.body.size() < GRPC_PREFIX_SIZE + prefix.value().length) {
                 write_trailers_only(stream_id, GrpcStatus::InvalidArgument,
                                     "message shorter than its prefix claims");
                 return;
             }
-            const auto handler = server_.routes_.find(found->second.path);
-            if (handler == server_.routes_.end()) {
+            const auto handler = server_.resolve(found->second.path);
+            if (handler == nullptr) {
                 write_trailers_only(stream_id, GrpcStatus::Unimplemented,
                                     std::string("no handler for ") + found->second.path);
                 return;
             }
             GrpcRequest request;
             request.path = found->second.path;
-            request.message = found->second.body.substr(kGrpcPrefixSize, prefix.value().length);
-            const GrpcReply reply = handler->second(request);
+            request.message = found->second.body.substr(GRPC_PREFIX_SIZE, prefix.value().length);
+            for (const auto& entry : found->second.metadata) {
+                request.metadata.push_back(HeaderField{entry.first, entry.second});
+            }
+            const GrpcReply reply = (*handler)(request);
             write_reply(stream_id, reply);
         }
 
@@ -762,14 +1029,14 @@ private:
             }
             std::vector<std::pair<std::string, std::string>> headers{
                 {":status", "200"},
-                {"content-type", std::string(kGrpcContentType)},
+                {"content-type", std::string(GRPC_CONTENT_TYPE)},
                 {"grpc-encoding", "identity"},
             };
             for (const auto& entry : reply.metadata) {
                 headers.push_back(entry);
             }
             const std::string block = encoder_.encode(headers);
-            append_frame(outgoing_, FrameType::Headers, kFlagEndHeaders, stream_id, block);
+            append_frame(outgoing_, FrameType::Headers, FLAG_END_HEADERS, stream_id, block);
 
             const auto found = streams_.find(stream_id);
             if (found == streams_.end()) {
@@ -785,15 +1052,15 @@ private:
                                  std::string_view message) {
             std::vector<std::pair<std::string, std::string>> headers{
                 {":status", "200"},
-                {"content-type", std::string(kGrpcContentType)},
+                {"content-type", std::string(GRPC_CONTENT_TYPE)},
             };
             for (auto& trailer : grpc_trailers(status, message)) {
                 headers.push_back(std::move(trailer));
             }
             const std::string block = encoder_.encode(headers);
-            append_frame(outgoing_, FrameType::Headers, kFlagEndHeaders | kFlagEndStream, stream_id,
-                         block);
-            streams_.erase(stream_id);
+            append_frame(outgoing_, FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM,
+                         stream_id, block);
+            erase_stream(stream_id);
         }
 
         // A plain HTTP failure, for a request that is not a gRPC call at all: no
@@ -805,9 +1072,9 @@ private:
                 {"content-length", "0"},
             };
             const std::string block = encoder_.encode(headers);
-            append_frame(outgoing_, FrameType::Headers, kFlagEndHeaders | kFlagEndStream, stream_id,
-                         block);
-            streams_.erase(stream_id);
+            append_frame(outgoing_, FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM,
+                         stream_id, block);
+            erase_stream(stream_id);
         }
 
         // Sends as much of a stream's pending DATA as both windows allow, then the trailers
@@ -834,12 +1101,12 @@ private:
             }
             stream.trailers_sent = true;
             const std::string block = encoder_.encode(stream.trailers);
-            append_frame(outgoing_, FrameType::Headers, kFlagEndHeaders | kFlagEndStream, stream_id,
-                         block);
-            streams_.erase(stream_id);
+            append_frame(outgoing_, FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM,
+                         stream_id, block);
+            erase_stream(stream_id);
         }
 
-        static constexpr std::size_t kMaxHeaderBlockBytes = HTTP2_MAX_HEADER_LIST_SIZE * 4U;
+        static constexpr std::size_t MAX_HEADER_BLOCK_BYTES = HTTP2_MAX_HEADER_LIST_SIZE * 4U;
 
         Http2Server& server_;
         std::uint64_t id_;
@@ -851,13 +1118,15 @@ private:
         std::size_t continuations_ = 0;
         std::uint32_t last_peer_stream_ = 0;
         std::uint64_t last_activity_ms_ = 0;
-        std::int64_t connection_window_ = kDefaultInitialWindowSize;
+        std::int64_t connection_window_ = DEFAULT_INITIAL_WINDOW_SIZE;
         PeerSettings peer_;
         HpackDecoder decoder_;
         HpackEncoder encoder_;
         std::unordered_map<std::uint32_t, Stream> streams_;
         std::string header_block_;
         std::uint32_t header_block_stream_ = 0;
+        // The id announced in GOAWAY, above which this endpoint answers nothing.
+        std::uint32_t goaway_last_stream_ = 0;
         bool header_block_end_stream_ = false;
         bool header_block_open_ = false;
         bool preface_done_ = false;
@@ -924,10 +1193,16 @@ private:
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, std::unique_ptr<H2Connection>> connections_;
     std::unordered_map<std::string, Handler> routes_;
+    // Kept as a vector, not a map: there are a handful, and the longest match has to be found
+    // by comparison rather than by key lookup anyway.
+    std::vector<std::pair<std::string, Handler>> prefix_routes_;
     Options options_;
     std::atomic<std::size_t> live_connections_{0};
+    std::atomic<std::size_t> open_streams_{0};
     std::atomic<std::uint64_t> requests_{0};
     std::atomic<std::uint64_t> errors_{0};
+    std::atomic<bool> draining_{false};
+    std::atomic<bool> shutdown_started_{false};
 };
 
 }  // namespace tinyrpc::http2

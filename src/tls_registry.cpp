@@ -59,9 +59,10 @@ const std::vector<const tinyrpc_tls_provider_v1*>& resolved_providers() {
                 continue;  // this binary did not link that archive
             }
             const tinyrpc_tls_provider_v1* provider = entry();
-            if (provider == nullptr || provider->abi_version != TINYRPC_TLS_ABI_VERSION) {
-                // A backend built against another revision of the struct is refused rather
-                // than read through fields that may have moved.
+            if (provider == nullptr || provider->abi_version < TINYRPC_TLS_ABI_VERSION_MIN ||
+                provider->abi_version > TINYRPC_TLS_ABI_VERSION) {
+                // A backend built against a revision this build does not know is refused rather
+                // than read through fields that may not be there.
                 continue;
             }
             found.push_back(provider);

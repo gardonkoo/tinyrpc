@@ -16,6 +16,14 @@ namespace {
 using tinyrpc::BufferView;
 using tinyrpc::ErrorCode;
 using tinyrpc::http2::apply_settings;
+using tinyrpc::http2::DEFAULT_INITIAL_WINDOW_SIZE;
+using tinyrpc::http2::DEFAULT_MAX_FRAME_SIZE;
+using tinyrpc::http2::FLAG_ACK;
+using tinyrpc::http2::FLAG_END_HEADERS;
+using tinyrpc::http2::FLAG_END_STREAM;
+using tinyrpc::http2::FLAG_PADDED;
+using tinyrpc::http2::FLAG_PRIORITY;
+using tinyrpc::http2::FRAME_HEADER_SIZE;
 using tinyrpc::http2::FrameError;
 using tinyrpc::http2::FrameHeader;
 using tinyrpc::http2::FrameType;
@@ -23,19 +31,6 @@ using tinyrpc::http2::GoAway;
 using tinyrpc::http2::has_flag;
 using tinyrpc::http2::header_fragment;
 using tinyrpc::http2::is_known_frame_type;
-using tinyrpc::http2::kDefaultInitialWindowSize;
-using tinyrpc::http2::kDefaultMaxFrameSize;
-using tinyrpc::http2::kFlagAck;
-using tinyrpc::http2::kFlagEndHeaders;
-using tinyrpc::http2::kFlagEndStream;
-using tinyrpc::http2::kFlagPadded;
-using tinyrpc::http2::kFlagPriority;
-using tinyrpc::http2::kFrameHeaderSize;
-using tinyrpc::http2::kSettingEnablePush;
-using tinyrpc::http2::kSettingHeaderTableSize;
-using tinyrpc::http2::kSettingInitialWindowSize;
-using tinyrpc::http2::kSettingMaxConcurrentStreams;
-using tinyrpc::http2::kSettingMaxFrameSize;
 using tinyrpc::http2::make_goaway;
 using tinyrpc::http2::make_ping;
 using tinyrpc::http2::make_rst_stream;
@@ -50,11 +45,16 @@ using tinyrpc::http2::parse_settings;
 using tinyrpc::http2::parse_window_update;
 using tinyrpc::http2::PeerSettings;
 using tinyrpc::http2::Setting;
+using tinyrpc::http2::SETTING_ENABLE_PUSH;
+using tinyrpc::http2::SETTING_HEADER_TABLE_SIZE;
+using tinyrpc::http2::SETTING_INITIAL_WINDOW_SIZE;
+using tinyrpc::http2::SETTING_MAX_CONCURRENT_STREAMS;
+using tinyrpc::http2::SETTING_MAX_FRAME_SIZE;
 
 // The payload of a frame built by one of the make_* helpers. A view into the frame itself,
 // so a caller that keeps the bytes alive never reads a buffer that has already gone away.
 BufferView payload_of(const std::string& frame) {
-    return BufferView(frame).subview(kFrameHeaderSize);
+    return BufferView(frame).subview(FRAME_HEADER_SIZE);
 }
 
 std::string settings_payload(std::initializer_list<Setting> settings) {
@@ -64,27 +64,27 @@ std::string settings_payload(std::initializer_list<Setting> settings) {
 
 TEST(Http2FrameTest, ReadsTheNineByteHeader) {
     std::string frame;
-    tinyrpc::http2::append_frame(frame, FrameType::Headers, kFlagEndHeaders | kFlagEndStream, 3,
+    tinyrpc::http2::append_frame(frame, FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3,
                                  "abc");
     const auto header = parse_frame_header(BufferView(frame));
     ASSERT_TRUE(header.has_value());
     EXPECT_EQ(header.value().length, 3U);
     EXPECT_EQ(header.value().type, FrameType::Headers);
     EXPECT_EQ(header.value().stream_id, 3U);
-    EXPECT_TRUE(has_flag(header.value(), kFlagEndHeaders));
-    EXPECT_TRUE(has_flag(header.value(), kFlagEndStream));
-    EXPECT_FALSE(has_flag(header.value(), kFlagPadded));
+    EXPECT_TRUE(has_flag(header.value(), FLAG_END_HEADERS));
+    EXPECT_TRUE(has_flag(header.value(), FLAG_END_STREAM));
+    EXPECT_FALSE(has_flag(header.value(), FLAG_PADDED));
 }
 
 TEST(Http2FrameTest, WaitsForTheRestOfATruncatedHeader) {
-    const std::string too_short(kFrameHeaderSize - 1, '\0');
+    const std::string too_short(FRAME_HEADER_SIZE - 1, '\0');
     const auto header = parse_frame_header(BufferView(too_short));
     ASSERT_FALSE(header.has_value());
     EXPECT_EQ(header.error(), ErrorCode::TRUNCATED);
 }
 
 TEST(Http2FrameTest, IgnoresTheReservedBitOfTheStreamId) {
-    std::array<std::uint8_t, kFrameHeaderSize> bytes{};
+    std::array<std::uint8_t, FRAME_HEADER_SIZE> bytes{};
     bytes[3] = static_cast<std::uint8_t>(FrameType::Data);
     bytes[5] = 0x80;  // the R bit
     bytes[8] = 0x05;
@@ -95,7 +95,7 @@ TEST(Http2FrameTest, IgnoresTheReservedBitOfTheStreamId) {
 
 TEST(Http2FrameTest, ZeroPaddingBecomesTheHighBytesOfTheLength) {
     // A length of 0x010000 is three bytes; a parser that read it as little endian would see 1.
-    std::array<std::uint8_t, kFrameHeaderSize> bytes{};
+    std::array<std::uint8_t, FRAME_HEADER_SIZE> bytes{};
     bytes[0] = 0x01;
     bytes[3] = static_cast<std::uint8_t>(FrameType::Data);
     const auto header = parse_frame_header(BufferView(bytes.data(), bytes.size()));
@@ -115,7 +115,7 @@ TEST(Http2FrameTest, ServerSettingsAreFiveEntriesAPeerCanRead) {
     ASSERT_TRUE(header.has_value());
     EXPECT_EQ(header.value().type, FrameType::Settings);
     EXPECT_EQ(header.value().stream_id, 0U);
-    EXPECT_FALSE(has_flag(header.value(), kFlagAck));
+    EXPECT_FALSE(has_flag(header.value(), FLAG_ACK));
 
     const auto settings = parse_settings(BufferView(payload_of(frame)));
     ASSERT_TRUE(settings.has_value());
@@ -123,15 +123,15 @@ TEST(Http2FrameTest, ServerSettingsAreFiveEntriesAPeerCanRead) {
     std::uint32_t push = 1;
     std::uint32_t max_frame = 0;
     for (const Setting& setting : settings.value()) {
-        if (setting.id == kSettingEnablePush) {
+        if (setting.id == SETTING_ENABLE_PUSH) {
             push = setting.value;
         }
-        if (setting.id == kSettingMaxFrameSize) {
+        if (setting.id == SETTING_MAX_FRAME_SIZE) {
             max_frame = setting.value;
         }
     }
     EXPECT_EQ(push, 0U) << "server push is never used by gRPC and must be refused";
-    EXPECT_EQ(max_frame, kDefaultMaxFrameSize);
+    EXPECT_EQ(max_frame, DEFAULT_MAX_FRAME_SIZE);
 }
 
 TEST(Http2FrameTest, SettingsAckIsEmpty) {
@@ -139,17 +139,17 @@ TEST(Http2FrameTest, SettingsAckIsEmpty) {
     const auto header = parse_frame_header(BufferView(frame));
     ASSERT_TRUE(header.has_value());
     EXPECT_EQ(header.value().type, FrameType::Settings);
-    EXPECT_TRUE(has_flag(header.value(), kFlagAck));
+    EXPECT_TRUE(has_flag(header.value(), FLAG_ACK));
     EXPECT_EQ(header.value().length, 0U);
-    EXPECT_EQ(frame.size(), kFrameHeaderSize);
+    EXPECT_EQ(frame.size(), FRAME_HEADER_SIZE);
 }
 
 TEST(Http2FrameTest, FoldsSettingsIntoWhatThePeerAllows) {
     PeerSettings peer;
-    const std::string payload = settings_payload({{kSettingHeaderTableSize, 8192},
-                                                  {kSettingMaxFrameSize, 32768},
-                                                  {kSettingInitialWindowSize, 100000},
-                                                  {kSettingMaxConcurrentStreams, 7}});
+    const std::string payload = settings_payload({{SETTING_HEADER_TABLE_SIZE, 8192},
+                                                  {SETTING_MAX_FRAME_SIZE, 32768},
+                                                  {SETTING_INITIAL_WINDOW_SIZE, 100000},
+                                                  {SETTING_MAX_CONCURRENT_STREAMS, 7}});
     ASSERT_TRUE(apply_settings(BufferView(payload), peer).has_value());
     EXPECT_EQ(peer.header_table_size, 8192U);
     EXPECT_EQ(peer.max_frame_size, 32768U);
@@ -166,12 +166,12 @@ TEST(Http2FrameTest, RefusesASettingsPayloadThatIsNotWholeEntries) {
 
 TEST(Http2FrameTest, RefusesAMaxFrameSizeOutsideItsRange) {
     PeerSettings peer;
-    auto payload = settings_payload({{kSettingMaxFrameSize, 1024}});
+    auto payload = settings_payload({{SETTING_MAX_FRAME_SIZE, 1024}});
     auto applied = apply_settings(BufferView(payload), peer);
     ASSERT_FALSE(applied.has_value());
     EXPECT_EQ(applied.error(), ErrorCode::HTTP2_PROTOCOL_ERROR);
 
-    payload = settings_payload({{kSettingMaxFrameSize, 16'777'216}});
+    payload = settings_payload({{SETTING_MAX_FRAME_SIZE, 16'777'216}});
     applied = apply_settings(BufferView(payload), peer);
     ASSERT_FALSE(applied.has_value());
     EXPECT_EQ(applied.error(), ErrorCode::HTTP2_PROTOCOL_ERROR);
@@ -179,7 +179,7 @@ TEST(Http2FrameTest, RefusesAMaxFrameSizeOutsideItsRange) {
 
 TEST(Http2FrameTest, RefusesAnInitialWindowAboveTheLimit) {
     PeerSettings peer;
-    const auto payload = settings_payload({{kSettingInitialWindowSize, 0x80000000U}});
+    const auto payload = settings_payload({{SETTING_INITIAL_WINDOW_SIZE, 0x80000000U}});
     const auto applied = apply_settings(BufferView(payload), peer);
     ASSERT_FALSE(applied.has_value());
     EXPECT_EQ(applied.error(), ErrorCode::HTTP2_PROTOCOL_ERROR);
@@ -187,7 +187,7 @@ TEST(Http2FrameTest, RefusesAnInitialWindowAboveTheLimit) {
 
 TEST(Http2FrameTest, RefusesEnablePushAboveOne) {
     PeerSettings peer;
-    const auto payload = settings_payload({{kSettingEnablePush, 2}});
+    const auto payload = settings_payload({{SETTING_ENABLE_PUSH, 2}});
     const auto applied = apply_settings(BufferView(payload), peer);
     ASSERT_FALSE(applied.has_value());
     EXPECT_EQ(applied.error(), ErrorCode::HTTP2_PROTOCOL_ERROR);
@@ -197,8 +197,8 @@ TEST(Http2FrameTest, LeavesSettingsItDoesNotActOnAlone) {
     PeerSettings peer;
     const auto payload = settings_payload({{0x99, 12345}});
     ASSERT_TRUE(apply_settings(BufferView(payload), peer).has_value());
-    EXPECT_EQ(peer.max_frame_size, kDefaultMaxFrameSize);
-    EXPECT_EQ(peer.initial_window_size, kDefaultInitialWindowSize);
+    EXPECT_EQ(peer.max_frame_size, DEFAULT_MAX_FRAME_SIZE);
+    EXPECT_EQ(peer.initial_window_size, DEFAULT_INITIAL_WINDOW_SIZE);
 }
 
 TEST(Http2FrameTest, SendsAndReadsAWindowUpdate) {
@@ -244,13 +244,13 @@ TEST(Http2FrameTest, PingEchoesItsEightBytes) {
     const auto header = parse_frame_header(BufferView(frame));
     ASSERT_TRUE(header.has_value());
     EXPECT_EQ(header.value().type, FrameType::Ping);
-    EXPECT_FALSE(has_flag(header.value(), kFlagAck));
+    EXPECT_FALSE(has_flag(header.value(), FLAG_ACK));
     EXPECT_EQ(payload_of(frame).as_string_view(),
               std::string("\x01\x02\x03\x04\x05\x06\x07\x08", 8));
 
     const auto ack = parse_frame_header(BufferView(make_ping(true, bytes)));
     ASSERT_TRUE(ack.has_value());
-    EXPECT_TRUE(has_flag(ack.value(), kFlagAck));
+    EXPECT_TRUE(has_flag(ack.value(), FLAG_ACK));
 }
 
 TEST(Http2FrameTest, GoAwayCarriesTheLastStreamTheReasonAndTheText) {
@@ -283,7 +283,7 @@ TEST(Http2FrameTest, GoAwayWithoutItsEightBytePrefixIsMalformed) {
 TEST(Http2FrameTest, AHeaderFragmentLosesItsPadding) {
     std::string frame;
     // One padding length byte, three bytes of block, two bytes of padding.
-    tinyrpc::http2::append_frame(frame, FrameType::Headers, kFlagPadded, 1,
+    tinyrpc::http2::append_frame(frame, FrameType::Headers, FLAG_PADDED, 1,
                                  std::string("\x02"
                                              "abc"
                                              "\0\0",
@@ -297,7 +297,7 @@ TEST(Http2FrameTest, AHeaderFragmentLosesItsPadding) {
 
 TEST(Http2FrameTest, AHeaderFragmentRefusesPaddingLongerThanTheFrame) {
     std::string frame;
-    tinyrpc::http2::append_frame(frame, FrameType::Headers, kFlagPadded, 1,
+    tinyrpc::http2::append_frame(frame, FrameType::Headers, FLAG_PADDED, 1,
                                  std::string("\x09"
                                              "abc",
                                              4));
@@ -310,7 +310,7 @@ TEST(Http2FrameTest, AHeaderFragmentRefusesPaddingLongerThanTheFrame) {
 
 TEST(Http2FrameTest, AHeaderFragmentLosesItsPriorityBlock) {
     std::string frame;
-    tinyrpc::http2::append_frame(frame, FrameType::Headers, kFlagPriority, 1,
+    tinyrpc::http2::append_frame(frame, FrameType::Headers, FLAG_PRIORITY, 1,
                                  std::string("\0\0\0\0\x0f"
                                              "xyz",
                                              8));
@@ -325,7 +325,7 @@ TEST(Http2FrameTest, AContinuationFragmentKeepsPriorityBytesAgain) {
     // PRIORITY only means something on HEADERS; the same bit on CONTINUATION must not eat
     // five bytes of the header block.
     std::string frame;
-    tinyrpc::http2::append_frame(frame, FrameType::Continuation, kFlagPriority, 1, "abcde");
+    tinyrpc::http2::append_frame(frame, FrameType::Continuation, FLAG_PRIORITY, 1, "abcde");
     const auto header = parse_frame_header(BufferView(frame));
     ASSERT_TRUE(header.has_value());
     const auto fragment = header_fragment(header.value(), BufferView(payload_of(frame)));

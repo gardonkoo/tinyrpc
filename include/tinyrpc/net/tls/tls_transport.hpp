@@ -1,7 +1,7 @@
 #ifndef TINYRPC_NET_TLS_TLS_TRANSPORT_HPP
 #define TINYRPC_NET_TLS_TLS_TRANSPORT_HPP
 
-#include <cerrno>
+#include <cerrno>  // IWYU pragma: keep
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -131,6 +131,11 @@ public:
 
     std::size_t pending_output() const noexcept override { return session_->pending_output(); }
 
+    // Read from the session once, when the handshake completes, and remembered: the answer
+    // cannot change after the handshake, and a listener that demultiplexes asks on every
+    // connection it accepts rather than on every frame.
+    std::string_view negotiated_protocol() const noexcept override { return protocol_; }
+
     // A frame whose prefix and body fit this many bytes together leaves as one record.
     static constexpr std::size_t kScatterMergeLimit = 1024;
 
@@ -155,6 +160,9 @@ private:
             return false;
         }
         handshake_ = session_->handshake();
+        if (handshake_ == HandshakeStatus::Done) {
+            protocol_ = session_->negotiated_alpn();
+        }
         if (!flush_owed()) {
             // The socket died while the handshake was producing bytes. Keep the verdict so
             // every later call answers it, instead of telling the caller to try again and
@@ -202,6 +210,8 @@ private:
     std::unique_ptr<Session> session_;
     // Reused across calls so a merged record does not allocate per frame.
     Buffer scratch_;
+    // What ALPN settled on, captured once when the handshake finished.
+    std::string protocol_;
     HandshakeStatus handshake_ = HandshakeStatus::InProgress;
     // Set when a send failed for good, so the failure outlives the call that found it.
     bool broken_ = false;

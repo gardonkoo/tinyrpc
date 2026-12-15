@@ -70,6 +70,18 @@ public:
         return std::string(buffer, written);
     }
 
+    // The one call that depends on the descriptor being newer than v1. A provider built
+    // against the older struct has no field to call, and reading one anyway would be a wild
+    // function pointer, so the version is what decides rather than the pointer being trusted.
+    std::string negotiated_alpn() const override {
+        if (provider_->abi_version < 2U || provider_->negotiated_alpn == nullptr) {
+            return {};
+        }
+        char buffer[RPC_TLS_MAX_PROTOCOL_NAME + 1] = {0};
+        const std::size_t written = provider_->negotiated_alpn(handle_, buffer, sizeof(buffer));
+        return std::string(buffer, written);
+    }
+
     void shutdown() noexcept override {
         if (handle_ != nullptr) {
             provider_->shutdown(handle_);

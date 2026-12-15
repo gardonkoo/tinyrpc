@@ -26,10 +26,10 @@ namespace tinyrpc::http2 {
 // producing a message answers Trailers-Only: a single HEADERS with the status and
 // END_STREAM, which is what every client understands without a body to skip.
 
-inline constexpr std::string_view kGrpcContentType = "application/grpc";
+inline constexpr std::string_view GRPC_CONTENT_TYPE = "application/grpc";
 
 // Largest message either direction, the payload behind the prefix.
-inline constexpr std::size_t kGrpcMaxMessageSize = GRPC_MAX_MESSAGE_SIZE;
+inline constexpr std::size_t GRPC_MESSAGE_LIMIT = GRPC_MAX_MESSAGE_SIZE;
 
 // The status numbers are gRPC's own: a client reads them by number, so they are spelled out
 // here rather than derived from our error enum.
@@ -151,7 +151,7 @@ inline GrpcStatus grpc_status_from_error(ErrorCode error) noexcept {
     }
 }
 
-inline constexpr std::size_t kGrpcPrefixSize = 5;
+inline constexpr std::size_t GRPC_PREFIX_SIZE = 5;
 
 // The five byte prefix: one compressed flag, then the message length in four bytes. A
 // compressed flag of 1 would mean the payload is in an encoding the message does not name
@@ -162,7 +162,7 @@ struct GrpcPrefix {
 };
 
 inline Expected<GrpcPrefix> parse_grpc_prefix(BufferView bytes) {
-    if (bytes.size() < kGrpcPrefixSize) {
+    if (bytes.size() < GRPC_PREFIX_SIZE) {
         return ErrorCode::TRUNCATED;
     }
     GrpcPrefix prefix;
@@ -174,16 +174,31 @@ inline Expected<GrpcPrefix> parse_grpc_prefix(BufferView bytes) {
     if (prefix.compressed) {
         return ErrorCode::GRPC_INVALID_MESSAGE;
     }
-    if (prefix.length > kGrpcMaxMessageSize) {
+    if (prefix.length > GRPC_MESSAGE_LIMIT) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
     return prefix;
 }
 
+// The length the prefix declares, without judging it.
+//
+// A receiver that already holds five bytes knows how large the message will be, so it can
+// refuse an oversized one before buffering the rest -- which is the difference between
+// holding a stream budget that a peer fills and a stream budget that a peer cannot. The
+// verdict on the prefix itself stays in parse_grpc_prefix; this answers only "how many bytes".
+inline Expected<std::uint32_t> peek_grpc_length(BufferView bytes) {
+    if (bytes.size() < GRPC_PREFIX_SIZE) {
+        return ErrorCode::TRUNCATED;
+    }
+    return (static_cast<std::uint32_t>(bytes[1]) << 24U) |
+           (static_cast<std::uint32_t>(bytes[2]) << 16U) |
+           (static_cast<std::uint32_t>(bytes[3]) << 8U) | static_cast<std::uint32_t>(bytes[4]);
+}
+
 // Prefixes `message` the way a gRPC peer expects to find it in DATA.
 inline std::string encode_grpc_message(BufferView message) {
     std::string out;
-    out.reserve(kGrpcPrefixSize + message.size());
+    out.reserve(GRPC_PREFIX_SIZE + message.size());
     out.push_back(0);
     const std::uint32_t length = static_cast<std::uint32_t>(message.size());
     out.push_back(static_cast<char>((length >> 24U) & 0xFFU));

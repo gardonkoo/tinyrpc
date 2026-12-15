@@ -112,6 +112,13 @@ public:
     // RPC_TLS_MAX_PEER_IDENTITY. Empty when the peer presented no certificate.
     virtual std::string peer_identity() const = 0;
 
+    // The application protocol ALPN settled on, empty when the handshake has not finished,
+    // when the peer sent no ALPN extension, or when the two ends agreed on nothing. A caller
+    // that serves one protocol can ignore it; a port that answers HTTP/1 and HTTP/2 on the
+    // same socket cannot, because before the first byte arrives this is the only thing that
+    // says which one the peer expects.
+    virtual std::string negotiated_alpn() const { return {}; }
+
     // Best effort close_notify. Never throws and never blocks; a failure here is not worth
     // a log line, because the connection is being torn down anyway.
     virtual void shutdown() noexcept = 0;

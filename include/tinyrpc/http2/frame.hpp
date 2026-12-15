@@ -26,15 +26,15 @@ namespace tinyrpc::http2 {
 
 // A client opens an HTTP/2 connection by sending this, followed by a SETTINGS frame. A
 // server that does not see it is not talking to an HTTP/2 client, whatever it sent.
-inline constexpr std::string_view kClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+inline constexpr std::string_view CLIENT_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-inline constexpr std::size_t kFrameHeaderSize = 9;
-inline constexpr std::uint32_t kDefaultMaxFrameSize = HTTP2_MAX_FRAME_SIZE;
+inline constexpr std::size_t FRAME_HEADER_SIZE = 9;
+inline constexpr std::uint32_t DEFAULT_MAX_FRAME_SIZE = HTTP2_MAX_FRAME_SIZE;
 // The wire format carries the length in 24 bits, so this is the hardest ceiling the
 // protocol allows; a SETTINGS frame may advertise anything up to it.
-inline constexpr std::uint32_t kMaxFrameSizeLimit = 16'777'215;
-inline constexpr std::uint32_t kDefaultInitialWindowSize = 65'535;
-inline constexpr std::uint32_t kMaxWindowSize = 2'147'483'647;
+inline constexpr std::uint32_t MAX_FRAME_SIZE_LIMIT = 16'777'215;
+inline constexpr std::uint32_t DEFAULT_INITIAL_WINDOW_SIZE = 65'535;
+inline constexpr std::uint32_t MAX_WINDOW_SIZE = 2'147'483'647;
 
 enum class FrameType : std::uint8_t {
     Data = 0,
@@ -70,11 +70,11 @@ constexpr bool is_known_frame_type(FrameType type) noexcept {
 
 // Flag bits are per type, and the same bit means different things: 0x1 is END_STREAM on
 // DATA and ACK on SETTINGS. The names below are the ones this server reads.
-inline constexpr std::uint8_t kFlagEndStream = 0x1;
-inline constexpr std::uint8_t kFlagAck = 0x1;
-inline constexpr std::uint8_t kFlagEndHeaders = 0x4;
-inline constexpr std::uint8_t kFlagPadded = 0x8;
-inline constexpr std::uint8_t kFlagPriority = 0x20;
+inline constexpr std::uint8_t FLAG_END_STREAM = 0x1;
+inline constexpr std::uint8_t FLAG_ACK = 0x1;
+inline constexpr std::uint8_t FLAG_END_HEADERS = 0x4;
+inline constexpr std::uint8_t FLAG_PADDED = 0x8;
+inline constexpr std::uint8_t FLAG_PRIORITY = 0x20;
 
 // Connection and stream error codes, RFC 9113 section 7. A GOAWAY or RST_STREAM carries
 // one, so the numbers a peer sees are the protocol's, not ours.
@@ -96,21 +96,21 @@ enum class FrameError : std::uint32_t {
 };
 
 // SETTINGS identifiers, RFC 9113 section 6.5.2.
-inline constexpr std::uint16_t kSettingHeaderTableSize = 0x1;
-inline constexpr std::uint16_t kSettingEnablePush = 0x2;
-inline constexpr std::uint16_t kSettingMaxConcurrentStreams = 0x3;
-inline constexpr std::uint16_t kSettingInitialWindowSize = 0x4;
-inline constexpr std::uint16_t kSettingMaxFrameSize = 0x5;
-inline constexpr std::uint16_t kSettingMaxHeaderListSize = 0x6;
+inline constexpr std::uint16_t SETTING_HEADER_TABLE_SIZE = 0x1;
+inline constexpr std::uint16_t SETTING_ENABLE_PUSH = 0x2;
+inline constexpr std::uint16_t SETTING_MAX_CONCURRENT_STREAMS = 0x3;
+inline constexpr std::uint16_t SETTING_INITIAL_WINDOW_SIZE = 0x4;
+inline constexpr std::uint16_t SETTING_MAX_FRAME_SIZE = 0x5;
+inline constexpr std::uint16_t SETTING_MAX_HEADER_LIST_SIZE = 0x6;
 // What we put in our SETTINGS frame: no server push (gRPC never uses it), the table size
 // the decoder will honour, how many streams we accept, and the two budgets a peer needs
 // to know before it sends a request.
-inline constexpr std::array<std::pair<std::uint16_t, std::uint32_t>, 5> kServerSettings{{
-    {kSettingEnablePush, 0},
-    {kSettingHeaderTableSize, static_cast<std::uint32_t>(HTTP2_HEADER_TABLE_SIZE)},
-    {kSettingMaxConcurrentStreams, static_cast<std::uint32_t>(HTTP2_MAX_CONCURRENT_STREAMS)},
-    {kSettingMaxFrameSize, HTTP2_MAX_FRAME_SIZE},
-    {kSettingMaxHeaderListSize, static_cast<std::uint32_t>(HTTP2_MAX_HEADER_LIST_SIZE)},
+inline constexpr std::array<std::pair<std::uint16_t, std::uint32_t>, 5> SERVER_SETTINGS{{
+    {SETTING_ENABLE_PUSH, 0},
+    {SETTING_HEADER_TABLE_SIZE, static_cast<std::uint32_t>(HTTP2_HEADER_TABLE_SIZE)},
+    {SETTING_MAX_CONCURRENT_STREAMS, static_cast<std::uint32_t>(HTTP2_MAX_CONCURRENT_STREAMS)},
+    {SETTING_MAX_FRAME_SIZE, HTTP2_MAX_FRAME_SIZE},
+    {SETTING_MAX_HEADER_LIST_SIZE, static_cast<std::uint32_t>(HTTP2_MAX_HEADER_LIST_SIZE)},
 }};
 
 struct FrameHeader {
@@ -126,11 +126,20 @@ constexpr bool has_flag(const FrameHeader& header, std::uint8_t flag) noexcept {
     return (header.flags & flag) != 0;
 }
 
+// RFC 9113 section 5.1.1: a client opens streams with odd identifiers, in increasing order,
+// and never reuses one. A server that reads a stream it did not open, or a lower identifier
+// than one it already accepted, is looking at a peer that has lost track of the connection --
+// the frames after that point cannot be attributed to the right call, so the connection ends
+// rather than one stream.
+constexpr bool is_client_stream_id(std::uint32_t stream_id) noexcept {
+    return stream_id != 0 && (stream_id % 2U) == 1U;
+}
+
 // Reads the nine byte header. TRUNCATED means "not yet": the caller keeps the bytes and
-// waits. A length above kMaxFrameSizeLimit cannot come off the wire, so it is reported as
+// waits. A length above MAX_FRAME_SIZE_LIMIT cannot come off the wire, so it is reported as
 // a malformed frame rather than trusted.
 inline Expected<FrameHeader> parse_frame_header(BufferView bytes) {
-    if (bytes.size() < kFrameHeaderSize) {
+    if (bytes.size() < FRAME_HEADER_SIZE) {
         return ErrorCode::TRUNCATED;
     }
     const std::uint8_t* data = bytes.data();
@@ -221,8 +230,8 @@ inline std::string make_settings_frame(const std::vector<Setting>& settings, std
 // said anything.
 inline std::string make_server_settings_frame() {
     std::string payload;
-    payload.reserve(kServerSettings.size() * 6);
-    for (const auto& [id, value] : kServerSettings) {
+    payload.reserve(SERVER_SETTINGS.size() * 6);
+    for (const auto& [id, value] : SERVER_SETTINGS) {
         payload.push_back(static_cast<char>((id >> 8U) & 0xFFU));
         payload.push_back(static_cast<char>(id & 0xFFU));
         append_uint32(payload, value);
@@ -234,7 +243,7 @@ inline std::string make_server_settings_frame() {
 
 inline std::string make_settings_ack() {
     std::string out;
-    append_frame(out, FrameType::Settings, kFlagAck, 0, std::string_view());
+    append_frame(out, FrameType::Settings, FLAG_ACK, 0, std::string_view());
     return out;
 }
 
@@ -289,7 +298,7 @@ inline Expected<FrameError> parse_rst_stream(BufferView payload) {
 inline std::string make_ping(bool ack, const std::array<std::uint8_t, 8>& payload) {
     std::string out;
     const std::string_view bytes(reinterpret_cast<const char*>(payload.data()), payload.size());
-    append_frame(out, FrameType::Ping, ack ? kFlagAck : 0, 0, bytes);
+    append_frame(out, FrameType::Ping, ack ? FLAG_ACK : 0, 0, bytes);
     return out;
 }
 
@@ -342,7 +351,7 @@ struct HeaderFragment {
 inline Expected<HeaderFragment> header_fragment(const FrameHeader& header, BufferView payload) {
     std::size_t offset = 0;
     std::size_t length = payload.size();
-    if (has_flag(header, kFlagPadded)) {
+    if (has_flag(header, FLAG_PADDED)) {
         if (length < 1) {
             return ErrorCode::HTTP2_MALFORMED_FRAME;
         }
@@ -354,7 +363,7 @@ inline Expected<HeaderFragment> header_fragment(const FrameHeader& header, Buffe
         }
         length -= padding;
     }
-    if (header.type == FrameType::Headers && has_flag(header, kFlagPriority)) {
+    if (header.type == FrameType::Headers && has_flag(header, FLAG_PRIORITY)) {
         if (length < 5) {
             return ErrorCode::HTTP2_MALFORMED_FRAME;
         }
@@ -369,8 +378,8 @@ inline Expected<HeaderFragment> header_fragment(const FrameHeader& header, Buffe
 struct PeerSettings {
     std::uint32_t header_table_size = 4096;
     std::uint32_t max_concurrent_streams = 0xFFFFFFFFU;
-    std::uint32_t max_frame_size = kDefaultMaxFrameSize;
-    std::uint32_t initial_window_size = kDefaultInitialWindowSize;
+    std::uint32_t max_frame_size = DEFAULT_MAX_FRAME_SIZE;
+    std::uint32_t initial_window_size = DEFAULT_INITIAL_WINDOW_SIZE;
 };
 
 // Folds one SETTINGS payload into `state`. A value the protocol forbids is an error the
@@ -383,25 +392,26 @@ inline Expected<void> apply_settings(BufferView payload, PeerSettings& state) {
     }
     for (const Setting& setting : parsed.value()) {
         switch (setting.id) {
-            case kSettingHeaderTableSize:
+            case SETTING_HEADER_TABLE_SIZE:
                 state.header_table_size = setting.value;
                 break;
-            case kSettingEnablePush:
+            case SETTING_ENABLE_PUSH:
                 if (setting.value > 1) {
                     return ErrorCode::HTTP2_PROTOCOL_ERROR;
                 }
                 break;
-            case kSettingMaxConcurrentStreams:
+            case SETTING_MAX_CONCURRENT_STREAMS:
                 state.max_concurrent_streams = setting.value;
                 break;
-            case kSettingInitialWindowSize:
-                if (setting.value > kMaxWindowSize) {
+            case SETTING_INITIAL_WINDOW_SIZE:
+                if (setting.value > MAX_WINDOW_SIZE) {
                     return ErrorCode::HTTP2_PROTOCOL_ERROR;
                 }
                 state.initial_window_size = setting.value;
                 break;
-            case kSettingMaxFrameSize:
-                if (setting.value < kDefaultMaxFrameSize || setting.value > kMaxFrameSizeLimit) {
+            case SETTING_MAX_FRAME_SIZE:
+                if (setting.value < DEFAULT_MAX_FRAME_SIZE ||
+                    setting.value > MAX_FRAME_SIZE_LIMIT) {
                     return ErrorCode::HTTP2_PROTOCOL_ERROR;
                 }
                 state.max_frame_size = setting.value;

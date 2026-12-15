@@ -135,6 +135,10 @@ public:
     }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
+        const Expected<void> prepared = prepare();
+        if (!prepared) {
+            return prepared.error();
+        }
         auto listener = create_tcp_listener(ip, port);
         if (!listener.has_value()) {
             return listener.error();
@@ -152,24 +156,61 @@ public:
             return added.error();
         }
         port_ = bound.value();
+        TINYRPC_LOG_INFO("http admin server listening on %s:%u", std::string(ip).c_str(), port_);
+        return make_ok();
+    }
 
-        clock_ = std::make_unique<HttpPeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS,
-                                                     [this] { wheel_.advance(now_ms()); });
-        if (!clock_->valid()) {
-            acceptor_.reset();
-            clock_.reset();
+    // Everything start() needs before it can serve a connection, minus the listener: the
+    // timing wheel and the tick that advances it. A server whose socket someone else accepts
+    // -- ProtocolMux, which answers HTTP/1 and HTTP/2 on one port -- calls this itself and
+    // then hands connections over, because there is no listener here to open. Idempotent.
+    Expected<void> prepare() {
+        if (clock_ != nullptr) {
+            return make_ok();
+        }
+        auto clock = std::make_unique<HttpPeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS,
+                                                         [this] { wheel_.advance(now_ms()); });
+        if (!clock->valid()) {
             return ErrorCode::SOCKET_ERROR;
         }
         const auto clock_added =
-            reactor_.add(clock_->fd(), clock_.get(), EpollReactor::READ_EVENTS | EPOLLET);
+            reactor_.add(clock->fd(), clock.get(), EpollReactor::READ_EVENTS | EPOLLET);
         if (!clock_added.has_value()) {
-            acceptor_.reset();
-            clock_.reset();
             return clock_added.error();
         }
+        clock_ = std::move(clock);
         wheel_ms_base_ = steady_now_ms();
-        TINYRPC_LOG_INFO("http admin server listening on %s:%u", std::string(ip).c_str(), port_);
         return make_ok();
+    }
+
+    // Takes a connection another listener accepted and already identified as HTTP/1, together
+    // with whatever bytes it read before deciding. The transport arrives past any handshake,
+    // so this is the same path accept_pending() takes after its own transport_factory ran.
+    bool adopt(std::unique_ptr<Transport> transport, std::string_view preloaded) {
+        if (transport == nullptr || clock_ == nullptr) {
+            return false;
+        }
+        if (connections_.size() >= SERVER_MAX_CONNECTION_COUNT) {
+            return false;
+        }
+        const std::uint64_t id = next_id_++;
+        auto connection = std::make_unique<HttpConnection>(*this, id, std::move(transport));
+        HttpConnection* raw = connection.get();
+        const auto added = reactor_.add(raw->fd(), raw, EpollReactor::READ_EVENTS | EPOLLET);
+        if (!added.has_value()) {
+            TINYRPC_LOG_DEBUG("http reactor add failed fd=%d", raw->fd());
+            return false;
+        }
+        connections_.emplace(id, std::move(connection));
+        live_connections_.fetch_add(1, std::memory_order_relaxed);
+        arm_idle_timer(id);
+        // Fed last: a connection that finishes during this call is closed, and the map entry
+        // has to exist first so the idle timer and the counters see it. `feed` answers whether
+        // the connection is still open, not whether it was adopted -- a peer whose request was
+        // answered and closed (a `Connection: close` one, typically) has been served, so this
+        // returns true either way.
+        (void)raw->feed(preloaded);
+        return true;
     }
 
     // Reactor thread only, or after the reactor loop has stopped: it unregisters
@@ -337,6 +378,19 @@ private:
         }
 
         void handle_error() override { finish(); }
+
+        // Bytes that arrived before this connection existed, from a listener that read them to
+        // learn which protocol the peer speaks. They go through the same path a socket read
+        // does, so a request split across the handover is parsed once and in order.
+        bool feed(std::string_view bytes) {
+            if (closed_) {
+                return false;
+            }
+            if (!bytes.empty()) {
+                incoming_.append(bytes.data(), bytes.size());
+            }
+            return process_incoming();
+        }
 
     private:
         static int status_for_error(ErrorCode error) noexcept {

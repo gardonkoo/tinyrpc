@@ -617,6 +617,60 @@ public:
                                std::make_shared<InPlaceHandler>(std::move(handler)));
     }
 
+    // The service names this server answers, in registration order. A gateway that speaks
+    // another protocol -- gRPC over HTTP/2, an HTTP/JSON door -- builds its routes from this
+    // list instead of keeping a second copy of what was registered here.
+    std::vector<std::string> service_names() const {
+        std::vector<std::string> names;
+        const ServiceTable* table = handlers_ptr_.load(std::memory_order_acquire);
+        if (table == nullptr) {
+            return names;
+        }
+        names.reserve(table->size());
+        for (const ServiceEntry& entry : *table) {
+            names.push_back(entry.name);
+        }
+        return names;
+    }
+
+    // Runs one unary call through the same interceptor chain and handler table a native frame
+    // takes, and returns the reply payload. `service` and `method` are what the peer named;
+    // `metadata` is whatever the transport could carry -- for gRPC that is the header block,
+    // with `authorization` already mapped onto the token the auth link reads.
+    //
+    // Runs on the calling thread, which for a gateway is the reactor the endpoint owns. That
+    // is why a service registered as asynchronous or streaming is refused with NOT_SUPPORTED
+    // rather than waited for: those two answer through RequestContext::reply() and
+    // ServerStream, and a synchronous caller has no way to wait for that without blocking the
+    // reactor every connection on it shares.
+    Expected<Buffer> invoke_unary(std::string_view service, std::string_view method,
+                                  BufferView request, codec::FrameMetadata metadata = {}) {
+        if (failed_ || endpoints_.empty()) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        const ServiceEntry* entry = find_entry(service);
+        if (entry == nullptr) {
+            return ErrorCode::SERVICE_NOT_FOUND;
+        }
+        if (entry->handler == nullptr && entry->in_place_handler == nullptr) {
+            return ErrorCode::NOT_SUPPORTED;
+        }
+        CallContext call(service, method, metadata, request);
+        Buffer in_place;
+        return interceptors_.invoke(call, [&]() -> Expected<Buffer> {
+            if (entry->in_place_handler != nullptr && entry->handler == nullptr) {
+                in_place.clear();
+                const Expected<void> encoded =
+                    (*entry->in_place_handler)(method, request, in_place);
+                if (!encoded) {
+                    return encoded.error();
+                }
+                return std::move(in_place);
+            }
+            return (*entry->handler)(method, request);
+        });
+    }
+
     Expected<void> start(std::string_view ip, std::uint16_t port) {
         if (failed_ || endpoints_.empty()) {
             return ErrorCode::SOCKET_ERROR;

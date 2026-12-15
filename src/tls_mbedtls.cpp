@@ -254,6 +254,16 @@ public:
         return common_name_of(*peer);
     }
 
+    // mbedTLS returns a pointer into its own handshake state, valid for the session's life;
+    // the value is copied here so the seam's answer does not borrow the engine's storage.
+    std::string negotiated_alpn() const override {
+        const char* selected = mbedtls_ssl_get_alpn_protocol(&ssl_);
+        if (selected == nullptr) {
+            return {};
+        }
+        return std::string(selected);
+    }
+
     void shutdown() noexcept override {
         if (failed_) {
             return;
@@ -637,6 +647,17 @@ void abi_shutdown(void* session) {
     static_cast<Session*>(session)->shutdown();
 }
 
+size_t abi_negotiated_alpn(void* session, char* out, size_t length) {
+    const std::string protocol = static_cast<Session*>(session)->negotiated_alpn();
+    if (out == nullptr || length == 0) {
+        return 0;
+    }
+    const size_t copied = protocol.size() < length - 1 ? protocol.size() : length - 1;
+    std::memcpy(out, protocol.data(), copied);
+    out[copied] = '\0';
+    return copied;
+}
+
 }  // namespace
 }  // namespace tinyrpc::tls
 
@@ -662,6 +683,7 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_mbedtls_v1(void) 
         &tinyrpc::tls::abi_pending_output,
         &tinyrpc::tls::abi_peer_identity,
         &tinyrpc::tls::abi_shutdown,
+        &tinyrpc::tls::abi_negotiated_alpn,
     };
     return &provider;
 }
