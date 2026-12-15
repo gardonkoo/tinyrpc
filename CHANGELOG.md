@@ -334,6 +334,18 @@ numbers themselves are written down once, in
 
 ### Fixed
 
+- `RpcChannel::close()` no longer races with the call that is still using the connection.
+  The teardown reset the transport and the socket without a lock, while a sender held
+  `send_mutex_` and dereferenced the same `unique_ptr` — a data race that ThreadSanitizer
+  reported on the failure path of a multiplexed call (`unique_ptr::_ptr()` against
+  `unique_ptr::reset()`), and a use-after-free one allocation away. A read or a write now
+  takes a reference to the stream under a short connection lock and blocks in the syscall
+  with that reference, so a teardown on another thread releases one nobody is standing on;
+  the owned pointer became a `shared_ptr`, and the negotiated version and peer feature bits
+  are published under the same lock so a reader sees them as one answer. `close()` itself
+  takes only that lock and can therefore be called from every failure path, including the
+  one that already holds the send lock. The read buffer is no longer cleared there: it
+  belongs to whoever holds the read role, and the next connect discards it.
 - The documents no longer describe a tree that is two releases old. `docs/security.md`
   said there was no TLS, that streaming and ping were unimplemented, that handlers only
   ever ran on the reactor thread and that admin changes left no audit trail; all four are
