@@ -1208,11 +1208,34 @@ because the endpoint is the same and its pool is still good.
 
 Every candidate address gets its own node named `name#0..#n` (a single
 address keeps the plain name), weights are inherited from the source record
-and the expansion is capped by `REGISTRY_MAX_NODES`. A name that fails to
-resolve is skipped and counted in `unresolved_name_count()` instead of
-failing the whole table, and the watch thread re-expands every
-`REGISTRY_DNS_POLL_MS` (5 s, chosen to sit inside a typical resolver cache
-TTL) and emits a delta only when the table actually moved.
+and the expansion is capped by `REGISTRY_MAX_NODES`. A name that resolves to
+nothing is skipped and counted in `unresolved_name_count()` instead of
+failing the whole table.
+
+#### A poll that does not wait on the resolver
+
+The watch thread re-resolves every `REGISTRY_DNS_POLL_MS` (5 s, chosen to sit inside a
+typical resolver cache TTL) and emits a delta only when the table actually moved. It never
+calls `getaddrinfo` itself: a refresh hands each name to `tinyrpc::AsyncResolver`
+(`include/tinyrpc/net/async_resolver.hpp`), which runs lookups on `DNS_RESOLVER_WORKERS`
+threads with at most `DNS_RESOLVER_QUEUE_MAX` requests outstanding, and the answers are
+folded in on a later tick. One name whose name server has gone quiet therefore costs a worker
+thread, not the deltas of every other name for the length of a resolver timeout.
+
+Two rules follow from that, and both are visible from a delta:
+
+* A name that has not answered yet keeps the address it last gave. Its nodes leave the table
+  only after `REGISTRY_DNS_MAX_MISSED_POLLS` consecutive failures (3), because a blip in the
+  resolver is not a decision about the deployment, and withdrawing then re-adding every
+  replica of a service makes clients drop their pools mid-deploy.
+* `snapshot()` answers the table as of the last poll -- the same view subscribers have, so
+  the two cannot disagree. `open()` is the only step that blocks, and it is where a source
+  that cannot be read fails.
+
+`Resolver::resolve` refuses a thread that has declared it must not block (the
+`BlockingForbiddenScope` a reactor holds while it dispatches) with `WOULD_BLOCK` rather than
+parking an event loop, so the mistake is a lookup that fails with a name on it instead of a
+loop that stops serving.
 
 ## Circuit breaking and rate limiting
 
@@ -1884,11 +1907,14 @@ Two caveats worth knowing:
   `HTTP_PROTOCOL_UNSUPPORTED`.
 - Service discovery (`include/tinyrpc/registry/registry.hpp`): `FileRegistry`
   reloads a JSON / INI node table on mtime movement, `DnsRegistry` expands a
-  name into its addresses (`name#0..#n`), inherits weights, skips names that fail
-  to resolve while counting them, and re-expands every `REGISTRY_DNS_POLL_MS`;
-  both publish `RegistryDelta` (added / removed / weight-only changed) to
-  `watch()` subscribers through a move-only `Subscription`, and the shared
-  `diff_specs` gives both registries the same "the table moved" semantics.
+  name into its addresses (`name#0..#n`), inherits weights, skips names that
+  resolve to nothing while counting them, re-resolves every `REGISTRY_DNS_POLL_MS`
+  off its own thread through `AsyncResolver` (`include/tinyrpc/net/async_resolver.hpp`),
+  and keeps the last answer of a name that has not answered for up to
+  `REGISTRY_DNS_MAX_MISSED_POLLS` polls; both publish `RegistryDelta` (added /
+  removed / weight-only changed) to `watch()` subscribers through a move-only
+  `Subscription`, and the shared `diff_specs` gives both registries the same
+  "the table moved" semantics.
 - HTTP server keep-alive (`include/tinyrpc/http/http_server.hpp`): one TCP
   connection serves several requests under HTTP/1.x negotiation semantics;
   an idle reused connection is reaped by a `TimerWheel` deadline, each

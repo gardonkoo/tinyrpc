@@ -7,20 +7,50 @@
 // std::chrono is used below, but not included here: the libstdc++ mapping set the
 // IWYU gate runs with treats <chrono> as a header that provides nothing, so a direct
 // include is a gate failure and the duration types arrive with resolver.hpp.
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/net/async_resolver.hpp"
+#include "tinyrpc/util/blocking.hpp"
 
 namespace {
 
+using tinyrpc::AsyncResolver;
 using tinyrpc::EndpointSet;
 using tinyrpc::ErrorCode;
+using tinyrpc::Expected;
+using tinyrpc::ResolutionResult;
 using tinyrpc::Resolver;
+
+// Drains until `expected` answers have arrived, or a second has passed. The worker runs as
+// soon as the scheduler gets to it, so the loop is waiting for a thread to be scheduled, not
+// for anything the test controls.
+std::vector<ResolutionResult> collect(AsyncResolver& resolver, std::size_t expected) {
+    std::vector<ResolutionResult> answers;
+    answers.reserve(expected);
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        std::vector<ResolutionResult> drained = resolver.drain();
+        for (const ResolutionResult& answer : drained) {
+            answers.push_back(answer);
+        }
+        if (answers.size() >= expected) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return answers;
+}
 
 TEST(ResolverTest, ResolvesALiteralWithoutAskingTheNamesystem) {
     Resolver resolver;
@@ -108,6 +138,80 @@ TEST(ResolverTest, EvictsTheOldestEntryWhenTheCacheIsFull) {
     EXPECT_EQ(resolver.cached_entry_count(), tinyrpc::DNS_CACHE_MAX_ENTRIES);
     // Asking for the evicted key again works: eviction costs a lookup, not an error.
     ASSERT_TRUE(resolver.resolve("127.0.0.1", 1000, now).has_value());
+}
+
+// A thread that promised not to park is refused rather than parked for the length of a
+// resolver timeout. The code is what a reactor thread can act on: it has to hand the name to
+// AsyncResolver, or move the lookup to a thread that may wait.
+TEST(ResolverTest, RefusesToResolveOnAThreadThatMustNotBlock) {
+    Resolver resolver;
+    tinyrpc::BlockingForbiddenScope scope;
+    EXPECT_EQ(resolver.resolve("localhost", 80).error(), ErrorCode::WOULD_BLOCK);
+    // A refusal is not an answer, so nothing was remembered for it: the next call on a
+    // thread that may block does the lookup.
+    EXPECT_EQ(resolver.cached_entry_count(), 0U);
+}
+
+TEST(AsyncResolverTest, AnswersOnAWorkerAndCountsWhatHasNotBeenDrained) {
+    AsyncResolver resolver([](std::string_view host, std::uint16_t port) -> Expected<EndpointSet> {
+        return EndpointSet{tinyrpc::Endpoint{std::string(host), port}};
+    });
+    ASSERT_TRUE(resolver.submit("10.0.0.7", 9000));
+    // Queued or inside the lookup, but not drained: that is what the ceiling is counted in.
+    EXPECT_EQ(resolver.outstanding(), 1U);
+
+    const std::vector<ResolutionResult> answers = collect(resolver, 1);
+    ASSERT_EQ(answers.size(), 1U);
+    EXPECT_EQ(answers.front().host, "10.0.0.7");
+    EXPECT_EQ(answers.front().port, 9000);
+    ASSERT_TRUE(answers.front().endpoints.has_value());
+    ASSERT_EQ(answers.front().endpoints.value().size(), 1U);
+    EXPECT_EQ(answers.front().endpoints.value().front().address, "10.0.0.7");
+    EXPECT_EQ(answers.front().endpoints.value().front().port, 9000);
+    EXPECT_EQ(resolver.outstanding(), 0U);
+}
+
+// A failed lookup is an answer like any other: the caller, not this layer, decides whether a
+// name that does not exist means "drop the node" or "keep what you had".
+TEST(AsyncResolverTest, CarriesAFailedLookupThroughAsAnError) {
+    AsyncResolver resolver([](std::string_view, std::uint16_t) -> Expected<EndpointSet> {
+        return ErrorCode::NOT_FOUND;
+    });
+    ASSERT_TRUE(resolver.submit("no-such-host-for-tinyrpc.invalid", 80));
+
+    const std::vector<ResolutionResult> answers = collect(resolver, 1);
+    ASSERT_EQ(answers.size(), 1U);
+    ASSERT_FALSE(answers.front().endpoints.has_value());
+    EXPECT_EQ(answers.front().endpoints.error(), ErrorCode::NOT_FOUND);
+}
+
+// The ceiling is what keeps a hanging resolver from turning into an unbounded queue: once it
+// is reached, submit refuses instead of waiting for room, so the caller keeps its own rhythm.
+TEST(AsyncResolverTest, RefusesToQueueMoreThanItHoldsInsteadOfBlockingTheCaller) {
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool released = false;
+
+    AsyncResolver resolver(
+        [&gate_mutex, &gate_cv, &released](std::string_view,
+                                           std::uint16_t port) -> Expected<EndpointSet> {
+            std::unique_lock<std::mutex> lock(gate_mutex);
+            gate_cv.wait(lock, [&released] { return released; });
+            return EndpointSet{tinyrpc::Endpoint{"10.0.0.1", port}};
+        },
+        AsyncResolver::Config{1U, 1U});
+
+    ASSERT_TRUE(resolver.submit("10.0.0.1", 9000));
+    // One worker, one slot: the second request is refused at once rather than parked behind
+    // a lookup that is not coming back.
+    EXPECT_FALSE(resolver.submit("10.0.0.2", 9000));
+
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        released = true;
+    }
+    gate_cv.notify_all();
+    EXPECT_EQ(collect(resolver, 1).size(), 1U);
 }
 
 }  // namespace

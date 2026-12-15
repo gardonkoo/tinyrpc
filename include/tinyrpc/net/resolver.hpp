@@ -21,6 +21,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/util/blocking.hpp"
 
 namespace tinyrpc {
 
@@ -34,8 +35,10 @@ using EndpointSet = std::vector<Endpoint>;
 
 // Name resolution with a bounded cache. This is the only place in the framework that
 // calls getaddrinfo, and it blocks by definition: the contract is that it runs on a
-// caller's thread (RpcClient::add_node, a registry delta that carries a name, a test),
-// never on a reactor, a handler or an interceptor.
+// caller's thread (RpcClient::add_node, a test), never on a reactor, a handler or an
+// interceptor. A caller that cannot block does not call this at all -- it hands the lookup
+// to AsyncResolver, which parks a thread that has nothing else to do -- and a thread that
+// has declared the promise itself gets WOULD_BLOCK instead of a stalled event loop.
 //
 // The result is the whole set, not one address. A name that answers with three
 // addresses names three replicas, and silently keeping the first is how a client ends
@@ -95,6 +98,15 @@ public:
     // One lookup with no cache in front of it. Public because a caller that needs a
     // fresh answer should say so instead of clearing someone else's cache.
     static Expected<EndpointSet> resolve_once(std::string_view host, std::uint16_t port) {
+        if (blocking_forbidden()) {
+            // getaddrinfo parks the thread for as long as the resolver takes, and this one
+            // promised not to be parked. Refusing is the only answer it can act on: the
+            // alternative is an event loop that stops dispatching until a name server
+            // timeout expires.
+            TINYRPC_LOG_WARN("refusing to resolve %s:%u on a thread that must not block",
+                             std::string(host).c_str(), port);
+            return ErrorCode::WOULD_BLOCK;
+        }
         addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
