@@ -46,6 +46,11 @@ inline constexpr std::size_t METRICS_HISTOGRAM_BUCKET_COUNT = kDefaultHistogramB
 // free, which is what the request path uses. The string based helpers are for
 // call sites that touch a metric once and prefer the shorter form.
 class Registry {
+    // One label name and value, in the canonical order -- sorted by name -- that both the series
+    // key and the rendered text are built from. Declared here rather than below so a series can
+    // keep its own copy of the label set next to the text it renders to.
+    using LabelPair = std::pair<std::string, std::string>;
+
 public:
     enum class Type { Counter, Gauge, Histogram };
 
@@ -56,6 +61,29 @@ public:
     };
 
     using Labels = std::initializer_list<Label>;
+
+    // One series as it stood when snapshot() was taken: descriptors, label pairs and values,
+    // copied out of the registry.
+    //
+    // A copy rather than a view, because both encoders walk the whole table and then spend
+    // time formatting it -- the Prometheus renderer into a string, the OTLP pusher into a
+    // request body and then a network round trip. Holding the registry lock across that would
+    // stall every thread recording into it, and a scrape is not worth a stalled request path.
+    // At the documented ceiling the copy is a few hundred kilobytes.
+    struct Sample {
+        std::string name;
+        std::string help;
+        Type type = Type::Counter;
+        std::vector<std::pair<std::string, std::string>> labels;
+        std::uint64_t counter = 0;
+        double gauge = 0.0;
+        std::uint64_t count = 0;
+        std::uint64_t sum_nanoseconds = 0;
+        // Per-bucket counts, not cumulative: index i holds the observations that landed in
+        // bucket i and the last entry holds the overflow. Prometheus wants cumulative counts,
+        // so its renderer adds them up; OTLP wants them the way they are stored here.
+        std::array<std::uint64_t, METRICS_HISTOGRAM_BUCKET_COUNT> buckets{};
+    };
 
     // A resolved series. Handles are owned by the registry and stay valid until
     // it is destroyed; recording into one takes no lock and allocates nothing.
@@ -109,10 +137,12 @@ public:
     private:
         friend class Registry;
 
-        Series(Type type, std::string name, std::string help, std::string label_text)
+        Series(Type type, std::string name, std::string help, std::vector<LabelPair> labels,
+               std::string label_text)
             : type_(type),
               name_(std::move(name)),
               help_(std::move(help)),
+              labels_(std::move(labels)),
               label_text_(std::move(label_text)) {
             for (auto& bucket : buckets_) {
                 bucket.store(0, std::memory_order_relaxed);
@@ -122,6 +152,10 @@ public:
         Type type_;
         std::string name_;
         std::string help_;
+        // The label set twice: as pairs, which is what an encoder walks, and as the canonical
+        // text the Prometheus renderer appends verbatim. Keeping both is a few bytes per series
+        // against re-escaping the text on every scrape and re-parsing it for every push.
+        std::vector<LabelPair> labels_;
         std::string label_text_;
         std::atomic<std::uint64_t> counter_{0};
         std::atomic<double> gauge_{0.0};
@@ -158,7 +192,7 @@ public:
         // through make_unique, which the friend declaration does not cover.
         std::unique_ptr<Series> created(new Series(
             type, std::string(name), std::string(help.substr(0, METRICS_MAX_HELP_LENGTH)),
-            std::move(label_text)));
+            std::move(sorted), std::move(label_text)));
         Series* handle = created.get();
         series_.emplace(std::move(key), std::move(created));
         return handle;
@@ -228,6 +262,32 @@ public:
         return series_.size();
     }
 
+    // Every series, copied, in the map's order: one family's series stay adjacent because the
+    // key sorts that way. Taken under the lock and released before the caller formats
+    // anything, which is the contract the two encoders are written against.
+    std::vector<Sample> snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<Sample> samples;
+        samples.reserve(series_.size());
+        for (const auto& entry : series_) {
+            const Series& stored = *entry.second;
+            Sample sample;
+            sample.name = stored.name_;
+            sample.help = stored.help_;
+            sample.type = stored.type_;
+            sample.labels = stored.labels_;
+            sample.counter = stored.counter();
+            sample.gauge = stored.gauge();
+            sample.count = stored.count();
+            sample.sum_nanoseconds = stored.sum_nanoseconds();
+            for (std::size_t index = 0; index < sample.buckets.size(); ++index) {
+                sample.buckets[index] = stored.bucket(index);
+            }
+            samples.push_back(std::move(sample));
+        }
+        return samples;
+    }
+
     // Prometheus text exposition: one family header per name, then one sample
     // (or one bucket/sum/count group for a histogram) per label combination.
     std::string render() const {
@@ -282,8 +342,6 @@ public:
     }
 
 private:
-    using LabelPair = std::pair<std::string, std::string>;
-
     const Series* find_unlabeled(std::string_view name) const {
         const std::string key = make_key(name, {});
         std::lock_guard<std::mutex> lock(mutex_);

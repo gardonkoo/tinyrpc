@@ -114,12 +114,38 @@ numbers themselves are written down once, in
   (`BlockingForbiddenScope`, the scope a reactor holds while it dispatches) with
   `WOULD_BLOCK` instead of parking an event loop for the length of a name server timeout.
   The refusal is not cached: the next call on a thread that may wait does the lookup.
+- OTLP metrics push (`include/tinyrpc/metrics/otlp_pusher.hpp`):
+  `encode_otlp_metrics_json` turns a registry snapshot into an
+  `ExportMetricsServiceRequest` body, `OtlpMetricsExporter` posts it to a collector over
+  `http::HttpClient`, and `OtlpMetricsPusher` repeats that on `METRICS_PUSH_INTERVAL_MS`
+  (60 seconds) from one thread. Counters travel as a monotonic `Sum` with cumulative
+  temporality and as `asInt` so they stay exact past 2^53; histograms travel as a
+  `Histogram` whose `bucketCounts` are the registry's own non-cumulative counts with the
+  bounds beside them. A failed push is counted, never retried, because the next snapshot of
+  a cumulative encoding is already a complete answer. `Registry::snapshot()` is the new
+  read: descriptors, label pairs and values copied out under the lock, so neither encoder
+  holds it while it formats or posts.
+- The admin plane identifies its callers instead of only authenticating them:
+  `AdminServerOptions::identities` is a table of named callers, each with a role
+  (`viewer` / `operator` / `admin`) and a set of bearer tokens. Reading `/metrics` and
+  `GET /admin/*` needs a viewer, `POST /admin/config` an operator, `POST /admin/drain` an
+  admin, and a recognised credential whose role is too weak answers `403` naming the held
+  and the required role rather than `401`. `set_identities()` replaces the table at
+  runtime, which is how a token is rotated without a restart: publish the new secret next to
+  the old one, move the clients, publish the table without the old one. An invalid table --
+  nameless, duplicately named, tokenless, or one token held by two identities -- is refused
+  with `INVALID_ARGUMENT` and the previous table keeps serving. `AdminServerOptions::auth_token`
+  remains as one identity named `default` with the `admin` role; setting both it and
+  `identities` makes `start()` refuse.
 
 ### Changed
 - `DnsRegistry::snapshot()` answers the table as of the last poll instead of re-resolving on
   the calling thread. It is the view subscribers have been told about, so a client that reads
   the table and one that follows deltas cannot disagree, and neither pays a lookup; `open()`
   is the only step that blocks.
+- An admin audit record names the identity behind the request instead of the constant
+  `admin-plane`, and carries the role that acted in its detail; `GET /admin/status` reports the
+  names and roles in the table in force, never the tokens.
 
 - The retry backoff no longer spends the caller's deadline. `FrameMetadata::deadline_unix_ms`
   is compared with the clock before every wait, and a pause that does not fit in the time

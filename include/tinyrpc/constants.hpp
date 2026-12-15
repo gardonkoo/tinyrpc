@@ -447,6 +447,16 @@ inline constexpr std::size_t METRICS_MAX_METRIC_COUNT = 4096;
 inline constexpr std::size_t METRICS_MAX_NAME_LENGTH = 128;
 inline constexpr std::size_t METRICS_MAX_HELP_LENGTH = 256;
 
+// How often a pushed deployment sends the registry to a collector. The OpenTelemetry SDKs
+// default a periodic metric reader to sixty seconds, and a collector's own default scrape
+// interval is the same order; a shorter one buys resolution nobody looks at and multiplies
+// the payload against a table of up to METRICS_MAX_METRIC_COUNT series. The bounds are what
+// keeps a typo from turning the push into a spin (one second is already faster than any
+// collector wants) or from leaving the collector with no data for an hour.
+inline constexpr std::uint32_t METRICS_PUSH_INTERVAL_MS = 60'000;
+inline constexpr std::uint32_t METRICS_PUSH_MIN_INTERVAL_MS = 1'000;
+inline constexpr std::uint32_t METRICS_PUSH_MAX_INTERVAL_MS = 3'600'000;
+
 // ---------------------------------------------------------------------------
 // Authorization, audit and peer limits
 // ---------------------------------------------------------------------------
@@ -465,6 +475,19 @@ inline constexpr std::size_t AUDIT_PAGE_MAX_ENTRIES = 256;
 inline constexpr std::size_t AUDIT_RECORD_MAX_TEXT = 256;
 inline constexpr std::size_t AUDIT_FILE_MAX_BYTES = 64U << 20U;
 inline constexpr std::uint32_t AUDIT_FILE_MAX_FILES = 4;
+
+// Who may call the admin plane. The identity table is a few people and a couple of automation
+// accounts, not a directory service, so the bound is small on purpose: a table that could grow
+// to thousands of entries is one nobody reads, and every entry is another secret in memory.
+// The token list per identity is what makes a rotation a two step edit -- add the new secret
+// next to the old one, move the clients, drop the old one -- which needs room for the one being
+// introduced and the one being retired at the same time, not for a history of them.
+inline constexpr std::size_t ADMIN_MAX_IDENTITIES = 32;
+inline constexpr std::size_t ADMIN_MAX_TOKENS_PER_IDENTITY = 4;
+inline constexpr std::size_t ADMIN_MAX_IDENTITY_NAME_LENGTH = 64;
+// Long enough for any base64 or hex secret a secret store hands out, short enough that a
+// pasted blob cannot become the identity table's memory budget.
+inline constexpr std::size_t ADMIN_MAX_TOKEN_LENGTH = 512;
 
 // One bucket per aggregated address block. The map is bounded because its key is chosen
 // by the peer, and the rate is generous because this sheds a peer that has stopped

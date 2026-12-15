@@ -1526,16 +1526,20 @@ ring depth -- with `set_status_source` adding the facts only the application kno
 
 The plane mutates live traffic settings, so it is closed by default: `start()`
 refuses an address outside the loopback interface unless `allow_remote` is set,
-and refuses any such address without an `auth_token`. A remote bind also needs
+and refuses any such address without a credential. A remote bind also needs
 encryption: pass a TLS context, or set `allow_plaintext_remote` and accept the
-logged warning when the network is already trusted. With a token configured,
+logged warning when the network is already trusted. With a credential configured,
 `/metrics` and `/admin/*` require `Authorization: Bearer <token>` and answer
 `401` with `WWW-Authenticate: Bearer` otherwise; `/health` and `/ready` stay
 open so probes need no secret (set `protect_health` to change that).
 
 ```cpp
 tinyrpc::http::AdminServerOptions admin_options;
-admin_options.auth_token = read_admin_token();   // required off loopback
+admin_options.identities = {
+    {"dashboard", {"read-only-token"}, tinyrpc::http::AdminRole::Viewer},
+    {"deployer",  {"deploy-token"},    tinyrpc::http::AdminRole::Operator},
+    {"oncall",    {"pager-token"},     tinyrpc::http::AdminRole::Admin},
+};
 admin_options.allow_remote = true;               // bind beyond 127.0.0.1
 admin_options.tls = tinyrpc::tls::make_context(server_settings).value();
 tinyrpc::http::AdminServer admin(reactor, registry, admin_options);
@@ -1555,6 +1559,96 @@ frame sizing (`server.listen_port`, `server.max_frame_size`,
 `server.endpoint`, `rpc.frame_max_size`) are read only and answer `400`, and an
 invalid value rejects the entire request instead of applying half of it. The
 full contract is in `docs/http_admin_api.md`.
+
+### Who may call the admin plane
+
+One shared secret answers "may anyone call this", not "who called it". The plane
+therefore takes a table of identities instead, each with a name, a role and a set
+of tokens:
+
+| Role | May do |
+| --- | --- |
+| `viewer` | `GET /metrics`, `GET /admin/config`, `GET /admin/status`, `GET /admin/audit` |
+| `operator` | everything a viewer may, plus `POST /admin/config` |
+| `admin` | everything an operator may, plus `POST /admin/drain` |
+
+The split follows the blast radius: reading a latency histogram is not the same
+decision as changing a rate limit, and neither is the same decision as taking the
+instance out of rotation. A credential that is recognised but too weak answers
+`403` with `{"error":"forbidden","identity":…,"role":…,"required":…}` -- a `401`
+would suggest rotating a token that is in fact fine.
+
+`AdminServerOptions::auth_token` still works and becomes one identity named
+`default` with the `admin` role, so a single-secret deployment reads exactly as it
+did. Setting both it and `identities` makes `start()` refuse: one of them would
+silently win, and the losing secret would keep working in the operator's head
+after it stopped working on the wire.
+
+A rotation is two calls, and never a restart:
+
+```cpp
+std::vector<tinyrpc::http::AdminIdentity> table = admin.identities();
+table[0].tokens.push_back(new_read_token);   // 1. add, old and new both answer
+admin.set_identities(table);
+// ... move the clients over ...
+table[0].tokens = {new_read_token};          // 2. drop the retired secret
+admin.set_identities(table);
+```
+
+`set_identities` validates before it publishes: a table with a nameless identity,
+an identity with no token, a duplicate name or -- the one that matters -- a token
+shared by two identities is rejected with `INVALID_ARGUMENT` and the previous
+table keeps serving. `GET /admin/status` lists the names and roles in force and
+never the secrets, and an audit record names the identity that acted instead of
+the plane.
+
+### Pushing metrics to a collector
+
+Prometheus scrapes, which means the collector has to reach the process: a batch
+job, a server behind a NAT and a short lived worker cannot arrange that.
+`include/tinyrpc/metrics/otlp_pusher.hpp` dials the collector instead:
+
+```cpp
+tinyrpc::metrics::OtlpMetricsOptions push;
+push.path = "/v1/metrics";
+push.service_name = "checkout";
+auto exporter = std::make_shared<tinyrpc::metrics::OtlpMetricsExporter>(
+    "127.0.0.1", 4318, registry, push);
+tinyrpc::metrics::OtlpMetricsPusher pusher(exporter);   // one push a minute
+pusher.start();
+```
+
+The body is an OTLP/JSON `ExportMetricsServiceRequest`, hand written the way the
+trace exporter is: counters become a monotonic `Sum` and histograms a `Histogram`,
+both with cumulative temporality, and every data point carries the series' labels
+as attributes -- so the same registry feeds both the scrape and the push, and the
+two agree because they are the same table.
+
+What the encoding does with the awkward parts:
+
+- A counter goes out as `asInt`, a gauge as `asDouble`. A counter converted
+  through a double would start rounding at 2^53, and staying exact is free.
+- `bucketCounts` is one longer than `explicitBounds` and holds non-cumulative
+  counts, which is exactly how the registry stores them; Prometheus wants them
+  cumulative and its renderer adds them up.
+- int64 fields -- timestamps, counts, sums of counts -- are strings, because a
+  JSON number is a double in most parsers and an epoch nanosecond does not survive
+  that.
+- `startTimeUnixNano` is the moment the exporter started, not the moment the
+  series was created: the registry does not track that, and cumulative totals only
+  need a start that does not move.
+
+A failed push is counted and never retried. The next interval carries the next
+snapshot, and a cumulative encoding means that snapshot is a complete answer;
+retrying would only queue bodies behind a collector that is already not reading.
+`pushed_snapshot_count()`, `pushed_sample_count()`, `failed_push_count()` and
+`last_status()` are the four numbers an operator alerts on, and the loop's
+`stop()` waits for one request in flight rather than abandoning it.
+
+`OtlpMetricsPusher` owns one thread and an interval (`METRICS_PUSH_INTERVAL_MS`,
+60 seconds by default). It is not a reactor task and must not be started on one:
+the push is a blocking `http::HttpClient` round trip, which is the whole reason
+it sits on its own thread.
 
 ### HTTP keep-alive
 
@@ -1883,12 +1977,18 @@ Two caveats worth knowing:
   idle counters.
 - Metrics and HTTP admin service (`include/tinyrpc/metrics`,
   `include/tinyrpc/http`): counter / gauge / histogram registry with labels and
-  Prometheus rendering, bounded HTTP/1.x request parsing and serialization, a
+  Prometheus rendering, an OTLP/JSON metrics encoder and a scheduled pusher
+  (`otlp_pusher.hpp`) for processes a scrape cannot reach, bounded HTTP/1.x
+  request parsing and serialization, a
   reactor served admin endpoint with `/health`, `/ready`, `/metrics`,
   `GET`/`POST` `/admin/config`, `GET` `/admin/status`, `POST` `/admin/drain` and
   `GET` `/admin/audit`, allowlist and range validation with read only keys,
-  version bumped snapshots and a change callback, a bearer token guard plus a
+  version bumped snapshots and a change callback, an identity table with
+  viewer / operator / admin roles, per identity token sets that can be rotated at
+  runtime through `set_identities`, a single `auth_token` shorthand for the
+  one-secret deployment plus a
   loopback-only default for the admin plane, an audit record per mutating route
+  naming the identity that acted
   into a `RingLog` (paged by `/admin/audit`, redirectable through
   `set_audit_sink`), an optional TLS context for that
   plane (a remote bind needs either TLS or an explicit plaintext opt-in), a
