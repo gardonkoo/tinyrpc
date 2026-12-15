@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <string_view>
 #include <utility>
 
 #include "tinyrpc/util/buffer_view.hpp"
@@ -81,6 +82,13 @@ public:
     // is empty — a partially written record, for instance. Plain TCP always
     // returns 0, because a short send leaves the rest in the caller's backlog.
     virtual std::size_t pending_output() const noexcept { return 0; }
+
+    // The application protocol this stream negotiated, or empty when it negotiated none:
+    // plain TCP has nothing to negotiate, and a TLS stream whose peer sent no ALPN is
+    // unidentified rather than wrong. A listener that serves more than one protocol reads
+    // this before it reads the first byte, because after a TLS handshake the first byte no
+    // longer says which protocol the peer intends.
+    virtual std::string_view negotiated_protocol() const noexcept { return {}; }
 
 protected:
     Transport() = default;

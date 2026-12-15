@@ -20,13 +20,13 @@ namespace {
 using tinyrpc::BufferView;
 using tinyrpc::ErrorCode;
 using tinyrpc::http2::encode_grpc_message;
+using tinyrpc::http2::GRPC_CONTENT_TYPE;
+using tinyrpc::http2::GRPC_MESSAGE_LIMIT;
+using tinyrpc::http2::GRPC_PREFIX_SIZE;
 using tinyrpc::http2::grpc_status_from_error;
 using tinyrpc::http2::grpc_status_name;
 using tinyrpc::http2::grpc_trailers;
 using tinyrpc::http2::GrpcStatus;
-using tinyrpc::http2::kGrpcContentType;
-using tinyrpc::http2::kGrpcMaxMessageSize;
-using tinyrpc::http2::kGrpcPrefixSize;
 using tinyrpc::http2::parse_grpc_prefix;
 
 TEST(Http2GrpcTest, NamesEveryStatusTheWayTheSpecDoes) {
@@ -81,19 +81,19 @@ TEST(Http2GrpcTest, MapsOurErrorsOntoTheirStatuses) {
 TEST(Http2GrpcTest, PrefixRoundTripsAMessage) {
     const std::string body("a message");
     const std::string framed = encode_grpc_message(BufferView(body));
-    ASSERT_EQ(framed.size(), kGrpcPrefixSize + body.size());
+    ASSERT_EQ(framed.size(), GRPC_PREFIX_SIZE + body.size());
     EXPECT_EQ(framed[0], '\0') << "the compressed flag is always clear on the way out";
 
     const auto prefix = parse_grpc_prefix(BufferView(framed));
     ASSERT_TRUE(prefix.has_value());
     EXPECT_FALSE(prefix.value().compressed);
     EXPECT_EQ(prefix.value().length, body.size());
-    EXPECT_EQ(framed.substr(kGrpcPrefixSize), body);
+    EXPECT_EQ(framed.substr(GRPC_PREFIX_SIZE), body);
 }
 
 TEST(Http2GrpcTest, PrefixCarriesAnEmptyMessage) {
     const std::string framed = encode_grpc_message(BufferView());
-    ASSERT_EQ(framed.size(), kGrpcPrefixSize);
+    ASSERT_EQ(framed.size(), GRPC_PREFIX_SIZE);
     const auto prefix = parse_grpc_prefix(BufferView(framed));
     ASSERT_TRUE(prefix.has_value());
     EXPECT_EQ(prefix.value().length, 0U);
@@ -107,13 +107,13 @@ TEST(Http2GrpcTest, RefusesAPrefixItCannotTrust) {
 
     // One byte in front of the length: the payload is in an encoding this endpoint does not
     // decode, and guessing is worse than refusing.
-    std::string compressed("\x01\x00\x00\x00\x04", kGrpcPrefixSize);
+    std::string compressed("\x01\x00\x00\x00\x04", GRPC_PREFIX_SIZE);
     const auto refused = parse_grpc_prefix(BufferView(compressed));
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error(), ErrorCode::GRPC_INVALID_MESSAGE);
 
     // One byte past the ceiling: a peer must not be able to make us allocate it.
-    const std::uint32_t oversize = static_cast<std::uint32_t>(kGrpcMaxMessageSize) + 1U;
+    const std::uint32_t oversize = static_cast<std::uint32_t>(GRPC_MESSAGE_LIMIT) + 1U;
     std::string too_big("\x00", 1);
     too_big.push_back(static_cast<char>((oversize >> 24U) & 0xFFU));
     too_big.push_back(static_cast<char>((oversize >> 16U) & 0xFFU));
@@ -150,9 +150,9 @@ TEST(Http2GrpcTest, TrailersFoldWhatAHeaderFieldCannotCarry) {
 }
 
 TEST(Http2GrpcTest, ConstantsMatchTheWireFormat) {
-    EXPECT_EQ(kGrpcContentType, "application/grpc");
-    EXPECT_EQ(kGrpcPrefixSize, 5U);
-    EXPECT_EQ(kGrpcMaxMessageSize, static_cast<std::size_t>(tinyrpc::GRPC_MAX_MESSAGE_SIZE));
+    EXPECT_EQ(GRPC_CONTENT_TYPE, "application/grpc");
+    EXPECT_EQ(GRPC_PREFIX_SIZE, 5U);
+    EXPECT_EQ(GRPC_MESSAGE_LIMIT, static_cast<std::size_t>(tinyrpc::GRPC_MAX_MESSAGE_SIZE));
 }
 
 }  // namespace

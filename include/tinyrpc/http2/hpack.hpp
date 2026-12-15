@@ -32,7 +32,7 @@ struct HuffmanCode {
     std::uint8_t bits;
 };
 
-inline constexpr std::array<HuffmanCode, 256> kHuffmanCodes{{
+inline constexpr std::array<HuffmanCode, 256> HUFFMAN_CODES{{
     {0x1ff8U, 13U},    {0x7fffd8U, 23U},   {0xfffffe2U, 28U},  {0xfffffe3U, 28U},
     {0xfffffe4U, 28U}, {0xfffffe5U, 28U},  {0xfffffe6U, 28U},  {0xfffffe7U, 28U},
     {0xfffffe8U, 28U}, {0xffffeaU, 24U},   {0x3ffffffcU, 30U}, {0xfffffe9U, 28U},
@@ -99,7 +99,7 @@ inline constexpr std::array<HuffmanCode, 256> kHuffmanCodes{{
     {0x7ffffeeU, 27U}, {0x7ffffefU, 27U},  {0x7fffff0U, 27U},  {0x3ffffeeU, 26U},
 }};
 
-inline constexpr std::array<std::pair<std::string_view, std::string_view>, 61> kStaticTable{{
+inline constexpr std::array<std::pair<std::string_view, std::string_view>, 61> STATIC_TABLE{{
     {":authority", ""},
     {":method", "GET"},
     {":method", "POST"},
@@ -228,9 +228,9 @@ inline void append_integer(std::string& out, std::uint32_t value, unsigned prefi
 inline const std::unordered_map<std::uint64_t, std::uint16_t>& huffman_lookup() {
     static const std::unordered_map<std::uint64_t, std::uint16_t> lookup = [] {
         std::unordered_map<std::uint64_t, std::uint16_t> map;
-        map.reserve(kHuffmanCodes.size() + 1);
-        for (std::size_t symbol = 0; symbol < kHuffmanCodes.size(); ++symbol) {
-            const HuffmanCode entry = kHuffmanCodes[symbol];
+        map.reserve(HUFFMAN_CODES.size() + 1);
+        for (std::size_t symbol = 0; symbol < HUFFMAN_CODES.size(); ++symbol) {
+            const HuffmanCode entry = HUFFMAN_CODES[symbol];
             map.emplace((static_cast<std::uint64_t>(entry.bits) << 32U) | entry.code,
                         static_cast<std::uint16_t>(symbol));
         }
@@ -305,8 +305,8 @@ inline void encode_string(std::string& out, std::string_view text) {
 // The static table's first index for a name. Name only, because that is the one lookup the
 // encoder does; 61 entries make a linear scan cheaper than a map.
 inline Expected<std::uint32_t> static_index_for_name(std::string_view name) {
-    for (std::size_t index = 0; index < kStaticTable.size(); ++index) {
-        if (kStaticTable[index].first == name) {
+    for (std::size_t index = 0; index < STATIC_TABLE.size(); ++index) {
+        if (STATIC_TABLE[index].first == name) {
             return static_cast<std::uint32_t>(index + 1);
         }
     }
@@ -314,8 +314,8 @@ inline Expected<std::uint32_t> static_index_for_name(std::string_view name) {
 }
 
 inline Expected<std::uint32_t> static_index_for(std::string_view name, std::string_view value) {
-    for (std::size_t index = 0; index < kStaticTable.size(); ++index) {
-        const auto& [entry_name, entry_value] = kStaticTable[index];
+    for (std::size_t index = 0; index < STATIC_TABLE.size(); ++index) {
+        const auto& [entry_name, entry_value] = STATIC_TABLE[index];
         if (entry_name == name && entry_value == value) {
             return static_cast<std::uint32_t>(index + 1);
         }
@@ -452,11 +452,11 @@ private:
         if (index == 0) {
             return ErrorCode::HTTP2_COMPRESSION_ERROR;
         }
-        if (index <= kStaticTable.size()) {
-            const auto& [name, value] = kStaticTable[index - 1];
+        if (index <= STATIC_TABLE.size()) {
+            const auto& [name, value] = STATIC_TABLE[index - 1];
             return HeaderField{std::string(name), std::string(value)};
         }
-        const std::size_t dynamic_index = index - kStaticTable.size() - 1;
+        const std::size_t dynamic_index = index - STATIC_TABLE.size() - 1;
         if (dynamic_index >= dynamic_.size()) {
             return ErrorCode::HTTP2_COMPRESSION_ERROR;
         }

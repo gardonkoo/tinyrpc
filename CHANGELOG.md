@@ -189,8 +189,73 @@ numbers themselves are written down once, in
   third-party headers in `include/`), then build and run a separate project against it.
   `scripts/check_package.sh` additionally asserts that a core-only package refuses
   `COMPONENTS tls`. CI runs the second shape as its own `packaging (system deps)` job.
+- `http2/headers.hpp`: `parse_request_head` decides whether a decoded header list is a
+  request at all, as a pure function over the fields. A field name with an uppercase byte, a
+  repeated `:path`, a pseudo header after a regular one, an unknown pseudo header, a
+  connection specific header, a `te` other than `trailers` and a `content-length` that
+  disagrees with itself are `HTTP2_PROTOCOL_ERROR`. The endpoint uses it for its request
+  head, so a malformed request is a protocol error rather than a `400`.
+- `http2/client.hpp`: `http2::Client`, a synchronous gRPC client for the same endpoint.
+  `connect()` completes the preface and SETTINGS exchange, `unary()` sends one length
+  prefixed message and returns the gRPC status, message and trailers, and `send_body()`
+  splits a request to the smallest of the stream window, the connection window and the
+  peer's `SETTINGS_MAX_FRAME_SIZE`, waiting for WINDOW_UPDATE when one runs out. Calls are
+  sequential rather than multiplexed and there is no streaming, which is what the server
+  side supports today.
+- `rpc/grpc_bridge.hpp`: `rpc::GrpcBridge` attaches to an `RpcServer` and answers gRPC on
+  the same handler table as the native protocol. `/pkg.Service/Method` resolves to
+  `RpcServer::invoke_unary`, which runs the configured interceptor chain; `authorization:
+  Bearer <token>` and `x-tinyrpc-token` become `metadata.auth_token`, so an authorization
+  interceptor does not need to know which protocol a request arrived on. A service that
+  completes on a worker thread cannot be awaited from a reactor caller, so async and
+  stream-only services answer `UNIMPLEMENTED` instead of stalling the loop.
+- `http/protocol_mux.hpp`: `http::ProtocolMux` serves HTTP/1 and HTTP/2 on one listener.
+  Behind TLS the choice is ALPN (`h2` or `http/1.1`, and anything else is closed); in
+  plaintext it is the first four bytes, `PRI ` being the HTTP/2 preface. A connection that
+  does not decide within `Options::decision_timeout_ms` is dropped, and
+  `http1_connection_count()` / `http2_connection_count()` /
+  `refused_connection_count()` report the split.
+- `RpcServer::service_names()` and `RpcServer::invoke_unary(service, method, request,
+  metadata)`: the handler table reached from outside the wire protocol, with the same
+  interceptors and the same `in_place_handler` path a native call takes.
+- `tls::Session::negotiated_alpn()` and `Transport::negotiated_protocol()`: what a handshake
+  agreed to, carried on the connection a caller already holds.
+- `Http2Server::drain(grace)`: the HTTP/2 goodbye. The listener is unregistered and every live
+  connection is sent `GOAWAY` naming the last stream this endpoint will answer, so a peer knows
+  to send no more calls and which of the ones it already sent may be moved elsewhere; `drain()`
+  then waits, up to `grace`, until the streams still open have finished -- the reply held by
+  flow control, the body still arriving -- and logs what it could not finish. The sockets stay
+  for `stop()`, the same division of labour `HttpServer::drain()` makes.
+  `Http2Server::open_stream_count()` is what it waits on, and `draining()` reports the state.
+  A stream opened above the id the `GOAWAY` named is answered `RST_STREAM(REFUSED_STREAM)`
+  rather than half served, because the peer was told that call never ran.
 
 ### Changed
+- `HTTP2_MAX_STREAM_BODY_SIZE` is 6 MiB instead of 4 MiB, so the per-stream budget and
+  `GRPC_MAX_MESSAGE_SIZE` (4 MiB) no longer coincide: a message at the limit plus its
+  framing always fits in the stream that carries it, and the two limits can be tuned
+  independently. The message bound is now enforced on the server as well -- once when the
+  five byte prefix declares a length the stream cannot complete, and again in `dispatch` on
+  the assembled body -- rather than only inside the prefix parser.
+- The HTTP/2 endpoint rejects frames a cooperative peer would never send: a client stream id
+  that is even or does not increase, a second HEADERS on a stream, DATA or WINDOW_UPDATE on
+  an idle stream, and DATA after the peer's END_STREAM are now connection or stream errors
+  instead of being tolerated.
+- The HTTP/2 layer's constants are spelled the way the rest of the project spells a
+  constant: `FLAG_END_STREAM`, `FRAME_HEADER_SIZE`, `CLIENT_PREFACE`, `GRPC_PREFIX_SIZE`,
+  `SETTING_MAX_FRAME_SIZE`, `HTTP2_ALPN` and their neighbours replace the header-local
+  `k`-prefixed names in `http2/frame.hpp`, `http2/grpc.hpp`, `http2/hpack.hpp`,
+  `http2/{server,client}.hpp` and `http/protocol_mux.hpp`. A limit now reads the same
+  wherever it is declared, whether it sits in `constants.hpp` or beside the code that
+  spends it.
+- The TLS provider ABI is version 2 for the new `negotiated_alpn` entry;
+  `TINYRPC_TLS_ABI_VERSION_MIN` (1) is what a provider built against the previous header
+  still satisfies, so the loader accepts both and an old descriptor's null pointer is never
+  called.
+- `HttpServer` and `Http2Server` expose `prepare()` and `adopt(transport, preloaded)` plus
+  `feed()`, and the HTTP/2 endpoint gained `route_prefix()` with longest-prefix resolution.
+  Together these let a listener that has already read a connection's first bytes hand it to
+  a server that has not opened a socket of its own, which is what the mux does.
 - `DnsRegistry::snapshot()` answers the table as of the last poll instead of re-resolving on
   the calling thread. It is the view subscribers have been told about, so a client that reads
   the table and one that follows deltas cannot disagree, and neither pays a lookup; `open()`

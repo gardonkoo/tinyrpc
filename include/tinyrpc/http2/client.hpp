@@ -1,0 +1,617 @@
+#ifndef TINYRPC_HTTP2_CLIENT_HPP
+#define TINYRPC_HTTP2_CLIENT_HPP
+
+#include <poll.h>
+#include <sys/socket.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>  // IWYU pragma: keep
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/http2/frame.hpp"
+#include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/headers.hpp"
+#include "tinyrpc/http2/hpack.hpp"
+#include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/tls/tls.hpp"
+#include "tinyrpc/net/tls/tls_transport.hpp"
+#include "tinyrpc/net/transport.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
+
+namespace tinyrpc::http2 {
+
+// A gRPC client: one connection, one call at a time, blocking with a deadline.
+//
+// The shape is the one a caller who wants to reach a gRPC service from C++ needs, not a
+// general purpose HTTP/2 stack. What it does implement is everything a real server will
+// exercise: the preface and SETTINGS exchange with its acknowledgement, HPACK on both sides
+// with a dynamic table that survives across calls, flow control in both directions (a request
+// larger than the peer's 64 KiB window is sent as the window opens, and a response is acked as
+// it is consumed), and the trailers that carry `grpc-status`.
+//
+// What it deliberately leaves out: multiplexing several calls on one connection (the calls are
+// sequential, which is what makes the flow control above tractable), server push (a client
+// that advertised ENABLE_PUSH=0 cannot be sent any), and streaming RPCs. A second connection is
+// what concurrency costs, and a caller who needs it keeps a pool of these.
+
+struct ClientOptions {
+    std::uint32_t connect_timeout_ms = CLIENT_DEFAULT_CONNECT_TIMEOUT_MS;
+    // One budget for the whole call, not per read: a peer that drips a byte at a time must not
+    // be able to hold a caller longer than it asked for.
+    std::uint32_t request_timeout_ms = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
+    // Largest message accepted in either direction. The stream may buffer more than this (it
+    // carries a five byte prefix and the peer's framing), which is why the two numbers are
+    // separate here as well as on the server.
+    std::size_t max_message_size = GRPC_MESSAGE_LIMIT;
+};
+
+// One answered call.
+struct CallResult {
+    GrpcStatus status = GrpcStatus::Ok;
+    std::string status_message;
+    std::string message;
+    // The trailing header block, so a caller can read `grpc-status-details-bin` or a custom
+    // trailer without this layer deciding which trailers matter.
+    std::vector<std::pair<std::string, std::string>> trailers;
+};
+
+class Client {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    explicit Client(ClientOptions options = {}) : options_(options) {}
+
+    ~Client() { close(); }
+
+    Client(const Client&) = delete;
+    Client& operator=(const Client&) = delete;
+
+    // Serves the connection over TLS. The context's options should list `h2` in `alpn`, and a
+    // server behind a mux only speaks HTTP/2 to a client that named it.
+    void use_tls(std::shared_ptr<tls::Context> context) { tls_context_ = std::move(context); }
+
+    // Dials and completes the preface exchange: our SETTINGS out, the peer's SETTINGS in and
+    // acknowledged. A connection that gets this far can be called on.
+    Expected<void> connect(std::string_view ip, std::uint16_t port) {
+        close();
+        const auto address = make_ipv4_address(ip, port);
+        if (!address.has_value()) {
+            return ErrorCode::ADDRESS_INVALID;
+        }
+        const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        FdGuard guard(fd);
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) != 0) {
+            if (errno != EINPROGRESS) {
+                return ErrorCode::HTTP_CONNECTION_REFUSED;
+            }
+            const Clock::time_point deadline =
+                Clock::now() + std::chrono::milliseconds(options_.connect_timeout_ms);
+            if (!wait_ready(fd, POLLOUT, deadline)) {
+                return ErrorCode::CONNECTION_TIMEOUT;
+            }
+            int error = 0;
+            socklen_t length = sizeof(error);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error != 0) {
+                return ErrorCode::HTTP_CONNECTION_REFUSED;
+            }
+        }
+        int nodelay = 1;
+        (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+        if (tls_context_ != nullptr) {
+            transport_ =
+                std::make_unique<tls::TlsTransport>(tls_context_->create(std::move(guard)));
+        } else {
+            transport_ = std::make_unique<PlainTransport>(std::move(guard));
+        }
+        if (transport_ == nullptr || transport_->fd() < 0) {
+            transport_.reset();
+            return ErrorCode::SOCKET_ERROR;
+        }
+        authority_ = std::string(ip);
+        authority_ += ':';
+        authority_ += std::to_string(port);
+
+        const Clock::time_point deadline =
+            Clock::now() + std::chrono::milliseconds(options_.request_timeout_ms);
+        std::string greeting(CLIENT_PREFACE);
+        greeting += make_settings_frame(client_settings(), 0);
+        const Expected<void> sent = send_all(BufferView(greeting), deadline);
+        if (!sent) {
+            close();
+            return sent.error();
+        }
+        // The peer's SETTINGS, and nothing else, is what makes the connection callable: until it
+        // arrives the frame sizes and window this client would use are guesses.
+        peer_ready_ = false;
+        const Expected<void> settled = read_until([this]() { return peer_ready_; }, deadline);
+        if (!settled) {
+            close();
+            return settled.error();
+        }
+        protocol_ = std::string(transport_->negotiated_protocol());
+        return make_ok();
+    }
+
+    // One unary call. `path` is the gRPC method path, `/package.Service/Method`, and `message`
+    // is the payload without the five byte prefix.
+    Expected<CallResult> unary(std::string_view path, BufferView message) {
+        if (transport_ == nullptr || !peer_ready_) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        if (message.size() > options_.max_message_size) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        const Clock::time_point deadline =
+            Clock::now() + std::chrono::milliseconds(options_.request_timeout_ms);
+        const std::uint32_t stream_id = next_stream_id_;
+        next_stream_id_ += 2;
+
+        reply_ = CallResult{};
+        reply_body_.clear();
+        reply_finished_ = false;
+        reply_headers_seen_ = false;
+        stream_send_window_ = peer_.initial_window_size;
+        send_error_ = ErrorCode::OK;
+
+        std::string wire;
+        std::vector<std::pair<std::string, std::string>> headers{
+            {":method", "POST"},
+            {":scheme", tls_context_ != nullptr ? "https" : "http"},
+            {":path", std::string(path)},
+            {":authority", authority_},
+            {"content-type", std::string(GRPC_CONTENT_TYPE)},
+            {"te", "trailers"},
+        };
+        append_frame(wire, FrameType::Headers, FLAG_END_HEADERS, stream_id,
+                     encoder_.encode(headers));
+        const Expected<void> head = send_all(BufferView(wire), deadline);
+        if (!head) {
+            close();
+            return head.error();
+        }
+        const Expected<void> body = send_body(stream_id, message, deadline);
+        if (!body) {
+            close();
+            return body.error();
+        }
+        const Expected<void> received = read_until([this]() { return reply_finished_; }, deadline);
+        if (!received) {
+            close();
+            return received.error();
+        }
+        if (send_error_ != ErrorCode::OK) {
+            return send_error_;
+        }
+        if (reply_.status != GrpcStatus::Ok) {
+            return reply_;
+        }
+        if (reply_body_.empty()) {
+            // A Trailers-Only reply that says OK: nothing to parse, and nothing missing either.
+            return reply_;
+        }
+        const auto length = peek_grpc_length(BufferView(reply_body_));
+        if (!length.has_value()) {
+            return length.error();
+        }
+        if (length.value() > options_.max_message_size) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        if (reply_body_.size() < GRPC_PREFIX_SIZE + length.value()) {
+            return ErrorCode::GRPC_INVALID_MESSAGE;
+        }
+        reply_.message = reply_body_.substr(GRPC_PREFIX_SIZE, length.value());
+        return reply_;
+    }
+
+    void close() noexcept {
+        transport_.reset();
+        incoming_.clear();
+        peer_ready_ = false;
+        protocol_.clear();
+        peer_ = PeerSettings{};
+        conn_send_window_ = static_cast<std::int64_t>(DEFAULT_INITIAL_WINDOW_SIZE);
+        stream_send_window_ = static_cast<std::int64_t>(DEFAULT_INITIAL_WINDOW_SIZE);
+        next_stream_id_ = 1;
+    }
+
+    bool connected() const noexcept { return transport_ != nullptr; }
+
+    // What ALPN settled on, empty on a plaintext connection. `h2` is the only answer a server
+    // that also speaks HTTP/1 gives when the call is allowed through.
+    std::string_view negotiated_protocol() const noexcept { return protocol_; }
+
+private:
+    static std::vector<Setting> client_settings() {
+        // ENABLE_PUSH=0 because this client has nowhere to put a promised stream, and
+        // INITIAL_WINDOW_SIZE at the protocol default so a server's first DATA frame is never
+        // larger than a window this side actually keeps.
+        return {
+            {SETTING_ENABLE_PUSH, 0},
+            {SETTING_INITIAL_WINDOW_SIZE, DEFAULT_INITIAL_WINDOW_SIZE},
+            {SETTING_MAX_FRAME_SIZE, HTTP2_MAX_FRAME_SIZE},
+        };
+    }
+
+    static bool wait_ready(int fd, short events, Clock::time_point deadline) {
+        for (;;) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
+                    .count();
+            if (remaining <= 0) {
+                return false;
+            }
+            pollfd pending{};
+            pending.fd = fd;
+            pending.events = events;
+            const int ready =
+                ::poll(&pending, 1, remaining > 1000 ? 1000 : static_cast<int>(remaining));
+            if (ready > 0) {
+                return true;
+            }
+            if (ready == 0) {
+                continue;  // the budget, not the wait, is what ends this
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+    }
+
+    Expected<void> send_all(BufferView bytes, Clock::time_point deadline) {
+        std::size_t offset = 0;
+        while (offset < bytes.size()) {
+            const std::ptrdiff_t sent =
+                transport_->write(BufferView(bytes.data() + offset, bytes.size() - offset));
+            if (sent > 0) {
+                offset += static_cast<std::size_t>(sent);
+                continue;
+            }
+            if (sent < 0 && errno == EINTR) {
+                continue;
+            }
+            if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+                if (!wait_ready(transport_->fd(), POLLOUT, deadline)) {
+                    return ErrorCode::CONNECTION_TIMEOUT;
+                }
+                continue;
+            }
+            return ErrorCode::IO_ERROR;
+        }
+        return make_ok();
+    }
+
+    // Writes one length prefixed message as DATA frames, waiting for the peer's window when the
+    // message is larger than what the connection may have in flight.
+    Expected<void> send_body(std::uint32_t stream_id, BufferView message,
+                             Clock::time_point deadline) {
+        const std::string prefixed = encode_grpc_message(message);
+        BufferView pending(prefixed);
+        bool first = true;
+        while (!pending.empty() || first) {
+            std::int64_t allowed =
+                std::min<std::int64_t>({stream_send_window_, conn_send_window_,
+                                        static_cast<std::int64_t>(peer_.max_frame_size)});
+            if (allowed <= 0) {
+                // Nothing may go out until the peer grants window. Reading is the only way that
+                // grant arrives, so the frames that come meanwhile are processed here.
+                if (!wait_ready(transport_->fd(), POLLIN, deadline)) {
+                    return ErrorCode::CONNECTION_TIMEOUT;
+                }
+                const Expected<void> pumped = pump_frames(deadline);
+                if (!pumped) {
+                    return pumped.error();
+                }
+                continue;
+            }
+            const auto length = static_cast<std::size_t>(
+                std::min<std::int64_t>(allowed, static_cast<std::int64_t>(pending.size())));
+            const bool last = length >= pending.size();
+            const BufferView part = pending.subview(0, length);
+            std::string frame;
+            append_frame(frame, FrameType::Data, last ? FLAG_END_STREAM : 0, stream_id,
+                         part.as_string_view());
+            const Expected<void> sent = send_all(BufferView(frame), deadline);
+            if (!sent) {
+                return sent.error();
+            }
+            stream_send_window_ -= static_cast<std::int64_t>(length);
+            conn_send_window_ -= static_cast<std::int64_t>(length);
+            pending = pending.drop(length);
+            first = false;
+        }
+        return make_ok();
+    }
+
+    // Reads whatever the socket has and handles every complete frame in it.
+    Expected<void> pump_frames(Clock::time_point deadline) {
+        std::uint8_t chunk[4096];
+        for (;;) {
+            const std::ptrdiff_t received =
+                transport_->read(MutableBufferView(chunk, sizeof(chunk)));
+            if (received > 0) {
+                incoming_.append(chunk, static_cast<std::size_t>(received));
+                continue;
+            }
+            if (received == 0) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            return ErrorCode::IO_ERROR;
+        }
+        for (;;) {
+            const BufferView pending = incoming_.view();
+            if (pending.size() < FRAME_HEADER_SIZE) {
+                return make_ok();
+            }
+            const auto parsed = parse_frame_header(pending);
+            if (!parsed.has_value()) {
+                return ErrorCode::HTTP2_MALFORMED_FRAME;
+            }
+            const FrameHeader frame = parsed.value();
+            if (frame.length > peer_.max_frame_size) {
+                return ErrorCode::HTTP2_MALFORMED_FRAME;
+            }
+            if (pending.size() < FRAME_HEADER_SIZE + frame.length) {
+                return make_ok();
+            }
+            const BufferView payload = pending.subview(FRAME_HEADER_SIZE, frame.length);
+            const Expected<void> handled = handle_frame(frame, payload, deadline);
+            incoming_.consume(FRAME_HEADER_SIZE + frame.length);
+            if (!handled) {
+                return handled.error();
+            }
+        }
+    }
+
+    Expected<void> read_until(const std::function<bool()>& done, Clock::time_point deadline) {
+        while (!done()) {
+            if (!wait_ready(transport_->fd(), POLLIN, deadline)) {
+                return ErrorCode::CONNECTION_TIMEOUT;
+            }
+            const Expected<void> pumped = pump_frames(deadline);
+            if (!pumped) {
+                return pumped.error();
+            }
+        }
+        return make_ok();
+    }
+
+    Expected<void> handle_frame(const FrameHeader& frame, BufferView payload,
+                                Clock::time_point deadline) {
+        switch (frame.type) {
+            case FrameType::Settings:
+                return handle_settings(frame, payload);
+            case FrameType::Ping:
+                return handle_ping(frame, payload, deadline);
+            case FrameType::Headers:
+                return handle_headers_frame(frame, payload);
+            case FrameType::Continuation:
+                // This client never asks for a fragmented response header block: it sends no
+                // SETTINGS_MAX_FRAME_SIZE large enough to need one, and a server that splits
+                // anyway is answered by refusing the frame rather than by reassembling it.
+                return ErrorCode::HTTP2_PROTOCOL_ERROR;
+            case FrameType::Data:
+                return handle_data(frame, payload);
+            case FrameType::WindowUpdate: {
+                const auto increment = parse_window_update(payload);
+                if (!increment.has_value()) {
+                    return ErrorCode::HTTP2_PROTOCOL_ERROR;
+                }
+                const auto delta = static_cast<std::int64_t>(increment.value());
+                if (frame.stream_id == 0) {
+                    conn_send_window_ += delta;
+                } else if (frame.stream_id == next_stream_id_ - 2) {
+                    stream_send_window_ += delta;
+                }
+                return make_ok();
+            }
+            case FrameType::RstStream: {
+                const auto error = parse_rst_stream(payload);
+                if (!error.has_value()) {
+                    return ErrorCode::HTTP2_MALFORMED_FRAME;
+                }
+                reply_finished_ = true;
+                reply_.status = GrpcStatus::Unavailable;
+                reply_.status_message = "stream reset by the peer";
+                if (error.value() == FrameError::Cancel) {
+                    reply_.status = GrpcStatus::Cancelled;
+                }
+                return make_ok();
+            }
+            case FrameType::GoAway:
+                return ErrorCode::CONNECTION_CLOSED;
+            case FrameType::PushPromise:
+                // A promise to a client that advertised ENABLE_PUSH=0 is a protocol error, and
+                // this client has nowhere to receive one anyway.
+                return ErrorCode::HTTP2_PROTOCOL_ERROR;
+            default:
+                // PRIORITY, and anything the peer invented: ignored, as the protocol asks.
+                return make_ok();
+        }
+    }
+
+    Expected<void> handle_settings(const FrameHeader& frame, BufferView payload) {
+        if (frame.stream_id != 0) {
+            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        }
+        if (has_flag(frame, FLAG_ACK)) {
+            return payload.empty() ? make_ok() : ErrorCode::HTTP2_MALFORMED_FRAME;
+        }
+        const Expected<void> applied = apply_settings(payload, peer_);
+        if (!applied) {
+            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        }
+        peer_ready_ = true;
+        const std::string ack = make_settings_ack();
+        return send_all(BufferView(ack), Clock::now() + std::chrono::milliseconds(1000));
+    }
+
+    Expected<void> handle_ping(const FrameHeader& frame, BufferView payload,
+                               Clock::time_point deadline) {
+        if (payload.size() != 8) {
+            return ErrorCode::HTTP2_MALFORMED_FRAME;
+        }
+        if (has_flag(frame, FLAG_ACK)) {
+            return make_ok();
+        }
+        std::array<std::uint8_t, 8> echoed{};
+        std::memcpy(echoed.data(), payload.data(), echoed.size());
+        const std::string ack = make_ping(true, echoed);
+        return send_all(BufferView(ack), deadline);
+    }
+
+    Expected<void> handle_headers_frame(const FrameHeader& frame, BufferView payload) {
+        const auto fragment = header_fragment(frame, payload);
+        if (!fragment.has_value()) {
+            return ErrorCode::HTTP2_MALFORMED_FRAME;
+        }
+        const auto decoded = decoder_.decode(fragment.value().bytes);
+        if (!decoded.has_value()) {
+            return ErrorCode::HTTP2_COMPRESSION_ERROR;
+        }
+        // One HEADERS frame per block, because that is what a server that respects our
+        // SETTINGS_MAX_FRAME_SIZE sends: END_HEADERS is always set here.
+        if (!has_flag(frame, FLAG_END_HEADERS)) {
+            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        }
+        // The first block on a stream is the response head and has to carry `:status`; a block
+        // after it is trailers, which by definition carries only regular fields. Treating the
+        // two alike is how a client ends up reading `grpc-status` from a head block that refused
+        // the call.
+        const bool head_block = !reply_headers_seen_;
+        reply_headers_seen_ = true;
+        bool saw_status = false;
+        for (const HeaderField& field : decoded.value()) {
+            if (field.name == ":status") {
+                if (!head_block) {
+                    return ErrorCode::HTTP2_PROTOCOL_ERROR;
+                }
+                saw_status = true;
+                if (field.value != "200") {
+                    reply_.status = GrpcStatus::Internal;
+                    reply_.status_message = std::string("HTTP status ") + field.value;
+                }
+                continue;
+            }
+            if (field.name == "grpc-status") {
+                reply_.status = status_from_text(field.value);
+                continue;
+            }
+            if (field.name == "grpc-message") {
+                reply_.status_message = field.value;
+                continue;
+            }
+            if (is_pseudo_header(field.name)) {
+                return ErrorCode::HTTP2_PROTOCOL_ERROR;
+            }
+            if (head_block) {
+                continue;  // content-type and the like describe the body, not the call
+            }
+            reply_.trailers.emplace_back(field.name, field.value);
+        }
+        if (head_block && !saw_status) {
+            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        }
+        if (has_flag(frame, FLAG_END_STREAM)) {
+            reply_finished_ = true;
+        }
+        return make_ok();
+    }
+
+    Expected<void> handle_data(const FrameHeader& frame, BufferView payload) {
+        if (payload.empty()) {
+            if (has_flag(frame, FLAG_END_STREAM)) {
+                reply_finished_ = true;
+            }
+            return make_ok();
+        }
+        if (reply_body_.size() + payload.size() > options_.max_message_size + GRPC_PREFIX_SIZE) {
+            // The declared length is checked again after the stream ends; this is the bound that
+            // keeps a peer from filling memory before it gets there.
+            send_error_ = ErrorCode::LIMIT_EXCEEDED;
+            reply_finished_ = true;
+            return make_ok();
+        }
+        reply_body_.append(payload.as_string_view());
+        // Return the window at once: this client hands every byte to the caller's message, so
+        // there is nothing it could hold back.
+        std::string credit;
+        credit += make_window_update(frame.stream_id, static_cast<std::uint32_t>(payload.size()));
+        credit += make_window_update(0, static_cast<std::uint32_t>(payload.size()));
+        const Expected<void> sent =
+            send_all(BufferView(credit), Clock::now() + std::chrono::milliseconds(1000));
+        if (!sent) {
+            send_error_ = sent.error();
+        }
+        if (has_flag(frame, FLAG_END_STREAM)) {
+            reply_finished_ = true;
+        }
+        return make_ok();
+    }
+
+    static GrpcStatus status_from_text(std::string_view text) noexcept {
+        std::uint32_t value = 0;
+        if (text.empty() || text.size() > 3) {
+            return GrpcStatus::Unknown;
+        }
+        for (const char character : text) {
+            if (character < '0' || character > '9') {
+                return GrpcStatus::Unknown;
+            }
+            value = value * 10U + static_cast<std::uint32_t>(character - '0');
+        }
+        if (value > static_cast<std::uint32_t>(GrpcStatus::Unauthenticated)) {
+            return GrpcStatus::Unknown;
+        }
+        return static_cast<GrpcStatus>(value);
+    }
+
+    ClientOptions options_;
+    std::shared_ptr<tls::Context> tls_context_;
+    std::unique_ptr<Transport> transport_;
+    Buffer incoming_;
+    HpackEncoder encoder_;
+    HpackDecoder decoder_;
+    PeerSettings peer_;
+    CallResult reply_;
+    std::string reply_body_;
+    std::string authority_;
+    std::string protocol_;
+    std::int64_t conn_send_window_ = static_cast<std::int64_t>(DEFAULT_INITIAL_WINDOW_SIZE);
+    std::int64_t stream_send_window_ = static_cast<std::int64_t>(DEFAULT_INITIAL_WINDOW_SIZE);
+    std::uint32_t next_stream_id_ = 1;
+    ErrorCode send_error_ = ErrorCode::OK;
+    bool peer_ready_ = false;
+    bool reply_finished_ = false;
+    // The head block of the reply has arrived; the next HEADERS on this stream is trailers.
+    bool reply_headers_seen_ = false;
+};
+
+}  // namespace tinyrpc::http2
+
+#endif  // TINYRPC_HTTP2_CLIENT_HPP

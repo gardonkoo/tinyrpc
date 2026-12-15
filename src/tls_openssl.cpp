@@ -294,6 +294,23 @@ public:
         return name;
     }
 
+    // What the handshake settled on. OpenSSL keeps the selection, so this is a read of the
+    // session rather than a value this class has to remember.
+    std::string negotiated_alpn() const override {
+        if (ssl_ == nullptr) {
+            return {};
+        }
+        const unsigned char* selected = nullptr;
+        unsigned int length = 0;
+        SSL_get0_alpn_selected(ssl_.get(), &selected, &length);
+        if (selected == nullptr || length == 0) {
+            return {};
+        }
+        const std::size_t kept =
+            length < RPC_TLS_MAX_PROTOCOL_NAME ? length : RPC_TLS_MAX_PROTOCOL_NAME;
+        return std::string(reinterpret_cast<const char*>(selected), kept);
+    }
+
     void shutdown() noexcept override {
         if (ssl_ == nullptr || failed_) {
             return;
@@ -669,6 +686,17 @@ void abi_shutdown(void* session) {
     static_cast<Session*>(session)->shutdown();
 }
 
+size_t abi_negotiated_alpn(void* session, char* out, size_t length) {
+    const std::string protocol = static_cast<Session*>(session)->negotiated_alpn();
+    if (out == nullptr || length == 0) {
+        return 0;
+    }
+    const size_t copied = protocol.size() < length - 1 ? protocol.size() : length - 1;
+    std::memcpy(out, protocol.data(), copied);
+    out[copied] = '\0';
+    return copied;
+}
+
 }  // namespace
 }  // namespace tinyrpc::tls
 
@@ -689,6 +717,7 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_openssl_v1(void) 
         &tinyrpc::tls::abi_pending_output,
         &tinyrpc::tls::abi_peer_identity,
         &tinyrpc::tls::abi_shutdown,
+        &tinyrpc::tls::abi_negotiated_alpn,
     };
     return &provider;
 }

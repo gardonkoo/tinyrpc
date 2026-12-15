@@ -18,7 +18,7 @@ using tinyrpc::ErrorCode;
 using tinyrpc::http2::HeaderField;
 using tinyrpc::http2::HpackDecoder;
 using tinyrpc::http2::HpackEncoder;
-using tinyrpc::http2::kStaticTable;
+using tinyrpc::http2::STATIC_TABLE;
 using tinyrpc::http2::detail::static_index_for;
 using tinyrpc::http2::detail::static_index_for_name;
 
@@ -247,7 +247,7 @@ TEST(Http2HpackTest, StaticTableLookups) {
     EXPECT_EQ(static_index_for(":status", "200").value(), 8U);
     EXPECT_EQ(static_index_for_name("x-not-in-the-table").error(), ErrorCode::NOT_FOUND);
     EXPECT_EQ(static_index_for(":status", "299").error(), ErrorCode::NOT_FOUND);
-    EXPECT_EQ(kStaticTable.size(), 61U);
+    EXPECT_EQ(STATIC_TABLE.size(), 61U);
 }
 
 TEST(Http2HpackTest, EncoderSpillsTheLengthIntoContinuationBytes) {

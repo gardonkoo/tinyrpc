@@ -83,6 +83,8 @@ add_executable(tinyrpc_tests
     http2_grpc_test.cpp
     http2_hpack_test.cpp
     http2_server_test.cpp
+    http2_conformance_test.cpp
+    http2_client_test.cpp
     tls_transport_test.cpp
     option_bounds_test.cpp
     examples_config_test.cpp
@@ -107,8 +109,10 @@ endif()
 
 # TLS is an optional component too, and its end to end test is the only thing that proves
 # the transport seam carries a real call. It links whichever backends the build carries.
+# The protocol mux belongs here as well: its plaintext cases could stand alone, but the
+# decision it exists for is ALPN, which is only provable with a real handshake.
 if(TARGET tinyrpc_tls)
-    target_sources(tinyrpc_tests PRIVATE tls_test.cpp http_tls_test.cpp)
+    target_sources(tinyrpc_tests PRIVATE tls_test.cpp http_tls_test.cpp http_protocol_mux_test.cpp)
 endif()
 
 tinyrpc_apply_build_options(tinyrpc_tests)

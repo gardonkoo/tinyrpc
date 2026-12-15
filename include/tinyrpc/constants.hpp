@@ -189,6 +189,11 @@ inline constexpr std::size_t RPC_TLS_MAX_PLAINTEXT_RECORD = 16'384;
 // subject longer than this is truncated rather than rejected: it is an audit field, not a
 // trust decision.
 inline constexpr std::size_t RPC_TLS_MAX_PEER_IDENTITY = 256;
+// Bytes of an ALPN protocol name this layer keeps. The wire format allows 255 and both names
+// a server cares about -- `h2` and `http/1.1` -- are shorter than this by an order of
+// magnitude; a longer one is truncated, because the value is read to choose a protocol and
+// compared against a list this layer wrote in the first place.
+inline constexpr std::size_t RPC_TLS_MAX_PROTOCOL_NAME = 64;
 
 // ---------------------------------------------------------------------------
 // Server side limits
@@ -419,9 +424,14 @@ inline constexpr std::size_t HTTP2_MAX_CONTINUATION_COUNT = 16;
 // multiplex per connection, and 64 concurrent calls is what the RPC server already
 // allows in flight on one connection.
 inline constexpr std::size_t HTTP2_MAX_CONCURRENT_STREAMS = 64;
-// Request body one stream may receive before it is reset with ENHANCE_YOUR_CALM. A gRPC
-// unary message is length prefixed inside one DATA stream, so this bounds one call.
-inline constexpr std::size_t HTTP2_MAX_STREAM_BODY_SIZE = 4U * 1024U * 1024U;
+// Request body one stream may buffer before it is reset with ENHANCE_YOUR_CALM. This is the
+// stream's own budget, not the message budget: it is what bounds memory when a peer sends
+// bytes that never add up to one message, and it is deliberately larger than
+// GRPC_MAX_MESSAGE_SIZE so that the message limit is the one a well formed peer meets and
+// the two failures stay distinguishable in a log. The 50% of headroom covers the five
+// byte prefix and the harmless case of a client that starts the next message in the same
+// stream.
+inline constexpr std::size_t HTTP2_MAX_STREAM_BODY_SIZE = 6U * 1024U * 1024U;
 // Largest gRPC message, the payload behind the five byte prefix. Kept under the stream
 // budget so a message that fits the prefix always fits the stream.
 inline constexpr std::size_t GRPC_MAX_MESSAGE_SIZE = 4U * 1024U * 1024U;

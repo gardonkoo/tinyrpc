@@ -1,0 +1,497 @@
+#ifndef TINYRPC_HTTP_PROTOCOL_MUX_HPP
+#define TINYRPC_HTTP_PROTOCOL_MUX_HPP
+
+#include <sys/timerfd.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cerrno>  // IWYU pragma: keep
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/http/http_server.hpp"
+#include "tinyrpc/http2/frame.hpp"
+#include "tinyrpc/http2/server.hpp"
+#include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/transport.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
+
+namespace tinyrpc::http {
+
+// ALPN protocol identifiers, spelled the way the wire spells them. `http/1.1` is what a
+// browser sends; `h2` is the only name HTTP/2 over TLS may be called, and a port that
+// answers both advertises them in this order of preference.
+inline constexpr std::string_view HTTP2_ALPN = "h2";
+inline constexpr std::string_view HTTP1_ALPN = "http/1.1";
+
+// One listener that answers HTTP/1 and HTTP/2 on the same socket.
+//
+// Two things can tell the versions apart, and which one is available depends on the
+// transport:
+//
+//   * Behind TLS, ALPN. The handshake settles on `h2` or `http/1.1` before any application
+//     byte exists, and the answer cannot be wrong, because the peer had to name it.
+//   * Plain TCP (h2c, which is what a gRPC client on a private network uses), the first four
+//     bytes. HTTP/2 begins its preface with `PRI `, which no HTTP method is, so four bytes
+//     are enough to choose -- and fewer than four are enough when they already disagree with
+//     the preface.
+//
+// A connection is decided once and then handed to the server that speaks its version, with
+// the bytes the mux read along the way. Nothing above this point buffers a second time: the
+// handover is the same transport, the same descriptor, and the same reactor.
+//
+// What this is not: a proxy. Both servers run in this process, on this reactor, and a
+// connection that a TLS context rejected never reaches either of them.
+class ProtocolMux {
+public:
+    struct Options {
+        // Builds the byte stream for an accepted socket: empty means plain TCP, and a TLS
+        // context plugs in here exactly as it does for either server. The context's ALPN list
+        // is what decides the fast path, so a mux behind TLS wants `h2,http/1.1` configured.
+        std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory{};
+        // How long a connection may stay undecided. A peer that connects and then says nothing
+        // -- or a handshake that never finishes -- holds a descriptor otherwise, and the mux
+        // has no request to time out on its behalf.
+        std::uint32_t decision_timeout_ms = HTTP2_IDLE_TIMEOUT_SECONDS * 1000U;
+    };
+
+    explicit ProtocolMux(EpollReactor& reactor) : ProtocolMux(reactor, Options{}) {}
+
+    ProtocolMux(EpollReactor& reactor, Options options)
+        : reactor_(reactor), options_(std::move(options)) {}
+
+    ~ProtocolMux() { stop(); }
+
+    ProtocolMux(const ProtocolMux&) = delete;
+    ProtocolMux& operator=(const ProtocolMux&) = delete;
+
+    // Attaching a server is what makes its version answerable. Both may be attached, in
+    // either order, and attaching after start() affects connections accepted from then on.
+    void use_http1(HttpServer& server) noexcept { http1_ = &server; }
+
+    void use_http2(http2::Http2Server& server) noexcept { http2_ = &server; }
+
+    Expected<void> start(std::string_view ip, std::uint16_t port) {
+        if (http1_ == nullptr && http2_ == nullptr) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        // Both servers need their timing machinery before they can be handed a connection:
+        // the wheel that closes an idle HTTP/1 connection, the clock that sweeps idle HTTP/2
+        // ones. Their own start() would have done this, but they do not own a listener here.
+        if (http1_ != nullptr) {
+            const Expected<void> prepared = http1_->prepare();
+            if (!prepared) {
+                return prepared.error();
+            }
+        }
+        if (http2_ != nullptr) {
+            const Expected<void> prepared = http2_->prepare();
+            if (!prepared) {
+                return prepared.error();
+            }
+        }
+        auto listener = create_tcp_listener(ip, port);
+        if (!listener.has_value()) {
+            return listener.error();
+        }
+        const auto bound = bound_port(listener->get());
+        if (!bound.has_value()) {
+            return bound.error();
+        }
+        acceptor_ =
+            std::make_unique<Acceptor>(std::move(*listener), [this] { return accept_pending(); });
+        const auto added =
+            reactor_.add(acceptor_->fd(), acceptor_.get(), EpollReactor::READ_EVENTS | EPOLLET);
+        if (!added.has_value()) {
+            acceptor_.reset();
+            return added.error();
+        }
+        clock_ =
+            std::make_unique<PeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
+        if (!clock_->valid()) {
+            (void)reactor_.remove(acceptor_->fd());
+            acceptor_.reset();
+            clock_.reset();
+            return ErrorCode::SOCKET_ERROR;
+        }
+        const auto clock_added =
+            reactor_.add(clock_->fd(), clock_.get(), EpollReactor::READ_EVENTS | EPOLLET);
+        if (!clock_added.has_value()) {
+            (void)reactor_.remove(acceptor_->fd());
+            acceptor_.reset();
+            clock_.reset();
+            return clock_added.error();
+        }
+        port_ = bound.value();
+        TINYRPC_LOG_INFO("http listener on %s:%u answers %s", std::string(ip).c_str(), port_,
+                         describe_versions().c_str());
+        return make_ok();
+    }
+
+    // Reactor thread only, or after the loop stopped: it unregisters descriptors. Connections
+    // already handed over belong to their server and are not touched here.
+    void stop() {
+        if (acceptor_ != nullptr) {
+            (void)reactor_.remove(acceptor_->fd());
+            acceptor_.reset();
+        }
+        if (clock_ != nullptr) {
+            (void)reactor_.remove(clock_->fd());
+            clock_.reset();
+        }
+        for (auto& entry : pending_) {
+            (void)reactor_.remove(entry.second->fd());
+            entry.second->close();
+        }
+        pending_.clear();
+        live_pending_.store(0, std::memory_order_relaxed);
+        port_ = 0;
+    }
+
+    std::uint16_t port() const noexcept { return port_; }
+
+    // Named like the counters on the two servers, and like `pending_count()` below: what is
+    // reported is a count, not the connections themselves.
+    std::uint64_t http1_connection_count() const noexcept {
+        return http1_connection_count_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t http2_connection_count() const noexcept {
+        return http2_connection_count_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t refused_connection_count() const noexcept {
+        return refused_connection_count_.load(std::memory_order_relaxed);
+    }
+
+    std::size_t pending_count() const noexcept {
+        return live_pending_.load(std::memory_order_relaxed);
+    }
+
+private:
+    enum class Decision { Wait, Http1, Http2, Unsupported };
+
+    // Four bytes: `PRI ` from the preface, which is enough to tell h2c from a request line.
+    static constexpr std::size_t SNIFF_BYTES = 4;
+
+    class Acceptor : public EventHandler {
+    public:
+        Acceptor(FdGuard fd, std::function<bool()> on_accept)
+            : fd_(std::move(fd)), on_accept_(std::move(on_accept)) {}
+
+        bool handle_read() override { return on_accept_(); }
+        bool handle_write() override { return true; }
+        void handle_error() override {}
+        int fd() const override { return fd_.get(); }
+
+    private:
+        FdGuard fd_;
+        std::function<bool()> on_accept_;
+    };
+
+    class PeriodicTimer : public EventHandler {
+    public:
+        PeriodicTimer(EpollReactor& reactor, std::uint32_t interval_ms,
+                      std::function<void()> on_tick)
+            : reactor_(reactor), on_tick_(std::move(on_tick)) {
+            fd_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+            if (!fd_.valid()) {
+                return;
+            }
+            itimerspec spec{};
+            spec.it_interval.tv_sec = interval_ms / 1000U;
+            spec.it_interval.tv_nsec = static_cast<long>(interval_ms % 1000U) * 1000000L;
+            spec.it_value = spec.it_interval;
+            if (::timerfd_settime(fd_.get(), 0, &spec, nullptr) < 0) {
+                fd_.reset();
+            }
+        }
+
+        ~PeriodicTimer() override {
+            if (fd_.valid()) {
+                (void)reactor_.remove(fd_.get());
+            }
+        }
+
+        PeriodicTimer(const PeriodicTimer&) = delete;
+        PeriodicTimer& operator=(const PeriodicTimer&) = delete;
+
+        bool valid() const noexcept { return fd_.valid(); }
+
+        bool handle_read() override {
+            std::uint64_t expirations = 0;
+            const ssize_t ignored = ::read(fd_.get(), &expirations, sizeof(expirations));
+            (void)ignored;
+            if (on_tick_) {
+                on_tick_();
+            }
+            return true;
+        }
+
+        bool handle_write() override { return true; }
+        void handle_error() override { (void)reactor_.remove(fd_.get()); }
+        int fd() const override { return fd_.get(); }
+
+    private:
+        EpollReactor& reactor_;
+        FdGuard fd_;
+        std::function<void()> on_tick_;
+    };
+
+    static std::uint64_t steady_now_ms() noexcept {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+    }
+
+    // One accepted connection that has not been attributed to a version yet.
+    class Pending : public EventHandler {
+    public:
+        Pending(ProtocolMux& mux, std::uint64_t id, std::unique_ptr<Transport> transport,
+                std::uint64_t deadline_ms)
+            : mux_(mux), id_(id), transport_(std::move(transport)), deadline_ms_(deadline_ms) {}
+
+        int fd() const override { return transport_ != nullptr ? transport_->fd() : -1; }
+
+        bool handle_read() override { return pump(); }
+        bool handle_write() override { return pump(); }
+        void handle_error() override { close(); }
+
+        bool resolved() const noexcept { return resolved_; }
+
+        bool closed() const noexcept { return closed_; }
+
+        std::uint64_t deadline_ms() const noexcept { return deadline_ms_; }
+
+        void close() noexcept {
+            transport_.reset();
+            closed_ = true;
+        }
+
+    private:
+        // Reads until the bytes say which version the peer speaks. The handshake of a record
+        // layer runs inside these reads: until it finishes there is no plaintext, which reads
+        // back as "nothing right now" and leaves this loop waiting for the next event.
+        bool pump() {
+            if (closed_ || transport_ == nullptr) {
+                return false;
+            }
+            for (;;) {
+                switch (classify()) {
+                    case Decision::Http2:
+                        return hand(Decision::Http2);
+                    case Decision::Http1:
+                        return hand(Decision::Http1);
+                    case Decision::Unsupported:
+                        mux_.refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
+                        close();
+                        return false;
+                    case Decision::Wait:
+                        break;
+                }
+                std::uint8_t chunk[512];
+                const std::ptrdiff_t received =
+                    transport_->read(MutableBufferView(chunk, sizeof(chunk)));
+                if (received > 0) {
+                    buffer_.append(chunk, static_cast<std::size_t>(received));
+                    continue;
+                }
+                if (received == 0) {
+                    close();
+                    return false;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return true;
+                }
+                close();
+                return false;
+            }
+        }
+
+        Decision classify() const {
+            const std::string_view protocol =
+                transport_ != nullptr ? transport_->negotiated_protocol() : std::string_view{};
+            if (protocol == HTTP2_ALPN) {
+                return Decision::Http2;
+            }
+            if (protocol == HTTP1_ALPN) {
+                return Decision::Http1;
+            }
+            if (!protocol.empty()) {
+                // Something this port does not serve was negotiated. Guessing would answer a
+                // protocol the peer did not ask for, so the connection ends here instead.
+                TINYRPC_LOG_WARN("http mux: peer negotiated %.*s, which this port does not serve",
+                                 static_cast<int>(protocol.size()), protocol.data());
+                return Decision::Unsupported;
+            }
+            const BufferView head = buffer_.view();
+            const std::string_view preface = http2::CLIENT_PREFACE;
+            for (std::size_t index = 0; index < head.size() && index < SNIFF_BYTES; ++index) {
+                if (head[index] != static_cast<std::uint8_t>(preface[index])) {
+                    return Decision::Http1;
+                }
+            }
+            if (head.size() >= SNIFF_BYTES) {
+                return Decision::Http2;
+            }
+            return Decision::Wait;
+        }
+
+        bool hand(Decision decision) {
+            resolved_ = true;
+            TINYRPC_LOG_DEBUG("http mux connection id=%llu decided %s",
+                              static_cast<unsigned long long>(id_),
+                              decision == Decision::Http2 ? "HTTP/2" : "HTTP/1");
+            // Off the reactor before the target server puts the same descriptor on it: one
+            // descriptor has one handler, and the reactor refuses a second registration.
+            (void)mux_.reactor_.remove(fd());
+            const std::string preloaded(buffer_.view().as_string_view());
+            std::unique_ptr<Transport> transport = std::move(transport_);
+            if (decision == Decision::Http2) {
+                return mux_.hand_to_http2(std::move(transport), preloaded);
+            }
+            return mux_.hand_to_http1(std::move(transport), preloaded);
+        }
+
+        ProtocolMux& mux_;
+        std::uint64_t id_;
+        std::unique_ptr<Transport> transport_;
+        Buffer buffer_;
+        std::uint64_t deadline_ms_ = 0;
+        bool resolved_ = false;
+        bool closed_ = false;
+    };
+
+    bool hand_to_http1(std::unique_ptr<Transport> transport, std::string_view preloaded) {
+        if (http1_ == nullptr || !http1_->adopt(std::move(transport), preloaded)) {
+            refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        http1_connection_count_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool hand_to_http2(std::unique_ptr<Transport> transport, std::string_view preloaded) {
+        if (http2_ == nullptr || !http2_->adopt(std::move(transport), preloaded)) {
+            refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        http2_connection_count_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool accept_pending() {
+        for (;;) {
+            auto accepted = accept_connection(acceptor_->fd());
+            if (!accepted.has_value()) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return true;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                return true;
+            }
+            if (pending_.size() >= SERVER_MAX_CONNECTION_COUNT) {
+                TINYRPC_LOG_WARN("http mux connection limit reached");
+                continue;
+            }
+            std::unique_ptr<Transport> transport;
+            if (options_.transport_factory) {
+                transport = options_.transport_factory(std::move(*accepted));
+            } else {
+                transport = std::make_unique<PlainTransport>(std::move(*accepted));
+            }
+            if (transport == nullptr) {
+                refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            const std::uint64_t id = next_id_++;
+            auto connection = std::make_unique<Pending>(
+                *this, id, std::move(transport),
+                steady_now_ms() + static_cast<std::uint64_t>(options_.decision_timeout_ms));
+            Pending* raw = connection.get();
+            const auto added = reactor_.add(raw->fd(), raw, EpollReactor::READ_EVENTS | EPOLLET);
+            if (!added.has_value()) {
+                TINYRPC_LOG_DEBUG("http mux reactor add failed fd=%d", raw->fd());
+                continue;
+            }
+            pending_.emplace(id, std::move(connection));
+            live_pending_.fetch_add(1, std::memory_order_relaxed);
+            (void)raw->handle_read();
+        }
+    }
+
+    // One tick does both jobs a pending connection can need: closing the undecided ones past
+    // their deadline, and deleting the ones that were handed over. Deletion lives here and not
+    // in pump() because a pending object decides inside its own event handler, and destroying
+    // it there would free an object the reactor is still dispatching.
+    void on_tick() {
+        const std::uint64_t now = steady_now_ms();
+        for (auto iterator = pending_.begin(); iterator != pending_.end();) {
+            const bool expired =
+                !iterator->second->resolved() && now >= iterator->second->deadline_ms();
+            if (expired) {
+                TINYRPC_LOG_INFO("http mux connection id=%llu undecided after %u ms",
+                                 static_cast<unsigned long long>(iterator->first),
+                                 options_.decision_timeout_ms);
+                (void)reactor_.remove(iterator->second->fd());
+                iterator->second->close();
+                refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (expired || iterator->second->resolved() || iterator->second->closed()) {
+                iterator = pending_.erase(iterator);
+                live_pending_.fetch_sub(1, std::memory_order_relaxed);
+                continue;
+            }
+            ++iterator;
+        }
+    }
+
+    std::string describe_versions() const {
+        std::string text;
+        if (http1_ != nullptr) {
+            text += "HTTP/1";
+        }
+        if (http2_ != nullptr) {
+            text += text.empty() ? "HTTP/2" : " and HTTP/2";
+        }
+        return text;
+    }
+
+    EpollReactor& reactor_;
+    std::unique_ptr<Acceptor> acceptor_;
+    std::unique_ptr<PeriodicTimer> clock_;
+    std::unordered_map<std::uint64_t, std::unique_ptr<Pending>> pending_;
+    HttpServer* http1_ = nullptr;
+    http2::Http2Server* http2_ = nullptr;
+    std::uint16_t port_ = 0;
+    std::uint64_t next_id_ = 1;
+    Options options_;
+    std::atomic<std::size_t> live_pending_{0};
+    std::atomic<std::uint64_t> http1_connection_count_{0};
+    std::atomic<std::uint64_t> http2_connection_count_{0};
+    std::atomic<std::uint64_t> refused_connection_count_{0};
+};
+
+}  // namespace tinyrpc::http
+
+#endif  // TINYRPC_HTTP_PROTOCOL_MUX_HPP

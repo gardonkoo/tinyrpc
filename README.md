@@ -1851,11 +1851,32 @@ Flow control is respected in both directions. Every DATA frame the endpoint
 consumes returns its window on the stream and on the connection, so a body
 larger than the 64 KiB a peer starts with still arrives; a reply larger than
 the peer's window is held per stream and released by WINDOW_UPDATE, chunked to
-the peer's `SETTINGS_MAX_FRAME_SIZE`. `HTTP2_MAX_STREAM_BODY_SIZE` and
-`GRPC_MAX_MESSAGE_SIZE` (both 4 MiB) bound what one call may carry, a header
-list is bounded by `HTTP2_MAX_HEADER_LIST_SIZE` after decoding rather than
-before -- the peer picks the compression ratio, so only the expanded size means
-anything.
+the peer's `SETTINGS_MAX_FRAME_SIZE`. A header list is bounded by
+`HTTP2_MAX_HEADER_LIST_SIZE` after decoding rather than before -- the peer
+picks the compression ratio, so only the expanded size means anything.
+
+Two budgets, not one. `HTTP2_MAX_STREAM_BODY_SIZE` (6 MiB) is what one stream
+may accumulate in total; `GRPC_MAX_MESSAGE_SIZE` (4 MiB) is what one message may
+carry. They are deliberately different values: the stream budget keeps 50% of
+headroom over the message budget, so a message at the limit plus its framing
+always fits in the stream that carries it, and shrinking the message bound does
+not silently move the connection limit. The message bound is enforced twice --
+as soon as the five byte prefix declares a length the stream cannot complete,
+and again in `dispatch` over the assembled body -- so neither the prefix parser
+nor the framing is the only thing between a peer and the handler. A stream whose
+total body passes its budget is reset with `ENHANCE_YOUR_CALM`; a declared
+message past `GRPC_MAX_MESSAGE_SIZE` is answered Trailers-Only with
+`RESOURCE_EXHAUSTED`, and the handler never runs.
+
+The frames are held to RFC 7540 rather than to what a cooperative peer sends.
+Client stream ids must be odd and increase; a second HEADERS, a DATA or a
+WINDOW_UPDATE on an idle stream is `PROTOCOL_ERROR`; DATA after the peer's
+END_STREAM is a `STREAM_CLOSED` reset; and the request header list goes through
+`http2/headers.hpp`, which rejects a field name with an uppercase byte, a
+duplicate pseudo header, a pseudo header after a regular one, a connection
+specific header, and a `te` other than `trailers`. A malformed request is a
+protocol error rather than a `400`, because its sender is not a client that can
+read a status line.
 
 A connection that neither side says anything on for `Options::idle_timeout_ms`
 (60 seconds by default, zero to keep it open) is closed. The endpoint sweeps its
@@ -1863,19 +1884,120 @@ connections once per `TIMER_WHEEL_TICK_MS` against the timestamp of the last byt
 it moved, which is what stops a client that vanished from holding a slot for the
 life of the process.
 
+Leaving is a frame, not a close. `Http2Server::drain(grace)` unregisters the
+listener and sends `GOAWAY` on every live connection naming the last stream this
+endpoint will answer, so a peer learns both that the endpoint is going and which
+of the calls it already sent may be moved elsewhere. The reply held by flow
+control and the body still arriving are then allowed to finish: `drain()` waits,
+up to `grace`, for `open_stream_count()` to reach zero and logs what it could
+not. A stream opened above the id the `GOAWAY` named is answered
+`RST_STREAM(REFUSED_STREAM)` -- the code that says the call never ran -- rather
+than half served, and the sockets themselves stay for `stop()`, the same
+division `HttpServer::drain()` makes.
+
+```cpp
+grpc.drain(std::chrono::seconds(5));   // GOAWAY, then wait for the calls in flight
+reactor.stop();
+grpc.stop();                           // the sockets
+```
+
 Handlers run on the reactor thread and must not block: the endpoint is a bridge
-onto work that is already in the process, not a queue. Four things it
+onto work that is already in the process, not a queue. Three things it
 deliberately does not do, each of which would be its own piece of work:
 
-- ALPN. The protocol is h2c by preface detection; put it behind TLS on a port
-  that only speaks HTTP/2 and it works, but a port that mixes HTTP/1 clients
-  with HTTP/2 ones needs the negotiation this endpoint does not perform.
 - Streaming RPCs. One message in, one message out. Server and bidi streaming
   need the handler signature to be a stream, not a call.
-- The HTTP/1 fallback for `grpcurl -plaintext` probing with a plain GET, and
-  gRPC-Web, which is a different framing in front of the same handlers.
+- gRPC-Web and the plain GET probe a `grpcurl -plaintext` sends, which is a
+  different framing in front of the same handlers.
 - Reflection. A `grpcurl` that is asked for a method list needs the descriptor
   set; the IDL compiler has the information, the wiring is not there yet.
+
+### One port for both versions
+
+`include/tinyrpc/http/protocol_mux.hpp` answers HTTP/1 and HTTP/2 on the same
+listener, so an existing HTTP/1 port can gain a gRPC endpoint without a second
+port number, a second certificate or a proxy in between.
+
+```cpp
+#include "tinyrpc/http/protocol_mux.hpp"
+
+tinyrpc::http::ProtocolMux mux(reactor);
+mux.use_http1(http);   // an http::HttpServer
+mux.use_http2(grpc);   // an http2::Http2Server
+mux.start("0.0.0.0", 9100);
+```
+
+Behind TLS the decision is ALPN: the peer that offers `h2` gets HTTP/2, the one
+that offers `http/1.1` gets HTTP/1, and a peer that agrees on neither is closed
+before it can send anything. In plaintext there is nothing to negotiate, so the
+first four bytes decide: `PRI ` is the HTTP/2 connection preface, anything else
+is HTTP/1. A connection that has not decided within
+`Options::decision_timeout_ms` is dropped, which is what keeps a port that waits
+for a handshake from holding descriptors for a peer that never starts one.
+`http1_connection_count()`, `http2_connection_count()` and
+`refused_connection_count()` report how the split actually fell, in the same
+`..._count()` shape the two servers use.
+
+Neither server is constructed differently for this: `HttpServer::prepare()` and
+`Http2Server::prepare()` open the pieces a server needs before it owns a socket
+(timing wheel, idle clock), `adopt(transport, preloaded)` takes a connection
+whose first bytes are already read, and `feed()` pushes those bytes into the
+parser. That is the whole seam -- the mux reads four bytes, hands them back to
+whichever server owns the connection, and gets out of the way.
+
+ALPN had to become visible first. `tls::Session::negotiated_alpn()` reports what
+the handshake agreed on, `Transport::negotiated_protocol()` reports it for a
+connection, and the TLS ABI moved to version 2 to carry it: a descriptor that
+says `TINYRPC_TLS_ABI_VERSION == 1` leaves the new pointer null, so an older
+provider keeps loading (`TINYRPC_TLS_ABI_VERSION_MIN` is still 1).
+
+### A gRPC client
+
+`include/tinyrpc/http2/client.hpp` is the other direction: a synchronous client
+for the same endpoint, for the tests and tooling that would otherwise need a
+`grpcurl` on the box.
+
+```cpp
+tinyrpc::http2::Client client;
+client.connect("127.0.0.1", 9100);
+const auto result = client.unary("/tinyrpc.Echo/Once", tinyrpc::BufferView(payload));
+if (result && result.value().status == tinyrpc::http2::GrpcStatus::Ok) {
+    consume(result.value().message);
+}
+```
+
+It exchanges the preface and SETTINGS itself, splits a request body to
+`min(stream window, connection window, peer max frame size)` and waits for
+WINDOW_UPDATE when a window is empty, returns the window for every DATA frame it
+consumes, and reads `grpc-status` / `grpc-message` from the trailers or from a
+Trailers-Only reply alike. `use_tls(context)` puts it behind a handshake and
+`negotiated_protocol()` says what ALPN agreed on. Two limits are deliberate:
+calls are made one at a time rather than multiplexed onto the connection, and
+there is no streaming -- both are the server side's gaps as well, and a client
+that pretended otherwise would only move them. A reply larger than
+`ClientOptions::max_message_size` fails the call with `LIMIT_EXCEEDED` instead of
+growing the buffer.
+
+### Reaching the services `RpcServer` already has
+
+The endpoint above takes explicit routes. `include/tinyrpc/rpc/grpc_bridge.hpp`
+instead attaches to an `RpcServer` and resolves `:path` to a registered service,
+so the gRPC surface is the same handler table as the native protocol:
+
+```cpp
+tinyrpc::rpc::GrpcBridge bridge(rpc_server);   // outlives the endpoint
+bridge.attach(grpc_endpoint);                 // one route, "/" prefix
+```
+
+`/pkg.Service/Method` is split at its last slash into the service name and the
+method, and the call enters `RpcServer::invoke_unary`, which runs the same
+interceptor chain as a native call -- `authorization: Bearer <token>` and
+`x-tinyrpc-token` land in `metadata.auth_token`, so an authorization interceptor
+does not need to know which protocol the request came in on. An `ErrorCode` from
+the chain is mapped to its gRPC status. A service whose handler completes on a
+worker thread cannot be waited for by a caller on the reactor, so the bridge
+answers `UNIMPLEMENTED` for async and stream-only services rather than blocking
+the reactor; that is a contract, not a fallback.
 
 ## Graceful shutdown
 
