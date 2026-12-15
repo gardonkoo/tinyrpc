@@ -1,0 +1,167 @@
+@PACKAGE_INIT@
+
+# Link targets for the third-party archives the optional components were built against.
+#
+# Included by tinyrpcConfig.cmake before tinyrpcTargets.cmake: the exported component
+# targets carry `tinyrpc::vendor_*` in their link interface, and a name that does not
+# resolve is a link failure in the consumer, not here.
+#
+# Two shapes, because there are two honest answers to "where does zstd live":
+#
+#   bundled  this build fetched pinned sources and the archives ship next to this file, so
+#            a consumer needs nothing installed. This is the default and the reason the
+#            core can promise "link it, ship it" without a dependency list.
+#   system   this build resolved the libraries with find_package (@TINYRPC_DEPS_USE_SYSTEM@),
+#            because a packager already decided their versions. The wrappers here forward to
+#            find_dependency so the consumer links the same ones.
+set(_tinyrpc_vendor_dir "${PACKAGE_PREFIX_DIR}/@TINYRPC_VENDOR_DIR@")
+
+# The config file asks this before it goes on to the targets file. A dedicated flag rather
+# than `tinyrpc_FOUND`: that variable is the caller's, and a `return()` taken because it was
+# merely unset would hand back a package with no targets in it.
+set(tinyrpc_vendored_ok TRUE)
+
+if("@TINYRPC_VENDOR_MODE@" STREQUAL "bundled")
+    if(tinyrpc_compression_FOUND OR tinyrpc_tls_openssl_FOUND OR tinyrpc_tls_mbedtls_FOUND)
+        # No INTERFACE_INCLUDE_DIRECTORIES: none of these headers reach a consumer. The
+        # components hide their libraries behind their own API on purpose, so an installed
+        # consumer cannot include zstd.h or openssl/ssl.h by accident.
+        if(tinyrpc_compression_FOUND)
+            add_library(tinyrpc_vendor_zstd STATIC IMPORTED)
+            set_target_properties(tinyrpc_vendor_zstd PROPERTIES
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libzstd.a")
+            add_library(tinyrpc::vendor_zstd ALIAS tinyrpc_vendor_zstd)
+
+            add_library(tinyrpc_vendor_zlib STATIC IMPORTED)
+            set_target_properties(tinyrpc_vendor_zlib PROPERTIES
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libz.a")
+            add_library(tinyrpc::vendor_zlib ALIAS tinyrpc_vendor_zlib)
+
+            add_library(tinyrpc_vendor_lz4 STATIC IMPORTED)
+            set_target_properties(tinyrpc_vendor_lz4 PROPERTIES
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/liblz4.a")
+            add_library(tinyrpc::vendor_lz4 ALIAS tinyrpc_vendor_lz4)
+        endif()
+
+        if(tinyrpc_tls_openssl_FOUND)
+            add_library(tinyrpc_vendor_openssl_ssl STATIC IMPORTED)
+            set_target_properties(tinyrpc_vendor_openssl_ssl PROPERTIES
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libssl.a")
+            add_library(tinyrpc_vendor_openssl_crypto STATIC IMPORTED)
+            set_target_properties(tinyrpc_vendor_openssl_crypto PROPERTIES
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libcrypto.a")
+            add_library(tinyrpc_vendor_openssl INTERFACE)
+            target_link_libraries(tinyrpc_vendor_openssl INTERFACE
+                tinyrpc_vendor_openssl_ssl tinyrpc_vendor_openssl_crypto
+                Threads::Threads ${CMAKE_DL_LIBS})
+            add_library(tinyrpc::vendor_openssl ALIAS tinyrpc_vendor_openssl)
+        endif()
+
+        if(tinyrpc_tls_mbedtls_FOUND)
+            add_library(tinyrpc_vendor_mbedtls_lib STATIC IMPORTED)
+            set_target_properties(tinyrpc_vendor_mbedtls_lib PROPERTIES
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libmbedtls.a")
+            add_library(tinyrpc_vendor_mbedx509_lib STATIC IMPORTED)
+            set_target_properties(tinyrpc_vendor_mbedx509_lib PROPERTIES
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libmbedx509.a")
+            add_library(tinyrpc_vendor_mbedcrypto_lib STATIC IMPORTED)
+            set_target_properties(tinyrpc_vendor_mbedcrypto_lib PROPERTIES
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libmbedcrypto.a")
+            add_library(tinyrpc_vendor_mbedtls INTERFACE)
+            target_link_libraries(tinyrpc_vendor_mbedtls INTERFACE
+                tinyrpc_vendor_mbedtls_lib tinyrpc_vendor_mbedx509_lib
+                tinyrpc_vendor_mbedcrypto_lib Threads::Threads)
+            add_library(tinyrpc::vendor_mbedtls ALIAS tinyrpc_vendor_mbedtls)
+        endif()
+    endif()
+else()
+    include(CMakeFindDependencyMacro)
+
+    if(tinyrpc_compression_FOUND)
+        # ZLIB is a CMake built-in module; zstd and lz4 are config packages when the
+        # packaging system ships one, and plain archives otherwise.
+        find_dependency(ZLIB)
+
+        find_package(zstd CONFIG QUIET)
+        if(TARGET zstd::libzstd_static)
+            add_library(tinyrpc::vendor_zstd INTERFACE IMPORTED)
+            set_target_properties(tinyrpc::vendor_zstd PROPERTIES
+                INTERFACE_LINK_LIBRARIES zstd::libzstd_static)
+        elseif(TARGET zstd::libzstd_shared)
+            add_library(tinyrpc::vendor_zstd INTERFACE IMPORTED)
+            set_target_properties(tinyrpc::vendor_zstd PROPERTIES
+                INTERFACE_LINK_LIBRARIES zstd::libzstd_shared)
+        else()
+            find_library(TINYRPC_ZSTD_LIBRARY NAMES zstd libzstd)
+            if(NOT TINYRPC_ZSTD_LIBRARY)
+                set(tinyrpc_vendored_ok FALSE)
+                set(tinyrpc_NOT_FOUND_MESSAGE
+                    "the compression component was built against zstd, which is not installed")
+                return()
+            endif()
+            add_library(tinyrpc::vendor_zstd INTERFACE IMPORTED)
+            set_target_properties(tinyrpc::vendor_zstd PROPERTIES
+                INTERFACE_LINK_LIBRARIES "${TINYRPC_ZSTD_LIBRARY}")
+        endif()
+
+        add_library(tinyrpc::vendor_zlib INTERFACE IMPORTED)
+        set_target_properties(tinyrpc::vendor_zlib PROPERTIES
+            INTERFACE_LINK_LIBRARIES ZLIB::ZLIB)
+
+        find_package(lz4 CONFIG QUIET)
+        if(TARGET lz4::lz4)
+            add_library(tinyrpc::vendor_lz4 INTERFACE IMPORTED)
+            set_target_properties(tinyrpc::vendor_lz4 PROPERTIES
+                INTERFACE_LINK_LIBRARIES lz4::lz4)
+        elseif(TARGET lz4::lz4_static)
+            add_library(tinyrpc::vendor_lz4 INTERFACE IMPORTED)
+            set_target_properties(tinyrpc::vendor_lz4 PROPERTIES
+                INTERFACE_LINK_LIBRARIES lz4::lz4_static)
+        else()
+            find_library(TINYRPC_LZ4_LIBRARY NAMES lz4 liblz4)
+            if(NOT TINYRPC_LZ4_LIBRARY)
+                set(tinyrpc_vendored_ok FALSE)
+                set(tinyrpc_NOT_FOUND_MESSAGE
+                    "the compression component was built against lz4, which is not installed")
+                return()
+            endif()
+            add_library(tinyrpc::vendor_lz4 INTERFACE IMPORTED)
+            set_target_properties(tinyrpc::vendor_lz4 PROPERTIES
+                INTERFACE_LINK_LIBRARIES "${TINYRPC_LZ4_LIBRARY}")
+        endif()
+    endif()
+
+    if(tinyrpc_tls_openssl_FOUND)
+        find_dependency(OpenSSL)
+        add_library(tinyrpc::vendor_openssl INTERFACE IMPORTED)
+        set_target_properties(tinyrpc::vendor_openssl PROPERTIES
+            INTERFACE_LINK_LIBRARIES "OpenSSL::SSL;OpenSSL::Crypto;Threads::Threads;${CMAKE_DL_LIBS}")
+    endif()
+
+    if(tinyrpc_tls_mbedtls_FOUND)
+        find_package(MbedTLS CONFIG QUIET)
+        if(TARGET MbedTLS::mbedtls)
+            add_library(tinyrpc::vendor_mbedtls INTERFACE IMPORTED)
+            set_target_properties(tinyrpc::vendor_mbedtls PROPERTIES
+                INTERFACE_LINK_LIBRARIES
+                "MbedTLS::mbedtls;MbedTLS::mbedx509;MbedTLS::mbedcrypto;Threads::Threads")
+        else()
+            find_library(TINYRPC_MBEDTLS_LIBRARY NAMES mbedtls)
+            find_library(TINYRPC_MBEDX509_LIBRARY NAMES mbedx509)
+            find_library(TINYRPC_MBEDCRYPTO_LIBRARY NAMES mbedcrypto)
+            if(NOT TINYRPC_MBEDTLS_LIBRARY OR NOT TINYRPC_MBEDX509_LIBRARY
+               OR NOT TINYRPC_MBEDCRYPTO_LIBRARY)
+                set(tinyrpc_vendored_ok FALSE)
+                set(tinyrpc_NOT_FOUND_MESSAGE
+                    "the tls component was built against mbedTLS, which is not installed")
+                return()
+            endif()
+            add_library(tinyrpc::vendor_mbedtls INTERFACE IMPORTED)
+            set_target_properties(tinyrpc::vendor_mbedtls PROPERTIES
+                INTERFACE_LINK_LIBRARIES
+                "${TINYRPC_MBEDTLS_LIBRARY};${TINYRPC_MBEDX509_LIBRARY};${TINYRPC_MBEDCRYPTO_LIBRARY};Threads::Threads")
+        endif()
+    endif()
+endif()
+
+unset(_tinyrpc_vendor_dir)

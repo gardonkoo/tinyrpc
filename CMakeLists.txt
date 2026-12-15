@@ -298,10 +298,13 @@ endfunction()
 #consumer that never compresses never obtains zstd.This is the same seam a TLS component
 #would use, which is why the factory returns an interface rather than a zstd type.
 #
-#Not installed yet : a static library whose private dependency is a fetched target needs
-#that target exported for `find_package` to work, and exporting somebody else 's build tree
-#is a packaging decision of its own.In - tree consumers(tests, benchmarks, fuzz) link it
-#directly, and the installed package keeps its zero - dependency promise until then.
+#Two link interfaces per dependency, and both are load bearing. In the build tree the
+#archive links the fetched (or system) target, because that is where it is. In an installed
+#package that target does not exist — somebody else's build tree is not ours to export — so
+#the interface names `tinyrpc::vendor_*`, which the package config defines: either as
+#imported archives bundled next to this one, or, in `TINYRPC_DEPS_USE_SYSTEM` builds, as
+#find_dependency results. `$<INSTALL_INTERFACE:...>` contents are copied into the export
+#file verbatim, so the name only has to resolve when a consumer links.
 if(TINYRPC_ENABLE_COMPRESSION)
 #Both providers, always."Compression is enabled" is one decision : a build that offered
 #only one algorithm would make the feature bit depend on how the tree happened to be
@@ -317,9 +320,19 @@ if(TINYRPC_ENABLE_COMPRESSION)
         src/zstd_compressor.cpp)
     add_library(tinyrpc::compress ALIAS tinyrpc_compress)
     tinyrpc_apply_build_options(tinyrpc_compress)
-    target_link_libraries(tinyrpc_compress PRIVATE tinyrpc::zstd_static tinyrpc::zlib_static
-                                                 tinyrpc::lz4_static)
-    set_target_properties(tinyrpc_compress PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(tinyrpc_compress PRIVATE
+        $<BUILD_INTERFACE:tinyrpc::zstd_static>
+        $<BUILD_INTERFACE:tinyrpc::zlib_static>
+        $<BUILD_INTERFACE:tinyrpc::lz4_static>
+        $<INSTALL_INTERFACE:tinyrpc::vendor_zstd>
+        $<INSTALL_INTERFACE:tinyrpc::vendor_zlib>
+        $<INSTALL_INTERFACE:tinyrpc::vendor_lz4>)
+    # The installed package calls this `tinyrpc::compress`: the export namespace is
+    # `tinyrpc::`, and without the rename a consumer would have to write
+    # `tinyrpc::tinyrpc_compress` — the build-tree spelling leaking into the contract.
+    set_target_properties(tinyrpc_compress PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        EXPORT_NAME compress)
 endif()
 
 #----------------------------------------------------------------------------
@@ -344,14 +357,20 @@ if(TINYRPC_ENABLE_TLS)
     add_library(tinyrpc::tls ALIAS tinyrpc_tls)
     tinyrpc_apply_build_options(tinyrpc_tls)
     target_link_libraries(tinyrpc_tls PUBLIC tinyrpc::tinyrpc)
-    set_target_properties(tinyrpc_tls PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    set_target_properties(tinyrpc_tls PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        EXPORT_NAME tls)
 
     if(TINYRPC_TLS_BACKENDS STREQUAL "both" OR TINYRPC_TLS_BACKENDS STREQUAL "openssl")
         tinyrpc_fetch_openssl()
         add_library(tinyrpc_tls_openssl STATIC src/tls_openssl.cpp)
         tinyrpc_apply_build_options(tinyrpc_tls_openssl)
-        target_link_libraries(tinyrpc_tls_openssl PRIVATE tinyrpc::openssl_static)
-        set_target_properties(tinyrpc_tls_openssl PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_link_libraries(tinyrpc_tls_openssl PRIVATE
+            $<BUILD_INTERFACE:tinyrpc::openssl_static>
+            $<INSTALL_INTERFACE:tinyrpc::vendor_openssl>)
+        set_target_properties(tinyrpc_tls_openssl PROPERTIES
+            POSITION_INDEPENDENT_CODE ON
+            EXPORT_NAME tls_openssl)
         target_compile_definitions(tinyrpc_tls PRIVATE TINYRPC_TLS_CARRIES_OPENSSL)
         target_link_libraries(tinyrpc_tls PUBLIC tinyrpc_tls_openssl)
     endif()
@@ -360,8 +379,12 @@ if(TINYRPC_ENABLE_TLS)
         tinyrpc_fetch_mbedtls()
         add_library(tinyrpc_tls_mbedtls STATIC src/tls_mbedtls.cpp)
         tinyrpc_apply_build_options(tinyrpc_tls_mbedtls)
-        target_link_libraries(tinyrpc_tls_mbedtls PRIVATE tinyrpc::mbedtls_static)
-        set_target_properties(tinyrpc_tls_mbedtls PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_link_libraries(tinyrpc_tls_mbedtls PRIVATE
+            $<BUILD_INTERFACE:tinyrpc::mbedtls_static>
+            $<INSTALL_INTERFACE:tinyrpc::vendor_mbedtls>)
+        set_target_properties(tinyrpc_tls_mbedtls PROPERTIES
+            POSITION_INDEPENDENT_CODE ON
+            EXPORT_NAME tls_mbedtls)
         target_compile_definitions(tinyrpc_tls PRIVATE TINYRPC_TLS_CARRIES_MBEDTLS)
         target_link_libraries(tinyrpc_tls PUBLIC tinyrpc_tls_mbedtls)
     endif()
@@ -398,10 +421,83 @@ endif()
 include(CMakePackageConfigHelpers)
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(TARGETS tinyrpc EXPORT tinyrpcTargets)
 
-#The targets file alone is not consumable : `find_package(tinyrpc)` looks for a
-#config file next to it, and the version file is what makes
+# Every archive this build produced is exported, not just the header core: an installed
+# package that answers `find_package` with a target set smaller than the build's is the
+# packaging bug this whole section exists to avoid. The list is built from what was
+# configured, so a core-only install stays core-only instead of exporting a target whose
+# source was never compiled.
+set(TINYRPC_EXPORT_TARGETS tinyrpc)
+foreach(_component_target tinyrpc_compress tinyrpc_tls tinyrpc_tls_openssl tinyrpc_tls_mbedtls)
+    if(TARGET ${_component_target})
+        list(APPEND TINYRPC_EXPORT_TARGETS ${_component_target})
+    endif()
+endforeach()
+install(TARGETS ${TINYRPC_EXPORT_TARGETS}
+    EXPORT tinyrpcTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+
+# The third-party statics the components were linked against, when this build fetched them.
+#
+# Bundling is what lets the installed component keep the promise the header core makes: a
+# program that links tinyrpc needs nothing else installed on the host. It is also the only
+# way the exported link interface can name anything at all — a fetched target belongs to
+# this build tree, and exporting somebody else's build tree is not on the table. A build
+# with TINYRPC_DEPS_USE_SYSTEM=ON has no archives to bundle: those libraries are the
+# packaging system's, and the package config resolves them with find_dependency instead.
+set(TINYRPC_VENDOR_DIR "${CMAKE_INSTALL_LIBDIR}/tinyrpc/vendor")
+
+if(TARGET tinyrpc_compress AND TINYRPC_ZSTD_ARCHIVE)
+    install(FILES "${TINYRPC_ZSTD_ARCHIVE}" "${TINYRPC_ZLIB_ARCHIVE}"
+        DESTINATION "${TINYRPC_VENDOR_DIR}")
+    # Renamed on the way in: the archive is built by a target named after this project, and
+    # `liblz4.a` is what a link line and a reader both expect to see.
+    install(FILES "${TINYRPC_LZ4_ARCHIVE}" DESTINATION "${TINYRPC_VENDOR_DIR}" RENAME "liblz4.a")
+endif()
+if(TARGET tinyrpc_tls_openssl AND TINYRPC_OPENSSL_SSL_ARCHIVE)
+    install(FILES "${TINYRPC_OPENSSL_SSL_ARCHIVE}" "${TINYRPC_OPENSSL_CRYPTO_ARCHIVE}"
+        DESTINATION "${TINYRPC_VENDOR_DIR}")
+endif()
+if(TARGET tinyrpc_tls_mbedtls AND TINYRPC_MBEDTLS_ARCHIVE)
+    install(FILES "${TINYRPC_MBEDTLS_ARCHIVE}" "${TINYRPC_MBEDX509_ARCHIVE}"
+            "${TINYRPC_MBEDCRYPTO_ARCHIVE}"
+        DESTINATION "${TINYRPC_VENDOR_DIR}")
+endif()
+
+# What the config file reports about the optional components and their backends. It has to
+# be decided before the config file is generated: `configure_package_config_file` expands
+# these at configure time, and a config that expands them to nothing reports every
+# component as absent — which is a package whose `find_package(... COMPONENTS compression)`
+# fails on a build that plainly has the component.
+if(TARGET tinyrpc_compress)
+    set(TINYRPC_COMPONENT_COMPRESSION TRUE)
+else()
+    set(TINYRPC_COMPONENT_COMPRESSION FALSE)
+endif()
+if(TARGET tinyrpc_tls)
+    set(TINYRPC_COMPONENT_TLS TRUE)
+else()
+    set(TINYRPC_COMPONENT_TLS FALSE)
+endif()
+if(TARGET tinyrpc_tls_openssl)
+    set(TINYRPC_BACKEND_OPENSSL TRUE)
+else()
+    set(TINYRPC_BACKEND_OPENSSL FALSE)
+endif()
+if(TARGET tinyrpc_tls_mbedtls)
+    set(TINYRPC_BACKEND_MBEDTLS TRUE)
+else()
+    set(TINYRPC_BACKEND_MBEDTLS FALSE)
+endif()
+
+if(TINYRPC_DEPS_USE_SYSTEM)
+    set(TINYRPC_VENDOR_MODE "system")
+else()
+    set(TINYRPC_VENDOR_MODE "bundled")
+endif()
+
+# The targets file alone is not consumable : `find_package(tinyrpc)` looks for a
+# config file next to it, and the version file is what makes
 # `find_package(tinyrpc 0.1 REQUIRED)` mean something.The config file re - finds
 #Threads, because the exported target links it and a targets file cannot declare
 #a dependency it does not own.
@@ -415,12 +511,18 @@ write_basic_package_version_file(
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMajorVersion)
 
+configure_package_config_file(
+    "${PROJECT_SOURCE_DIR}/cmake/tinyrpcVendored.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/tinyrpcVendored.cmake"
+    INSTALL_DESTINATION "${TINYRPC_CMAKE_DIR}")
+
 install(EXPORT tinyrpcTargets
     NAMESPACE tinyrpc::
     DESTINATION "${TINYRPC_CMAKE_DIR}")
 install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/tinyrpcConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/tinyrpcConfigVersion.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/tinyrpcVendored.cmake"
     DESTINATION "${TINYRPC_CMAKE_DIR}")
 
 message(STATUS "tinyrpc ${PROJECT_VERSION} | build type: ${CMAKE_BUILD_TYPE} | ASAN: ${TINYRPC_ENABLE_ASAN} | TSAN: ${TINYRPC_ENABLE_TSAN} | UBSAN: ${TINYRPC_ENABLE_UBSAN} | iwyu: ${TINYRPC_ENABLE_IWYU}")
