@@ -90,7 +90,13 @@ option(TINYRPC_ENABLE_WERROR "Treat warnings as errors" ON)
 option(TINYRPC_LOG_DISABLE "Disable the async logger globally" OFF)
 option(TINYRPC_ENABLE_IWYU "Fail the build on an unused include (include-what-you-use)" OFF)
 option(TINYRPC_ENABLE_COMPRESSION "Build the optional payload compression component" ON)
-option(TINYRPC_ENABLE_REFLECTION "Build the built-in reflection service" OFF)
+#Reflection is on by default because it is the one thing a new server is asked for first --
+#"what can I call, and with what" -- and a service that cannot answer that is discovered only
+#by reading the caller's source. It is a header only handler that registers one more service,
+#so the cost of having it is the code of a handler nobody calls; a build that wants it gone
+#sets -DTINYRPC_ENABLE_REFLECTION=OFF and gets the older behavior, where the service simply
+#does not exist.
+option(TINYRPC_ENABLE_REFLECTION "Build the built-in reflection service" ON)
 set(TINYRPC_IWYU_RESOURCE_DIR "" CACHE PATH
     "clang resource directory for include-what-you-use (auto-detected when empty)")
 set(TINYRPC_IWYU_MAPPING_DIR "" CACHE PATH
@@ -229,9 +235,10 @@ if(TINYRPC_LOG_DISABLE)
     target_compile_definitions(tinyrpc INTERFACE TINYRPC_LOG_DISABLE=1)
 endif()
 
-#Reflection is a service an application opts into, so the handler only exists when
-#the option is on: a build without it registers nothing and answers like an older
-#server does.
+#The switch is the presence of the define, and the handler is what reads it: with the macro
+#undefined `make_reflection_handler()` returns a null handler, nothing is registered, and a
+#caller sees the same SERVICE_NOT_FOUND a server that predates reflection answers. The define
+#goes on the interface target so a consumer's own translation units agree with the library.
 if(TINYRPC_ENABLE_REFLECTION)
     target_compile_definitions(tinyrpc INTERFACE TINYRPC_ENABLE_REFLECTION=1)
 endif()

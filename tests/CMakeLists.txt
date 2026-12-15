@@ -55,6 +55,7 @@ add_executable(tinyrpc_tests
     json_test.cpp
     config_limits_test.cpp
     metrics_registry_test.cpp
+    metrics_exemplar_test.cpp
     otlp_metrics_test.cpp
     util_edge_test.cpp
     load_balancer_test.cpp
@@ -118,8 +119,9 @@ endif()
 tinyrpc_apply_build_options(tinyrpc_tests)
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_FUZZ_CORPUS_DIR="${TINYRPC_FUZZ_CORPUS_DIR}")
-#The tests are the build that carries reflection: the core target keeps the option off,
-#so a consumer that does not ask for it never compiles the handler.
+#The tests pin reflection on rather than inherit the option, which defaults to on: the handler
+#is the only thing -DTINYRPC_ENABLE_REFLECTION=OFF removes, and a test build that turned it off
+#would take the coverage of a file the default build ships down with it.
 target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_ENABLE_REFLECTION=1)
 target_link_libraries(tinyrpc_tests PRIVATE GTest::gmock_main Threads::Threads)
 if(TARGET tinyrpc_compress)

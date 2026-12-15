@@ -1641,6 +1641,29 @@ What the encoding does with the awkward parts:
 - `startTimeUnixNano` is the moment the exporter started, not the moment the
   series was created: the registry does not track that, and cumulative totals only
   need a start that does not move.
+- A measurement can carry the trace that produced it, and then its data point goes
+  out with an `exemplars` entry: the trace and span ids as lowercase hex, next to
+  the value on the same arm the point uses (`asInt` for a counter's increment,
+  `asDouble` otherwise). That is what turns a spike in a latency chart into a
+  request you can open.
+
+  ```cpp
+  const tinyrpc::metrics::TraceContext context{span.trace_id(), span.span_id()};
+  series->observe(handler_seconds, context);   // or add(delta, context), set(v, context)
+  ```
+
+  A histogram keeps one exemplar per bucket rather than one for the series, so a
+  burst of fast requests cannot evict the slow one an operator would want to open.
+  The exemplar carries the measurement, not the series state after it: the seconds
+  of one observation, the new value of a gauge, the increment a counter moved by.
+  The data point already publishes the running total, and a total on a chart whose
+  subject is a rate per second lands nowhere near the line.
+  Storage for them is allocated on the first traced measurement, a registry that
+  never sees a trace context pays one pointer per series, and an all-zero context
+  is refused so nothing links to a trace that was never exported. `RpcServer` does
+  this by itself for its latency and queue-time histograms, for the spans its
+  sampler kept. Prometheus scrapes are unaffected: exemplars are an OpenMetrics
+  feature and the renderer emits Prometheus text.
 
 A failed push is counted and never retried. The next interval carries the next
 snapshot, and a cumulative encoding means that snapshot is a complete answer;

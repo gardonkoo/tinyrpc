@@ -28,6 +28,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/metrics/exemplar.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/accept_dispatcher.hpp"
 #include "tinyrpc/net/connection.hpp"
@@ -1192,12 +1193,19 @@ private:
     // An unknown service is deliberately not broken out by name: the label would
     // be peer controlled and would let a stream of junk requests grow the
     // registry.
+    //
+    // The latency observations also carry the request's span, when the sampler kept it, as the
+    // exemplar of the bucket they landed in: that is the link from a slow bucket in a latency
+    // chart to one of the requests that filled it. An unsampled span is left out on purpose --
+    // nothing was exported for it, so an exemplar naming its ids would open an empty trace.
     void note_rpc(EndpointCounters& counters, std::string_view service, std::string_view method,
-                  bool known_service, codec::RpcStatus status, double handler_seconds) {
+                  bool known_service, codec::RpcStatus status, double handler_seconds,
+                  const trace::Span& span) {
         metrics::Registry* registry = metrics_.load(std::memory_order_acquire);
         if (registry == nullptr) {
             return;
         }
+        const metrics::TraceContext context = exemplar_context(span);
         MetricHandles& handles = handles_for(counters, registry);
 
         const std::size_t index = static_cast<std::size_t>(status);
@@ -1219,7 +1227,7 @@ private:
                 resolve(*registry, handles.latency, "tinyrpc_rpc_endpoint_handler_seconds",
                         "Handler latency in seconds, per listening endpoint",
                         metrics::Registry::Type::Histogram, {{"endpoint", counters.endpoint}})) {
-            sample->observe(handler_seconds);
+            sample->observe(handler_seconds, context);
         }
 
         MethodHandles* method_handles = find_method(handles, service, method);
@@ -1242,7 +1250,7 @@ private:
             method_handles->requests->add();
         }
         if (method_handles->latency != nullptr) {
-            method_handles->latency->observe(handler_seconds);
+            method_handles->latency->observe(handler_seconds, context);
         }
     }
 
@@ -1352,21 +1360,34 @@ private:
         (*sink)(record);
     }
 
+    // The exemplar ids of one request, empty when the sampler dropped its span: an exemplar
+    // naming a span nobody exported opens an empty trace, which costs an operator more time
+    // than having no link at all.
+    static metrics::TraceContext exemplar_context(const trace::Span& span) {
+        metrics::TraceContext context;
+        if (span.sampled()) {
+            context.trace_id = span.trace_id();
+            context.span_id = span.span_id();
+        }
+        return context;
+    }
+
     // Reactor thread: how long an async request waited for a worker. Kept apart
     // from the handler histograms so a saturated pool reads as queueing rather
     // than as slow handlers, and labelled by endpoint only to bound cardinality
     // the same way the endpoint latency is.
-    void note_queue(EndpointCounters& counters, double queue_seconds) {
+    void note_queue(EndpointCounters& counters, double queue_seconds, const trace::Span& span) {
         metrics::Registry* registry = metrics_.load(std::memory_order_acquire);
         if (registry == nullptr) {
             return;
         }
+        const metrics::TraceContext context = exemplar_context(span);
         MetricHandles& handles = handles_for(counters, registry);
         if (MetricSeries* sample =
                 resolve(*registry, handles.queue, "tinyrpc_rpc_queue_seconds",
                         "Time an async request waited for a worker, per listening endpoint",
                         metrics::Registry::Type::Histogram, {{"endpoint", counters.endpoint}})) {
-            sample->observe(queue_seconds);
+            sample->observe(queue_seconds, context);
         }
     }
 
@@ -2571,9 +2592,9 @@ private:
         }
         // Method level metrics stay on for async services as well, so traffic per
         // service and method does not silently depend on where the handler runs.
-        note_rpc(*counters, service, method, true, status, served);
+        note_rpc(*counters, service, method, true, status, served, span);
         if (timed) {
-            note_queue(*counters, queued);
+            note_queue(*counters, queued, span);
         }
         // Closed after the outcome is recorded, so a caller that sees inflight at
         // zero also sees this request in the metrics.
@@ -2653,7 +2674,7 @@ private:
         counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) - 1,
                                 std::memory_order_relaxed);
         note_rpc(counters, frame.service_name.as_string_view(), frame.method_name.as_string_view(),
-                 routed, status, handler_seconds);
+                 routed, status, handler_seconds, span);
         // After the accounting, so a test that waits for the request to leave also
         // finds the span. A refused request exports one too: the status is the
         // interesting part.

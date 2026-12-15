@@ -19,6 +19,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/metrics/exemplar.hpp"
 
 namespace tinyrpc::metrics {
 
@@ -32,6 +33,10 @@ inline constexpr std::array<double, 21> kDefaultHistogramBounds{
 
 // One bucket per bound plus the +Inf overflow bucket.
 inline constexpr std::size_t METRICS_HISTOGRAM_BUCKET_COUNT = kDefaultHistogramBounds.size() + 1;
+
+// One exemplar slot per bucket, so the cap above and the bucket layout cannot drift apart.
+static_assert(METRICS_MAX_EXEMPLARS_PER_SERIES == METRICS_HISTOGRAM_BUCKET_COUNT,
+              "one exemplar slot per histogram bucket");
 
 // Process wide metric registry with a Prometheus text renderer.
 //
@@ -83,6 +88,10 @@ public:
         // bucket i and the last entry holds the overflow. Prometheus wants cumulative counts,
         // so its renderer adds them up; OTLP wants them the way they are stored here.
         std::array<std::uint64_t, METRICS_HISTOGRAM_BUCKET_COUNT> buckets{};
+        // The traces this series last saw, at most one per bucket and only for measurements
+        // that arrived with a trace context. Empty for a registry nobody records traces into,
+        // which is the whole cost of the feature on an untraced deployment.
+        std::vector<Exemplar> exemplars;
     };
 
     // A resolved series. Handles are owned by the registry and stay valid until
@@ -91,6 +100,8 @@ public:
     public:
         Series(const Series&) = delete;
         Series& operator=(const Series&) = delete;
+
+        ~Series() = default;
 
         Type type() const noexcept { return type_; }
 
@@ -101,23 +112,85 @@ public:
             counter_.fetch_add(delta, std::memory_order_relaxed);
         }
 
+        // Counter: adds `delta` and keeps `context` as the exemplar of that increment, so a
+        // spike in the rate can be followed to one of the requests that produced it.
+        //
+        // Not noexcept, unlike the form above: the first traced measurement of a series
+        // allocates its slots, so an out-of-memory throw is possible exactly once per series.
+        //
+        // The type check is not defensive padding: `add` on a series of another type is legal
+        // (it moves a counter the encoder will never read) and used to be harmless, but a
+        // counter shaped exemplar attached to a histogram publishes `asDouble: 0` next to every
+        // bucket count -- a link that resolves, to the wrong value. A series that cannot carry
+        // the measurement this call made gets no exemplar instead.
+        void add(std::uint64_t delta, const TraceContext& context) {
+            add(delta);
+            if (type_ != Type::Counter || !context.valid()) {
+                return;
+            }
+            Exemplar exemplar;
+            exemplar.context = context;
+            // The increment, not `counter()`: see exemplar.hpp for why the running total is the
+            // wrong number to put next to a rate.
+            exemplar.delta = delta;
+            exemplar.time_unix_ns = detail::now_unix_nanoseconds();
+            record_exemplar(0, exemplar);
+        }
+
         // Gauge: replaces the current value.
         void set(double value) noexcept { gauge_.store(value, std::memory_order_relaxed); }
 
+        // Gauge: replaces the current value and keeps `context` as its exemplar. A gauge has
+        // nothing to bucket, so the newest observation is the one that stays.
+        void set(double value, const TraceContext& context) {
+            set(value);
+            if (type_ != Type::Gauge || !context.valid()) {
+                return;
+            }
+            Exemplar exemplar;
+            exemplar.context = context;
+            exemplar.value = value;
+            exemplar.time_unix_ns = detail::now_unix_nanoseconds();
+            record_exemplar(0, exemplar);
+        }
+
         // Histogram: records one observation in seconds.
-        void observe(double seconds) noexcept {
-            if (!(seconds > 0.0)) {
-                seconds = 0.0;
+        void observe(double seconds) noexcept { record_observation(seconds); }
+
+        // Histogram: records one observation and keeps `context` in the exemplar slot of the
+        // bucket it landed in. Per bucket rather than one slot for the series: a burst of
+        // sub-millisecond requests arrives between two slow ones often enough that a single
+        // slot would keep replacing the slow request with a fast one, and the slow tail is the
+        // reason anyone opens a trace from a latency chart.
+        //
+        // Not noexcept for the same reason as `add`: the first traced observation allocates.
+        void observe(double seconds, const TraceContext& context) {
+            const std::size_t index = record_observation(seconds);
+            if (type_ != Type::Histogram || !context.valid()) {
+                return;
             }
-            std::size_t index = 0;
-            while (index < kDefaultHistogramBounds.size() &&
-                   kDefaultHistogramBounds[index] < seconds) {
-                ++index;
+            Exemplar exemplar;
+            exemplar.context = context;
+            exemplar.value = seconds > 0.0 ? seconds : 0.0;
+            exemplar.time_unix_ns = detail::now_unix_nanoseconds();
+            record_exemplar(index, exemplar);
+        }
+
+        // The exemplars currently kept, in slot order -- one per bucket for a histogram, at
+        // most one otherwise, and none for a bucket nothing traced has landed in. A copy,
+        // because the slots keep being replaced in place.
+        std::vector<Exemplar> exemplars() const {
+            std::vector<Exemplar> copied;
+            const ExemplarGuard guard(exemplar_lock_);
+            if (exemplar_slots_) {
+                const std::size_t slots = exemplar_slot_count();
+                for (std::size_t index = 0; index < slots; ++index) {
+                    if (exemplar_slots_[index].filled) {
+                        copied.push_back(exemplar_slots_[index].value);
+                    }
+                }
             }
-            buckets_[index].fetch_add(1, std::memory_order_relaxed);
-            sum_ns_.fetch_add(static_cast<std::uint64_t>(std::llround(seconds * 1e9)),
-                              std::memory_order_relaxed);
-            count_.fetch_add(1, std::memory_order_relaxed);
+            return copied;
         }
 
         std::uint64_t counter() const noexcept { return counter_.load(std::memory_order_relaxed); }
@@ -149,6 +222,80 @@ public:
             }
         }
 
+        struct ExemplarSlot {
+            Exemplar value;
+            // A written flag rather than an all-zero check: slot zero of an untouched budget
+            // holds a zeroed Exemplar, and an all-zero context is exactly what "recorded no
+            // trace" looks like, so the two have to be told apart before either is published.
+            bool filled = false;
+        };
+
+        // One slot per histogram bucket, one otherwise: a counter or a gauge has a single data
+        // point and no tail to keep separate, so sizing them like a histogram would spend a
+        // kilobyte to store 48 bytes.
+        std::size_t exemplar_slot_count() const noexcept {
+            return type_ == Type::Histogram ? METRICS_HISTOGRAM_BUCKET_COUNT : 1;
+        }
+
+        // Records one observation and returns the bucket it landed in, which is the slot its
+        // exemplar belongs to.
+        std::size_t record_observation(double seconds) noexcept {
+            if (!(seconds > 0.0)) {
+                seconds = 0.0;
+            }
+            std::size_t index = 0;
+            while (index < kDefaultHistogramBounds.size() &&
+                   kDefaultHistogramBounds[index] < seconds) {
+                ++index;
+            }
+            buckets_[index].fetch_add(1, std::memory_order_relaxed);
+            sum_ns_.fetch_add(static_cast<std::uint64_t>(std::llround(seconds * 1e9)),
+                              std::memory_order_relaxed);
+            count_.fetch_add(1, std::memory_order_relaxed);
+            return index;
+        }
+
+        // A spin rather than a mutex: the section is one exemplar sized store plus, once in the
+        // life of a series, an allocation, and a futex on the request path would cost more than
+        // the wait it saves. Contention is between recorders of the same series only.
+        //
+        // A guard rather than a pair of calls, because the one allocation happens inside the
+        // section: an out-of-memory unwind that skipped the clear would leave the flag set and
+        // the series wedged for the life of the process. The flag is mutable, so a const
+        // reader can still take the guard -- hence the non-const reference here.
+        class ExemplarGuard {
+        public:
+            explicit ExemplarGuard(std::atomic_flag& flag) : flag_(flag) {
+                while (flag_.test_and_set(std::memory_order_acquire)) {
+                    // The holder is copying one exemplar, so the wait is shorter than a syscall.
+                }
+            }
+
+            ~ExemplarGuard() { flag_.clear(std::memory_order_release); }
+
+            ExemplarGuard(const ExemplarGuard&) = delete;
+            ExemplarGuard& operator=(const ExemplarGuard&) = delete;
+
+        private:
+            std::atomic_flag& flag_;
+        };
+
+        void record_exemplar(std::size_t slot, const Exemplar& exemplar) {
+            const std::size_t slots = exemplar_slot_count();
+            if (slot >= slots) {
+                return;
+            }
+            const ExemplarGuard guard(exemplar_lock_);
+            if (!exemplar_slots_) {
+                // Allocated here, once per series that is ever traced, and owned by the
+                // unique_ptr from the first byte: an exemplar is a diagnostic, but there is no
+                // reason for its storage to outlive its owner by hand.
+                exemplar_slots_ = std::make_unique<ExemplarSlot[]>(slots);
+            }
+            exemplar_slots_[slot].value = exemplar;
+            exemplar_slots_[slot].filled = true;
+        }
+
         Type type_;
         std::string name_;
         std::string help_;
@@ -162,6 +309,14 @@ public:
         std::array<std::atomic<std::uint64_t>, METRICS_HISTOGRAM_BUCKET_COUNT> buckets_{};
         std::atomic<std::uint64_t> sum_ns_{0};
         std::atomic<std::uint64_t> count_{0};
+        // Where the exemplars of this series live, allocated the first time a traced
+        // measurement arrives: a registry nobody feeds trace contexts pays one pointer per
+        // series, and a deployment that has tracing on pays one slot per histogram bucket.
+        // Every reader takes the same flag, so the pointer needs no atomicity of its own.
+        // Holding the slots inline instead would put that array on every series including the
+        // ones no trace ever touches, which is the wrong default for a library.
+        mutable std::atomic_flag exemplar_lock_ = ATOMIC_FLAG_INIT;
+        mutable std::unique_ptr<ExemplarSlot[]> exemplar_slots_;
     };
 
     // Looks up or creates the series for (name, labels). Calling it from a hot
@@ -283,6 +438,7 @@ public:
             for (std::size_t index = 0; index < sample.buckets.size(); ++index) {
                 sample.buckets[index] = stored.bucket(index);
             }
+            sample.exemplars = stored.exemplars();
             samples.push_back(std::move(sample));
         }
         return samples;

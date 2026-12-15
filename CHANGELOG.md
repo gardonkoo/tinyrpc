@@ -229,8 +229,33 @@ numbers themselves are written down once, in
   `Http2Server::open_stream_count()` is what it waits on, and `draining()` reports the state.
   A stream opened above the id the `GOAWAY` named is answered `RST_STREAM(REFUSED_STREAM)`
   rather than half served, because the peer was told that call never ran.
+- Exemplars on metric data points (`include/tinyrpc/metrics/exemplar.hpp`): a measurement can
+  carry the trace that produced it, and the OTLP/JSON encoder writes it as an `exemplars`
+  entry next to the value -- trace and span ids as lowercase hex, the value on the same arm
+  the data point uses (`asInt` for a counter's increment, `asDouble` for a histogram's
+  seconds or a gauge's value), which is what turns a spike in a latency chart into a request
+  an operator can open. The exemplar carries the measurement rather than the state after it:
+  the data point already publishes the running total, and a total drawn on a chart whose
+  subject is a rate lands nowhere near the line. `Series::observe(seconds, context)`,
+  `add(delta, context)` and `set(value, context)` take a `metrics::TraceContext`; a histogram
+  keeps one exemplar per bucket rather than one for the series, so a burst of fast requests
+  cannot evict the slow one, and `METRICS_MAX_EXEMPLARS_PER_SERIES` sizes the slots. Storage
+  is allocated on the first traced measurement, a registry nobody feeds trace contexts pays
+  one pointer per series, and an all-zero context is refused: an exemplar naming a span that
+  was never exported opens an empty trace, which costs more than no link at all. `RpcServer`
+  fills them in by itself for its latency and queue-time histograms, for the spans its
+  sampler kept, so the correlation exists without an application change. Prometheus scrapes
+  are untouched -- exemplars belong to OpenMetrics and the renderer still emits Prometheus
+  text.
 
 ### Changed
+- `TINYRPC_ENABLE_REFLECTION` defaults to on. The first question a new server is asked is
+  what it can be called with, and a build that can only answer after a rebuild is discovered
+  by reading the caller's source instead. The handler is header only and registers one more
+  service, so what a default build keeps is the code of a handler nobody calls;
+  `-DTINYRPC_ENABLE_REFLECTION=OFF` still removes it and answers `SERVICE_NOT_FOUND` exactly
+  as a build without the handler always has. The test build pins the option on regardless,
+  so the handler's coverage cannot depend on how the library was configured.
 - `HTTP2_MAX_STREAM_BODY_SIZE` is 6 MiB instead of 4 MiB, so the per-stream budget and
   `GRPC_MAX_MESSAGE_SIZE` (4 MiB) no longer coincide: a message at the limit plus its
   framing always fits in the stream that carries it, and the two limits can be tuned

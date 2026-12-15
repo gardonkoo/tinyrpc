@@ -223,12 +223,18 @@ plan that is silently contradicted by the code is worse than no plan.
   ordinary service handler. Nothing in the dispatch path changed; what changed is where
   the method names come from -- the application knows them, the server never did.
 - **The switch is the absence of a handler, not a new error code.**
-  `TINYRPC_ENABLE_REFLECTION` is off in the core target and on in the tests. Without it
-  `make_reflection_handler()` returns a null handler, so the service is never registered
+  `TINYRPC_ENABLE_REFLECTION` defaults to on and the test build pins it on regardless. Without
+  it `make_reflection_handler()` returns a null handler, so the service is never registered
   and a caller sees the same `SERVICE_NOT_FOUND` it would see from a server that predates
   this work. The plan said `UNIMPLEMENTED`; the tree already has `NOT_SUPPORTED` for "this
   build cannot", and no new member was added to the public enum for a distinction a client
   cannot use.
+
+  It went from off to on because the first question a new server is asked is what it can be
+  called with, and a service that can only answer that after a rebuild is discovered by
+  reading the caller's source instead. The handler is header only and registers one more
+  service, so what a build keeps by having it is code nobody calls; `-DTINYRPC_ENABLE_REFLECTION=OFF`
+  still removes it, and that is the build a minimal image should use.
 - **Deltas are applied on the calling thread, at the start of `call()`.** The facade owns
   no thread of its own, so there is no control thread to drain the queue: `call()` applies
   a bounded batch (`REGISTRY_MAX_DELTAS_PER_APPLY`) before it selects a node, and
