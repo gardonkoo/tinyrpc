@@ -99,13 +99,25 @@ public:
 
     bool tracing() const noexcept { return exporter_ != nullptr; }
 
+    // Tears the connection down. Safe to call from any thread and from any of the paths
+    // below: it takes only the connection's own lock, and never one that the caller might
+    // already hold, so a failure discovered mid-send or mid-read can close without
+    // unwinding first.
+    //
+    // The read buffer is deliberately left alone. It is owned by whoever holds the read
+    // role, and the next connect throws it away; clearing it here would put a second lock
+    // into a function that has to be callable from everywhere.
     void close() noexcept {
-        transport_.reset();
-        socket_.reset();
-        incoming_.clear();
-        negotiated_version_.reset();
-        // The features were negotiated with the socket that just went away.
-        peer_features_ = 0;
+        {
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            // The transport goes first: it owns the descriptor when a factory built one, and
+            // releasing it is what makes a reader blocked on the old stream come back.
+            transport_.reset();
+            socket_.reset();
+            negotiated_version_.reset();
+            // The features were negotiated with the socket that just went away.
+            peer_features_ = 0;
+        }
         // Everyone still waiting is waiting on a socket that no longer exists, so they
         // are failed here rather than each discovering it at its own deadline.
         fail_all(ErrorCode::CONNECTION_CLOSED);
@@ -157,13 +169,14 @@ public:
         }
     }
 
-    bool connected() const noexcept {
-        return transport_ != nullptr ? transport_->fd() >= 0 : socket_.valid();
-    }
+    bool connected() const noexcept { return connection().fd >= 0; }
 
     // Version agreed on the current connection; empty before the first
     // successful negotiation and after close().
-    std::optional<std::uint16_t> negotiated_version() const noexcept { return negotiated_version_; }
+    std::optional<std::uint16_t> negotiated_version() const noexcept {
+        std::lock_guard<std::mutex> guard(state_mutex_);
+        return negotiated_version_;
+    }
 
     const std::string& host() const noexcept { return host_; }
 
@@ -456,7 +469,7 @@ public:
 
         auto state = std::make_shared<Stream::State>();
         state->deadline = deadline;
-        state->flow_controlled = (peer_features_ & RPC_FEATURE_STREAM_WINDOW) != 0U;
+        state->flow_controlled = (peer_features() & RPC_FEATURE_STREAM_WINDOW) != 0U;
         codec::FrameHeader header;
         header.type = codec::MessageType::STREAM_START;
         const codec::FrameMetadata metadata = call_metadata(budget, codec::TraceId{}, 0);
@@ -716,7 +729,7 @@ private:
     }
 
     bool compression_agreed() const noexcept {
-        return compressor_ != nullptr && (peer_features_ & compressor_->feature()) != 0U;
+        return compressor_ != nullptr && (peer_features() & compressor_->feature()) != 0U;
     }
 
     // Unpacks one compressed payload into `output`. A frame that arrives compressed from a
@@ -1209,23 +1222,49 @@ private:
         return remaining > 1000 ? 1000 : static_cast<int>(remaining);
     }
 
+    // What the next syscall on this connection should use: the stream that owns the
+    // descriptor, or the descriptor itself when no factory is installed.
+    //
+    // Copied out under the connection's lock and used after it is released, because the
+    // caller is about to block in a read or a write and `close()` may run meanwhile on
+    // another thread. The shared_ptr is what keeps the stream alive for the duration of
+    // that syscall: resetting the member no longer frees anything a caller is standing on,
+    // which is the whole reason it is not a unique_ptr.
+    struct Connection {
+        std::shared_ptr<Transport> transport;
+        int fd = -1;
+    };
+
+    Connection connection() const noexcept {
+        std::lock_guard<std::mutex> guard(state_mutex_);
+        Connection snapshot;
+        snapshot.transport = transport_;
+        snapshot.fd = transport_ != nullptr ? transport_->fd() : socket_.get();
+        return snapshot;
+    }
+
     // The descriptor the stream reads from: the socket itself until a transport owns it.
-    int channel_fd() const noexcept {
-        return transport_ != nullptr ? transport_->fd() : socket_.get();
+    int channel_fd() const noexcept { return connection().fd; }
+
+    std::uint32_t peer_features() const noexcept {
+        std::lock_guard<std::mutex> guard(state_mutex_);
+        return peer_features_;
     }
 
     std::ptrdiff_t read_some(std::uint8_t* destination, std::size_t capacity) {
-        if (transport_ != nullptr) {
-            return transport_->read(MutableBufferView(destination, capacity));
+        const Connection io = connection();
+        if (io.transport != nullptr) {
+            return io.transport->read(MutableBufferView(destination, capacity));
         }
-        return ::recv(socket_.get(), destination, capacity, 0);
+        return ::recv(io.fd, destination, capacity, 0);
     }
 
     std::ptrdiff_t write_some(BufferView data) {
-        if (transport_ != nullptr) {
-            return transport_->write(data);
+        const Connection io = connection();
+        if (io.transport != nullptr) {
+            return io.transport->write(data);
         }
-        return ::send(socket_.get(), data.data(), data.size(), MSG_NOSIGNAL);
+        return ::send(io.fd, data.data(), data.size(), MSG_NOSIGNAL);
     }
 
     // Waits briefly for anything that could move a record layer: readable (a handshake
@@ -1287,13 +1326,18 @@ private:
             // Ownership of the descriptor moves into the stream. A factory that cannot build
             // one has already closed it, so the channel reports the connection as failed
             // rather than retrying a socket that no longer exists.
-            transport_ = transport_factory_(std::move(socket_));
-            if (transport_ == nullptr || transport_->fd() < 0) {
-                transport_.reset();
+            //
+            // Built before the connection lock is taken: a factory performs a handshake, and
+            // a teardown on another thread must not wait behind it to release a stream it is
+            // about to replace anyway.
+            std::shared_ptr<Transport> built = transport_factory_(std::move(socket_));
+            if (built == nullptr || built->fd() < 0) {
                 TINYRPC_LOG_WARN("the transport factory returned no stream for %s:%u",
                                  host_.c_str(), port_);
                 return ErrorCode::CONNECTION_CLOSED;
             }
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            transport_ = std::move(built);
         }
         TINYRPC_LOG_DEBUG("channel connected to %s:%u", host_.c_str(), port_);
         return make_ok();
@@ -1301,13 +1345,18 @@ private:
 
     Expected<void> send_all(BufferView data, Clock::time_point deadline) {
         std::size_t offset = 0;
+        // The stream this frame travels on, held for the whole write: the sender is the
+        // only writer, but a read failure on another thread may close the connection
+        // between two chunks, and the snapshot is what makes the rest of this frame a
+        // short write on a stream that is still alive rather than a use of one that is not.
+        const Connection io = connection();
         while (offset < data.size()) {
             const std::ptrdiff_t sent = write_some(data.subview(offset));
             if (sent > 0) {
                 offset += static_cast<std::size_t>(sent);
                 continue;
             }
-            if (sent == 0 && transport_ == nullptr) {
+            if (sent == 0 && io.transport == nullptr) {
                 return ErrorCode::IO_ERROR;  // send() returning 0 on a socket means the peer is
                                              // gone
             }
@@ -1315,7 +1364,7 @@ private:
                 continue;
             }
             if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
-                if (transport_ != nullptr) {
+                if (io.transport != nullptr) {
                     // A record layer accepts nothing until its handshake finished, and what
                     // it needs then is the peer's flight, not writability. Waiting on
                     // POLLOUT alone would return instantly every time and burn the whole
@@ -1337,10 +1386,10 @@ private:
         // is how the seam asks it to flush, and waiting on POLLOUT is what makes progress
         // when the socket is full.
         for (;;) {
-            if (transport_ == nullptr || transport_->pending_output() == 0) {
+            if (io.transport == nullptr || io.transport->pending_output() == 0) {
                 return make_ok();
             }
-            const std::ptrdiff_t flushed = transport_->write(BufferView{});
+            const std::ptrdiff_t flushed = io.transport->write(BufferView{});
             if (flushed > 0) {
                 continue;
             }
@@ -1362,8 +1411,8 @@ private:
     // Every failure here closes the socket: nothing can be sent before the
     // version is known.
     Expected<std::uint16_t> ensure_negotiated(Clock::time_point deadline) {
-        if (negotiated_version_.has_value()) {
-            return *negotiated_version_;
+        if (const std::optional<std::uint16_t> agreed = negotiated_version(); agreed.has_value()) {
+            return *agreed;
         }
         constexpr codec::ProtocolVersionRange local{RPC_PROTOCOL_VERSION_MIN,
                                                     RPC_PROTOCOL_VERSION_MAX};
@@ -1414,13 +1463,20 @@ private:
             close();
             return ErrorCode::UNSUPPORTED_VERSION;
         }
-        negotiated_version_ = codec::negotiated_version(remote->range, local);
-        // Kept even when this channel has no compressor: the bits describe the peer, and
-        // a later set_compressor() on a reconnect reads them again from a fresh answer.
-        peer_features_ = remote->features;
-        TINYRPC_LOG_DEBUG("channel negotiated protocol version %u with %s:%u", *negotiated_version_,
+        std::uint16_t agreed = 0;
+        {
+            // Published under the connection lock: close() clears both from another thread,
+            // and a reader must see the version and the feature bits as one answer.
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            negotiated_version_ = codec::negotiated_version(remote->range, local);
+            // Kept even when this channel has no compressor: the bits describe the peer, and
+            // a later set_compressor() on a reconnect reads them again from a fresh answer.
+            peer_features_ = remote->features;
+            agreed = *negotiated_version_;
+        }
+        TINYRPC_LOG_DEBUG("channel negotiated protocol version %u with %s:%u", agreed,
                           host_.c_str(), port_);
-        return *negotiated_version_;
+        return agreed;
     }
 
     Expected<Incoming> receive_frame(codec::MessageType expected, std::uint64_t request_id,
@@ -1472,11 +1528,21 @@ private:
     std::string host_;
     std::uint16_t port_ = 0;
     std::uint32_t timeout_ms_ = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
+    // Guards what is true of the connection as a whole: the descriptor, the stream that owns
+    // it, and what the handshake agreed. Held for a pointer copy, never across a syscall, so
+    // a teardown on one thread does not wait for a read on another -- and a read does not
+    // wait for a teardown. The I/O itself is serialized by send_mutex_ and read_mutex_; this
+    // one answers the different question of what the connection *is* at the moment a path
+    // picks it up.
+    mutable std::mutex state_mutex_;
     FdGuard socket_;
     // When a factory is installed it takes the descriptor at connect time and every read
     // and write below goes through it; with none the socket itself is the stream.
     std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory_;
-    std::unique_ptr<Transport> transport_;
+    // Shared rather than unique: a read or a write takes a reference and blocks in a syscall
+    // with it, while another thread may already be tearing the connection down. Ownership
+    // alone would make that teardown a use-after-free waiting for a slow peer.
+    std::shared_ptr<Transport> transport_;
     Buffer incoming_;
     std::uint64_t next_request_id_ = 1;
     std::optional<std::uint16_t> negotiated_version_;

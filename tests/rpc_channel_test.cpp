@@ -142,7 +142,8 @@ bool answer(int fd, std::uint64_t request_id, std::string_view payload) {
 // and its deadline arithmetic, none of which a substituted socket would exercise.
 class ScriptedPeer {
 public:
-    explicit ScriptedPeer(std::function<void(int fd)> script) : script_(std::move(script)) {
+    explicit ScriptedPeer(std::function<void(int fd)> script, int connections = 1)
+        : script_(std::move(script)), connections_(connections) {
         auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
         if (!listener.has_value()) {
             return;
@@ -194,16 +195,23 @@ private:
     }
 
     void serve() {
-        const int fd = accept_client();
-        if (fd < 0) {
-            return;
+        // One script run per accepted connection, up to the count asked for. A case that
+        // expects a reconnect asks for two and tells them apart inside the script, which is
+        // the only way to prove the second call went out on a new stream rather than on the
+        // one the first call tore down.
+        for (int served = 0; served < connections_; ++served) {
+            const int fd = accept_client();
+            if (fd < 0) {
+                return;
+            }
+            script_(fd);
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
         }
-        script_(fd);
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
     }
 
     std::function<void(int fd)> script_;
+    int connections_ = 1;
     tinyrpc::FdGuard listener_;
     std::uint16_t port_ = 0;
     std::thread thread_;
@@ -376,6 +384,72 @@ TEST(RpcChannelMultiplexTest, FailsEveryCallWhenAnAnswerNamesNoRequestInFlight) 
     EXPECT_TRUE(first_error == ErrorCode::MALFORMED_FRAME ||
                 second_error == ErrorCode::MALFORMED_FRAME);
     EXPECT_FALSE(channel.connected());
+}
+
+// A teardown is not the end of the channel: the call that fails closes the connection, the
+// call that is still waiting is failed rather than left on a stream nobody reads, and the
+// next call dials again. This is the invariant the teardown path in `RpcChannel::close()`
+// has to keep while another thread is mid-call -- the connection it releases is one the
+// other caller is standing on, which is why the stream is held by a reference rather than
+// freed on the spot.
+TEST(RpcChannelMultiplexTest, ReconnectsAfterOneCallTearsDownTheConnectionOfAnother) {
+    auto script_runs = std::make_shared<std::atomic<int>>(0);
+    ScriptedPeer peer(
+        [script_runs](int fd) {
+            if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+                return;
+            }
+            const int run = script_runs->fetch_add(1, std::memory_order_acq_rel);
+            Buffer incoming;
+            PeerFrame first;
+            PeerFrame second;
+            if (!read_frame(fd, incoming, first)) {
+                return;
+            }
+            if (run == 0) {
+                // Two callers on the first connection: answer neither, and name an id that
+                // was never issued, which fails every call on the stream and closes it while
+                // the other caller is still waiting for its answer.
+                (void)read_frame(fd, incoming, second);
+                (void)answer(fd, 999999, "orphan");
+                PeerFrame ignored;
+                Buffer rest;
+                (void)read_frame(fd, rest, ignored);
+                return;
+            }
+            (void)answer(fd, first.header.request_id, "after");
+            PeerFrame ignored;
+            Buffer rest;
+            (void)read_frame(fd, rest, ignored);
+        },
+        2);
+    RpcChannel channel("127.0.0.1", peer.port(), 4000);
+
+    StartGate gate;
+    ErrorCode first_error = ErrorCode::OK;
+    ErrorCode second_error = ErrorCode::OK;
+    std::thread first([&] {
+        gate.arrive_and_wait(2);
+        const auto got = channel.call("Echo", "Call", BufferView(std::string_view("one")), 4000);
+        first_error = got.has_value() ? ErrorCode::OK : got.error();
+    });
+    std::thread second([&] {
+        gate.arrive_and_wait(2);
+        const auto got = channel.call("Echo", "Call", BufferView(std::string_view("two")), 4000);
+        second_error = got.has_value() ? ErrorCode::OK : got.error();
+    });
+    first.join();
+    second.join();
+
+    EXPECT_NE(first_error, ErrorCode::OK);
+    EXPECT_NE(second_error, ErrorCode::OK);
+    EXPECT_FALSE(channel.connected());
+
+    const auto recovered =
+        channel.call("Echo", "Call", BufferView(std::string_view("three")), 4000);
+    ASSERT_TRUE(recovered.has_value()) << tinyrpc::to_string(recovered.error());
+    EXPECT_EQ(text(recovered.value()), "after");
+    EXPECT_EQ(script_runs->load(std::memory_order_acquire), 2);
 }
 
 // A peer that reads slowly does not stop a second request from going out: the pending
