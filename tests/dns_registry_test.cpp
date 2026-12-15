@@ -214,4 +214,155 @@ TEST(DnsRegistryTest, EmitsADeltaWhenTheAnswerChanges) {
     }
 }
 
+// The poll thread must not spend a resolver timeout inside getaddrinfo: one name whose name
+// server is unreachable would hold up every other name's delta for as long as the lookup
+// runs. Here the lookup for svc-a never comes back, and the change to the pinned row still
+// arrives.
+TEST(DnsRegistryTest, KeepsPublishingWhileOneLookupNeverReturns) {
+    auto source = std::make_shared<MutableRegistry>();
+    source->set({spec("alpha", "svc-a", 9000, 1), spec("pinned", "10.1.2.3", 9100, 1)});
+
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool released = false;
+    std::atomic<std::size_t> calls{0};
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<RegistryDelta> deltas;
+
+    auto registry = DnsRegistry::open(
+        source, 40, [&](std::string_view host, std::uint16_t port) -> Expected<EndpointSet> {
+            // The first call is the prime inside open(); every later one parks, which is what
+            // a name server that has stopped answering looks like from here.
+            if (host == "svc-a" && calls.fetch_add(1) != 0) {
+                std::unique_lock<std::mutex> lock(gate_mutex);
+                gate_cv.wait(lock, [&released] { return released; });
+            }
+            return EndpointSet{Endpoint{"10.0.0.1", port}};
+        });
+    ASSERT_TRUE(registry.has_value()) << tinyrpc::to_string(registry.error());
+
+    auto subscription = registry.value()->watch([&](const RegistryDelta& delta) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            deltas.push_back(delta);
+        }
+        cv.notify_all();
+    });
+    ASSERT_TRUE(subscription.has_value()) << tinyrpc::to_string(subscription.error());
+
+    // The only change the poll thread can see through a stuck lookup: the literal row's
+    // weight. It has no lookup of its own, which is the point.
+    source->set({spec("alpha", "svc-a", 9000, 1), spec("pinned", "10.1.2.3", 9100, 2)});
+    bool saw = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        saw = cv.wait_for(lock, std::chrono::milliseconds(1000),
+                          [&deltas] { return !deltas.empty(); });
+    }
+    // Released before the assertions: the registry joins the worker parked above, and a failed
+    // expectation must not turn into a hang.
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        released = true;
+    }
+    gate_cv.notify_all();
+
+    EXPECT_TRUE(saw) << "a stuck lookup stopped the poll thread from publishing";
+    if (saw) {
+        ASSERT_EQ(deltas.front().changed.size(), 1U);
+        EXPECT_EQ(deltas.front().changed.front().name, "pinned");
+        EXPECT_EQ(deltas.front().changed.front().weight, 2U);
+    }
+}
+
+// A name that has not answered yet is not a name that left. Withdrawing its nodes would make
+// a client retire every replica of a service because one lookup is slow and re-add them a poll
+// later, which is exactly the churn the delta channel exists to avoid.
+TEST(DnsRegistryTest, KeepsTheLastAnswerWhileANameHasNotAnsweredYet) {
+    auto source = std::make_shared<MutableRegistry>();
+    source->set({spec("alpha", "svc-a", 9000, 1)});
+
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool released = false;
+    std::atomic<std::size_t> calls{0};
+
+    auto registry = DnsRegistry::open(
+        source, 40, [&](std::string_view, std::uint16_t port) -> Expected<EndpointSet> {
+            if (calls.fetch_add(1) != 0) {
+                std::unique_lock<std::mutex> lock(gate_mutex);
+                gate_cv.wait(lock, [&released] { return released; });
+            }
+            return EndpointSet{Endpoint{"10.0.0.1", port}};
+        });
+    ASSERT_TRUE(registry.has_value()) << tinyrpc::to_string(registry.error());
+
+    auto subscription = registry.value()->watch([](const RegistryDelta& /*delta*/) {});
+    ASSERT_TRUE(subscription.has_value()) << tinyrpc::to_string(subscription.error());
+
+    std::mutex quiet_mutex;
+    std::condition_variable quiet;
+    {
+        std::unique_lock<std::mutex> lock(quiet_mutex);
+        quiet.wait_for(lock, std::chrono::milliseconds(300));
+    }
+
+    const auto snapshot = registry.value()->snapshot();
+    ASSERT_TRUE(snapshot.has_value()) << tinyrpc::to_string(snapshot.error());
+    EXPECT_EQ(snapshot->size(), 1U);
+    EXPECT_EQ(registry.value()->unresolved_name_count(), 0U);
+
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        released = true;
+    }
+    gate_cv.notify_all();
+}
+
+// The other half of that decision: a name that has stopped answering for long enough does
+// leave the table, because keeping the last answer forever would keep a decommissioned replica
+// in the pool forever. The count says why the table shrank.
+TEST(DnsRegistryTest, DropsANameThatHasMissedEnoughLookups) {
+    auto source = std::make_shared<MutableRegistry>();
+    source->set({spec("alpha", "svc-a", 9000, 1)});
+
+    std::atomic<std::size_t> calls{0};
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<RegistryDelta> deltas;
+
+    auto registry = DnsRegistry::open(
+        source, 40, [&calls](std::string_view, std::uint16_t port) -> Expected<EndpointSet> {
+            if (calls.fetch_add(1) == 0) {
+                return EndpointSet{Endpoint{"10.0.0.1", port}};
+            }
+            return ErrorCode::NOT_FOUND;
+        });
+    ASSERT_TRUE(registry.has_value()) << tinyrpc::to_string(registry.error());
+
+    auto subscription = registry.value()->watch([&](const RegistryDelta& delta) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            deltas.push_back(delta);
+        }
+        cv.notify_all();
+    });
+    ASSERT_TRUE(subscription.has_value()) << tinyrpc::to_string(subscription.error());
+
+    bool saw = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        saw = cv.wait_for(lock, std::chrono::milliseconds(2000),
+                          [&deltas] { return !deltas.empty(); });
+    }
+    EXPECT_TRUE(saw) << "the name was never withdrawn after missing its polls";
+    if (saw) {
+        ASSERT_EQ(deltas.front().removed.size(), 1U);
+        EXPECT_EQ(deltas.front().removed.front(), "alpha");
+    }
+    EXPECT_EQ(registry.value()->unresolved_name_count(), 1U);
+}
+
 }  // namespace

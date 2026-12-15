@@ -96,8 +96,30 @@ numbers themselves are written down once, in
   and `EpollReactor` marks its thread while it dispatches events and posted tasks, so a
   link that finds itself on a loop skips the wait instead of stalling every connection
   that loop serves.
+- `tinyrpc::AsyncResolver` (`include/tinyrpc/net/async_resolver.hpp`): getaddrinfo on a
+  worker instead of on the caller. `submit()` queues a name or refuses it when
+  `DNS_RESOLVER_QUEUE_MAX` requests are already outstanding, `drain()` returns the answers
+  that finished, and neither blocks, so a loop that owns more than one object never parks
+  inside a lookup. `drain()` rather than a callback keeps the work on the caller's thread,
+  which is the point of moving the wait in the first place.
+- `DnsRegistry` no longer calls `getaddrinfo` on its poll thread. A refresh is one request
+  per name into the `AsyncResolver`, answers are folded in on a later tick, and the table is
+  rebuilt and diffed from there, so a name whose name server has gone quiet costs a worker
+  thread instead of every other name's deltas for the length of a resolver timeout.
+- A name that has not answered keeps the address it last gave, and leaves the table only
+  after `REGISTRY_DNS_MAX_MISSED_POLLS` consecutive failures (3). A resolver blip used to
+  withdraw every replica of a service and re-add them a poll later, which made clients drop
+  their pools mid-deploy while nothing about the deployment had changed.
+- `Resolver::resolve` refuses a thread that has declared it must not block
+  (`BlockingForbiddenScope`, the scope a reactor holds while it dispatches) with
+  `WOULD_BLOCK` instead of parking an event loop for the length of a name server timeout.
+  The refusal is not cached: the next call on a thread that may wait does the lookup.
 
 ### Changed
+- `DnsRegistry::snapshot()` answers the table as of the last poll instead of re-resolving on
+  the calling thread. It is the view subscribers have been told about, so a client that reads
+  the table and one that follows deltas cannot disagree, and neither pays a lookup; `open()`
+  is the only step that blocks.
 
 - The retry backoff no longer spends the caller's deadline. `FrameMetadata::deadline_unix_ms`
   is compared with the clock before every wait, and a pause that does not fit in the time

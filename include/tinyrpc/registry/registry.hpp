@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -25,6 +26,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/async_resolver.hpp"
 #include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/socket.hpp"
 
@@ -511,22 +513,34 @@ private:
 // a poll so a replica that moves -- or one that a DNS record adds -- enters and leaves the
 // client's pool without a restart.
 //
-// Two properties are worth stating, because both are the opposite of a naive implementation:
+// Three properties are worth stating, because all three are the opposite of a naive
+// implementation:
 //
-//   * A name that does not resolve today contributes nothing and is logged, not rejected:
-//     one broken record must not take the rest of the table down with it.
-//   * Several addresses behind one name become several nodes (`svc#0`, `svc#1`, ...), each
-//     carrying the source weight. A name with a single address keeps the plain name, so the
-//     common case does not grow a suffix nobody asked for.
+//   * The poll thread never calls getaddrinfo. Lookups are handed to an AsyncResolver and
+//     their answers are collected on a later tick, so one name whose name server is
+//     unreachable cannot hold up the deltas of every other name -- which is what a blocking
+//     poll loop does, for as long as the resolver timeout runs.
+//   * A name that does not answer today does not lose its node(s). It keeps the last answer
+//     it gave for REGISTRY_DNS_MAX_MISSED_POLLS consecutive failures, because a blip in the
+//     resolver is not a decision about the deployment, and withdrawing every replica of a
+//     service because one lookup timed out makes clients drop their pools mid-deploy.
+//   * A name that never resolves contributes nothing and is logged, not rejected: one broken
+//     record must not take the rest of the table down with it.
 //
-// Resolution happens on the poller thread -- the same contract Resolver states -- and the
-// lookup cache means a poll shorter than its TTL costs no query at all.
+// Several addresses behind one name become several nodes (`svc#0`, `svc#1`, ...), each
+// carrying the source weight. A name with a single address keeps the plain name, so the
+// common case does not grow a suffix nobody asked for.
+//
+// snapshot() answers the table as of the last poll, which is the same view subscribers have
+// been told about, so the two cannot disagree. open() is the only blocking step: the table
+// has to exist before the first subscriber arrives.
 class DnsRegistry final : public Registry {
 public:
-    // How a name is turned into addresses. The default asks the real resolver; a test (or
+    // How a name is turned into addresses. The default asks the cached resolver; a test (or
     // an environment with its own naming authority) may supply one, which is also how the
     // replica numbering is verified without depending on what /etc/hosts happens to say.
     using ResolveFn = std::function<Expected<EndpointSet>(std::string_view, std::uint16_t)>;
+    using Clock = std::chrono::steady_clock;
 
     static Expected<std::shared_ptr<DnsRegistry>> open(std::shared_ptr<Registry> source,
                                                        std::uint32_t poll_ms = REGISTRY_DNS_POLL_MS,
@@ -536,14 +550,13 @@ public:
         }
         auto registry = std::shared_ptr<DnsRegistry>(
             new DnsRegistry(std::move(source), poll_ms, std::move(resolve)));
-        Expected<std::vector<BackendNodeSpec>> primed = registry->expand();
+        // A source that cannot be read has to fail here rather than become an empty registry
+        // that reports every node as removed one poll later.
+        Expected<std::vector<BackendNodeSpec>> primed = registry->prime();
         if (!primed.has_value()) {
             return primed.error();
         }
-        // The first poll diffs against what snapshot() answers now, so subscribing does not
-        // replay the whole table as "added" a moment later.
-        registry->last_ = std::move(primed.value());
-        registry->primed_ = true;
+        registry->next_refresh_ = Clock::now() + std::chrono::milliseconds(poll_ms);
         return registry;
     }
 
@@ -561,7 +574,10 @@ public:
     DnsRegistry(const DnsRegistry&) = delete;
     DnsRegistry& operator=(const DnsRegistry&) = delete;
 
-    Expected<std::vector<BackendNodeSpec>> snapshot() const override { return expand(); }
+    Expected<std::vector<BackendNodeSpec>> snapshot() const override {
+        std::lock_guard<std::mutex> lock(published_mutex_);
+        return published_;
+    }
 
     Expected<Subscription> watch(OnDelta on_delta) override {
         if (!on_delta) {
@@ -578,8 +594,9 @@ public:
         return Subscription([state, id] { state->unsubscribe(id); });
     }
 
-    // Names that failed to resolve on the last pass. Exposed because "the table shrank"
-    // and "DNS is down" look identical from a delta, and an operator deserves the answer.
+    // Names with no address in the published table: never resolved, or failed
+    // REGISTRY_DNS_MAX_MISSED_POLLS times in a row. Exposed because "the table shrank" and
+    // "DNS is down" look identical from a delta, and an operator deserves the answer.
     std::size_t unresolved_name_count() const noexcept {
         return unresolved_.load(std::memory_order_relaxed);
     }
@@ -589,6 +606,9 @@ private:
         : source_(std::move(source)),
           poll_ms_(poll_ms),
           resolve_(std::move(resolve)),
+          async_([this](std::string_view host, std::uint16_t port) {
+              return resolve_name(host, port);
+          }),
           state_(std::make_shared<State>()) {}
 
     struct State {
@@ -602,44 +622,89 @@ private:
         }
     };
 
-    // The source table with every name replaced by the addresses it answers with today.
-    // Literal hosts pass through unchanged: a deployment that pins an address should not
-    // pay a lookup for it.
-    Expected<std::vector<BackendNodeSpec>> expand() const {
-        Expected<std::vector<BackendNodeSpec>> source = source_->snapshot();
+    // What this layer remembers about one name.
+    struct Answer {
+        EndpointSet endpoints;
+        // Whether the name has ever answered. One that has not does not appear in the table
+        // at all, which is the difference between "no news" and "gone".
+        bool answered = false;
+        // Lookups that came back as an error since the last good answer, counted against
+        // REGISTRY_DNS_MAX_MISSED_POLLS.
+        std::uint32_t misses = 0;
+    };
+
+    static std::string make_key(std::string_view host, std::uint16_t port) {
+        std::string key(host);
+        key.push_back(':');
+        key.append(std::to_string(port));
+        return key;
+    }
+
+    // The one place a lookup blocks, called from open() before the poll thread exists.
+    Expected<std::vector<BackendNodeSpec>> prime() {
+        const Expected<std::vector<BackendNodeSpec>> source = source_->snapshot();
         if (!source.has_value()) {
             return source.error();
         }
+        for (const BackendNodeSpec& spec : source.value()) {
+            if (can_dial(spec.host, spec.port)) {
+                continue;
+            }
+            const std::string key = make_key(spec.host, spec.port);
+            if (answers_.count(key) != 0) {
+                continue;
+            }
+            Answer slot;
+            const Expected<EndpointSet> resolved = resolve_name(spec.host, spec.port);
+            if (resolved.has_value()) {
+                slot.endpoints = resolved.value();
+                slot.answered = true;
+            } else {
+                TINYRPC_LOG_WARN("registry name %s:%u did not resolve: %s", spec.host.c_str(),
+                                 spec.port, to_string(resolved.error()).data());
+            }
+            answers_.emplace(key, std::move(slot));
+        }
+        std::vector<BackendNodeSpec> table = build(source.value());
+        {
+            std::lock_guard<std::mutex> lock(published_mutex_);
+            published_ = table;
+        }
+        return table;
+    }
+
+    // The source table with every name replaced by the addresses this layer remembers for
+    // it. Literal hosts pass through unchanged: a deployment that pinned an address should
+    // not pay a lookup for it.
+    std::vector<BackendNodeSpec> build(const std::vector<BackendNodeSpec>& source) const {
         std::vector<BackendNodeSpec> expanded;
         std::size_t unresolved = 0;
-        for (const BackendNodeSpec& spec : source.value()) {
+        for (const BackendNodeSpec& spec : source) {
             if (can_dial(spec.host, spec.port)) {
                 expanded.push_back(spec);
                 continue;
             }
-            Expected<EndpointSet> resolved = resolve_name(spec.host, spec.port);
-            if (!resolved.has_value()) {
+            const auto found = answers_.find(make_key(spec.host, spec.port));
+            if (found == answers_.end() || !found->second.answered ||
+                found->second.misses >= REGISTRY_DNS_MAX_MISSED_POLLS) {
                 ++unresolved;
-                TINYRPC_LOG_WARN("registry name %s:%u did not resolve: %s", spec.host.c_str(),
-                                 spec.port, to_string(resolved.error()).data());
                 continue;
             }
             std::size_t usable = 0;
-            for (const Endpoint& endpoint : resolved.value()) {
+            for (const Endpoint& endpoint : found->second.endpoints) {
                 if (can_dial(endpoint.address, endpoint.port)) {
                     ++usable;
                 }
             }
             if (usable == 0) {
+                // A name whose every answer is an address this socket layer cannot dial is
+                // as good as unresolved: a node nobody can connect to would take a turn in
+                // the balancer and fail the call that landed on it.
                 ++unresolved;
-                TINYRPC_LOG_WARN(
-                    "registry name %s:%u resolved to no address this socket layer can "
-                    "dial",
-                    spec.host.c_str(), spec.port);
                 continue;
             }
             std::size_t index = 0;
-            for (const Endpoint& endpoint : resolved.value()) {
+            for (const Endpoint& endpoint : found->second.endpoints) {
                 if (!can_dial(endpoint.address, endpoint.port)) {
                     continue;
                 }
@@ -676,6 +741,10 @@ private:
         poller_ = std::thread([this] { poll_loop(); });
     }
 
+    // One thread per registry, started by the first watcher and stopped by the registry's
+    // destructor. It reads the source table, drains whatever the resolver finished and posts
+    // deltas; it never blocks a subscriber, because a delta is handed to a callback whose
+    // contract is to enqueue and return.
     void poll_loop() {
         for (;;) {
             {
@@ -686,43 +755,119 @@ private:
                     return;
                 }
             }
-            Expected<std::vector<BackendNodeSpec>> expanded = expand();
-            if (!expanded.has_value()) {
+            // Answers first: publishing before looking at what finished would report the
+            // previous cycle's table one cycle late.
+            apply_answers();
+            const Expected<std::vector<BackendNodeSpec>> source = source_->snapshot();
+            if (!source.has_value()) {
                 TINYRPC_LOG_WARN("registry source could not be read: %s",
-                                 to_string(expanded.error()).data());
+                                 to_string(source.error()).data());
                 continue;
             }
-            if (primed_ && same_specs(last_, expanded.value())) {
-                continue;
-            }
-            const RegistryDelta delta = diff_specs(primed_ ? &last_ : nullptr, expanded.value());
-            last_ = std::move(expanded.value());
-            primed_ = true;
-            if (delta.empty()) {
-                continue;
-            }
-            std::vector<OnDelta> callbacks;
-            {
-                std::lock_guard<std::mutex> lock(state_->mutex);
-                callbacks.reserve(state_->callbacks.size());
-                for (const auto& entry : state_->callbacks) {
-                    callbacks.push_back(entry.second);
+            submit_due_lookups(source.value());
+            publish(source.value());
+        }
+    }
+
+    // Folds the answers that arrived into what this layer remembers, and counts the ones that
+    // came back as an error against the window a name is allowed to miss.
+    void apply_answers() {
+        const std::vector<ResolutionResult> answers = async_.drain();
+        for (const ResolutionResult& answer : answers) {
+            const std::string key = make_key(answer.host, answer.port);
+            in_flight_.erase(key);
+            Answer& slot = answers_[key];
+            if (answer.endpoints.has_value()) {
+                slot.endpoints = answer.endpoints.value();
+                slot.answered = true;
+                if (slot.misses != 0) {
+                    TINYRPC_LOG_INFO("registry name %s:%u answers again after %u missed poll(s)",
+                                     answer.host.c_str(), answer.port, slot.misses);
+                    slot.misses = 0;
                 }
+                continue;
             }
-            for (const OnDelta& callback : callbacks) {
-                callback(delta);
+            ++slot.misses;
+            if (slot.misses == REGISTRY_DNS_MAX_MISSED_POLLS) {
+                TINYRPC_LOG_WARN(
+                    "registry name %s:%u has not answered for %u poll(s), dropping its node(s): "
+                    "%s",
+                    answer.host.c_str(), answer.port, slot.misses,
+                    to_string(answer.endpoints.error()).data());
             }
+        }
+    }
+
+    // Starts a refresh cycle when one is due. A name whose previous lookup has not come back
+    // is left alone rather than asked again: a resolver that is not answering does not need a
+    // second copy of the same question queued in front of it.
+    void submit_due_lookups(const std::vector<BackendNodeSpec>& source) {
+        const Clock::time_point now = Clock::now();
+        if (now < next_refresh_) {
+            return;
+        }
+        next_refresh_ = now + std::chrono::milliseconds(poll_ms_);
+        for (const BackendNodeSpec& spec : source) {
+            if (can_dial(spec.host, spec.port)) {
+                continue;
+            }
+            const std::string key = make_key(spec.host, spec.port);
+            if (in_flight_.count(key) != 0) {
+                continue;
+            }
+            if (!async_.submit(spec.host, spec.port)) {
+                TINYRPC_LOG_WARN("resolution queue is full, postponing %s:%u", spec.host.c_str(),
+                                 spec.port);
+                return;
+            }
+            in_flight_.insert(key);
+        }
+    }
+
+    // Rebuilds the table and tells the subscribers what moved. The comparison is against the
+    // last published table rather than against a per-answer flag, so an answer that changes
+    // nothing costs a diff and no delta, and an answer that changes something is reported no
+    // matter which of the two paths produced it.
+    void publish(const std::vector<BackendNodeSpec>& source) {
+        std::vector<BackendNodeSpec> table = build(source);
+        RegistryDelta delta;
+        {
+            std::lock_guard<std::mutex> lock(published_mutex_);
+            delta = diff_specs(&published_, table);
+            published_ = std::move(table);
+        }
+        if (delta.empty()) {
+            return;
+        }
+        // Copied out before the callbacks run: one of them may re-enter snapshot(), and a
+        // callback that unsubscribes must not leave this loop holding the map's iterator.
+        std::vector<OnDelta> callbacks;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            callbacks.reserve(state_->callbacks.size());
+            for (const auto& entry : state_->callbacks) {
+                callbacks.push_back(entry.second);
+            }
+        }
+        for (const OnDelta& callback : callbacks) {
+            callback(delta);
         }
     }
 
     std::shared_ptr<Registry> source_;
     std::uint32_t poll_ms_ = REGISTRY_DNS_POLL_MS;
     ResolveFn resolve_;
-    std::shared_ptr<State> state_;
-    // Only the poller thread and open() touch this baseline, as in FileRegistry.
-    mutable std::vector<BackendNodeSpec> last_;
-    bool primed_ = false;
+    // Only open() and the poller touch the members below, and open() does so before the poll
+    // thread exists. The exception is the published table, which any thread may read.
     mutable Resolver resolver_;
+    AsyncResolver async_;
+    std::shared_ptr<State> state_;
+    mutable std::mutex published_mutex_;
+    mutable std::vector<BackendNodeSpec> published_;
+    std::map<std::string, Answer> answers_;
+    // Names whose previous lookup has not come back yet.
+    std::set<std::string> in_flight_;
+    Clock::time_point next_refresh_{};
     mutable std::atomic<std::size_t> unresolved_{0};
 
     std::mutex poll_mutex_;

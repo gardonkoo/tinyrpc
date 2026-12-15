@@ -293,6 +293,15 @@ inline constexpr std::uint32_t DNS_NEGATIVE_TTL_MS = 5'000U;
 // Addresses kept per name. Records beyond this are dropped with a warning rather than
 // turned into an unbounded node set.
 inline constexpr std::size_t DNS_MAX_ENDPOINTS_PER_NAME = 16;
+// Threads that may sit inside getaddrinfo at once, for callers that cannot afford to park
+// their own. Two is enough that one slow name does not queue behind another; more only buys
+// throughput when a table is large and the resolver is the bottleneck, and each one is a
+// thread that spends a hung lookup doing nothing else.
+inline constexpr std::size_t DNS_RESOLVER_WORKERS = 2;
+// Lookups accepted but not yet answered. This is the bound that turns a hanging resolver
+// into a refused submit -- one cycle of no news, which the next cycle repeats anyway --
+// rather than a queue that grows for as long as the outage lasts.
+inline constexpr std::size_t DNS_RESOLVER_QUEUE_MAX = 64;
 
 // Registry files are re-read whenever their mtime moves, and the poll that notices it
 // runs this often. One second is the granularity a deploy needs, and it costs one
@@ -302,6 +311,10 @@ inline constexpr std::uint32_t REGISTRY_FILE_POLL_MS = 1'000U;
 // that a moved replica leaves the pool within a scrape, and long enough that the lookup
 // cache -- whose positive TTL is the real bound on queries -- absorbs the polling.
 inline constexpr std::uint32_t REGISTRY_DNS_POLL_MS = 5'000U;
+// Consecutive lookups a name may fail before its nodes leave the table. Three polls is long
+// enough that a blip or a rolling deploy is not a withdrawal, and short enough that a replica
+// which is really gone stops taking calls within a few cycles.
+inline constexpr std::uint32_t REGISTRY_DNS_MAX_MISSED_POLLS = 3;
 // A registry is a client side table, so it is bounded like one: the same ceiling the
 // balancer enforces, checked before a delta is applied rather than after.
 inline constexpr std::size_t REGISTRY_MAX_NODES = CLIENT_MAX_BACKEND_NODE_COUNT;
