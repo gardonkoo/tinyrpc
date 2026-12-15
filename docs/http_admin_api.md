@@ -25,31 +25,60 @@ so it is closed by default:
 - `start()` accepts the loopback interface (`127.0.0.0/8`, `::1`, `localhost`)
   without any further configuration, and answers every route.
 - Any other address needs `AdminServerOptions::allow_remote`, and that flag is
-  only honoured together with a non-empty `AdminServerOptions::auth_token`.
+  only honoured together with at least one identity (or a non-empty
+  `auth_token`).
   Either condition missing makes `start()` fail with `INVALID_ARGUMENT` instead of
   opening an unauthenticated admin port.
-- With a token configured, `/metrics` and every `/admin/*` route require
-  `Authorization: Bearer <token>`. A missing, malformed or wrong credential
-  answers `401` with `WWW-Authenticate: Bearer` and an
+- A credential is a table of identities, each with a name, a role and one or
+  more tokens. `/metrics` and every `/admin/*` route require
+  `Authorization: Bearer <token>`. A missing, malformed or unrecognised
+  credential answers `401` with `WWW-Authenticate: Bearer` and an
   `{"error":"unauthorized"}` body, and the refused request has no side effect.
   The scheme name is matched case insensitively, the token is not, and the token
   comparison does not exit on the first differing byte.
+- A recognised credential whose role is too weak answers `403` with
+  `{"error":"forbidden","identity":<name>,"role":<held>,"required":<needed>}`.
+  The two answers are deliberately different: `401` says the secret is wrong,
+  `403` says the request is, and only one of them is worth rotating a token over.
 - `/health` stays public because its answer is a constant and probes usually have
-  no credentials. `AdminServerOptions::protect_health` puts it behind the token
-  too.
+  no credentials. `AdminServerOptions::protect_health` puts it behind a
+  credential too.
+
+| Role | Routes |
+| --- | --- |
+| `viewer` | `GET /metrics`, `GET /admin/config`, `GET /admin/status`, `GET /admin/audit` |
+| `operator` | the above, plus `POST /admin/config` |
+| `admin` | the above, plus `POST /admin/drain` |
 
 ```cpp
 tinyrpc::http::AdminServerOptions options;
-options.auth_token = read_token_from_secret_store();
+options.identities = {
+    {"dashboard", {"read-only-token"}, tinyrpc::http::AdminRole::Viewer},
+    {"deployer",  {"deploy-token"},    tinyrpc::http::AdminRole::Operator},
+    {"oncall",    {"pager-token"},     tinyrpc::http::AdminRole::Admin},
+};
 options.allow_remote = true;                     // e.g. bind 0.0.0.0:9100
 options.protect_health = true;                   // optional
 tinyrpc::http::AdminServer admin(reactor, registry, options);
 ```
 
-The token is held in memory for the lifetime of the server; there is no rotation
-and no per-client accounting yet, so a long random secret and a network policy
-that keeps the port off the public internet are both part of the deployment, not
-optional hardening.
+`AdminServerOptions::auth_token` remains as shorthand for a deployment with one
+caller: it becomes an identity named `default` with the `admin` role. Setting it
+together with `identities` makes `start()` fail with `INVALID_ARGUMENT`, because
+one of the two would silently win.
+
+`set_identities()` replaces the whole table, which is how a token is rotated:
+publish the new secret next to the old one, move the clients over, then publish
+the table without the old one. No restart, and no window in which a client that
+is mid-deploy cannot authenticate. The new table is validated before it is
+published -- names must be unique and non-empty, every identity needs at least one
+token, and no token may appear twice, since a secret that resolves to two roles is
+ambiguous. A refused rotation leaves the previous table serving.
+
+Limits: `ADMIN_MAX_IDENTITIES` (32), `ADMIN_MAX_TOKENS_PER_IDENTITY` (4),
+`ADMIN_MAX_IDENTITY_NAME_LENGTH` (64) and `ADMIN_MAX_TOKEN_LENGTH` (512).
+`GET /admin/status` reports the names and roles in force; the tokens themselves
+are never rendered anywhere, and an audit record names the identity that acted.
 
 ## Routes
 

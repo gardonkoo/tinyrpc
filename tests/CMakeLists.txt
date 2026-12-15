@@ -55,6 +55,7 @@ add_executable(tinyrpc_tests
     json_test.cpp
     config_limits_test.cpp
     metrics_registry_test.cpp
+    otlp_metrics_test.cpp
     util_edge_test.cpp
     load_balancer_test.cpp
     circuit_breaker_test.cpp
@@ -77,6 +78,7 @@ add_executable(tinyrpc_tests
     http_client_test.cpp
     admin_server_config_test.cpp
     admin_server_lifecycle_test.cpp
+    admin_identity_test.cpp
     option_bounds_test.cpp
     examples_config_test.cpp
     graceful_shutdown_test.cpp

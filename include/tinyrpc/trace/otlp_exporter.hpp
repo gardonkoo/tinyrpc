@@ -15,42 +15,11 @@
 #include "tinyrpc/http/http_client.hpp"
 #include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/span.hpp"
+#include "tinyrpc/util/json_text.hpp"
 
 namespace tinyrpc::trace {
 
 namespace detail {
-
-inline void append_escaped(std::string& out, std::string_view text) {
-    char escape[8];
-    for (const char raw : text) {
-        const auto byte = static_cast<unsigned char>(raw);
-        switch (raw) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                if (byte < 0x20) {
-                    std::snprintf(escape, sizeof(escape), "\\u%04x", byte);
-                    out += escape;
-                } else {
-                    out += raw;
-                }
-                break;
-        }
-    }
-}
 
 inline void append_lower_hex(std::string& out, const std::uint8_t* bytes, std::size_t count) {
     char pair[3];
@@ -60,19 +29,11 @@ inline void append_lower_hex(std::string& out, const std::uint8_t* bytes, std::s
     }
 }
 
-// OTLP/JSON wants int64 fields as strings, because a JSON number is a double in most
-// parsers and an epoch nanosecond timestamp does not survive that.
-inline void append_uint64_as_string(std::string& out, std::uint64_t value) {
-    char formatted[24];
-    std::snprintf(formatted, sizeof(formatted), "\"%llu\"", static_cast<unsigned long long>(value));
-    out += formatted;
-}
-
 inline void append_attribute(std::string& out, std::string_view key, std::string_view value) {
     out += R"({"key":")";
     out += key;
     out += R"(","value":{"stringValue":")";
-    append_escaped(out, value);
+    json_text::append_escaped(out, value);
     out += R"("}})";
 }
 
@@ -124,15 +85,15 @@ inline std::string encode_otlp_json(const std::vector<SpanRecord>& spans,
         detail::append_lower_hex(out, span_bytes, sizeof(span_bytes));
         out += R"(","name":")";
         // service.method is the name a collector groups by, the way it does for gRPC.
-        detail::append_escaped(out, span.service);
+        json_text::append_escaped(out, span.service);
         out += '/';
-        detail::append_escaped(out, span.method);
+        json_text::append_escaped(out, span.method);
         out += R"(","kind":)";
         out += detail::otlp_kind(span.kind);
         out += R"(,"startTimeUnixNano":)";
-        detail::append_uint64_as_string(out, span.start_unix_ns);
+        json_text::append_uint64_as_string(out, span.start_unix_ns);
         out += R"(,"endTimeUnixNano":)";
-        detail::append_uint64_as_string(out, span.start_unix_ns + span.duration_ns);
+        json_text::append_uint64_as_string(out, span.start_unix_ns + span.duration_ns);
         out += R"(,"status":{"code":)";
         out += detail::otlp_status(span.status);
         out += R"(},"attributes":[)";

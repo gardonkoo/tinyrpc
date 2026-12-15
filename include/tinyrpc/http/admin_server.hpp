@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -18,6 +19,7 @@
 
 #include "tinyrpc/audit/audit_log.hpp"
 #include "tinyrpc/config/json.hpp"
+#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/config_apply.hpp"
@@ -32,6 +34,37 @@
 
 namespace tinyrpc::http {
 
+// What a credential may do on the admin plane.
+//
+// Declared in ascending order of privilege and compared as such: reading the configuration,
+// applying a new one and taking the instance out of rotation are three different decisions,
+// and the operator who needs the first should not have to hold a secret that can do the third.
+enum class AdminRole { Viewer, Operator, Admin };
+
+inline const char* admin_role_name(AdminRole role) noexcept {
+    switch (role) {
+        case AdminRole::Viewer:
+            return "viewer";
+        case AdminRole::Operator:
+            return "operator";
+        case AdminRole::Admin:
+            return "admin";
+    }
+    return "viewer";
+}
+
+// One named caller of the admin plane.
+//
+// `tokens` is a set rather than a single secret so that a rotation is two edits instead of a
+// coordinated restart: add the new token next to the old one, move the clients over, come back
+// and drop the old one. During that window one identity legitimately answers to two secrets,
+// which is why the field is a list and why the list is bounded.
+struct AdminIdentity {
+    std::string name;
+    std::vector<std::string> tokens;
+    AdminRole role = AdminRole::Admin;
+};
+
 // Deployment policy for the admin plane.
 //
 // The plane reads live configuration and can change traffic shaping parameters,
@@ -40,12 +73,22 @@ namespace tinyrpc::http {
 // loopback interface a bearer token is mandatory: an unauthenticated admin port
 // is a remote configuration write, not a convenience.
 struct AdminServerOptions {
-    // Bearer token required on /metrics and /admin/*. Empty means no token, which
-    // is only accepted while the plane stays on the loopback interface.
+    // The callers this plane recognises, each with its own name, role and set of tokens. Empty
+    // means nobody is authenticated, which is only accepted while the plane stays on the
+    // loopback interface.
+    //
+    // Replacing this table at runtime (`set_identities`) is how a token is rotated; the field
+    // here is only the starting point.
+    std::vector<AdminIdentity> identities;
+
+    // Single shared secret, kept for the deployments and tests that have exactly one caller.
+    // It becomes one identity named "default" with the admin role, so it is a shorthand rather
+    // than a second mechanism; setting this and `identities` both makes `start()` refuse,
+    // because two answers to "who is this" is a configuration mistake, not a merge.
     std::string auth_token;
 
-    // Allow binding an address that is not on the loopback interface. Requires a
-    // non-empty auth_token.
+    // Allow binding an address that is not on the loopback interface. Requires at least one
+    // identity (or a non-empty auth_token).
     bool allow_remote = false;
 
     // Also guard /health and /ready. Off by default so a probe needs no secret; these
@@ -85,14 +128,25 @@ public:
     using ChangeCallback = std::function<void(std::uint64_t version,
                                               const std::map<std::string, std::string>& config)>;
 
+    // Who presented the credential on this request. `name` is empty on a plane that has no
+    // identities at all -- the loopback default -- which is also the only case in which the
+    // audit line falls back to the plane's own name.
+    struct Caller {
+        std::string name;
+        AdminRole role = AdminRole::Admin;
+    };
+
     AdminServer(EpollReactor& reactor, metrics::Registry& registry,
                 AdminServerOptions options = AdminServerOptions{})
         : http_(reactor, http_options_for(options)),
           registry_(registry),
           options_(std::move(options)) {
         readiness_ = options_.readiness;
+        identities_ =
+            std::make_shared<const std::vector<AdminIdentity>>(initial_identities(options_));
         http_.route(HttpMethod::GET, "/health", [this](const HttpRequest& request) {
-            if (const auto denied = authorize(request)) {
+            Caller caller;
+            if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
             }
             HttpResponse response;
@@ -105,7 +159,8 @@ public:
         // and while the plane itself is draining HttpServer::dispatch answers 503 before
         // this route is even reached.
         http_.route(HttpMethod::GET, "/ready", [this](const HttpRequest& request) {
-            if (const auto denied = authorize(request)) {
+            Caller caller;
+            if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
             }
             HttpResponse response;
@@ -116,7 +171,8 @@ public:
             return response;
         });
         http_.route(HttpMethod::GET, "/metrics", [this](const HttpRequest& request) {
-            if (const auto denied = authorize(request)) {
+            Caller caller;
+            if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
             }
             if (refresher_) {
@@ -128,22 +184,25 @@ public:
             return response;
         });
         http_.route(HttpMethod::GET, "/admin/config", [this](const HttpRequest& request) {
-            if (const auto denied = authorize(request)) {
+            Caller caller;
+            if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
             }
             return render_config();
         });
         http_.route(HttpMethod::POST, "/admin/config", [this](const HttpRequest& request) {
-            if (const auto denied = authorize(request)) {
+            Caller caller;
+            if (const auto denied = authorize(request, AdminRole::Operator, caller)) {
                 return *denied;
             }
-            return apply_config(request);
+            return apply_config(request, caller);
         });
         // Read only, paged by sequence. The route exists whether or not a log is attached,
         // and says which it is: an empty page and a missing log are different answers, and
         // an operator should not have to guess which one they got.
         http_.route(HttpMethod::GET, "/admin/audit", [this](const HttpRequest& request) {
-            if (const auto denied = authorize(request)) {
+            Caller caller;
+            if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
             }
             return render_audit(request);
@@ -153,7 +212,8 @@ public:
         // the configuration version off /admin/config, then work out from /ready whether the
         // instance had already been asked to leave.
         http_.route(HttpMethod::GET, "/admin/status", [this](const HttpRequest& request) {
-            if (const auto denied = authorize(request)) {
+            Caller caller;
+            if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
             }
             return render_status();
@@ -161,24 +221,39 @@ public:
         // Leaving the rotation on purpose, without a signal and without closing the socket. A
         // rolling restart needs those two steps apart: stop being sent work, then die.
         http_.route(HttpMethod::POST, "/admin/drain", [this](const HttpRequest& request) {
-            if (const auto denied = authorize(request)) {
+            Caller caller;
+            if (const auto denied = authorize(request, AdminRole::Admin, caller)) {
                 return *denied;
             }
-            return request_drain(request);
+            return request_drain(request, caller);
         });
     }
 
     // Refuses a bind address that would expose the plane beyond the loopback
-    // interface without the operator's consent, or without a token to protect it.
+    // interface without the operator's consent, or without a credential to protect it.
     Expected<void> start(std::string_view ip, std::uint16_t port) {
+        // Two answers to "who is this caller" is a configuration mistake: one of them would
+        // silently win, and the losing secret would keep working in the operator's head after
+        // it stopped working on the wire.
+        if (!options_.auth_token.empty() && !options_.identities.empty()) {
+            TINYRPC_LOG_ERROR(
+                "refusing to start the admin plane with both auth_token and identities set: "
+                "give the single token a name in identities instead");
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        const std::vector<AdminIdentity> configured = identities();
+        if (const auto valid = validate_identities(configured); !valid) {
+            TINYRPC_LOG_ERROR("refusing to start the admin plane: the identity table is invalid");
+            return valid.error();
+        }
         if (!is_loopback_address(ip)) {
             if (!options_.allow_remote) {
                 TINYRPC_LOG_ERROR("refusing to bind the admin plane on %s: allow_remote is off",
                                   std::string(ip).c_str());
                 return ErrorCode::INVALID_ARGUMENT;
             }
-            if (options_.auth_token.empty()) {
-                TINYRPC_LOG_ERROR("refusing to bind the admin plane on %s without an auth token",
+            if (configured.empty()) {
+                TINYRPC_LOG_ERROR("refusing to bind the admin plane on %s without a credential",
                                   std::string(ip).c_str());
                 return ErrorCode::INVALID_ARGUMENT;
             }
@@ -313,6 +388,36 @@ public:
         applier_ = std::move(applier);
     }
 
+    // The identity table as it stands now. Read under the lock and returned by value, so a
+    // caller may hold it while a rotation happens underneath.
+    std::vector<AdminIdentity> identities() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return identities_ == nullptr ? std::vector<AdminIdentity>() : *identities_;
+    }
+
+    // Replaces the whole table, which is the supported way to rotate a token: call this with the
+    // new secret added to the identity, move the clients over, then call it again without the
+    // old one. No restart, and no window in which a client that is mid-deploy cannot authenticate.
+    //
+    // Everything is validated before anything is published, so a rejected rotation leaves the
+    // previous table serving. A plane that had only the single `auth_token` loses it here: after
+    // this call the table is exactly what was passed.
+    Expected<void> set_identities(std::vector<AdminIdentity> table) {
+        if (const auto valid = validate_identities(table); !valid) {
+            return valid.error();
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            identities_ = std::make_shared<const std::vector<AdminIdentity>>(std::move(table));
+        }
+        if (!options_.auth_token.empty()) {
+            TINYRPC_LOG_WARN(
+                "the admin plane's single auth_token has been replaced by the identity table: "
+                "the old token no longer authenticates");
+        }
+        return {};
+    }
+
     // Allowlisted keys: name -> allowed value kind. Anything else, including the
     // read only high risk settings, is rejected.
     static bool is_allowed_key(std::string_view key) noexcept {
@@ -378,15 +483,43 @@ private:
         return response;
     }
 
-    // Empty optional means "allowed". A token is checked on every route except the two
-    // probes, whose answers are constants and whose callers are usually supervisors that
-    // have no credentials to offer.
-    std::optional<HttpResponse> authorize(const HttpRequest& request) const {
-        // Both probes answer a constant and are usually called by a supervisor that has
-        // no credentials, so the same rule applies to both.
+    // A recognised caller asking for something its role does not cover. Separate from 401 on
+    // purpose: the credential is valid, so a client should not rotate it -- the request is the
+    // wrong one, and the answer names what it would have needed.
+    static HttpResponse forbidden_response(std::string_view identity, AdminRole held,
+                                           AdminRole required) {
+        HttpResponse response;
+        response.status = 403;
+        response.content_type = "application/json";
+        response.body = std::string(R"({"error":"forbidden","identity":)") + "\"" +
+                        json_escape(identity) + "\"" + R"(,"role":")" + admin_role_name(held) +
+                        R"(","required":")" + admin_role_name(required) + "\"}";
+        return response;
+    }
+
+    // Who the request is, and whether that identity may do what the route needs. Empty optional
+    // means "allowed"; the caller is filled in either way, so an audit line can name the identity
+    // that acted instead of the plane.
+    //
+    // The two probes answer a constant and are usually called by a supervisor that has no
+    // credentials, so they are checked against nothing unless `protect_health` asks otherwise.
+    std::optional<HttpResponse> authorize(const HttpRequest& request, AdminRole required,
+                                          Caller& caller) const {
         const bool public_probe =
             (request.path == "/health" || request.path == "/ready") && !options_.protect_health;
-        if (public_probe || options_.auth_token.empty()) {
+        // A copy of the pointer, not of the table: a rotation swaps the pointer under the lock
+        // and this request keeps reading the table it started with.
+        std::shared_ptr<const std::vector<AdminIdentity>> table;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            table = identities_;
+        }
+        if (table == nullptr || table->empty()) {
+            caller = Caller{};
+            return std::nullopt;
+        }
+        if (public_probe) {
+            caller = Caller{};
             return std::nullopt;
         }
         const std::string* header = request.header("authorization");
@@ -399,10 +532,76 @@ private:
             !HttpRequest::equals_ignore_case(value.substr(0, scheme.size()), scheme)) {
             return unauthorized_response();
         }
-        if (!constant_time_equal(value.substr(scheme.size()), options_.auth_token)) {
+        const std::string_view presented = value.substr(scheme.size());
+        // Every token of every identity is compared, and a match does not end the scan: the
+        // time this takes is the number of configured secrets, which is public configuration,
+        // rather than the position of the identity that matched.
+        const AdminIdentity* matched = nullptr;
+        for (const AdminIdentity& identity : *table) {
+            for (const std::string& token : identity.tokens) {
+                const bool equal = constant_time_equal(presented, token);
+                if (equal && matched == nullptr) {
+                    matched = &identity;
+                }
+            }
+        }
+        if (matched == nullptr) {
             return unauthorized_response();
         }
+        caller.name = matched->name;
+        caller.role = matched->role;
+        if (static_cast<int>(matched->role) < static_cast<int>(required)) {
+            return forbidden_response(matched->name, matched->role, required);
+        }
         return std::nullopt;
+    }
+
+    // Built once, from the options: the identity table is either the one passed in, or the
+    // single legacy token given a name. Empty means an unauthenticated plane.
+    static std::vector<AdminIdentity> initial_identities(const AdminServerOptions& options) {
+        if (!options.identities.empty()) {
+            return options.identities;
+        }
+        std::vector<AdminIdentity> table;
+        if (!options.auth_token.empty()) {
+            AdminIdentity identity;
+            identity.name = "default";
+            identity.tokens.push_back(options.auth_token);
+            identity.role = AdminRole::Admin;
+            table.push_back(std::move(identity));
+        }
+        return table;
+    }
+
+    // The invariants a table has to hold before it may serve: named, uniquely named, every
+    // identity has at least one token, no token is shared between identities (a secret that
+    // resolves to two roles is ambiguous, and ambiguity in an authorization check is a bug).
+    static Expected<void> validate_identities(const std::vector<AdminIdentity>& table) {
+        if (table.size() > ADMIN_MAX_IDENTITIES) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        std::set<std::string> names;
+        std::set<std::string> tokens;
+        for (const AdminIdentity& identity : table) {
+            if (identity.name.empty() || identity.name.size() > ADMIN_MAX_IDENTITY_NAME_LENGTH) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (!names.insert(identity.name).second) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (identity.tokens.empty() || identity.tokens.size() > ADMIN_MAX_TOKENS_PER_IDENTITY) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            for (const std::string& token : identity.tokens) {
+                if (token.empty() || token.size() > ADMIN_MAX_TOKEN_LENGTH) {
+                    return ErrorCode::INVALID_ARGUMENT;
+                }
+                if (!tokens.insert(token).second) {
+                    return ErrorCode::INVALID_ARGUMENT;
+                }
+            }
+        }
+        return {};
     }
 
     static std::string json_escape(std::string_view text) {
@@ -538,6 +737,24 @@ private:
         return ErrorCode::CONFIG_KEY_NOT_FOUND;
     }
 
+    // The name an audit line records. A plane with no identities has nobody to name -- the
+    // loopback default -- and "admin-plane" is the honest answer for it. Every authenticated
+    // request records the identity that acted, which is what makes "who changed this" a
+    // question the ring can answer without correlating log lines.
+    static std::string audit_caller(const Caller& caller) {
+        return caller.name.empty() ? std::string("admin-plane") : caller.name;
+    }
+
+    // The role an audit line records, as a suffix ready to append to `detail`. Empty on a plane
+    // with no identities: nobody was authorized there, so naming a role would invent a verdict
+    // that was never reached.
+    static std::string audit_role(const Caller& caller) {
+        if (caller.name.empty()) {
+            return {};
+        }
+        return " role=" + std::string(admin_role_name(caller.role));
+    }
+
     // A JSON object from already normalized values, used for the before/after halves of
     // an audit line.
     static std::string render_object(const std::map<std::string, std::string>& values) {
@@ -646,11 +863,15 @@ private:
         std::shared_ptr<audit::RingLog> log;
         std::function<std::map<std::string, std::string>()> source;
         std::string log_level;
+        std::vector<AdminIdentity> table;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             config_version = version_;
             log = audit_log_;
             source = status_source_;
+            if (identities_ != nullptr) {
+                table = *identities_;
+            }
             const auto iterator = config_.find("log.level");
             if (iterator != config_.end()) {
                 log_level = iterator->second;
@@ -685,6 +906,18 @@ private:
         if (!log_level.empty()) {
             body += ",\"log_level\":" + log_level;
         }
+        // Names and roles only: a status page says who can call the plane, never what their
+        // secrets are. `identities` is empty on an unauthenticated plane, which is exactly the
+        // fact an operator wants to see there.
+        body += ",\"identities\":[";
+        for (std::size_t index = 0; index < table.size(); ++index) {
+            if (index != 0) {
+                body += ',';
+            }
+            body += "{\"name\":\"" + json_escape(table[index].name) + "\",\"role\":\"" +
+                    admin_role_name(table[index].role) + "\"}";
+        }
+        body += "]";
         body += ",\"extra\":{";
         bool first = true;
         for (const auto& [key, value] : extra) {
@@ -702,7 +935,7 @@ private:
     // accepted, the plane records it, and the application decides what draining means for the
     // components it owns. A second call answers the same way with "already":true and runs
     // nothing, so a retrying supervisor cannot stack shutdowns.
-    HttpResponse request_drain(const HttpRequest& request) {
+    HttpResponse request_drain(const HttpRequest& request, const Caller& caller) {
         HttpResponse response;
         response.content_type = "application/json";
         std::chrono::milliseconds grace{DRAIN_DEFAULT_GRACE_MS};
@@ -748,9 +981,9 @@ private:
             audit::Record record;
             record.service = "admin";
             record.method = "POST /admin/drain";
-            record.caller = "admin-plane";
+            record.caller = audit_caller(caller);
             record.scope = "admin.drain";
-            record.detail = "grace_ms=" + std::to_string(grace.count());
+            record.detail = "grace_ms=" + std::to_string(grace.count()) + audit_role(caller);
             record.outcome = ErrorCode::OK;
             sink(record);
         }
@@ -777,7 +1010,7 @@ private:
         return response;
     }
 
-    HttpResponse apply_config(const HttpRequest& request) {
+    HttpResponse apply_config(const HttpRequest& request, const Caller& caller) {
         HttpResponse response;
         response.content_type = "application/json";
         const Expected<config::JsonValue> parsed = config::JsonParser::parse(request.body);
@@ -849,10 +1082,10 @@ private:
             audit::Record record;
             record.service = "admin";
             record.method = "POST /admin/config";
-            record.caller = "admin-plane";
+            record.caller = audit_caller(caller);
             record.scope = "admin.config";
-            record.detail =
-                "before=" + render_object(before_values) + " after=" + render_object(staged);
+            record.detail = "before=" + render_object(before_values) +
+                            " after=" + render_object(staged) + audit_role(caller);
             record.outcome = ErrorCode::OK;
             sink(record);
         }
@@ -867,6 +1100,10 @@ private:
     HttpServer http_;
     metrics::Registry& registry_;
     AdminServerOptions options_;
+    // The identity table in force. Swapped whole on a rotation so a request that started with
+    // one table finishes against it; guarded by mutex_, and null only before the constructor
+    // body has run.
+    std::shared_ptr<const std::vector<AdminIdentity>> identities_;
     // The live verdict behind /ready; separate from options_ because set_readiness() may
     // replace it at any time.
     std::function<bool()> readiness_;
