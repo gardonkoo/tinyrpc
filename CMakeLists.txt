@@ -61,7 +61,7 @@ set(_tinyrpc_version
 
 project(tinyrpc
     VERSION "${_tinyrpc_version}"
-    DESCRIPTION "Lightweight header-only C++17 RPC framework"
+    DESCRIPTION "Lightweight C++17 RPC framework with a compiled core and a header-only switch"
     LANGUAGES C CXX)
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -97,6 +97,12 @@ option(TINYRPC_ENABLE_COMPRESSION "Build the optional payload compression compon
 #sets -DTINYRPC_ENABLE_REFLECTION=OFF and gets the older behavior, where the service simply
 #does not exist.
 option(TINYRPC_ENABLE_REFLECTION "Build the built-in reflection service" ON)
+#The core has two delivery modes and one source. Off (the default) compiles the
+#non-template implementation into libtinyrpc.a, so a consumer parses declarations
+#instead of 32k lines of header per translation unit; on keeps the original
+#zero-link include tree. tinyrpc/detail/core_inline.hpp is what makes one body serve
+#both, and docs/compiled_core.md records why the default moved.
+option(TINYRPC_HEADER_ONLY "Inline every implementation instead of building libtinyrpc.a" OFF)
 set(TINYRPC_IWYU_RESOURCE_DIR "" CACHE PATH
     "clang resource directory for include-what-you-use (auto-detected when empty)")
 set(TINYRPC_IWYU_MAPPING_DIR "" CACHE PATH
@@ -215,38 +221,71 @@ if(TINYRPC_ENABLE_IWYU)
 endif()
 
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-#Core library : header only
+#Core library : compiled archive, or header only
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-add_library(tinyrpc INTERFACE)
+#Every entry is a non-template implementation that used to sit in a public header. It
+#grows as more of them move; the list itself is the definition of what the archive is,
+#so it can never disagree with what is compiled.
+set(TINYRPC_CORE_SOURCES
+    src/config/ini.cpp
+    src/config/json.cpp)
+
+if(TINYRPC_HEADER_ONLY)
+    add_library(tinyrpc INTERFACE)
+    #An INTERFACE library only accepts the INTERFACE keyword, and the compiled target
+    #takes PUBLIC for the same three calls: its own units need the include path and the
+    #definitions too, which is what PUBLIC means.
+    set(_tinyrpc_core_scope INTERFACE)
+else()
+    add_library(tinyrpc STATIC ${TINYRPC_CORE_SOURCES})
+    set(_tinyrpc_core_scope PUBLIC)
+endif()
 add_library(tinyrpc::tinyrpc ALIAS tinyrpc)
 
 target_include_directories(tinyrpc
-    INTERFACE
+    ${_tinyrpc_core_scope}
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
-target_compile_features(tinyrpc INTERFACE cxx_std_17)
+target_compile_features(tinyrpc ${_tinyrpc_core_scope} cxx_std_17)
 
 #The async logger owns a background thread, so consumers need the thread
 #library on every platform where it is a separate link target.
-target_link_libraries(tinyrpc INTERFACE Threads::Threads)
+target_link_libraries(tinyrpc ${_tinyrpc_core_scope} Threads::Threads)
 
+#The delivery mode is a build-wide decision, not a per-target one: a consumer that set
+#TINYRPC_HEADER_ONLY and also linked the archive would define every body twice.
+if(TINYRPC_HEADER_ONLY)
+    target_compile_definitions(tinyrpc ${_tinyrpc_core_scope} TINYRPC_HEADER_ONLY=1)
+else()
+    target_compile_definitions(tinyrpc ${_tinyrpc_core_scope} TINYRPC_COMPILED_LIBRARY=1)
+endif()
+
+#These two have to reach the archive's own units, which is why they are on the scope
+#above rather than on INTERFACE alone. With the core in a header they were a consumer
+#setting by construction -- the same headers compiled in the consumer's unit. Now the
+#bodies that read them are compiled here, so an INTERFACE-only define would leave the
+#archive built with the switch on and the consumer compiling its headers with it off:
+#`make_reflection_handler()` would return a handler in one and nothing in the other,
+#and the failure would be a SERVICE_NOT_FOUND nobody attributes to the build.
 if(TINYRPC_LOG_DISABLE)
-    target_compile_definitions(tinyrpc INTERFACE TINYRPC_LOG_DISABLE=1)
+    target_compile_definitions(tinyrpc ${_tinyrpc_core_scope} TINYRPC_LOG_DISABLE=1)
 endif()
 
 #The switch is the presence of the define, and the handler is what reads it: with the macro
 #undefined `make_reflection_handler()` returns a null handler, nothing is registered, and a
 #caller sees the same SERVICE_NOT_FOUND a server that predates reflection answers. The define
-#goes on the interface target so a consumer's own translation units agree with the library.
+#goes on the same scope as the include path so the archive's own units and every consumer of
+#them agree on which handler exists.
 if(TINYRPC_ENABLE_REFLECTION)
-    target_compile_definitions(tinyrpc INTERFACE TINYRPC_ENABLE_REFLECTION=1)
+    target_compile_definitions(tinyrpc ${_tinyrpc_core_scope} TINYRPC_ENABLE_REFLECTION=1)
 endif()
+unset(_tinyrpc_core_scope)
 
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-#Build options applied to non - header targets only(examples, tools, tests)
+#Build options applied to targets this tree compiles(examples, tools, tests, and the core archive)
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
-function(tinyrpc_apply_build_options target)
+function(tinyrpc_apply_compile_options target)
     if(TINYRPC_ENABLE_WERROR)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -295,8 +334,23 @@ function(tinyrpc_apply_build_options target)
             CXX_COMPILER_LAUNCHER "${TINYRPC_IWYU_CMD}")
     endif()
 
+    endfunction()
+
+#Everything a target in this tree compiles with, plus the core it links. The two halves
+#are separate functions because the core archive is itself one of those targets and
+#cannot link itself: its units still need the warning set, the sanitizer flags and the
+#coverage instrumentation, or a sanitizer run would leave every line that moved out of a
+#header uninstrumented, and coverage would stop counting it.
+function(tinyrpc_apply_build_options target)
+    tinyrpc_apply_compile_options(${target})
     target_link_libraries(${target} PRIVATE tinyrpc::tinyrpc)
 endfunction()
+
+#The core is declared above the functions, so its options are applied at the first point
+#where they exist. Header-only mode has no archive to build and nothing to apply them to.
+if(NOT TINYRPC_HEADER_ONLY)
+    tinyrpc_apply_compile_options(tinyrpc)
+endif()
 
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
 #Optional payload compression component

@@ -144,6 +144,22 @@ tinyrpc_apply_build_options(tinyrpc_conformance)
 target_link_libraries(tinyrpc_conformance PRIVATE GTest::gmock_main Threads::Threads)
 gtest_discover_tests(tinyrpc_conformance DISCOVERY_TIMEOUT 30)
 
+# The other delivery mode, and the reason it is two translation units rather than one.
+#
+# Header-only means every consumer that includes a header gets the definition. A body that
+# lost its `inline` on the way into a detail header still compiles and still links inside a
+# single unit -- the duplicate only appears when a second unit defines it too. Both units
+# below include the same implementation headers and are linked into one executable, so that
+# mistake is a link error here instead of a mystery in a consumer's build.
+if(TINYRPC_HEADER_ONLY)
+    add_executable(tinyrpc_header_only_link
+        header_only_link_first.cpp
+        header_only_link_second.cpp)
+    tinyrpc_apply_build_options(tinyrpc_header_only_link)
+    target_link_libraries(tinyrpc_header_only_link PRIVATE GTest::gmock_main Threads::Threads)
+    gtest_discover_tests(tinyrpc_header_only_link DISCOVERY_TIMEOUT 30)
+endif()
+
 # End to end check for the IDL compiler: idlc turns tests/data/echo.idl into a
 # typed header at build time, and the test below compiles and exercises it.
 if(TARGET idlc)

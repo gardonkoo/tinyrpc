@@ -110,11 +110,15 @@ package_root="$(sed -n 's/^set(tinyrpc_PACKAGE_FOLDER_[A-Z]* "\(.*\)")$/\1/p' "$
 grep -q "PACKAGE_VERSION \"${version}\"" "${package_root}/lib/cmake/tinyrpc/tinyrpcConfigVersion.cmake" ||
     fail "tinyrpcConfigVersion.cmake does not report ${version}"
 
-# This is a header-only package. An archive in it would mean the recipe quietly built
-# something else, and a consumer linking that would get a binary its settings do not match.
-libraries="$(find "${package_root}" \( -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.dylib' \) -print)"
-if [ -n "${libraries}" ]; then
-    fail "header-only package carries libraries:"$'\n'"${libraries}"
+# The default package carries the core archive and nothing else. A second archive would
+# mean the recipe quietly turned a component on, and a consumer linking it would get a
+# binary whose ABI its settings never agreed to; a missing one would mean the package is
+# still header-only while the recipe says otherwise, which shows up as undefined symbols in
+# the consumer the recipe was supposed to have proven.
+libraries="$(find "${package_root}" \( -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.dylib' \) -print |
+    sed "s|^${package_root}/||" | sort)"
+if [ "${libraries}" != "lib/libtinyrpc.a" ]; then
+    fail "a core-only package must carry exactly lib/libtinyrpc.a, found:"$'\n'"${libraries:-<nothing>}"
 fi
 
 echo "check_conan: tinyrpc/${version} packages, installs and compresses"

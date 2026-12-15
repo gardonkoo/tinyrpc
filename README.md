@@ -1,17 +1,24 @@
 #tinyrpc
 
-Lightweight header-only C++17 RPC framework. The core library has no external
-runtime dependency: INI / restricted JSON / IDL parsing, the frame codec, the
-reactor and the connection pools are all implemented in-house.
+Lightweight C++17 RPC framework. The core library has no external runtime
+dependency: INI / restricted JSON / IDL parsing, the frame codec, the reactor and
+the connection pools are all implemented in-house, and the non-template half of it
+compiles once into `libtinyrpc.a`. `-DTINYRPC_HEADER_ONLY=ON` inlines it back into
+the headers if you want the include-only build; both modes come from the same
+source, and [docs/compiled_core.md](docs/compiled_core.md) says why the default
+moved.
 
 ## Layout
 
 ```
 conanfile.py            Conan 2 recipe (core, or core plus the optional components)
-include/tinyrpc/        public headers (the whole core library)
+include/tinyrpc/        public headers (the core library's interface)
+  detail/               implementation headers, included once by src/ or inlined
   constants.hpp         protocol constants and hard limits
   version.hpp           the release number, read out of here by CMake
   error_code.hpp        ErrorCode enumeration
+src/                    the compiled core (config/ today, more as units move)
+src/tls_*, *compressor  the optional component archives
   expected.hpp          Expected<T, E> result type (no exceptions)
   util/                 RAII helpers, buffers, bounded lock-free MPSC queue
   codec/                endian, zigzag, varint, frame codec
@@ -32,7 +39,8 @@ fuzz/                   fuzz entry points, driven by honggfuzz
 cmake/Dependencies.cmake pinned third-party downloads
 scripts/build.sh        build helper
 scripts/check_conan.sh  build the Conan package and consume it
-scripts/check_package.sh        install and consume the header core
+scripts/check_package.sh        install and consume the core library
+scripts/compile_cost.sh         what each public header costs to parse
 scripts/check_components.sh     install and consume the compression and TLS components
 scripts/check_system_deps.sh    install and consume a system-dependency build
 vcpkg/                  overlay port with compression and tls features
@@ -49,6 +57,8 @@ vcpkg/                  overlay port with compression and tls features
 | [docs/http_admin_api.md](docs/http_admin_api.md) | Admin HTTP routes, metrics and status codes |
 | [docs/multiplexing_and_interceptors.md](docs/multiplexing_and_interceptors.md) | Protocol version 1 (multiplexing, cancellation), interceptor chain, compatibility matrix |
 | [docs/release_policy.md](docs/release_policy.md) | Version scheme, what a release promises, deprecation window, release checklist |
+| [docs/compiled_core.md](docs/compiled_core.md) | Compiled core versus header-only, the two delivery modes, measured include cost, and the slice order for moving the rest |
+| [docs/cross_platform.md](docs/cross_platform.md) | What blocks Debian/CentOS, macOS and Windows today, and the order that work lands in |
 | [CHANGELOG.md](CHANGELOG.md) | What each release contains, newest first |
 
 ## Third-party dependencies
@@ -167,8 +177,9 @@ cmake --build build/gcc/release -j
 ctest --test-dir build/gcc/release --output-on-failure
 ```
 
-The library is header only, so what it has to compile under is your compiler, not
-ours: both GCC and Clang have to accept every header. One configure builds with
+The public headers are consumed by including them, so what they have to compile under
+is your compiler, not ours: both GCC and Clang have to accept every header, alone and
+under both delivery modes. One configure builds with
 one compiler, `TINYRPC_CXX_COMPILER` names it (`gcc`, `clang`, or a path) and
 `TINYRPC_TOOLCHAIN` reports the name it derived, which is also the directory
 `scripts/build.sh` uses:
@@ -184,12 +195,16 @@ ordinary executable, so there is nothing compiler specific left in that gate. Ev
 mode runs its cases in parallel, because the suite is one binary per test file over
 servers that all bind port 0.
 
-The core library is header only, so consuming code only needs:
+Consuming code links one target, in a source build or from an installed package:
 
 ```cmake
-add_subdirectory(tinyrpc)
+add_subdirectory(tinyrpc)                 # or find_package(tinyrpc 0.1 REQUIRED)
 target_link_libraries(your_target PRIVATE tinyrpc::tinyrpc)
 ```
+
+A header-only build of the whole tree is `-DTINYRPC_HEADER_ONLY=ON`; the switch is
+build-wide, and CI builds it on every pull request from two translation units so a
+body that lost its `inline` fails there rather than in your tree.
 
 ## Benchmarks
 

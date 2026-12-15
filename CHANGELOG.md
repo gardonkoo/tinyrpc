@@ -13,6 +13,24 @@ numbers themselves are written down once, in
 
 ### Added
 
+- `TINYRPC_HEADER_ONLY` (default `OFF`): the core is delivered as `libtinyrpc.a`, and turning
+  the switch on restores the original include-only build. Both modes compile the same
+  `include/tinyrpc/detail/*_impl.hpp` bodies through `TINYRPC_CORE_INLINE`, so they cannot
+  describe different code. `config/json.hpp` and `config/ini.hpp` are the first two headers
+  whose bodies moved; the rest follow one unit at a time (see
+  [docs/compiled_core.md](docs/compiled_core.md)). A build that sets the switch and also
+  links the archive is a compile error rather than a duplicate-symbol link error.
+- `scripts/compile_cost.sh`: what each public header costs to parse, measured as the fastest
+  of several `-fsyntax-only` runs against a trivial translation unit. It reports; it does not
+  gate, because a wall clock number that fails a build fails it for reasons unrelated to the
+  change.
+- A `header-only build` CI job that builds two translation units into one executable, both
+  including the implementation headers. A definition that loses its `inline` links fine in a
+  single unit and only collides in the second, so one unit is not a gate.
+- [docs/compiled_core.md](docs/compiled_core.md) and
+  [docs/cross_platform.md](docs/cross_platform.md): the two plans behind the current work,
+  with every figure measured against `4b0489a` rather than carried over from the issues they
+  came from.
 - `reserved` in the IDL: a message or enum can retire a field number, a span of numbers
   (`9 to 11`, `100 to max`) or a quoted name, and the parser refuses a schema that reuses
   any of them. A field, oneof or enum value that lands on a reserved number or name is
@@ -263,6 +281,17 @@ numbers themselves are written down once, in
   the same steps without handing each other object bytes.
 
 ### Changed
+- The default delivery of the core is a static archive. A consumer that only links
+  `tinyrpc::tinyrpc` no longer re-parses 32k lines of header per translation unit;
+  `rpc_server.hpp` alone was 4.4 s to include. Nothing in the public API changed, and the
+  Conan package now carries `libtinyrpc.a` and no longer collapses its `package_id` to the
+  version — an archive is a binary a consumer must not mix across compilers or build types.
+- `TINYRPC_LOG_DISABLE` and `TINYRPC_ENABLE_REFLECTION` are `PUBLIC` on the core target
+  instead of `INTERFACE`. With the bodies inside the archive, an `INTERFACE`-only define
+  would have compiled the archive with the switch off and the consumer's headers with it on.
+- Coverage is measured over `include/tinyrpc/` **and** `src/config/`: a body that moves out
+  of a header is still the library's code, and leaving it out would make moving one improve
+  the number by forgetting it.
 - `TINYRPC_ENABLE_REFLECTION` defaults to on. The first question a new server is asked is
   what it can be called with, and a build that can only answer after a rebuild is discovered
   by reading the caller's source instead. The handler is header only and registers one more
