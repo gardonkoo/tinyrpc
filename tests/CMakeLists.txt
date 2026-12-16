@@ -43,6 +43,7 @@ add_executable(tinyrpc_tests
     thread_pool_test.cpp
     memory_pool_test.cpp
     reactor_test.cpp
+    event_loop_test.cpp
     connection_test.cpp
     connection_manager_test.cpp
     timer_wheel_test.cpp
