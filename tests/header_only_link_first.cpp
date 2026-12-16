@@ -11,6 +11,9 @@
 
 #include "tinyrpc/config/ini.hpp"
 #include "tinyrpc/config/json.hpp"
+#include "tinyrpc/idl/loader.hpp"
+#include "tinyrpc/idl/parser.hpp"
+#include "tinyrpc/idl/schema.hpp"
 
 namespace tinyrpc::test {
 
@@ -26,6 +29,16 @@ std::int64_t header_only_parse_number(std::string_view text) {
 std::size_t header_only_ini_section_count(std::string_view text) {
     const auto document = config::IniDocument::parse(text);
     return document.has_value() ? document.value().section_count() : 0;
+}
+
+std::size_t header_only_idl_message_count(std::string_view text) {
+    idl::Schema schema;
+    const auto parsed = idl::parse_idl(text, schema);
+    return parsed.has_value() ? schema.message_count() : 0;
+}
+
+std::size_t header_only_resolved_path_size(std::string_view importer, std::string_view request) {
+    return idl::resolve_import_path(importer, request).size();
 }
 
 }  // namespace tinyrpc::test

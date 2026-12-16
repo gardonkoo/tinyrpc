@@ -1,112 +1,34 @@
 #ifndef TINYRPC_IDL_LOADER_HPP
 #define TINYRPC_IDL_LOADER_HPP
 
-#include <cstddef>
-#include <fstream>
 #include <string>
 #include <string_view>
 
-#include "tinyrpc/constants.hpp"
-#include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
-#include "tinyrpc/idl/parser.hpp"
-#include "tinyrpc/idl/schema.hpp"
 
 namespace tinyrpc::idl {
+
+class Schema;
 
 // Joins `request` onto the directory of `importer` and normalises `.` and `..` segments, so two
 // spellings of one file end up as one string. The cycle check and the read-once check in the
 // parser both key on that string, which is the only reason this has to be exact.
-inline std::string resolve_import_path(std::string_view importer, std::string_view request) {
-    // An absolute request stands alone; a relative one is joined onto the importing file's
-    // directory and inherits its leading slash. Without that second half, "/a/b/root.idl" +
-    // "base.idl" normalises to a path relative to nowhere.
-    const bool request_absolute = !request.empty() && request.front() == '/';
-    const bool rooted = request_absolute || (!importer.empty() && importer.front() == '/');
-    std::string combined;
-    if (request_absolute) {
-        combined.assign(request);
-    } else {
-        const std::size_t separator = importer.find_last_of('/');
-        if (separator != std::string_view::npos) {
-            combined.assign(importer.substr(0, separator + 1));
-        }
-        combined.append(request);
-    }
-
-    std::string normalized;
-    std::size_t offset = 0;
-    while (offset < combined.size()) {
-        const std::size_t next = combined.find('/', offset);
-        const std::size_t end = next == std::string::npos ? combined.size() : next;
-        const std::string_view segment(combined.data() + offset, end - offset);
-        if (segment.empty() || segment == ".") {
-            // A leading slash, a doubled slash or an explicit "." adds nothing.
-        } else if (segment == "..") {
-            const std::size_t slash = normalized.find_last_of('/');
-            normalized.erase(slash == std::string::npos ? 0 : slash);
-        } else {
-            if (!normalized.empty()) {
-                normalized.push_back('/');
-            }
-            normalized.append(segment);
-        }
-        if (next == std::string::npos) {
-            break;
-        }
-        offset = next + 1;
-    }
-    if (rooted) {
-        normalized.insert(normalized.begin(), '/');
-    }
-    return normalized;
-}
+std::string resolve_import_path(std::string_view importer, std::string_view request);
 
 // Reads one document, bounded by IDL_MAX_SOURCE_SIZE. A missing or oversized file is an error
 // rather than an empty document: an empty document parses, and would silently drop every
 // symbol the file that imported it expected to find.
-inline Expected<std::string> read_idl_file(std::string_view path) {
-    std::ifstream stream(std::string(path), std::ios::binary);
-    if (!stream) {
-        return ErrorCode::IDL_IMPORT_FAILED;
-    }
-    std::string content;
-    char chunk[4096];
-    while (stream.good()) {
-        stream.read(chunk, static_cast<std::streamsize>(sizeof(chunk)));
-        const std::streamsize got = stream.gcount();
-        if (got <= 0) {
-            break;
-        }
-        if (content.size() + static_cast<std::size_t>(got) > IDL_MAX_SOURCE_SIZE) {
-            return ErrorCode::LIMIT_EXCEEDED;
-        }
-        content.append(chunk, static_cast<std::size_t>(got));
-    }
-    return content;
-}
+Expected<std::string> read_idl_file(std::string_view path);
 
 // Parses `path` and everything it imports, resolving each directive relative to the file that
 // issued it. Idempotent in the usual sense: the same tree always produces the same schema, and
 // a document reached by two paths is read once.
-inline Expected<void> parse_idl_file(std::string_view path, Schema& schema) {
-    const Expected<std::string> source = read_idl_file(path);
-    if (!source) {
-        schema.clear();
-        return source.error();
-    }
-    const std::string origin(path);
-    const ImportLoader loader = [](std::string_view request, std::string_view importing,
-                                   std::string& resolved) -> Expected<std::string> {
-        resolved = resolve_import_path(importing, request);
-        if (resolved.empty()) {
-            return ErrorCode::IDL_IMPORT_FAILED;
-        }
-        return read_idl_file(resolved);
-    };
-    return parse_idl(source.value(), origin, loader, schema);
-}
+Expected<void> parse_idl_file(std::string_view path, Schema& schema);
 
 }  // namespace tinyrpc::idl
+
+#if defined(TINYRPC_HEADER_ONLY)
+#include "tinyrpc/detail/idl_loader_impl.hpp"
+#endif
 
 #endif  // TINYRPC_IDL_LOADER_HPP

@@ -34,6 +34,8 @@ public:
 
     const std::string& package() const noexcept { return package_; }
 
+    IdlSyntax syntax() const noexcept { return syntax_; }
+
     std::size_t message_count() const noexcept { return messages_.size(); }
 
     const MessageDescriptor* message_at(std::size_t index) const noexcept {
@@ -41,6 +43,9 @@ public:
     }
 
     const MessageDescriptor* find_message(std::string_view name) const noexcept {
+        if (!name.empty() && name.front() == '.') {
+            name.remove_prefix(1);
+        }
         const auto it = message_index_.find(name);
         return it == message_index_.end() ? nullptr : &messages_[it->second];
     }
@@ -52,6 +57,9 @@ public:
     }
 
     const EnumDescriptor* find_enum(std::string_view name) const noexcept {
+        if (!name.empty() && name.front() == '.') {
+            name.remove_prefix(1);
+        }
         const auto it = enum_index_.find(name);
         return it == enum_index_.end() ? nullptr : &enums_[it->second];
     }
@@ -63,6 +71,9 @@ public:
     }
 
     const ServiceDescriptor* find_service(std::string_view name) const noexcept {
+        if (!name.empty() && name.front() == '.') {
+            name.remove_prefix(1);
+        }
         const auto it = service_index_.find(name);
         return it == service_index_.end() ? nullptr : &services_[it->second];
     }
@@ -77,6 +88,7 @@ private:
     }
 
     std::string package_;
+    IdlSyntax syntax_ = IdlSyntax::PROTO2;
     std::deque<std::string> names_;
     std::deque<MessageDescriptor> messages_;
     std::deque<std::vector<FieldDescriptor>> field_blocks_;
@@ -90,6 +102,9 @@ private:
     // Per-message `reserved` lists, indexed in parallel with messages_.
     std::deque<std::vector<ReservedRange>> reserved_range_blocks_;
     std::deque<std::vector<std::string_view>> reserved_name_blocks_;
+    // Per-message proto2 extension ranges and `extend` fields.
+    std::deque<std::vector<ExtensionRange>> extension_range_blocks_;
+    std::deque<std::vector<FieldDescriptor>> extension_field_blocks_;
     // Per-enum reserved lists, indexed in parallel with enums_.
     std::deque<std::vector<ReservedEnumRange>> enum_reserved_range_blocks_;
     std::deque<std::vector<std::string_view>> enum_reserved_name_blocks_;
@@ -103,6 +118,7 @@ private:
 
 inline void Schema::clear() {
     package_.clear();
+    syntax_ = IdlSyntax::PROTO2;
     names_.clear();
     messages_.clear();
     field_blocks_.clear();
@@ -116,6 +132,8 @@ inline void Schema::clear() {
     oneof_member_blocks_.clear();
     reserved_range_blocks_.clear();
     reserved_name_blocks_.clear();
+    extension_range_blocks_.clear();
+    extension_field_blocks_.clear();
     enum_reserved_range_blocks_.clear();
     enum_reserved_name_blocks_.clear();
     message_index_.clear();

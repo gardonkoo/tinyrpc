@@ -111,7 +111,14 @@ public:
         for (FieldValue& value : values_) {
             value.clear();
         }
+        unknown_fields_.clear();
     }
+
+    // Raw bytes (tag and value) of every wire field this descriptor did not know.
+    // They are preserved verbatim so decode -> encode round-trips newer peers' fields.
+    void add_unknown_field(std::string raw) { unknown_fields_.push_back(std::move(raw)); }
+    const std::vector<std::string>& unknown_fields() const noexcept { return unknown_fields_; }
+    bool has_unknown_fields() const noexcept { return !unknown_fields_.empty(); }
 
 private:
     const FieldDescriptor* lookup(std::uint32_t number) const noexcept {
@@ -123,6 +130,7 @@ private:
 
     const MessageDescriptor* descriptor_ = nullptr;
     std::vector<FieldValue> values_;
+    std::vector<std::string> unknown_fields_;
 };
 
 // ---------------------------------------------------------------------------

@@ -273,10 +273,12 @@ TEST(IdlParserEdgeTest, ReportsTheFirstProblem) {
         {"message M { optional int32 a = 999999999; }", ErrorCode::IDL_INVALID_FIELD_NUMBER},
         {"message M { optional Missing a = 1; }", ErrorCode::IDL_UNKNOWN_TYPE},
         // Field options.
-        {"message M { repeated int32 a = 1 [unknown = true]; }", ErrorCode::IDL_SYNTAX_ERROR},
         {"message M { repeated int32 a = 1 [packed = maybe]; }", ErrorCode::IDL_SYNTAX_ERROR},
         {"message M { repeated int32 a = 1 [packed true]; }", ErrorCode::IDL_SYNTAX_ERROR},
         {"message M { optional int32 a = 1 [packed = true]; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional int32 a = 1 [default = ]; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { option foo; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"option foo = 1", ErrorCode::IDL_SYNTAX_ERROR},
         // Maps.
         {"message M { map<string int32> m = 1; }", ErrorCode::IDL_SYNTAX_ERROR},
         {"message M { map<string, int32 m = 1; }", ErrorCode::IDL_SYNTAX_ERROR},
@@ -627,3 +629,133 @@ TEST(IdlParserLexerEdgeTest, AcceptsTheWellFormedShapes) {
 }
 
 }  // namespace idl_parser_lexer_test
+
+// ---- syntax, options and semantic validation ----
+
+namespace idl_parser_syntax_options_test {
+
+using tinyrpc::ErrorCode;
+using tinyrpc::idl::EnumDescriptor;
+using tinyrpc::idl::FieldDescriptor;
+using tinyrpc::idl::IdlSyntax;
+using tinyrpc::idl::MessageDescriptor;
+using tinyrpc::idl::parse_idl;
+using tinyrpc::idl::Schema;
+
+ErrorCode parse_error(std::string_view source) {
+    Schema schema;
+    const auto result = parse_idl(source, schema);
+    return result.has_value() ? ErrorCode::OK : result.error();
+}
+
+TEST(IdlParserSyntaxTest, DefaultsToProto2AndRecordsExplicitSyntax) {
+    Schema schema;
+    ASSERT_TRUE(parse_idl("message M { optional int32 a = 1; }", schema).has_value());
+    EXPECT_EQ(schema.syntax(), IdlSyntax::PROTO2);
+
+    ASSERT_TRUE(
+        parse_idl("syntax = \"proto2\"; message M { optional int32 a = 1; }", schema).has_value());
+    EXPECT_EQ(schema.syntax(), IdlSyntax::PROTO2);
+
+    ASSERT_TRUE(
+        parse_idl("syntax = \"proto3\"; message M { optional int32 a = 1; }", schema).has_value());
+    EXPECT_EQ(schema.syntax(), IdlSyntax::PROTO3);
+}
+
+TEST(IdlParserSyntaxTest, RejectsMalformedOrMisplacedSyntax) {
+    EXPECT_EQ(parse_error("syntax = \"proto4\";"), ErrorCode::IDL_SYNTAX_ERROR);
+    EXPECT_EQ(parse_error("syntax = \"proto3\"; syntax = \"proto2\";"),
+              ErrorCode::IDL_SYNTAX_ERROR);
+    EXPECT_EQ(parse_error("message M { optional int32 a = 1; } syntax = \"proto3\";"),
+              ErrorCode::IDL_SYNTAX_ERROR);
+    EXPECT_EQ(parse_error("package demo; syntax = \"proto3\";"), ErrorCode::IDL_SYNTAX_ERROR);
+    EXPECT_EQ(parse_error("syntax proto3;"), ErrorCode::IDL_SYNTAX_ERROR);
+    EXPECT_EQ(parse_error("syntax = \"proto3\""), ErrorCode::IDL_SYNTAX_ERROR);
+}
+
+TEST(IdlParserOptionsTest, AcceptsOptionsAtEveryLevelAndRecordsTheOnesThatMatter) {
+    Schema schema;
+    const auto result = parse_idl(R"IDL(
+syntax = "proto2";
+option java_package = "demo.options";
+option (custom.file_opt) = { name: "x" count: 2 };
+message M {
+    option deprecated = true;
+    optional int32 a = 1 [default = -5, json_name = "aValue", deprecated = true];
+    repeated int32 b = 2 [packed = true, deprecated = false];
+    optional string c = 3 [default = "text"];
+    repeated int32 d = 4 [packed = false, (pkg.ext) = { nested: { value: 1 } }];
+    map<string, int32> e = 5 [deprecated = true];
+}
+enum E {
+    option allow_alias = true;
+    A = 0;
+    B = 0;
+}
+service S {
+    option deprecated = true;
+    rpc Call (M) returns (M) {
+        option deprecated = true;
+        option (pkg.method_opt) = 1;
+    }
+}
+)IDL",
+                                  schema);
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+
+    const MessageDescriptor* message = schema.find_message("M");
+    ASSERT_NE(message, nullptr);
+    const FieldDescriptor* a = message->find_field(1);
+    ASSERT_NE(a, nullptr);
+    EXPECT_TRUE(a->has_default);
+    EXPECT_EQ(a->default_value, "-5");
+
+    const FieldDescriptor* b = message->find_field(2);
+    ASSERT_NE(b, nullptr);
+    EXPECT_TRUE(b->packed);
+
+    const FieldDescriptor* c = message->find_field(3);
+    ASSERT_NE(c, nullptr);
+    EXPECT_TRUE(c->has_default);
+    EXPECT_EQ(c->default_value, "\"text\"");
+
+    const FieldDescriptor* d = message->find_field(4);
+    ASSERT_NE(d, nullptr);
+    EXPECT_FALSE(d->packed);
+
+    const EnumDescriptor* enumeration = schema.find_enum("E");
+    ASSERT_NE(enumeration, nullptr);
+    EXPECT_TRUE(enumeration->allow_alias);
+    ASSERT_EQ(enumeration->value_count, 2U);
+    EXPECT_EQ(enumeration->values[1].number, 0);
+}
+
+TEST(IdlParserOptionsTest, RejectsDuplicateEnumNumbersWithoutAllowAlias) {
+    EXPECT_EQ(parse_error("enum E { A = 0; B = 0; }"), ErrorCode::IDL_DUPLICATE_ENUM_VALUE);
+    EXPECT_TRUE(parse_error("enum E { option allow_alias = true; A = 0; B = 0; }") ==
+                ErrorCode::OK);
+}
+
+TEST(IdlParserSemanticTest, RejectsReservedProtobufFieldNumbers) {
+    EXPECT_EQ(parse_error("message M { optional int32 a = 19000; }"),
+              ErrorCode::IDL_INVALID_FIELD_NUMBER);
+    EXPECT_EQ(parse_error("message M { optional int32 a = 19999; }"),
+              ErrorCode::IDL_INVALID_FIELD_NUMBER);
+    EXPECT_EQ(parse_error("message M { map<string, int32> a = 19000; }"),
+              ErrorCode::IDL_INVALID_FIELD_NUMBER);
+    EXPECT_EQ(parse_error("message M { oneof c { int32 a = 19500; } }"),
+              ErrorCode::IDL_INVALID_FIELD_NUMBER);
+    EXPECT_EQ(parse_error("message M { optional int32 a = 18999; optional int32 b = 20000; }"),
+              ErrorCode::OK);
+}
+
+TEST(IdlParserSemanticTest, EnforcesProto3FirstEnumValueZero) {
+    EXPECT_EQ(parse_error("syntax = \"proto3\"; enum E { A = 1; }"),
+              ErrorCode::IDL_INVALID_ENUM_VALUE);
+    EXPECT_EQ(parse_error("syntax = \"proto3\"; enum E { A = -1; }"),
+              ErrorCode::IDL_INVALID_ENUM_VALUE);
+    EXPECT_EQ(parse_error("syntax = \"proto3\"; enum E { A = 0; B = 1; }"), ErrorCode::OK);
+    EXPECT_EQ(parse_error("syntax = \"proto2\"; enum E { A = 1; }"), ErrorCode::OK);
+}
+
+}  // namespace idl_parser_syntax_options_test

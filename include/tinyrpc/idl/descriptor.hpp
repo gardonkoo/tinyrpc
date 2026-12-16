@@ -9,6 +9,10 @@
 
 namespace tinyrpc::idl {
 
+// The syntax declaration a file carries. proto2 applies when no declaration is present,
+// matching protoc; proto3 support is layered on top of the same descriptors.
+enum class IdlSyntax : std::uint8_t { PROTO2, PROTO3 };
+
 struct MessageDescriptor;
 struct EnumDescriptor;
 
@@ -34,6 +38,19 @@ struct FieldDescriptor {
     // are mutually exclusive: only the active member is serialized, and decode
     // clears the rest when a new member appears on the wire.
     std::string_view oneof_name = {};
+    // Proto2 `[default = ...]` option, stored as the raw value text until the
+    // generated accessors apply it. Empty and false when no default was declared.
+    bool has_default = false;
+    std::string_view default_value = {};
+    // True when the field tracks explicit presence: proto2 fields, proto3 `optional`
+    // fields and message fields. False for proto3 implicit-presence scalars/enums,
+    // whose zero value is omitted on the wire and whose C++ member is a plain value.
+    bool explicit_presence = true;
+    // Proto2 group field: `message_type` is the group body and the wire format uses
+    // START_GROUP/END_GROUP tags instead of a length-delimited payload.
+    bool is_group = false;
+    // True for a field declared inside an `extend` block.
+    bool is_extension = false;
 };
 
 // Static description of one oneof group: the shared name and the field numbers
@@ -42,6 +59,14 @@ struct OneofDescriptor {
     std::string_view name;
     const std::uint32_t* members = nullptr;
     std::size_t member_count = 0;
+};
+
+// One inclusive extension number range declared by proto2 `extensions ...;`.
+struct ExtensionRange {
+    std::uint32_t first = 0;
+    std::uint32_t last = 0;
+
+    bool contains(std::uint32_t number) const noexcept { return number >= first && number <= last; }
 };
 
 // One inclusive span of numbers a `reserved` statement took out of circulation.
@@ -74,6 +99,25 @@ struct MessageDescriptor {
     std::size_t reserved_range_count = 0;
     const std::string_view* reserved_names = nullptr;
     std::size_t reserved_name_count = 0;
+    // Proto2 `extensions first to last;` ranges and the fields declared by `extend`
+    // blocks that target this message. Extension fields are recorded for reflection and
+    // generated code; the runtime codec treats them as optional fields when addressed by
+    // their descriptor.
+    const ExtensionRange* extension_ranges = nullptr;
+    std::size_t extension_range_count = 0;
+    const FieldDescriptor* extensions = nullptr;
+    std::size_t extension_count = 0;
+    // Index of the source document in the merged schema (used for import visibility).
+    std::size_t file_id = 0;
+
+    bool has_extension_number(std::uint32_t number) const noexcept {
+        for (std::size_t index = 0; index < extension_range_count; ++index) {
+            if (extension_ranges[index].contains(number)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     bool is_reserved_number(std::uint32_t number) const noexcept {
         for (std::size_t index = 0; index < reserved_range_count; ++index) {
@@ -127,6 +171,10 @@ struct EnumDescriptor {
     std::size_t reserved_range_count = 0;
     const std::string_view* reserved_names = nullptr;
     std::size_t reserved_name_count = 0;
+    // Enum option `allow_alias = true`. When false, duplicate value numbers are rejected.
+    bool allow_alias = false;
+    // Index of the source document in the merged schema.
+    std::size_t file_id = 0;
 
     bool is_reserved_number(std::int32_t number) const noexcept {
         for (std::size_t index = 0; index < reserved_range_count; ++index) {

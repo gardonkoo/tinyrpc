@@ -560,6 +560,10 @@ inline constexpr double IDENTITY_LIMIT_BURST = 200.0;
 // Message serialization limits
 // ---------------------------------------------------------------------------
 inline constexpr std::uint32_t MESSAGE_MAX_FIELD_NUMBER = (1U << 29U) - 1U;
+// Field numbers protobuf reserves for its own implementation. They are rejected in
+// every syntax, like the numbers outside 1..MESSAGE_MAX_FIELD_NUMBER.
+inline constexpr std::uint32_t MESSAGE_RESERVED_FIELD_NUMBER_FIRST = 19000;
+inline constexpr std::uint32_t MESSAGE_RESERVED_FIELD_NUMBER_LAST = 19999;
 inline constexpr std::size_t MESSAGE_MAX_NESTING_DEPTH = 16;
 inline constexpr std::size_t MESSAGE_MAX_REPEATED_ELEMENTS = 65536;
 inline constexpr std::size_t MESSAGE_MAX_MAP_ENTRIES = 65536;

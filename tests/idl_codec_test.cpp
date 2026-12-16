@@ -698,8 +698,9 @@ TEST(IdlCodecEdgeTest, RejectsMalformedTags) {
         put_tag(bytes, 1, 3);
         put_varint(bytes, 1);
         DynamicMessage message(&empty_descriptor());
-        EXPECT_EQ(decode_message(view_of(bytes), message).error(),
-                  ErrorCode::MESSAGE_INVALID_WIRE_TYPE);
+        // START_GROUP (wire 3) is now a valid group frame; the truncated nested tag (0)
+        // is what makes this malformed.
+        EXPECT_EQ(decode_message(view_of(bytes), message).error(), ErrorCode::MESSAGE_INVALID_TAG);
     }
 }
 

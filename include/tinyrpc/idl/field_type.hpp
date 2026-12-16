@@ -43,8 +43,14 @@ enum class WireType : std::uint8_t {
     VARINT = 0,
     FIXED64 = 1,
     LENGTH_DELIMITED = 2,
+    START_GROUP = 3,
+    END_GROUP = 4,
     FIXED32 = 5,
 };
+
+constexpr bool is_group_wire(WireType wire) noexcept {
+    return wire == WireType::START_GROUP || wire == WireType::END_GROUP;
+}
 
 constexpr bool is_packable(FieldType type) noexcept {
     switch (type) {

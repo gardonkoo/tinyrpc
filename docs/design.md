@@ -316,7 +316,7 @@ All framework failures travel through `Expected<T, ErrorCode>` (or the
 generic argument/state errors (0..7), buffer and parsing errors (20..25),
 frame protocol errors (40..42), configuration errors (60..64), network and
 IO errors (80..85), RPC level errors (100..106), message serialization
-errors (120..124), IDL compiler errors (140..147), logger, thread pool,
+errors (120..124), IDL compiler errors (140..151), logger, thread pool,
 memory pool, socket and HTTP admin errors (160..214), synchronous HTTP
 client errors (215..218). `to_string(ErrorCode)`
 maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.

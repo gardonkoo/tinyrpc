@@ -67,13 +67,25 @@ inline const char* cpp_scalar_type(FieldType type) noexcept {
     return "void";
 }
 
+// Generated C++ identifiers replace the dots of nested protobuf scopes with
+// underscores: `Outer.Inner` becomes `Outer_Inner`. The dotted name stays in
+// `kIdlName`, where descriptor lookup expects it.
+inline std::string cpp_type_name(std::string_view idl_name) {
+    std::string result;
+    result.reserve(idl_name.size());
+    for (const char character : idl_name) {
+        result.push_back(character == '.' ? '_' : character);
+    }
+    return result;
+}
+
 inline std::string cpp_inner_type(FieldType type, const EnumDescriptor* enum_type,
                                   const MessageDescriptor* message_type) {
     if (type == FieldType::ENUM) {
-        return enum_type != nullptr ? std::string(enum_type->name) : "std::int32_t";
+        return enum_type != nullptr ? cpp_type_name(enum_type->name) : "std::int32_t";
     }
     if (type == FieldType::MESSAGE) {
-        return message_type != nullptr ? std::string(message_type->name) : "void";
+        return message_type != nullptr ? cpp_type_name(message_type->name) : "void";
     }
     return cpp_scalar_type(type);
 }
@@ -98,6 +110,9 @@ inline std::string cpp_value_type(const FieldDescriptor& field) {
     std::string inner = cpp_inner_type(field.type, field.enum_type, field.message_type);
     switch (field.label) {
         case FieldLabel::OPTIONAL:
+            if (!field.explicit_presence) {
+                return inner;
+            }
             return "std::optional<" + inner + ">";
         case FieldLabel::REQUIRED:
             return inner;
@@ -105,6 +120,104 @@ inline std::string cpp_value_type(const FieldDescriptor& field) {
             return "std::vector<" + inner + ">";
     }
     return inner;
+}
+
+// Default value written into the struct for a proto3 implicit-presence member.
+inline std::string cpp_zero_value(const FieldDescriptor& field) {
+    switch (field.type) {
+        case FieldType::BOOL:
+            return "false";
+        case FieldType::INT32:
+        case FieldType::INT64:
+        case FieldType::SINT32:
+        case FieldType::SINT64:
+        case FieldType::SFIXED32:
+        case FieldType::SFIXED64:
+        case FieldType::UINT32:
+        case FieldType::UINT64:
+        case FieldType::FIXED32:
+        case FieldType::FIXED64:
+        case FieldType::FLOAT:
+        case FieldType::DOUBLE:
+            return "0";
+        case FieldType::STRING:
+        case FieldType::BYTES:
+            return "{}";
+        case FieldType::ENUM:
+            if (field.enum_type != nullptr) {
+                return "static_cast<" + cpp_type_name(field.enum_type->name) + ">(0)";
+            }
+            return "static_cast<std::int32_t>(0)";
+        case FieldType::MESSAGE:
+        case FieldType::MAP:
+            return "{}";
+    }
+    return "{}";
+}
+
+// C++ expression for a proto2 `[default = ...]` raw value.
+inline std::string cpp_declared_default(const FieldDescriptor& field) {
+    std::string raw(field.default_value);
+    if (field.type == FieldType::ENUM) {
+        if (field.enum_type != nullptr) {
+            return cpp_type_name(field.enum_type->name) + "::" + raw;
+        }
+        return "static_cast<std::int32_t>(0)";
+    }
+    if (field.type == FieldType::STRING || field.type == FieldType::BYTES) {
+        return raw.empty() ? "std::string{}" : raw;
+    }
+    if (field.type == FieldType::FLOAT) {
+        if (raw == "inf") {
+            return "std::numeric_limits<float>::infinity()";
+        }
+        if (raw == "-inf") {
+            return "-std::numeric_limits<float>::infinity()";
+        }
+        if (raw == "nan") {
+            return "std::numeric_limits<float>::quiet_NaN()";
+        }
+        std::string literal = raw.empty() ? "0.0F" : raw;
+        if (literal.find('.') == std::string::npos && literal.find('e') == std::string::npos &&
+            literal.find('E') == std::string::npos) {
+            literal += ".0";
+        }
+        return literal + "F";
+    }
+    if (field.type == FieldType::DOUBLE) {
+        if (raw == "inf") {
+            return "std::numeric_limits<double>::infinity()";
+        }
+        if (raw == "-inf") {
+            return "-std::numeric_limits<double>::infinity()";
+        }
+        if (raw == "nan") {
+            return "std::numeric_limits<double>::quiet_NaN()";
+        }
+        std::string literal = raw.empty() ? "0.0" : raw;
+        if (literal.find('.') == std::string::npos && literal.find('e') == std::string::npos &&
+            literal.find('E') == std::string::npos) {
+            literal += ".0";
+        }
+        return literal;
+    }
+    if (field.type == FieldType::BOOL) {
+        return raw == "true" ? "true" : "false";
+    }
+    if (!raw.empty() && (raw.back() == 'u' || raw.back() == 'U')) {
+        return raw;
+    }
+    if (field.type == FieldType::UINT32 || field.type == FieldType::FIXED32) {
+        return raw + "U";
+    }
+    if (field.type == FieldType::UINT64 || field.type == FieldType::FIXED64) {
+        return raw + "ULL";
+    }
+    if (field.type == FieldType::INT64 || field.type == FieldType::SINT64 ||
+        field.type == FieldType::SFIXED64) {
+        return raw + "LL";
+    }
+    return raw.empty() ? "0" : raw;
 }
 
 inline const char* field_setter(FieldType type) noexcept {
@@ -232,7 +345,8 @@ inline std::vector<std::uint32_t> oneof_siblings(const MessageDescriptor& messag
 inline std::string typed_reader(const FieldDescriptor& desc, std::string_view source) {
     if (desc.type == FieldType::ENUM) {
         return "static_cast<" +
-               std::string(desc.enum_type != nullptr ? desc.enum_type->name : "std::int32_t") +
+               (desc.enum_type != nullptr ? cpp_type_name(desc.enum_type->name)
+                                          : std::string("std::int32_t")) +
                ">(" + std::string(source) + ".as_int64())";
     }
     return reader_expression(desc.type, source);
@@ -302,7 +416,7 @@ inline void append_line(std::string& out, std::string_view line) {
 }
 
 inline void emit_enum(std::string& out, const EnumDescriptor& enumeration) {
-    out += "enum class " + std::string(enumeration.name) + " : std::int32_t {\n";
+    out += "enum class " + cpp_type_name(enumeration.name) + " : std::int32_t {\n";
     for (std::size_t index = 0; index < enumeration.value_count; ++index) {
         const EnumValueDescriptor& value = enumeration.values[index];
         out += "    " + std::string(value.name) + " = " + std::to_string(value.number) + ",\n";
@@ -312,17 +426,33 @@ inline void emit_enum(std::string& out, const EnumDescriptor& enumeration) {
 }
 
 inline void emit_struct(std::string& out, const MessageDescriptor& message) {
-    const std::string name(message.name);
+    const std::string idl_name(message.name);
+    const std::string name = cpp_type_name(message.name);
     out += "struct " + name + " {\n";
-    out += "    static constexpr const char* kIdlName = \"" + name + "\";\n";
+    out += "    static constexpr const char* kIdlName = \"" + idl_name + "\";\n";
     out.push_back('\n');
     if (message.field_count == 0) {
         append_line(out, "    // No fields.");
     }
     for (std::size_t index = 0; index < message.field_count; ++index) {
         const FieldDescriptor& field = message.fields[index];
-        out += "    " + cpp_value_type(field) + " " + std::string(field.name) + ";  // " +
-               std::to_string(field.number) + "\n";
+        out += "    " + cpp_value_type(field) + " " + std::string(field.name);
+        if (field.label == FieldLabel::OPTIONAL && !field.explicit_presence) {
+            out += " = " + cpp_zero_value(field);
+        }
+        out += ";  // " + std::to_string(field.number) + "\n";
+    }
+    for (std::size_t index = 0; index < message.field_count; ++index) {
+        const FieldDescriptor& field = message.fields[index];
+        if (!field.has_default || field.label != FieldLabel::OPTIONAL ||
+            field.type == FieldType::MESSAGE || field.type == FieldType::MAP) {
+            continue;
+        }
+        const std::string inner = cpp_inner_type(field.type, field.enum_type, field.message_type);
+        out += "    " + inner + " " + std::string(field.name) + "_or_default() const {\n";
+        out += "        return " + std::string(field.name) + ".value_or(" +
+               cpp_declared_default(field) + ");\n";
+        append_line(out, "    }");
     }
     out.push_back('\n');
     out += "    static const tinyrpc::idl::MessageDescriptor* descriptor(\n";
@@ -332,7 +462,7 @@ inline void emit_struct(std::string& out, const MessageDescriptor& message) {
 }
 
 inline void emit_to_message(std::string& out, const MessageDescriptor& message) {
-    const std::string name(message.name);
+    const std::string name = cpp_type_name(message.name);
     out += "inline void to_message(const " + name + "& value, tinyrpc::idl::DynamicMessage& out,\n";
     out += "                       const tinyrpc::idl::Schema& schema) {\n";
     append_line(out, "    (void)schema;");
@@ -364,7 +494,7 @@ inline void emit_to_message(std::string& out, const MessageDescriptor& message) 
                     out +=
                         "        tinyrpc::idl::DynamicMessage& entry_nested = "
                         "entry.mutable_field(2)->mutable_message(" +
-                        std::string(value_desc->message_type->name) + "::descriptor(schema));\n";
+                        cpp_type_name(value_desc->message_type->name) + "::descriptor(schema));\n";
                     out += "        to_message(map_entry.second, entry_nested, schema);\n";
                 } else {
                     out += "        entry.mutable_field(2)->" +
@@ -380,7 +510,7 @@ inline void emit_to_message(std::string& out, const MessageDescriptor& message) 
         }
 
         if (field.type == FieldType::MESSAGE) {
-            const std::string nested(field.message_type->name);
+            const std::string nested = cpp_type_name(field.message_type->name);
             switch (field.label) {
                 case FieldLabel::REQUIRED:
                     out += "    to_message(" + member + ", out.mutable_field(" + number +
@@ -410,6 +540,11 @@ inline void emit_to_message(std::string& out, const MessageDescriptor& message) 
                        setter_argument(field.type, member) + ");\n";
                 break;
             case FieldLabel::OPTIONAL: {
+                if (!field.explicit_presence) {
+                    out += "    out.mutable_field(" + number + ")->" + setter + "(" +
+                           setter_argument(field.type, member) + ");\n";
+                    break;
+                }
                 const std::vector<std::uint32_t> siblings = oneof_siblings(message, field);
                 out += "    if (" + member + ".has_value()) {\n";
                 for (const std::uint32_t sibling : siblings) {
@@ -433,7 +568,7 @@ inline void emit_to_message(std::string& out, const MessageDescriptor& message) 
 }
 
 inline void emit_from_message(std::string& out, const MessageDescriptor& message) {
-    const std::string name(message.name);
+    const std::string name = cpp_type_name(message.name);
     out += "inline tinyrpc::Expected<void> from_message(const tinyrpc::idl::DynamicMessage& in,\n";
     out += "                                            " + name + "& value,\n";
     out += "                                            const tinyrpc::idl::Schema& schema) {\n";
@@ -478,7 +613,7 @@ inline void emit_from_message(std::string& out, const MessageDescriptor& message
             if (key_desc != nullptr) {
                 const std::string key_expr = typed_reader(*key_desc, "(*entry_key)");
                 if (value_desc != nullptr && value_desc->type == FieldType::MESSAGE) {
-                    const std::string nested_type = std::string(value_desc->message_type->name);
+                    const std::string nested_type = cpp_type_name(value_desc->message_type->name);
                     out += "                " + nested_type + " entry_nested;\n";
                     out +=
                         "                const tinyrpc::Expected<void> converted = "
@@ -559,8 +694,8 @@ inline void emit_from_message(std::string& out, const MessageDescriptor& message
             const std::string reader =
                 field.type == FieldType::ENUM
                     ? "static_cast<" +
-                          std::string(field.enum_type != nullptr ? field.enum_type->name
-                                                                 : "std::int32_t") +
+                          (field.enum_type != nullptr ? cpp_type_name(field.enum_type->name)
+                                                      : std::string("std::int32_t")) +
                           ">(%s.as_int64())"
                     : reader_expression(field.type, "%s");
             const auto read_from = [&reader](const std::string& source) {
@@ -580,12 +715,24 @@ inline void emit_from_message(std::string& out, const MessageDescriptor& message
                     append_line(out, "        " + member + " = " + read_from("(*field)") + ";");
                     break;
                 case FieldLabel::OPTIONAL:
-                    append_line(out, "        if (field != nullptr && field->has_value()) {");
-                    append_line(out, "            " + member + " = " + read_from("(*field)") + ";");
-                    append_line(out, "        }");
+                    if (!field.explicit_presence) {
+                        append_line(out, "        if (field != nullptr && field->has_value()) {");
+                        append_line(out,
+                                    "            " + member + " = " + read_from("(*field)") + ";");
+                        append_line(out, "        } else {");
+                        append_line(out,
+                                    "            " + member + " = " + cpp_zero_value(field) + ";");
+                        append_line(out, "        }");
+                    } else {
+                        append_line(out, "        if (field != nullptr && field->has_value()) {");
+                        append_line(out,
+                                    "            " + member + " = " + read_from("(*field)") + ";");
+                        append_line(out, "        }");
+                    }
                     break;
                 case FieldLabel::REPEATED:
                     append_line(out, "        if (field != nullptr) {");
+                    append_line(out, "            " + member + ".clear();");
                     append_line(out, "            " + member + ".reserve(field->element_count());");
                     append_line(
                         out,
@@ -606,7 +753,7 @@ inline void emit_from_message(std::string& out, const MessageDescriptor& message
 }
 
 inline void emit_descriptor(std::string& out, const MessageDescriptor& message) {
-    const std::string name(message.name);
+    const std::string name = cpp_type_name(message.name);
     out += "inline const tinyrpc::idl::MessageDescriptor* " + name + "::descriptor(\n";
     out += "    const tinyrpc::idl::Schema& schema) noexcept {\n";
     append_line(out, "    return schema.find_message(kIdlName);");
@@ -615,7 +762,7 @@ inline void emit_descriptor(std::string& out, const MessageDescriptor& message) 
 }
 
 inline void emit_encode_decode(std::string& out, const MessageDescriptor& message) {
-    const std::string name(message.name);
+    const std::string name = cpp_type_name(message.name);
     out += "inline tinyrpc::Expected<void> encode(const " + name +
            "& value, const tinyrpc::idl::Schema& schema,\n";
     out += "                                    tinyrpc::Buffer& output) {\n";
@@ -679,6 +826,7 @@ inline Expected<std::string> generate_header(const Schema& schema,
     out.push_back('\n');
     detail::append_line(out, "#include <cstddef>");
     detail::append_line(out, "#include <cstdint>");
+    detail::append_line(out, "#include <limits>");
     detail::append_line(out, "#include <map>");
     detail::append_line(out, "#include <optional>");
     detail::append_line(out, "#include <string>");
@@ -705,7 +853,7 @@ inline Expected<std::string> generate_header(const Schema& schema,
     }
 
     for (const MessageDescriptor* message : ordered) {
-        detail::append_line(out, "struct " + std::string(message->name) + ";");
+        detail::append_line(out, "struct " + detail::cpp_type_name(message->name) + ";");
     }
     out.push_back('\n');
 
@@ -732,8 +880,10 @@ namespace detail {
 
 inline void emit_client_method(std::string& out, const MethodDescriptor& method) {
     const std::string name(method.name);
-    const std::string request(method.request != nullptr ? method.request->name : "void");
-    const std::string response(method.response != nullptr ? method.response->name : "void");
+    const std::string request =
+        method.request != nullptr ? cpp_type_name(method.request->name) : "void";
+    const std::string response =
+        method.response != nullptr ? cpp_type_name(method.response->name) : "void";
     out += "    tinyrpc::Expected<" + response + "> " + name + "(const " + request +
            "& request) const {\n";
     append_line(out, "        tinyrpc::Buffer payload;");
@@ -760,16 +910,20 @@ inline void emit_client_method(std::string& out, const MethodDescriptor& method)
 
 inline void emit_server_method(std::string& out, const MethodDescriptor& method) {
     const std::string name(method.name);
-    const std::string request(method.request != nullptr ? method.request->name : "void");
-    const std::string response(method.response != nullptr ? method.response->name : "void");
+    const std::string request =
+        method.request != nullptr ? cpp_type_name(method.request->name) : "void";
+    const std::string response =
+        method.response != nullptr ? cpp_type_name(method.response->name) : "void";
     out += "    virtual tinyrpc::Expected<" + response + "> " + name + "(const " + request +
            "& request) = 0;\n";
 }
 
 inline void emit_dispatch_method(std::string& out, const MethodDescriptor& method) {
     const std::string name(method.name);
-    const std::string request(method.request != nullptr ? method.request->name : "void");
-    const std::string response(method.response != nullptr ? method.response->name : "void");
+    const std::string request =
+        method.request != nullptr ? cpp_type_name(method.request->name) : "void";
+    const std::string response =
+        method.response != nullptr ? cpp_type_name(method.response->name) : "void";
     append_line(out, "        if (method == \"" + name + "\") {");
     append_line(out, "            " + request + " decoded;");
     append_line(out, "            const tinyrpc::Expected<void> status =");
@@ -794,8 +948,10 @@ inline void emit_dispatch_method(std::string& out, const MethodDescriptor& metho
 
 inline void emit_dispatch_into_method(std::string& out, const MethodDescriptor& method) {
     const std::string name(method.name);
-    const std::string request(method.request != nullptr ? method.request->name : "void");
-    const std::string response(method.response != nullptr ? method.response->name : "void");
+    const std::string request =
+        method.request != nullptr ? cpp_type_name(method.request->name) : "void";
+    const std::string response =
+        method.response != nullptr ? cpp_type_name(method.response->name) : "void";
     append_line(out, "        if (method == \"" + name + "\") {");
     append_line(out, "            " + request + " decoded;");
     append_line(out, "            const tinyrpc::Expected<void> status =");
@@ -847,7 +1003,7 @@ inline bool service_has_streams(const ServiceDescriptor& service) noexcept {
 }
 
 inline std::string type_name(const MessageDescriptor* message) {
-    return message != nullptr ? std::string(message->name) : std::string("void");
+    return message != nullptr ? cpp_type_name(message->name) : std::string("void");
 }
 
 // The client half of a streaming method. Four generated members rather than one: opening

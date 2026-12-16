@@ -13,6 +13,14 @@ numbers themselves are written down once, in
 
 ### Added
 
+- Full proto2 and proto3 IDL support: explicit `syntax` selection with proto2
+  defaults, implicit and explicit presence, proto3 packed defaults, nested
+  message/enum definitions with qualified name resolution, validated proto2
+  `[default = ...]` values, `import public` / `import weak` visibility,
+  `extensions` / `extend` declarations, proto2 `group` syntax and group wire
+  encoding, preservation of unknown fields and unknown enum values, and
+  permissive option parsing. `idl/parser` and `idl/loader` now build out of line
+  as slice 4 of the compiled-core plan.
 - `TINYRPC_HEADER_ONLY` (default `OFF`): the core is delivered as `libtinyrpc.a`, and turning
   the switch on restores the original include-only build. Both modes compile the same
   `include/tinyrpc/detail/*_impl.hpp` bodies through `TINYRPC_CORE_INLINE`, so they cannot
