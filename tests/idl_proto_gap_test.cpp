@@ -8,6 +8,7 @@
 #include "tinyrpc/idl/binary_codec.hpp"
 #include "tinyrpc/idl/dynamic_message.hpp"
 #include "tinyrpc/idl/generator.hpp"
+#include "tinyrpc/idl/loader.hpp"
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
 
@@ -391,6 +392,253 @@ TEST(IdlProtoGapTest, GeneratorEmitsNestedProto3AndDefaultShapes) {
     ASSERT_TRUE(proto2_header.has_value());
     EXPECT_NE(proto2_header.value().find("count_or_default() const"), std::string::npos);
     EXPECT_NE(proto2_header.value().find("std::optional<M_Result> result;"), std::string::npos);
+}
+
+TEST(IdlProtoGapTest, GeneratorCoversScalarDefaultsAndMapShapes) {
+    const std::string proto3 = R"(
+        syntax = "proto3";
+        enum E { E_ZERO = 0; }
+        message Sub { int32 x = 1; }
+        message M {
+          bool b = 1;
+          int32 i = 2;
+          int64 l = 3;
+          uint32 u = 4;
+          uint64 ul = 5;
+          float f = 6;
+          double d = 7;
+          string s = 8;
+          bytes raw = 9;
+          E e = 10;
+          Sub sub = 11;
+          map<string, int32> counts = 12;
+          repeated int32 values = 13;
+        }
+    )";
+    Schema schema;
+    ASSERT_TRUE(parse_idl(proto3, schema).has_value());
+    GeneratorOptions options;
+    options.namespace_name = "demo";
+    options.header_guard = "DEMO_HPP";
+    const Expected<std::string> header = generate_header(schema, options);
+    ASSERT_TRUE(header.has_value());
+    EXPECT_NE(header.value().find("bool b = false;"), std::string::npos);
+    EXPECT_NE(header.value().find("std::int64_t l = 0;"), std::string::npos);
+    EXPECT_NE(header.value().find("std::string s = {};"), std::string::npos);
+    EXPECT_NE(header.value().find("std::optional<Sub> sub;"), std::string::npos);
+    EXPECT_NE(header.value().find("std::map<std::string, std::int32_t> counts;"),
+              std::string::npos);
+
+    const std::string proto2 = R"(
+        syntax = "proto2";
+        enum E { A = 1; }
+        message Sub { optional int32 x = 1; }
+        message M {
+          required Sub req_sub = 1;
+          required int32 req_i = 2;
+          repeated Sub reps = 3;
+          optional bool b = 4 [default = true];
+          optional string s = 5 [default = "hi"];
+          optional bytes raw = 6 [default = "x"];
+          optional double d = 7 [default = inf];
+          optional float f = 8 [default = nan];
+          optional float nf = 9 [default = -inf];
+          optional uint32 u32 = 10 [default = 3];
+          optional uint64 u64 = 11 [default = 4];
+          optional int64 i64 = 12 [default = -5];
+          optional E e = 13 [default = A];
+        }
+    )";
+    Schema proto2_schema;
+    ASSERT_TRUE(parse_idl(proto2, proto2_schema).has_value());
+    const Expected<std::string> proto2_header = generate_header(proto2_schema, options);
+    ASSERT_TRUE(proto2_header.has_value());
+    EXPECT_NE(proto2_header.value().find("Sub req_sub;"), std::string::npos);
+    EXPECT_NE(proto2_header.value().find("b.value_or(true)"), std::string::npos);
+    EXPECT_NE(proto2_header.value().find("std::numeric_limits<double>::infinity()"),
+              std::string::npos);
+    EXPECT_NE(proto2_header.value().find("std::numeric_limits<float>::quiet_NaN()"),
+              std::string::npos);
+    EXPECT_NE(proto2_header.value().find("-std::numeric_limits<float>::infinity()"),
+              std::string::npos);
+    EXPECT_NE(proto2_header.value().find("u32.value_or(3U)"), std::string::npos);
+    EXPECT_NE(proto2_header.value().find("u64.value_or(4ULL)"), std::string::npos);
+    EXPECT_NE(proto2_header.value().find("i64.value_or(-5LL)"), std::string::npos);
+    EXPECT_NE(proto2_header.value().find("e.value_or(E::A)"), std::string::npos);
+}
+
+TEST(IdlProtoGapTest, ParsesOptionsServicesAndOneofs) {
+    const std::string source = R"(
+        syntax = "proto2";
+        option (my.option).child = { key: "value" };
+        message M {
+          option (msg.opt) = true;
+          optional int32 x = 1 [(custom.opt) = { k: "v" }, deprecated = true];
+          oneof choice {
+            int32 a = 2;
+            string b = 3;
+          }
+        }
+        enum E {
+          option allow_alias = true;
+          A = 0;
+          B = 0;
+          reserved 5 to max;
+          reserved "OLD";
+        }
+        service S {
+          option (svc.opt) = true;
+          rpc Call(stream M) returns (stream M) {
+            option deprecated = true;
+          }
+        }
+    )";
+    Schema schema;
+    ASSERT_TRUE(parse_idl(source, schema).has_value());
+    const MessageDescriptor* message = schema.find_message("M");
+    ASSERT_NE(message, nullptr);
+    EXPECT_EQ(message->oneof_count, 1U);
+    EXPECT_EQ(message->oneofs[0].name, "choice");
+    const EnumDescriptor* enumeration = schema.find_enum("E");
+    ASSERT_NE(enumeration, nullptr);
+    EXPECT_TRUE(enumeration->allow_alias);
+    EXPECT_EQ(enumeration->value_count, 2U);
+    const ServiceDescriptor* service = schema.find_service("S");
+    ASSERT_NE(service, nullptr);
+    ASSERT_EQ(service->method_count, 1U);
+    EXPECT_TRUE(service->methods[0].client_streaming);
+    EXPECT_TRUE(service->methods[0].server_streaming);
+}
+
+TEST(IdlProtoGapTest, RejectsMalformedAndConflictingDeclarations) {
+    const auto parse_fails = [](std::string_view text) {
+        Schema failed;
+        return !parse_idl(text, failed).has_value();
+    };
+    const auto parse_error = [](std::string_view text) {
+        Schema failed;
+        const Expected<void> result = parse_idl(text, failed);
+        return result ? ErrorCode::OK : result.error();
+    };
+
+    // Syntax and label rules.
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto4"; message M {})"));
+    EXPECT_TRUE(parse_fails(R"(syntax = proto2; message M {})"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto3"; message M { required int32 x = 1; })"));
+    EXPECT_TRUE(parse_fails(R"(message M { int32 x = 1; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; message M { optional int32 x = 1 [packed = true]; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; message M { repeated string s = 1 [packed = true]; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { optional int32 x = 19100; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; message M { optional int32 x = 1; optional int32 y = 1; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { optional int32 x 1; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; message M { optional int32 x = 1 [packed = nope]; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; message M { optional int32 x = 1 [unknown = ]; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; message M { optional int32 x = 1 [packed = true)"));
+    EXPECT_TRUE(parse_fails(R"(package a; package b; message M { optional int32 x = 1; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M {)}"));
+
+    // Reserved and extension range conflicts.
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { reserved 1, 1; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { reserved "a", "a"; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; message M { reserved 1; optional int32 x = 1; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; message M { reserved "x"; optional int32 x = 1; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { reserved 5 to 1; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { reserved "x", 2; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { extensions 10 to 5; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { extensions 19000 to 19010; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; message M { extensions 10 to 20; extensions 15 to 25; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; message M { extensions 10 to max; reserved 10; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { extensions 10 to 20,; })"));
+    EXPECT_EQ(parse_error(R"(syntax = "proto2"; message M { reserved 10; extensions 10 to 20; })"),
+              ErrorCode::IDL_RESERVED_CONFLICT);
+    EXPECT_EQ(parse_error(R"(syntax = "proto2"; message M { extensions 10; reserved 10; })"),
+              ErrorCode::IDL_RESERVED_CONFLICT);
+
+    // Enums, oneofs, maps and groups.
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto3"; enum E { A = 1; } message M { E e = 1; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; enum E { A = 1; B = 1; } message M { E e = 1; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; enum E { A = 1; A = 2; } message M { E e = 1; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; enum E { reserved 1, 1; A = 2; } message M { E e = 1; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; enum E { reserved "A", "A"; B = 1; } message M { E e = 1; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; enum E { reserved 1; A = 1; } message M { E e = 1; })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; enum E { A = 2147483648; } message M { E e = 1; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { oneof { optional int32 x = 1; } })"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; message M { oneof c { optional int32 x = 1; } })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { oneof c { int32 x = 1; } )"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { map<float, int32> m = 1; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { map<string, Missing> m = 1; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { map<string, int32> m = 0; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { map<string, int32> m = 1 })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { optional group G = 1; })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { optional group = 1 {} })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { optional group G 1 {} })"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; message M { optional group G = 0 {} })"));
+
+    // Extensions, imports, services and file loading errors.
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; message M { extensions 100 to 199; } extend M { int32 e = 100; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; message M { optional int32 x = 1; } extend M { optional int32 e = 1; })"));
+    EXPECT_TRUE(parse_fails(R"(extend Missing { optional int32 e = 100; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; message M { extensions 100 to 199; } extend M { optional group G = 100 { optional int32 x = 101; } })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; message M { extensions 100 to 199; } extend M { optional int32 e = 100 })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; message M { extensions 100 to 199; } extend M { optional int32 e = 100; optional int32 e = 101; })"));
+    EXPECT_TRUE(parse_fails(R"(import "missing.idl"; message M {})"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; import "x.idl"; message M {})"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; import public 42; message M {})"));
+    EXPECT_TRUE(parse_fails(R"(syntax = "proto2"; import ""; message M {})"));
+    EXPECT_TRUE(
+        parse_fails(R"(syntax = "proto2"; message M { optional int32 x = 1; } import "x.idl";)"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; service S { rpc A(M) returns (Missing); } message M { optional int32 x = 1; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; service S { rpc A(M) returns (M); rpc A(M) returns (M); } message M { optional int32 x = 1; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; service S { rpc A(M) returns (M); junk } message M { optional int32 x = 1; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; service S { rpc A(M returns (M); } message M { optional int32 x = 1; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; service S { rpc A(M) returns (M) { junk; } } message M { optional int32 x = 1; })"));
+    EXPECT_TRUE(parse_fails(
+        R"(syntax = "proto2"; service S { rpc A(stream) returns (M); } message M { optional int32 x = 1; })"));
+
+    MapLoader mismatch;
+    mismatch.add("other.idl",
+                 R"(syntax = "proto2"; package other; message Other { optional int32 x = 1; })");
+    Schema mismatch_schema;
+    EXPECT_FALSE(
+        parse_idl(
+            R"(syntax = "proto2"; package mine; import "other.idl"; message M { optional Other o = 1; })",
+            std::string_view("mine.idl"), mismatch.loader(), mismatch_schema)
+            .has_value());
+    const MapLoader empty_loader;
+    Schema empty_origin_schema;
+    EXPECT_FALSE(parse_idl(R"(syntax = "proto2"; message M { optional int32 x = 1; })",
+                           std::string_view(""), empty_loader.loader(), empty_origin_schema)
+                     .has_value());
+    Schema missing_file_schema;
+    EXPECT_FALSE(
+        parse_idl_file("/nonexistent/tinyrpc_missing.idl", missing_file_schema).has_value());
 }
 
 }  // namespace
