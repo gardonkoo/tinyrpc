@@ -71,11 +71,10 @@ backpressure, the write backlog and the timer wheel are untouched by it.
   components and must not include any other framework header.
 - Codec never touches sockets, threads or logging sinks; it only works on
   byte ranges and returns `Expected`.
-- The `net/` layer owns all file descriptors and epoll state. `rpc/` and
+- The `net/` layer owns all file descriptors and reactor state. `rpc/` and
   `http/` build on top of it; they do not call syscalls directly.
-- Net, RPC and HTTP are Linux-only: the reactor uses `epoll`, `eventfd`,
-  `timerfd` and `accept4()`, matching the platform note in
-  `net/socket.hpp`.
+- Net, RPC and HTTP run on Linux (epoll) and macOS (kqueue); the reactor selects
+  the platform backend behind `net/default_reactor.hpp`.
 - No layer includes a sibling in the same row unless explicitly listed
   above.
 
@@ -83,16 +82,17 @@ backpressure, the write backlog and the timer wheel are untouched by it.
 
 ### 2.1 Reactor
 
-`EpollReactor` is a single-threaded event loop:
+`DefaultReactor` selects `EpollReactor` on Linux and `KqueueReactor` on macOS.
+Both are single-threaded event loops:
 
-- One reactor belongs to one IO thread. `run()` blocks on `epoll_wait()`
-  (edge triggered, up to `REACTOR_MAX_EVENT_COUNT = 256` events per wait,
-  `REACTOR_POLL_TIMEOUT_MS = 100` ms poll timeout) and dispatches every
+- One reactor belongs to one IO thread. `run()` blocks on `epoll_wait()` or
+  `kevent()` (edge triggered, up to `REACTOR_MAX_EVENT_COUNT = 256` events per
+  wait, `REACTOR_POLL_TIMEOUT_MS = 100` ms poll timeout) and dispatches every
   ready descriptor on that thread.
 - `add()` / `modify()` / `remove()` must be called on the reactor thread.
   Only `stop()` may be called from another thread: it flips the atomic
-  running flag and writes to the internal wake `eventfd` so the blocked
-  `epoll_wait()` returns.
+  running flag and wakes the loop through the platform `Wakeup` descriptor
+  (`eventfd` on Linux, a self-pipe on macOS).
 - Event handlers return `false` to have the reactor unregister the
   descriptor; the owner then destroys the handler and closes the socket.
   A handler must not delete itself from inside a callback.

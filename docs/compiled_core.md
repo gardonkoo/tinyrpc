@@ -104,7 +104,7 @@ because `ConnectionManager` taking a `Reactor&` still accepts an `EpollReactor&`
 | 5a | `rpc_server` pimpl (2,789 lines, 93 in-class bodies) | 1, 2b | done |
 | 5b | `rpc_channel` + `rpc_client` pimpl | 5a | done |
 | 6 | `ubuntu-22.04` and `centos-stream:9` legs, `cmake` + `ctest` only | — | done |
-| 7 | macOS: `KqueueReactor`, `EVFILT_TIMER`, `macos-latest` leg | 2b, 3, 4 | high |
+| 7 | macOS: `KqueueReactor`, `EVFILT_TIMER`, `macos-latest` leg | 2b, 3, 4 | done |
 | 8 | Windows: `SocketHandle`, `SelectReactor`, error mapping | 1, 2b | very high |
 
 Two ordering decisions are worth recording because the issues had them the other way:

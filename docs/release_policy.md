@@ -125,8 +125,8 @@ release they are using.
   package is self-contained either way: a Conan consumer of a component needs no
   `conanfile.txt` entry for zlib, zstd, lz4, OpenSSL or mbedTLS.
 - **Not packaged.** `idlc`, the tests, the benchmarks and the fuzz targets.
-- **Platform.** Linux only. `validate()` rejects any other `os` setting rather than
-  shipping a package whose epoll reactor cannot compile.
+- **Platform.** Linux and macOS. `validate()` rejects other `os` settings rather than
+  shipping a package whose reactor cannot compile.
 
 [vcpkg/](../vcpkg/README.md) carries an overlay port with the same two features, built
 against vcpkg's own zlib/zstd/lz4/openssl/mbedtls through `TINYRPC_DEPS_USE_SYSTEM=ON`. It
@@ -149,7 +149,7 @@ implied by the recipe existing.
 
 ## What is not promised yet
 
-A Windows (or macOS) build: the reactor is epoll and the sockets are POSIX, so a port is a
+A Windows build: the reactor is epoll/kqueue and the sockets are POSIX, so a port is a
 platform abstraction this tree does not have yet, and it is not in the release checklist
 above. The vcpkg port is an overlay port only — it has no registry entry, which is a separate
 decision with its own review.

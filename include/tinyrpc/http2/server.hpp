@@ -140,11 +140,6 @@ public:
         if (!clock->valid()) {
             return ErrorCode::SOCKET_ERROR;
         }
-        const auto clock_added =
-            reactor_.add(clock->fd(), clock.get(), EventMask::READABLE | EventMask::EDGE);
-        if (!clock_added.has_value()) {
-            return clock_added.error();
-        }
         clock_ = std::move(clock);
         return make_ok();
     }
@@ -192,7 +187,6 @@ public:
             acceptor_.reset();
         }
         if (clock_ != nullptr) {
-            (void)reactor_.remove(clock_->fd());
             clock_.reset();
         }
         for (auto& entry : connections_) {

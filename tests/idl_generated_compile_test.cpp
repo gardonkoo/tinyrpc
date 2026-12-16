@@ -15,7 +15,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -183,7 +183,7 @@ TEST(IdlcGeneratedTest, TypedCallOverFramesEndToEnd) {
     EchoServiceImpl service;
     demo::echo::EchoServiceDispatcher dispatcher(service, schema);
 
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::rpc::RpcServer server(reactor);
     const auto registered = server.register_service(
@@ -254,7 +254,7 @@ TEST(IdlcGeneratedTest, InPlaceRegistrationRoundTripsOverFrames) {
     EchoServiceImpl service;
     demo::echo::EchoServiceDispatcher dispatcher(service, schema);
 
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::rpc::RpcServer server(reactor);
     ASSERT_TRUE(dispatcher.register_in_place_with(server).has_value());

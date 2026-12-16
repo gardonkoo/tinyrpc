@@ -17,7 +17,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/load_balancer.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/registry/registry.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -26,7 +26,7 @@
 namespace {
 
 using tinyrpc::Buffer;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::registry::BackendNodeSpec;
@@ -70,7 +70,7 @@ public:
     std::uint16_t port() const noexcept { return server_.port(); }
 
 private:
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     RpcServer server_{reactor_};
     std::thread loop_;
 };

@@ -20,7 +20,7 @@
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
@@ -32,7 +32,7 @@
 namespace {
 
 using tinyrpc::Buffer;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::rpc::ConnectionPool;
@@ -52,7 +52,7 @@ public:
     // dispatches round-robin.
     explicit EchoServer(std::size_t reactors = 1) {
         if (reactors <= 1) {
-            reactor_ = std::make_unique<EpollReactor>();
+            reactor_ = std::make_unique<DefaultReactor>();
             if (!reactor_->open().has_value()) {
                 return;
             }
@@ -106,7 +106,7 @@ public:
     std::uint16_t port() const noexcept { return server_->port(); }
 
 private:
-    std::unique_ptr<EpollReactor> reactor_;
+    std::unique_ptr<DefaultReactor> reactor_;
     std::unique_ptr<RpcServer> server_;
     std::thread loop_;
     bool started_ = false;
@@ -318,7 +318,8 @@ BENCHMARK(bm_unary_echo_reactor_pool)
 bool send_all(int fd, const std::uint8_t* data, std::size_t size) {
     std::size_t offset = 0;
     while (offset < size) {
-        const ssize_t sent = ::send(fd, data + offset, size - offset, MSG_NOSIGNAL);
+        const ssize_t sent =
+            ::send(fd, data + offset, size - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent > 0) {
             offset += static_cast<std::size_t>(sent);
             continue;

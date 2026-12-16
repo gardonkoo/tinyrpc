@@ -22,15 +22,10 @@
 # install without recommends) is stated once, in the action.
 #
 # That apt call is the one place this workflow is tied to its image, and the tie is
-# deliberate rather than accidental. The project is Linux-only: the reactor is epoll,
-# the sockets are POSIX, and conanfile.py refuses a non-Linux `os`, so a macOS or
-# Windows job could only prove that an unsupported platform stays unsupported. The
-# same distribution ships the same packages for arm64, so both Linux architectures are
-# supported and both are built: arm64 is a leg of the `test` matrix rather than a job
-# of its own, so the two architectures are listed side by side and named by the
-# architecture they run on. The image is
-# pinned to ubuntu-24.04 instead of -latest because the checks are measured
-# against the versions it ships (clang 18, clang-tidy 18, iwyu 0.21); moving the
+# deliberate rather than accidental. The Linux jobs use the apt action; macOS runs
+# on its own host image and exercises the kqueue reactor with the same CMake build.
+# The Ubuntu image is pinned to ubuntu-24.04 instead of -latest because the checks are
+# measured against the versions it ships (clang 18, clang-tidy 18, iwyu 0.21); moving the
 # distro or a self-hosted runner breaks every package name here at once, and that is
 # why the names live in one file rather than in twelve jobs.
 #
@@ -318,6 +313,22 @@ jobs:
       - name: Report the compiler cache
         if: always() && needs.changes.outputs.code == 'true'
         run: ccache --show-stats || true
+
+  # macOS runs the kqueue reactor, EVFILT_TIMER and the self-pipe wakeup through the
+  # same CMake build helper as Linux. It has no arm/x86 matrix of its own because
+  # macos-latest is the platform GitHub hosts and Apple clang is the only compiler
+  # that ships with Xcode there.
+  macos:
+    name: macos / clang
+    runs-on: macos-latest
+    timeout-minutes: 40
+    needs: [changes]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build and test
+        if: needs.changes.outputs.code == 'true'
+        run: bash scripts/build.sh --toolchain clang release
 
   # The two Tier 1 Linux distributions build and run the unit suite only. They do
   # not carry the analyser toolchain the Ubuntu 24.04 gates are pinned to, and they

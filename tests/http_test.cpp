@@ -4,7 +4,7 @@
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -26,7 +26,7 @@ namespace {
 
 using tinyrpc::Buffer;
 using tinyrpc::BufferView;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::http::AdminServer;
@@ -174,8 +174,8 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent =
-            ::send(socket->get(), request.data() + offset, request.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
+                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return std::string();
         }
@@ -229,7 +229,7 @@ protected:
         return http_exchange(admin_.port(), request);
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     Registry registry_;
     AdminServer admin_{reactor_, registry_};
     std::thread loop_;
@@ -322,7 +322,7 @@ protected:
         return http_exchange(admin_->port(), request);
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     Registry registry_;
     std::unique_ptr<AdminServer> admin_;
     std::thread loop_;
@@ -366,7 +366,7 @@ TEST_F(AdminServerAuthTest, RejectsConfigWritesWithoutTheToken) {
 }
 
 TEST_F(AdminServerAuthTest, ProtectsHealthWhenConfigured) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     Registry registry;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::http::AdminServerOptions options;
@@ -390,7 +390,7 @@ TEST_F(AdminServerAuthTest, ProtectsHealthWhenConfigured) {
 // Binding beyond the loopback interface is an explicit decision, and it is only
 // allowed once a token is configured.
 TEST(AdminServerPolicyTest, RefusesToBindARemoteAddressByDefault) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     Registry registry;
     ASSERT_TRUE(reactor.open().has_value());
     AdminServer admin(reactor, registry);
@@ -400,7 +400,7 @@ TEST(AdminServerPolicyTest, RefusesToBindARemoteAddressByDefault) {
 }
 
 TEST(AdminServerPolicyTest, RefusesARemoteAddressWithoutAToken) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     Registry registry;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::http::AdminServerOptions options;
@@ -417,7 +417,7 @@ TEST(AdminServerPolicyTest, RefusesARemoteAddressWithoutAToken) {
 
 namespace http_keepalive_test {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::Expected;
 using tinyrpc::FdGuard;
 using tinyrpc::http::HttpMethod;
@@ -428,7 +428,8 @@ using tinyrpc::http::HttpServer;
 bool write_all(int fd, std::string_view data) {
     std::size_t offset = 0;
     while (offset < data.size()) {
-        const ssize_t sent = ::send(fd, data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent =
+            ::send(fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent > 0) {
             offset += static_cast<std::size_t>(sent);
             continue;
@@ -618,7 +619,7 @@ protected:
 
     Expected<FdGuard> connect() { return tinyrpc::connect_tcp("127.0.0.1", server_.port(), 1000); }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     HttpServer server_{reactor_};
     std::thread loop_;
 };
@@ -738,7 +739,7 @@ TEST_F(KeepAliveTest, DisabledKeepAliveRestoresOneShot) {
 
 namespace http_lifecycle_test {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::FdGuard;
 using tinyrpc::http::HttpClient;
@@ -839,7 +840,7 @@ protected:
         std::size_t offset = 0;
         while (offset < request.size()) {
             const ssize_t sent = ::send(socket->get(), request.data() + offset,
-                                        request.size() - offset, MSG_NOSIGNAL);
+                                        request.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent <= 0) {
                 return std::string();
             }
@@ -873,7 +874,7 @@ protected:
         return response;
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     std::unique_ptr<HttpServer> server_;
     std::thread loop_;
 };
@@ -904,7 +905,7 @@ TEST_F(HttpLifecycleTest, FinishesALargeBodyOnceThePeerReads) {
     auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
     ASSERT_TRUE(socket.has_value());
     const std::string request = "GET /big HTTP/1.0\r\n\r\n";
-    ASSERT_EQ(::send(socket->get(), request.data(), request.size(), MSG_NOSIGNAL),
+    ASSERT_EQ(::send(socket->get(), request.data(), request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
 
     // Leave the peer unread long enough for the server's first send to short-write.
@@ -970,7 +971,7 @@ protected:
         }
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     std::unique_ptr<HttpServer> server_;
     std::thread loop_;
 };
@@ -979,7 +980,7 @@ TEST_F(HttpIdleTimeoutTest, ClosesAnIdleKeepAliveConnection) {
     auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
     ASSERT_TRUE(socket.has_value());
     const std::string request = "GET /ok HTTP/1.1\r\n\r\n";
-    ASSERT_EQ(::send(socket->get(), request.data(), request.size(), MSG_NOSIGNAL),
+    ASSERT_EQ(::send(socket->get(), request.data(), request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
 
     // The descriptor is non-blocking, so every read waits for readiness first.

@@ -4,7 +4,7 @@
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
@@ -23,7 +23,7 @@
 
 namespace {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::FdGuard;
 using tinyrpc::http::AdminServer;
@@ -84,7 +84,8 @@ static std::uint16_t listen_loopback(FdGuard& listener_out) {
 void write_raw(int fd, std::string_view data) {
     std::size_t offset = 0;
     while (offset < data.size()) {
-        const ssize_t sent = ::send(fd, data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent =
+            ::send(fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return;
         }
@@ -114,7 +115,7 @@ protected:
         server_.stop();
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     HttpServer server_{reactor_};
     std::thread loop_;
 };
@@ -177,7 +178,7 @@ protected:
         admin_.stop();
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     Registry registry_;
     AdminServer admin_{reactor_, registry_};
     std::thread loop_;
@@ -340,7 +341,7 @@ TEST(HttpClientConnectionTest, RejectsUpgradeResponse) {
 
 namespace http_protocol_edge_test {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::FdGuard;
 using tinyrpc::http::HttpClient;
@@ -418,8 +419,8 @@ private:
         (void)::recv(fd, sink, sizeof(sink), 0);
         std::size_t offset = 0;
         while (offset < reply_.size()) {
-            const ssize_t sent =
-                ::send(fd, reply_.data() + offset, reply_.size() - offset, MSG_NOSIGNAL);
+            const ssize_t sent = ::send(fd, reply_.data() + offset, reply_.size() - offset,
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent <= 0) {
                 break;
             }
@@ -602,8 +603,8 @@ std::string raw_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent =
-            ::send(socket->get(), request.data() + offset, request.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
+                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return std::string();
         }
@@ -663,7 +664,7 @@ protected:
         return raw_exchange(server_.port(), request);
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     HttpServer server_{reactor_};
     std::thread loop_;
 };

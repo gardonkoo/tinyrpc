@@ -2,6 +2,8 @@
 #define TINYRPC_NET_EPOLL_REACTOR_HPP
 
 #include <sys/epoll.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
@@ -9,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <unordered_map>
 #include <utility>
 
 #include "tinyrpc/constants.hpp"
@@ -109,6 +112,45 @@ public:
         return make_ok();
     }
 
+    // Arms a timerfd registered with the epoll instance and owned by it.
+    Expected<void> add_timer(EventHandler* handler, std::uint32_t interval_ms) override {
+        if (!is_open() || handler == nullptr || interval_ms == 0) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        if (timers_.find(handler) != timers_.end()) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        const int fd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (fd < 0) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        FdGuard timer(fd);
+        itimerspec spec{};
+        spec.it_interval.tv_sec = interval_ms / 1000U;
+        spec.it_interval.tv_nsec = static_cast<long>(interval_ms % 1000U) * 1000000L;
+        spec.it_value = spec.it_interval;
+        if (::timerfd_settime(fd, 0, &spec, nullptr) < 0) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        epoll_event event{};
+        event.events = EPOLLIN | EPOLLET;
+        event.data.ptr = handler;
+        if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, fd, &event) < 0) {
+            return ErrorCode::SOCKET_ERROR;
+        }
+        timers_.emplace(handler, std::move(timer));
+        return make_ok();
+    }
+
+    void remove_timer(EventHandler* handler) override {
+        const auto found = timers_.find(handler);
+        if (found == timers_.end()) {
+            return;
+        }
+        (void)::epoll_ctl(epoll_.get(), EPOLL_CTL_DEL, found->second.get(), nullptr);
+        timers_.erase(found);
+    }
+
     // Blocks and dispatches until stop() is called; returns SOCKET_ERROR when
     // epoll_wait() fails for a reason other than EINTR.
     Expected<void> run() override {
@@ -205,9 +247,19 @@ private:
                 continue;
             }
             auto* handler = static_cast<EventHandler*>(events[index].data.ptr);
+            const auto timer = timers_.find(handler);
+            const bool is_timer = timer != timers_.end();
+            if (is_timer) {
+                std::uint64_t expirations = 0;
+                while (::read(timer->second.get(), &expirations, sizeof(expirations)) > 0) {
+                }
+            }
             const std::uint32_t mask = events[index].events;
             if ((mask & (EPOLLERR | EPOLLHUP)) != 0) {
                 handler->handle_error();
+                if (is_timer) {
+                    remove_timer(handler);
+                }
                 continue;
             }
             bool keep = true;
@@ -218,7 +270,11 @@ private:
                 keep = handler->handle_read();
             }
             if (!keep) {
-                (void)remove(handler->fd());
+                if (is_timer) {
+                    remove_timer(handler);
+                } else {
+                    (void)remove(handler->fd());
+                }
             }
         }
     }
@@ -229,6 +285,7 @@ private:
     std::atomic<std::uint64_t> dispatched_{0};
     std::mutex tasks_mutex_;
     std::deque<std::function<void()>> tasks_;
+    std::unordered_map<EventHandler*, FdGuard> timers_;
 };
 
 }  // namespace tinyrpc

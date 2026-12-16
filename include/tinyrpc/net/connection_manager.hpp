@@ -313,11 +313,6 @@ private:
             TINYRPC_LOG_ERROR("failed to create the timer wheel clock");
             return ErrorCode::SOCKET_ERROR;
         }
-        const auto timer_added =
-            reactor_.add(timer->fd(), timer.get(), EventMask::READABLE | EventMask::EDGE);
-        if (!timer_added.has_value()) {
-            return timer_added.error();
-        }
         clock_ = std::move(timer);
         started_ = true;
         wheel_ms_base_ =

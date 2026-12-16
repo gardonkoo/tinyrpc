@@ -10,6 +10,7 @@
 #include <string_view>
 #include <utility>
 
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
@@ -108,7 +109,7 @@ public:
     }
 
     std::ptrdiff_t write(BufferView source) override {
-        return ::send(socket_.get(), source.data(), source.size(), MSG_NOSIGNAL);
+        return ::send(socket_.get(), source.data(), source.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS);
     }
 
     std::ptrdiff_t write_scatter(const BufferView* parts, std::size_t count) override {
@@ -141,7 +142,8 @@ public:
             msghdr message{};
             message.msg_iov = iovecs.data();
             message.msg_iovlen = used;
-            const std::ptrdiff_t sent = ::sendmsg(socket_.get(), &message, MSG_NOSIGNAL);
+            const std::ptrdiff_t sent =
+                ::sendmsg(socket_.get(), &message, tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent < 0) {
                 return total == 0 ? sent : total;
             }

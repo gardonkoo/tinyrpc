@@ -35,7 +35,7 @@ class TinyrpcConan(ConanFile):
     license = "MIT"
     url = "https://github.com/gardonkoo/tinyrpc"
     homepage = "https://github.com/gardonkoo/tinyrpc"
-    topics = ("rpc", "header-only", "cpp17", "epoll", "protobuf-free")
+    topics = ("rpc", "header-only", "cpp17", "epoll", "kqueue", "protobuf-free")
     # static-library, not header-library, because the optional components put archives in
     # the package. The package_id below is what makes the header-only configuration collapse
     # back to a settings-free id, so the default package stays one package per version.
@@ -89,13 +89,14 @@ class TinyrpcConan(ConanFile):
         self.version = f"{parts['MAJOR']}.{parts['MINOR']}.{parts['PATCH']}"
 
     def validate(self):
-        # The reactor is epoll and the sockets are POSIX. Shipping a package for a
-        # platform it cannot build on would only move the failure to the consumer.
-        # C++17 on glibc Linux needs GCC 8+ (Debian 11/12, Ubuntu 22.04 and CentOS
-        # Stream 9 all clear it); CentOS 7 would need devtoolset and is below the floor.
-        if self.settings.os != "Linux":
+        # Linux (epoll) and macOS (kqueue) are supported; both keep the POSIX
+        # socket layer. Shipping a package for a platform it cannot build on
+        # would only move the failure to the consumer. C++17 on glibc Linux needs
+        # GCC 8+ (Debian 11/12, Ubuntu 22.04 and CentOS Stream 9 all clear it);
+        # CentOS 7 would need devtoolset and is below the floor.
+        if self.settings.os not in ("Linux", "Macos"):
             raise ConanInvalidConfiguration(
-                "tinyrpc targets Linux (epoll, POSIX sockets); there is no build for "
+                "tinyrpc targets Linux (epoll) and macOS (kqueue); there is no build for "
                 f"{self.settings.os}"
             )
 

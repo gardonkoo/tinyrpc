@@ -23,7 +23,7 @@
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_options.hpp"
@@ -31,7 +31,7 @@
 
 namespace {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::Expected;
 using tinyrpc::http::AdminServer;
 using tinyrpc::http::AdminServerOptions;
@@ -66,7 +66,7 @@ TEST(HttpTlsTest, CarriesARequestOverEveryProvider) {
     for (std::string_view provider : tinyrpc::tls::available_providers()) {
         SCOPED_TRACE(std::string(provider));
 
-        EpollReactor reactor;
+        DefaultReactor reactor;
         ASSERT_TRUE(reactor.open().has_value());
 
         const auto server_tls = server_context(files, provider);
@@ -109,7 +109,7 @@ TEST(HttpTlsTest, ReusesAConnectionAcrossRequests) {
     for (std::string_view provider : tinyrpc::tls::available_providers()) {
         SCOPED_TRACE(std::string(provider));
 
-        EpollReactor reactor;
+        DefaultReactor reactor;
         ASSERT_TRUE(reactor.open().has_value());
 
         const auto server_tls = server_context(files, provider);
@@ -147,7 +147,7 @@ TEST(AdminTlsTest, ServesReadinessOverEveryProvider) {
     for (std::string_view provider : tinyrpc::tls::available_providers()) {
         SCOPED_TRACE(std::string(provider));
 
-        EpollReactor reactor;
+        DefaultReactor reactor;
         ASSERT_TRUE(reactor.open().has_value());
         Registry registry;
 
@@ -181,7 +181,7 @@ TEST(AdminTlsTest, RefusesAPlaintextClient) {
     tinyrpc::test::CertificateFiles files;
     ASSERT_TRUE(files.ok());
 
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     Registry registry;
 

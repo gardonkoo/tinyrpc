@@ -5,7 +5,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -26,7 +26,7 @@ namespace {
 
 using tinyrpc::Buffer;
 using tinyrpc::BufferView;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::rpc::RpcChannel;
@@ -111,7 +111,7 @@ protected:
     EchoStreamService echo_;
     // What the handler saw when it was woken by something other than a message.
     std::atomic<ErrorCode> observed_{ErrorCode::OK};
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     std::unique_ptr<RpcServer> server_;
     std::thread loop_;
 };
@@ -477,7 +477,7 @@ protected:
     std::uint16_t port() const { return server_->port(); }
 
     EchoStreamService echo_;
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     std::unique_ptr<RpcServer> server_;
     std::thread loop_;
 };

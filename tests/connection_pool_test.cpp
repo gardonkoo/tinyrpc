@@ -9,7 +9,7 @@
 #include <gtest/gtest.h>
 
 #include "tinyrpc/error_code.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -17,7 +17,7 @@
 namespace {
 
 using tinyrpc::Buffer;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::rpc::ConnectionPool;
@@ -57,7 +57,7 @@ protected:
         return buffer;
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     RpcServer server_{reactor_};
     std::thread loop_;
 };

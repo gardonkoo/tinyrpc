@@ -124,11 +124,6 @@ public:
         if (!clock->valid()) {
             return ErrorCode::SOCKET_ERROR;
         }
-        const auto clock_added =
-            reactor_.add(clock->fd(), clock.get(), EventMask::READABLE | EventMask::EDGE);
-        if (!clock_added.has_value()) {
-            return clock_added.error();
-        }
         clock_ = std::move(clock);
         wheel_ms_base_ = steady_now_ms();
         return make_ok();

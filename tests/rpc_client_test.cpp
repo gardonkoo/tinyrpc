@@ -12,7 +12,7 @@
 #include "collecting_exporter.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/error_code.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/trace/span.hpp"
@@ -22,7 +22,7 @@
 namespace {
 
 using tinyrpc::Buffer;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::rpc::ConnectionBudget;
@@ -60,7 +60,7 @@ protected:
         server_.stop();
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     RpcServer server_{reactor_};
     std::thread loop_;
 };

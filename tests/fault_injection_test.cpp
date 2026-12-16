@@ -53,7 +53,8 @@ struct PeerFrame {
 bool write_all(int fd, BufferView data) {
     std::size_t offset = 0;
     while (offset < data.size()) {
-        const ssize_t sent = ::send(fd, data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent =
+            ::send(fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return false;
         }

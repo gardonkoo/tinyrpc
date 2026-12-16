@@ -16,7 +16,7 @@
 
 #include <gtest/gtest.h>
 
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -24,7 +24,7 @@
 namespace {
 
 using tinyrpc::Buffer;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::Expected;
 using tinyrpc::http::HttpRequest;
 using tinyrpc::http::HttpResponse;
@@ -51,8 +51,8 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent =
-            ::send(socket->get(), request.data() + offset, request.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
+                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return std::string();
         }
@@ -157,7 +157,7 @@ TEST(GracefulShutdownTest, RpcShutdownIsIdempotent) {
 }
 
 TEST(GracefulShutdownTest, HttpDrainsSlowResponseAndThenRejects) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     HttpServer http(reactor);
     http.route(tinyrpc::http::HttpMethod::GET, "/slow", [](const HttpRequest&) {
