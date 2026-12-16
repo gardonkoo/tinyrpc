@@ -95,6 +95,8 @@ Expected<void> encode_message_internal(const DynamicMessage& message, Buffer& ou
 Expected<void> validate_required_internal(const DynamicMessage& message, std::size_t depth);
 Expected<void> decode_message_internal(BufferView input, DynamicMessage& message,
                                        std::size_t depth);
+Expected<void> decode_fields_internal(BufferView& remaining, DynamicMessage& message,
+                                      std::size_t depth, std::uint32_t group_end_number);
 
 // Compares two map key values according to the key scalar type.
 inline bool map_key_equal(const FieldValue& left, const FieldValue& right,
@@ -175,6 +177,65 @@ inline void clear_oneof_siblings(const MessageDescriptor& descriptor, DynamicMes
             sibling->clear();
         }
     }
+}
+
+// Wire type a concrete field uses. Group fields travel as START_GROUP/END_GROUP
+// even though their FieldType is MESSAGE.
+inline WireType field_wire_type(const FieldDescriptor& field) noexcept {
+    return field.is_group ? WireType::START_GROUP : wire_type_of(field.type);
+}
+
+// Proto3 implicit-presence fields omit their zero value from the wire.
+inline bool is_default_value(const FieldDescriptor& field, const FieldValue& value) noexcept {
+    switch (field.type) {
+        case FieldType::BOOL:
+            return !value.as_bool();
+        case FieldType::INT32:
+        case FieldType::INT64:
+        case FieldType::SINT32:
+        case FieldType::SINT64:
+        case FieldType::SFIXED32:
+        case FieldType::SFIXED64:
+        case FieldType::ENUM:
+            return value.as_int64() == 0;
+        case FieldType::UINT32:
+        case FieldType::UINT64:
+        case FieldType::FIXED32:
+        case FieldType::FIXED64:
+            return value.as_uint64() == 0;
+        case FieldType::FLOAT:
+        case FieldType::DOUBLE:
+            return value.as_double() == 0.0;
+        case FieldType::STRING:
+        case FieldType::BYTES:
+            return value.as_string().empty();
+        case FieldType::MESSAGE:
+        case FieldType::MAP:
+            return value.message() == nullptr;
+    }
+    return false;
+}
+
+// Appends one nested message payload using LEN or group framing.
+inline Expected<void> append_nested(const FieldDescriptor& field, const DynamicMessage& nested,
+                                    Buffer& output, std::size_t depth) {
+    if (field.is_group) {
+        append_tag(field.number, WireType::START_GROUP, output);
+        const Expected<void> encoded = encode_message_internal(nested, output, depth + 1);
+        if (!encoded) {
+            return encoded.error();
+        }
+        append_tag(field.number, WireType::END_GROUP, output);
+        return make_ok();
+    }
+    Buffer encoded;
+    const Expected<void> result = encode_message_internal(nested, encoded, depth + 1);
+    if (!result) {
+        return result.error();
+    }
+    append_tag(field.number, WireType::LENGTH_DELIMITED, output);
+    codec::append_length_prefixed(encoded.view(), output);
+    return make_ok();
 }
 
 // Appends the raw value of one field occurrence, without its tag.
@@ -354,6 +415,20 @@ inline Expected<void> encode_message_internal(const DynamicMessage& message, Buf
                 continue;
             }
 
+            if (field.type == FieldType::MESSAGE) {
+                for (std::size_t element = 0; element < count; ++element) {
+                    const DynamicMessage* nested = value.element(element).message();
+                    if (nested == nullptr) {
+                        return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+                    }
+                    const Expected<void> appended = append_nested(field, *nested, output, depth);
+                    if (!appended) {
+                        return appended.error();
+                    }
+                }
+                continue;
+            }
+
             for (std::size_t element = 0; element < count; ++element) {
                 append_tag(field.number, wire_type_of(field.type), output);
                 const Expected<void> appended =
@@ -368,11 +443,28 @@ inline Expected<void> encode_message_internal(const DynamicMessage& message, Buf
         if (!value.has_value()) {
             continue;
         }
+        if (!field.explicit_presence && is_default_value(field, value)) {
+            continue;
+        }
+        if (field.type == FieldType::MESSAGE) {
+            const DynamicMessage* nested = value.message();
+            if (nested == nullptr) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            const Expected<void> appended = append_nested(field, *nested, output, depth);
+            if (!appended) {
+                return appended.error();
+            }
+            continue;
+        }
         append_tag(field.number, wire_type_of(field.type), output);
         const Expected<void> appended = append_scalar(field, value, output, depth);
         if (!appended) {
             return appended.error();
         }
+    }
+    for (const std::string& raw : message.unknown_fields()) {
+        output.append(raw.data(), raw.size());
     }
     return make_ok();
 }
@@ -464,7 +556,37 @@ inline Expected<void> read_fixed64_value(BufferView& input, std::uint64_t& value
     return make_ok();
 }
 
-inline Expected<void> skip_field(WireType wire, BufferView& input) {
+inline Expected<void> skip_field(WireType wire, BufferView& input, std::size_t depth = 0,
+                                 std::uint32_t group_number = 0);
+
+// Converts the three low tag bits to a WireType; false for reserved wire values 6/7.
+inline bool wire_type_from_tag(std::uint8_t raw_wire, WireType& wire) noexcept {
+    switch (raw_wire) {
+        case 0:
+            wire = WireType::VARINT;
+            return true;
+        case 1:
+            wire = WireType::FIXED64;
+            return true;
+        case 2:
+            wire = WireType::LENGTH_DELIMITED;
+            return true;
+        case 3:
+            wire = WireType::START_GROUP;
+            return true;
+        case 4:
+            wire = WireType::END_GROUP;
+            return true;
+        case 5:
+            wire = WireType::FIXED32;
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline Expected<void> skip_field(WireType wire, BufferView& input, std::size_t depth,
+                                 std::uint32_t group_number) {
     switch (wire) {
         case WireType::VARINT: {
             std::uint64_t ignored = 0;
@@ -492,6 +614,45 @@ inline Expected<void> skip_field(WireType wire, BufferView& input) {
             input = input.drop(consumed.value());
             return make_ok();
         }
+        case WireType::START_GROUP: {
+            if (depth + 1 > MESSAGE_MAX_NESTING_DEPTH) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            while (true) {
+                if (input.empty()) {
+                    return ErrorCode::TRUNCATED;
+                }
+                std::uint64_t tag = 0;
+                const Expected<std::size_t> consumed = codec::decode_varint(input, tag);
+                if (!consumed) {
+                    return consumed.error();
+                }
+                input = input.drop(consumed.value());
+                const std::uint32_t number = static_cast<std::uint32_t>(tag >> 3U);
+                if (number == 0 || number > MESSAGE_MAX_FIELD_NUMBER) {
+                    return ErrorCode::MESSAGE_INVALID_TAG;
+                }
+                const std::uint8_t raw_wire = static_cast<std::uint8_t>(tag & 0x07U);
+                if (raw_wire == 4) {
+                    return (group_number == 0 || number == group_number)
+                               ? make_ok()
+                               : ErrorCode::MESSAGE_INVALID_WIRE_TYPE;
+                }
+                WireType nested_wire = WireType::VARINT;
+                if (!wire_type_from_tag(raw_wire, nested_wire)) {
+                    return ErrorCode::MESSAGE_INVALID_WIRE_TYPE;
+                }
+                const std::uint32_t nested_group =
+                    nested_wire == WireType::START_GROUP ? number : 0;
+                const Expected<void> skipped =
+                    skip_field(nested_wire, input, depth + 1, nested_group);
+                if (!skipped) {
+                    return skipped.error();
+                }
+            }
+        }
+        case WireType::END_GROUP:
+            return ErrorCode::MESSAGE_INVALID_WIRE_TYPE;
     }
     return ErrorCode::MESSAGE_INVALID_WIRE_TYPE;
 }
@@ -681,8 +842,8 @@ inline Expected<void> read_value(const FieldDescriptor& field, BufferView& input
     return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
 }
 
-inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& message,
-                                              std::size_t depth) {
+inline Expected<void> decode_fields_internal(BufferView& remaining, DynamicMessage& message,
+                                             std::size_t depth, std::uint32_t group_end_number) {
     if (depth > MESSAGE_MAX_NESTING_DEPTH) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
@@ -691,8 +852,8 @@ inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& 
         return ErrorCode::INVALID_ARGUMENT;
     }
 
-    BufferView remaining = input;
     while (!remaining.empty()) {
+        const BufferView occurrence = remaining;
         std::uint64_t tag = 0;
         const Expected<std::size_t> consumed = codec::decode_varint(remaining, tag);
         if (!consumed) {
@@ -706,31 +867,30 @@ inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& 
         }
 
         const std::uint8_t raw_wire = static_cast<std::uint8_t>(tag & 0x07U);
+        if (raw_wire == 4) {
+            if (group_end_number != 0 && number == group_end_number) {
+                return make_ok();
+            }
+            return ErrorCode::MESSAGE_INVALID_WIRE_TYPE;
+        }
         WireType wire = WireType::VARINT;
-        switch (raw_wire) {
-            case 0:
-                wire = WireType::VARINT;
-                break;
-            case 1:
-                wire = WireType::FIXED64;
-                break;
-            case 2:
-                wire = WireType::LENGTH_DELIMITED;
-                break;
-            case 5:
-                wire = WireType::FIXED32;
-                break;
-            default:
-                return ErrorCode::MESSAGE_INVALID_WIRE_TYPE;
+        if (!wire_type_from_tag(raw_wire, wire)) {
+            return ErrorCode::MESSAGE_INVALID_WIRE_TYPE;
         }
 
         const FieldDescriptor* field = descriptor->find_field(number);
         if (field == nullptr) {
-            const Expected<void> skipped = skip_field(wire, remaining);
+            const Expected<void> skipped = skip_field(wire, remaining, depth, number);
             if (!skipped) {
                 return skipped.error();
             }
+            const std::size_t raw_size = occurrence.size() - remaining.size();
+            message.add_unknown_field(
+                std::string(reinterpret_cast<const char*>(occurrence.data()), raw_size));
             continue;
+        }
+        if (wire == WireType::START_GROUP && !field->is_group) {
+            return ErrorCode::MESSAGE_INVALID_WIRE_TYPE;
         }
         if (field->type == FieldType::MESSAGE && field->message_type == nullptr) {
             return ErrorCode::INVALID_ARGUMENT;
@@ -742,6 +902,9 @@ inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& 
         }
 
         if (field->type == FieldType::MAP) {
+            if (wire != WireType::LENGTH_DELIMITED) {
+                return ErrorCode::MESSAGE_WIRE_TYPE_MISMATCH;
+            }
             if (depth + 1 > MESSAGE_MAX_NESTING_DEPTH) {
                 return ErrorCode::LIMIT_EXCEEDED;
             }
@@ -749,12 +912,12 @@ inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& 
                 return ErrorCode::INVALID_ARGUMENT;
             }
             BufferView encoded;
-            const Expected<std::size_t> consumed =
+            const Expected<std::size_t> consumed_length =
                 codec::decode_length_prefixed(remaining, RPC_FRAME_MAX_PAYLOAD_SIZE, encoded);
-            if (!consumed) {
-                return consumed.error();
+            if (!consumed_length) {
+                return consumed_length.error();
             }
-            remaining = remaining.drop(consumed.value());
+            remaining = remaining.drop(consumed_length.value());
 
             auto nested = std::make_unique<DynamicMessage>(field->message_type);
             const Expected<void> decoded = decode_message_internal(encoded, *nested, depth + 1);
@@ -792,6 +955,37 @@ inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& 
             continue;
         }
 
+        if (field->is_group) {
+            if (wire != WireType::START_GROUP) {
+                return ErrorCode::MESSAGE_WIRE_TYPE_MISMATCH;
+            }
+            if (depth + 1 > MESSAGE_MAX_NESTING_DEPTH) {
+                return ErrorCode::LIMIT_EXCEEDED;
+            }
+            auto nested = std::make_unique<DynamicMessage>(field->message_type);
+            const Expected<void> decoded =
+                decode_fields_internal(remaining, *nested, depth + 1, field->number);
+            if (!decoded) {
+                return decoded.error();
+            }
+            if (field->label == FieldLabel::REPEATED) {
+                if (target->element_count() >= MESSAGE_MAX_REPEATED_ELEMENTS) {
+                    return ErrorCode::LIMIT_EXCEEDED;
+                }
+                FieldValue element;
+                element.set_message(std::move(nested));
+                target->add_element(std::move(element));
+                continue;
+            }
+            if (!field->oneof_name.empty()) {
+                clear_oneof_siblings(*descriptor, message, *field);
+            }
+            FieldValue value;
+            value.set_message(std::move(nested));
+            *target = std::move(value);
+            continue;
+        }
+
         if (wire != wire_type_of(field->type)) {
             return ErrorCode::MESSAGE_WIRE_TYPE_MISMATCH;
         }
@@ -819,7 +1013,16 @@ inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& 
         }
         *target = std::move(value);
     }
+    if (group_end_number != 0) {
+        return ErrorCode::TRUNCATED;
+    }
     return make_ok();
+}
+
+inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& message,
+                                              std::size_t depth) {
+    BufferView remaining = input;
+    return decode_fields_internal(remaining, message, depth, 0);
 }
 
 }  // namespace detail

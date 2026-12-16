@@ -228,7 +228,9 @@ endif()
 #so it can never disagree with what is compiled.
 set(TINYRPC_CORE_SOURCES
     src/config/ini.cpp
-    src/config/json.cpp)
+    src/config/json.cpp
+    src/idl/loader.cpp
+    src/idl/parser.cpp)
 
 if(TINYRPC_HEADER_ONLY)
     add_library(tinyrpc INTERFACE)

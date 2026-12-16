@@ -91,6 +91,11 @@ enum class ErrorCode : std::uint16_t {
     // An import could not be resolved: the loader refused the path, the chain is a cycle,
     // or the document carries imports and the call provided no loader.
     IDL_IMPORT_FAILED = 149,
+    // Two enum values share a number without `option allow_alias = true;`. Kept apart
+    // from IDL_DUPLICATE_SYMBOL, which is about two values sharing a name.
+    IDL_DUPLICATE_ENUM_VALUE = 150,
+    // The first proto3 enum value is not zero.
+    IDL_INVALID_ENUM_VALUE = 151,
 
     // Async logger errors.
     LOG_SINK_OPEN_FAILED = 160,
@@ -261,6 +266,10 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "IDL_RESERVED_CONFLICT";
         case ErrorCode::IDL_IMPORT_FAILED:
             return "IDL_IMPORT_FAILED";
+        case ErrorCode::IDL_DUPLICATE_ENUM_VALUE:
+            return "IDL_DUPLICATE_ENUM_VALUE";
+        case ErrorCode::IDL_INVALID_ENUM_VALUE:
+            return "IDL_INVALID_ENUM_VALUE";
         case ErrorCode::HTTP_CONNECTION_REFUSED:
             return "HTTP_CONNECTION_REFUSED";
         case ErrorCode::HTTP_PROTOCOL_UNSUPPORTED:
