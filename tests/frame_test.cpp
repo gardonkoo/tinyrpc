@@ -1041,9 +1041,13 @@ std::vector<std::uint8_t> raw_cancel(std::uint8_t flags, const std::vector<std::
     header.request_id = 11;
     header.flags = flags;
     header.frame_size = static_cast<std::uint32_t>(RPC_FRAME_HEADER_SIZE + body.size());
-    std::vector<std::uint8_t> wire(RPC_FRAME_HEADER_SIZE);
+    std::vector<std::uint8_t> wire(RPC_FRAME_HEADER_SIZE + static_cast<std::size_t>(body.size()));
     encode_frame_header(header, wire.data());
-    wire.insert(wire.end(), body.begin(), body.end());
+    if (!body.empty()) {
+        std::copy(body.begin(), body.end(),
+                  wire.begin() + static_cast<std::vector<std::uint8_t>::difference_type>(
+                                     RPC_FRAME_HEADER_SIZE));
+    }
     return wire;
 }
 

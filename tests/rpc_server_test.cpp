@@ -1894,6 +1894,33 @@ TEST(RpcServerInterceptorTest, RefusesWithoutACredentialAndAcceptsWithOne) {
     server.stop();
 }
 
+TEST(RpcServerFacadeTest, IntrospectsServicesAndManagesWorkers) {
+    RpcServer::Options options;
+    options.worker_count = 2;
+    RpcServer server(1, options);
+    EXPECT_TRUE(server.service_names().empty());
+    ASSERT_TRUE(
+        server
+            .register_mixed_service(
+                "Mixed",
+                [](std::string_view, tinyrpc::BufferView request, Buffer& out) -> Expected<void> {
+                    out.append(request);
+                    return tinyrpc::make_ok();
+                },
+                [](RpcServer::ServerStream stream) { (void)stream.finish(); })
+            .has_value());
+    const std::vector<std::string> names = server.service_names();
+    ASSERT_EQ(names.size(), 1U);
+    EXPECT_EQ(names[0], "Mixed");
+    EXPECT_TRUE(server.validate_service_workers().has_value());
+    EXPECT_TRUE(server.start_service_pools().has_value());
+    EXPECT_TRUE(server.start_workers().has_value());
+    EXPECT_NE(server.workers_for("Mixed"), nullptr);
+    EXPECT_NE(server.connections(), nullptr);
+    tinyrpc::metrics::Registry registry;
+    server.publish_pool_metrics(registry);
+}
+
 // Capacity of zero is the smallest case of "the link refuses before the handler runs",
 // and it is deterministic: no thread scheduling can make it pass by accident.
 TEST(RpcServerInterceptorTest, RefusesACallTheLimitLinkHasNoCapacityFor) {

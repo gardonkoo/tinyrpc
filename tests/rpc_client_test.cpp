@@ -112,6 +112,26 @@ private:
     bool ready_ = false;
 };
 
+TEST_F(RpcClientTest, ExposesTraceContextAndClockHelpers) {
+    RpcClient client;
+    EXPECT_FALSE(client.tracing());
+    auto exporter = std::make_shared<tinyrpc::testing::CollectingExporter>();
+    client.set_trace_pipeline(std::make_shared<tinyrpc::trace::AlwaysOnSampler>(), exporter);
+    EXPECT_TRUE(client.tracing());
+
+    tinyrpc::codec::FrameMetadata metadata;
+    metadata.trace_id = tinyrpc::codec::TraceId{};
+    metadata.trace_id->fill(0x3A);
+    metadata.span_id = 0x44ULL;
+    client.set_trace_context(metadata);
+    client.clear_trace_context();
+    client.set_trace_context(metadata.trace_id.value());
+
+    const RpcClient& view = client;
+    EXPECT_EQ(view.balancer().node_count(), 0U);
+    EXPECT_GT(RpcClient::now_millis(), 0U);
+}
+
 TEST_F(RpcClientTest, CallsThroughTheGovernanceChain) {
     RpcClient client;
     ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());

@@ -1,8 +1,10 @@
+#include "tinyrpc/audit/audit_log.hpp"
 #include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/compress/zstd_compressor.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
@@ -14,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -146,6 +149,68 @@ TEST_F(RpcStreamTest, AnswersEveryMessageOfAStream) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_EQ(echo_.finished(), 1);
+}
+
+TEST_F(RpcStreamTest, PublishesStreamMetricsAndAuditWhenTheStreamEnds) {
+    tinyrpc::metrics::Registry registry;
+    std::mutex records_mutex;
+    std::vector<tinyrpc::audit::Record> records;
+    server_->set_metrics(&registry);
+    server_->set_stream_audit_sink(
+        [&records, &records_mutex](const tinyrpc::audit::Record& record) {
+            std::lock_guard<std::mutex> lock(records_mutex);
+            records.push_back(record);
+        });
+
+    RpcChannel channel("127.0.0.1", port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Echo", "Chat");
+    ASSERT_TRUE(opened.has_value());
+    RpcChannel::Stream stream = std::move(opened.value());
+    Buffer payload;
+    payload.append(std::string_view("one"));
+    ASSERT_TRUE(stream.send(payload.view()).has_value());
+    Buffer answer;
+    ASSERT_TRUE(stream.recv(answer).has_value());
+    ASSERT_TRUE(stream.finish().has_value());
+    ASSERT_TRUE(stream.recv(answer).has_value());
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        bool recorded = false;
+        {
+            std::lock_guard<std::mutex> lock(records_mutex);
+            recorded = !records.empty();
+        }
+        if (recorded && echo_.finished() == 1) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    server_->set_metrics(nullptr);
+    const std::string rendered = registry.render();
+    std::vector<tinyrpc::audit::Record> observed;
+    {
+        std::lock_guard<std::mutex> lock(records_mutex);
+        observed = records;
+    }
+    server_->set_stream_audit_sink(tinyrpc::audit::Sink{});
+    ASSERT_EQ(observed.size(), 1U);
+    EXPECT_EQ(observed[0].service, "Echo");
+    EXPECT_EQ(observed[0].method, "Chat");
+    EXPECT_EQ(observed[0].outcome, ErrorCode::OK);
+    EXPECT_NE(observed[0].detail.find("msgs_in=1"), std::string::npos);
+    EXPECT_NE(observed[0].detail.find("msgs_out=1"), std::string::npos);
+    const std::string endpoint = "127.0.0.1:" + std::to_string(port());
+    EXPECT_NE(rendered.find("tinyrpc_rpc_active_streams{endpoint=\"" + endpoint + "\"} 0"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_stream_seconds_count{endpoint=\"" + endpoint + "\"} 1"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_stream_messages_total{direction=\"in\",method=\"Chat\","
+                            "service=\"Echo\"} 1"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_stream_messages_total{direction=\"out\",method=\"Chat\","
+                            "service=\"Echo\"} 1"),
+              std::string::npos);
 }
 
 TEST_F(RpcStreamTest, SendsTheStartPayloadAsTheFirstMessage) {
