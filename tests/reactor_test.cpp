@@ -16,6 +16,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/wakeup.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace {
@@ -24,6 +25,7 @@ using tinyrpc::EpollReactor;
 using tinyrpc::EventHandler;
 using tinyrpc::EventMask;
 using tinyrpc::FdGuard;
+using tinyrpc::Wakeup;
 
 // Echoes everything it reads back to the peer; used to exercise epoll ET.
 class EchoConnection : public EventHandler {
@@ -110,6 +112,24 @@ private:
     FdGuard listener_;
     std::vector<std::unique_ptr<EchoConnection>> connections_;
 };
+
+TEST(WakeupTest, NotifyDrainsOnce) {
+    Wakeup wakeup;
+    EXPECT_FALSE(wakeup.valid());
+    EXPECT_FALSE(wakeup.drain());
+    wakeup.notify();  // no descriptor yet: a no-op
+    ASSERT_TRUE(wakeup.open());
+    EXPECT_TRUE(wakeup.open());  // idempotent
+    EXPECT_TRUE(wakeup.valid());
+    EXPECT_GE(wakeup.fd(), 0);
+    EXPECT_FALSE(wakeup.drain());
+    wakeup.notify();
+    wakeup.notify();
+    EXPECT_TRUE(wakeup.drain());
+    EXPECT_FALSE(wakeup.drain());
+    wakeup.reset();
+    EXPECT_FALSE(wakeup.valid());
+}
 
 TEST(ReactorTest, OpensDescriptors) {
     EpollReactor reactor;

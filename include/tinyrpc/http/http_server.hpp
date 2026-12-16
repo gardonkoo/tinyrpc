@@ -2,7 +2,6 @@
 #define TINYRPC_HTTP_HTTP_SERVER_HPP
 
 #include <sys/socket.h>
-#include <sys/timerfd.h>
 #include <time.h>
 
 #include <atomic>
@@ -21,6 +20,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -29,54 +29,6 @@
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc::http {
-
-// Periodic timerfd that clocks the timing wheel; one tick per advance.
-class HttpPeriodicTimer : public EventHandler {
-public:
-    HttpPeriodicTimer(Reactor& reactor, std::uint32_t interval_ms, std::function<void()> on_tick)
-        : reactor_(reactor), on_tick_(std::move(on_tick)) {
-        fd_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
-        if (!fd_.valid()) {
-            return;
-        }
-        itimerspec spec{};
-        spec.it_interval.tv_sec = interval_ms / 1000U;
-        spec.it_interval.tv_nsec = static_cast<long>(interval_ms % 1000U) * 1000000L;
-        spec.it_value = spec.it_interval;
-        if (::timerfd_settime(fd_.get(), 0, &spec, nullptr) < 0) {
-            fd_.reset();
-        }
-    }
-
-    ~HttpPeriodicTimer() override {
-        if (fd_.valid()) {
-            (void)reactor_.remove(fd_.get());
-        }
-    }
-
-    bool valid() const noexcept { return fd_.valid(); }
-
-    bool handle_read() override {
-        std::uint64_t expirations = 0;
-        const ssize_t ignored = ::read(fd_.get(), &expirations, sizeof(expirations));
-        (void)ignored;
-        if (on_tick_) {
-            on_tick_();
-        }
-        return true;
-    }
-
-    bool handle_write() override { return true; }
-
-    void handle_error() override { (void)reactor_.remove(fd_.get()); }
-
-    int fd() const override { return fd_.get(); }
-
-private:
-    Reactor& reactor_;
-    FdGuard fd_;
-    std::function<void()> on_tick_;
-};
 
 // Minimal HTTP/1.x server for the admin interface: GET / POST only, no inbound
 // chunked request bodies. Requests are parsed incrementally and bounded by the
@@ -167,8 +119,8 @@ public:
         if (clock_ != nullptr) {
             return make_ok();
         }
-        auto clock = std::make_unique<HttpPeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS,
-                                                         [this] { wheel_.advance(now_ms()); });
+        auto clock = std::make_unique<PeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS,
+                                                     [this] { wheel_.advance(now_ms()); });
         if (!clock->valid()) {
             return ErrorCode::SOCKET_ERROR;
         }
@@ -663,7 +615,7 @@ private:
 
     Reactor& reactor_;
     std::unique_ptr<Acceptor> acceptor_;
-    std::unique_ptr<HttpPeriodicTimer> clock_;
+    std::unique_ptr<PeriodicTimer> clock_;
     TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};
     std::uint64_t wheel_ms_base_ = 0;
     std::uint16_t port_ = 0;
