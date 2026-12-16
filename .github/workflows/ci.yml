@@ -23,7 +23,9 @@
 #
 # That apt call is the one place this workflow is tied to its image, and the tie is
 # deliberate rather than accidental. The Linux jobs use the apt action; macOS runs
-# on its own host image and exercises the kqueue reactor with the same CMake build.
+# on its own host image, while FreeBSD and Solaris run in their own VMs, so every
+# operating-system leg exercises the backend its target actually selects: epoll on
+# Linux, kqueue on Apple/BSD, and poll on Solaris.
 # The Ubuntu image is pinned to ubuntu-24.04 instead of -latest because the checks are
 # measured against the versions it ships (clang 18, clang-tidy 18, iwyu 0.21); moving the
 # distro or a self-hosted runner breaks every package name here at once, and that is
@@ -329,6 +331,62 @@ jobs:
       - name: Build and test
         if: needs.changes.outputs.code == 'true'
         run: bash scripts/build.sh --toolchain clang release
+
+  # Solaris is the CI leg for the generic POSIX poll reactor: it is a Unix
+  # system with neither epoll nor kqueue, so DefaultReactor selects PollReactor.
+  # Like FreeBSD it runs the distribution's own image in a VM, which is the
+  # libc, headers and compiler a Solaris user has rather than an Ubuntu
+  # cross-build or a forced compile-time override.
+  solaris:
+    name: solaris / gcc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    needs: [changes]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build and test in Solaris
+        if: needs.changes.outputs.code == 'true'
+        uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7 # v1
+        with:
+          release: "11.4-gcc"
+          run: |
+            # zlib's upstream CMake also defines an unused shared target with a
+            # GNU version script that Solaris ld cannot consume. Build only the
+            # test executable so the static zlib archive is linked and the
+            # shared libz.so target is never built.
+            cmake -S . -B build/solaris -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DTINYRPC_BUILD_TESTS=ON \
+              -DTINYRPC_BUILD_IDLC=OFF
+            cmake --build build/solaris --target tinyrpc_tests tinyrpc_conformance
+            ctest --test-dir build/solaris --output-on-failure --parallel "$(psrinfo | wc -l)"
+
+  # FreeBSD is the BSD CI representative; macOS is the other kqueue leg. The VM
+  # action runs the distribution's own image, so the libc, headers and clang are
+  # the ones a FreeBSD user has rather than an Ubuntu cross-build.
+  freebsd:
+    name: freebsd / clang
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    needs: [changes]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build and test in FreeBSD
+        if: needs.changes.outputs.code == 'true'
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y cmake ninja
+          run: |
+            cmake -S . -B build/freebsd -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DTINYRPC_BUILD_TESTS=ON \
+              -DTINYRPC_BUILD_IDLC=OFF
+            cmake --build build/freebsd -j "$(sysctl -n hw.ncpu)"
+            ctest --test-dir build/freebsd --output-on-failure --parallel "$(sysctl -n hw.ncpu)"
 
   # The two Tier 1 Linux distributions build and run the unit suite only. They do
   # not carry the analyser toolchain the Ubuntu 24.04 gates are pinned to, and they

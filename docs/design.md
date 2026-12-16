@@ -73,8 +73,9 @@ backpressure, the write backlog and the timer wheel are untouched by it.
   byte ranges and returns `Expected`.
 - The `net/` layer owns all file descriptors and reactor state. `rpc/` and
   `http/` build on top of it; they do not call syscalls directly.
-- Net, RPC and HTTP run on Linux (epoll) and macOS (kqueue); the reactor selects
-  the platform backend behind `net/default_reactor.hpp`.
+- Net, RPC and HTTP run on Linux (epoll), macOS/BSD (kqueue), and other POSIX
+  Unix systems (poll); the reactor selects the platform backend behind
+  `net/default_reactor.hpp`.
 - No layer includes a sibling in the same row unless explicitly listed
   above.
 
@@ -82,17 +83,21 @@ backpressure, the write backlog and the timer wheel are untouched by it.
 
 ### 2.1 Reactor
 
-`DefaultReactor` selects `EpollReactor` on Linux and `KqueueReactor` on macOS.
-Both are single-threaded event loops:
+`DefaultReactor` selects `EpollReactor` on Linux, `KqueueReactor` on macOS and
+BSD, and `PollReactor` on other POSIX Unix systems. All three are single-threaded
+event loops:
 
-- One reactor belongs to one IO thread. `run()` blocks on `epoll_wait()` or
-  `kevent()` (edge triggered, up to `REACTOR_MAX_EVENT_COUNT = 256` events per
-  wait, `REACTOR_POLL_TIMEOUT_MS = 100` ms poll timeout) and dispatches every
-  ready descriptor on that thread.
+- One reactor belongs to one IO thread. `run()` blocks on `epoll_wait()`,
+  `kevent()` or `poll()` (edge triggered, up to
+  `REACTOR_MAX_EVENT_COUNT = 256` events per wait,
+  `REACTOR_POLL_TIMEOUT_MS = 100` ms poll timeout) and dispatches every ready
+  descriptor on that thread. `PollReactor` uses level-triggered readiness for
+  `READABLE` (handlers drain to EAGAIN) and latches write/hangup readiness until
+  `modify()` re-arms it, so a suspended connection does not spin.
 - `add()` / `modify()` / `remove()` must be called on the reactor thread.
   Only `stop()` may be called from another thread: it flips the atomic
   running flag and wakes the loop through the platform `Wakeup` descriptor
-  (`eventfd` on Linux, a self-pipe on macOS).
+  (`eventfd` on Linux, a self-pipe on macOS, BSD and other POSIX systems).
 - Event handlers return `false` to have the reactor unregister the
   descriptor; the owner then destroys the handler and closes the socket.
   A handler must not delete itself from inside a callback.

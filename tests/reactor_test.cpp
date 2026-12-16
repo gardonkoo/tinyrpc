@@ -28,6 +28,19 @@ using tinyrpc::EventMask;
 using tinyrpc::FdGuard;
 using tinyrpc::Wakeup;
 
+bool wait_readable(int fd, int timeout_ms) {
+    pollfd item{};
+    item.fd = fd;
+    item.events = POLLIN;
+    for (;;) {
+        const int ready = ::poll(&item, 1, timeout_ms);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        return ready > 0 && (item.revents & POLLIN) != 0;
+    }
+}
+
 // Echoes everything it reads back to the peer; used to exercise epoll ET.
 class EchoConnection : public EventHandler {
 public:
@@ -136,7 +149,7 @@ TEST(ReactorTest, OpensDescriptors) {
     DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     EXPECT_TRUE(reactor.is_open());
-#if defined(__linux__)
+#if defined(TINYRPC_REACTOR_EPOLL)
     EXPECT_GE(reactor.epoll_fd(), 0);
 #endif
     EXPECT_TRUE(reactor.open().has_value());  // idempotent
@@ -274,6 +287,9 @@ TEST(ReactorTest, HangupBitReportsPeerClose) {
     ASSERT_TRUE(port.has_value());
     auto client = tinyrpc::connect_tcp("127.0.0.1", port.value());
     ASSERT_TRUE(client.has_value());
+    // The listener is non-blocking: wait for it to report a completed connection
+    // before accepting it, rather than sleeping and retrying a syscall.
+    ASSERT_TRUE(wait_readable(listener->get(), 3000));
     auto accepted = tinyrpc::accept_connection(listener->get());
     ASSERT_TRUE(accepted.has_value());
 

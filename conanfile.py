@@ -89,15 +89,17 @@ class TinyrpcConan(ConanFile):
         self.version = f"{parts['MAJOR']}.{parts['MINOR']}.{parts['PATCH']}"
 
     def validate(self):
-        # Linux (epoll) and macOS (kqueue) are supported; both keep the POSIX
-        # socket layer. Shipping a package for a platform it cannot build on
-        # would only move the failure to the consumer. C++17 on glibc Linux needs
-        # GCC 8+ (Debian 11/12, Ubuntu 22.04 and CentOS Stream 9 all clear it);
-        # CentOS 7 would need devtoolset and is below the floor.
-        if self.settings.os not in ("Linux", "Macos"):
+        # Linux (epoll), macOS and FreeBSD/OpenBSD/NetBSD/DragonFly (kqueue),
+        # and the remaining POSIX systems Conan knows (SunOS, AIX) via the poll
+        # reactor; all keep the POSIX socket layer. Shipping a package for a
+        # platform it cannot build on would only move the failure to the
+        # consumer. C++17 on glibc Linux needs GCC 8+ (Debian 11/12, Ubuntu
+        # 22.04 and CentOS Stream 9 all clear it); CentOS 7 would need
+        # devtoolset and is below the floor.
+        if self.settings.os not in ("Linux", "Macos", "FreeBSD", "SunOS", "AIX"):
             raise ConanInvalidConfiguration(
-                "tinyrpc targets Linux (epoll) and macOS (kqueue); there is no build for "
-                f"{self.settings.os}"
+                "tinyrpc targets POSIX systems (Linux epoll, BSD/macOS kqueue, "
+                f"generic poll); there is no build for {self.settings.os}"
             )
 
     def layout(self):
