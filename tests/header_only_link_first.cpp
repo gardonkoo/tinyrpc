@@ -14,6 +14,9 @@
 #include "tinyrpc/idl/loader.hpp"
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
+#include "tinyrpc/rpc/rpc_channel.hpp"
+#include "tinyrpc/rpc/rpc_client.hpp"
+#include "tinyrpc/rpc/rpc_server.hpp"
 
 namespace tinyrpc::test {
 

@@ -230,7 +230,10 @@ set(TINYRPC_CORE_SOURCES
     src/config/ini.cpp
     src/config/json.cpp
     src/idl/loader.cpp
-    src/idl/parser.cpp)
+    src/idl/parser.cpp
+    src/rpc/rpc_channel.cpp
+    src/rpc/rpc_client.cpp
+    src/rpc/rpc_server.cpp)
 
 if(TINYRPC_HEADER_ONLY)
     add_library(tinyrpc INTERFACE)

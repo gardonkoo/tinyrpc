@@ -274,32 +274,34 @@ TEST(InPlaceServiceTest, ReusesTheConnectionScratchBetweenRequests) {
     ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
     std::thread loop([&reactor] { (void)reactor.run(); });
 
-    Expected<Buffer> first = ErrorCode::INTERNAL_ERROR;
-    Expected<Buffer> second = ErrorCode::INTERNAL_ERROR;
-    Expected<Buffer> third = ErrorCode::INTERNAL_ERROR;
+    std::vector<std::string> replies;
+    std::vector<std::string> errors;
     {
         RpcChannel channel("127.0.0.1", server.port(), 2000);
-        Buffer request;
-        request.append(std::string_view("ping"));
-        first = channel.call("Encode", "Encode", request.view());
-        Buffer again;
-        again.append(std::string_view("ping-again"));
-        second = channel.call("Encode", "Encode", again.view());
-        Buffer once_more;
-        once_more.append(std::string_view("ping-again"));
-        third = channel.call("Encode", "Encode", once_more.view());
+        const auto invoke = [&channel, &replies, &errors](std::string_view text) {
+            Buffer request;
+            request.append(text);
+            const Expected<Buffer> response = channel.call("Encode", "Encode", request.view());
+            if (!response) {
+                errors.emplace_back(tinyrpc::to_string(response.error()));
+                return;
+            }
+            replies.push_back(response.value().to_string());
+        };
+        invoke("ping");
+        invoke("ping-again");
+        invoke("ping-again");
     }
 
     reactor.stop();
     loop.join();
     server.stop();
 
-    ASSERT_TRUE(first.has_value()) << std::string(tinyrpc::to_string(first.error()));
-    ASSERT_TRUE(second.has_value()) << std::string(tinyrpc::to_string(second.error()));
-    ASSERT_TRUE(third.has_value()) << std::string(tinyrpc::to_string(third.error()));
-    EXPECT_EQ(first->to_string(), "pong:ping");
-    EXPECT_EQ(second->to_string(), "pong:ping-again");
-    EXPECT_EQ(third->to_string(), "pong:ping-again");
+    ASSERT_TRUE(errors.empty()) << errors.front();
+    ASSERT_EQ(replies.size(), 3U);
+    EXPECT_EQ(replies[0], "pong:ping");
+    EXPECT_EQ(replies[1], "pong:ping-again");
+    EXPECT_EQ(replies[2], "pong:ping-again");
     ASSERT_EQ(seen.size(), 3U);
     // The first request meets an empty buffer and allocates; the two after it find the
     // capacity the first reply asked for, and the same storage, so they do not allocate.
@@ -336,20 +338,26 @@ TEST(InPlaceServiceTest, AnInPlaceHandlerBehindAChainStillAnswers) {
     ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
     std::thread loop([&reactor] { (void)reactor.run(); });
 
-    Expected<Buffer> response = ErrorCode::INTERNAL_ERROR;
+    std::string reply;
+    std::string error;
     {
         RpcChannel channel("127.0.0.1", server.port(), 2000);
         Buffer request;
         request.append(std::string_view("ping"));
-        response = channel.call("Encode", "Encode", request.view());
+        const Expected<Buffer> response = channel.call("Encode", "Encode", request.view());
+        if (!response) {
+            error = tinyrpc::to_string(response.error());
+        } else {
+            reply = response.value().to_string();
+        }
     }
 
     reactor.stop();
     loop.join();
     server.stop();
 
-    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
-    EXPECT_EQ(response->to_string(), "chained:ping");
+    ASSERT_TRUE(error.empty()) << error;
+    EXPECT_EQ(reply, "chained:ping");
 }
 
 }  // namespace

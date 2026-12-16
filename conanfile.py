@@ -91,6 +91,8 @@ class TinyrpcConan(ConanFile):
     def validate(self):
         # The reactor is epoll and the sockets are POSIX. Shipping a package for a
         # platform it cannot build on would only move the failure to the consumer.
+        # C++17 on glibc Linux needs GCC 8+ (Debian 11/12, Ubuntu 22.04 and CentOS
+        # Stream 9 all clear it); CentOS 7 would need devtoolset and is below the floor.
         if self.settings.os != "Linux":
             raise ConanInvalidConfiguration(
                 "tinyrpc targets Linux (epoll, POSIX sockets); there is no build for "

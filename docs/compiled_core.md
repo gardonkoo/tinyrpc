@@ -101,9 +101,9 @@ because `ConnectionManager` taking a `Reactor&` still accepts an `EpollReactor&`
 | 2b | The five server files take `Reactor&`, 22 raw `EPOLL*` uses become `EventMask`, `accept_socket()` | 2a | done |
 | 3 | One `PeriodicTimer` instead of four, `Wakeup` seam for `eventfd` | 2a | done |
 | 4 | `idl/parser` (1,633 lines) and `idl/loader` out of line | 1 | done |
-| 5a | `rpc_server` pimpl (2,789 lines, 93 in-class bodies) | 1, 2b | high |
-| 5b | `rpc_channel` + `rpc_client` pimpl | 5a | medium-high |
-| 6 | `ubuntu-22.04` and `centos-stream:9` legs, `cmake` + `ctest` only | — | low |
+| 5a | `rpc_server` pimpl (2,789 lines, 93 in-class bodies) | 1, 2b | done |
+| 5b | `rpc_channel` + `rpc_client` pimpl | 5a | done |
+| 6 | `ubuntu-22.04` and `centos-stream:9` legs, `cmake` + `ctest` only | — | done |
 | 7 | macOS: `KqueueReactor`, `EVFILT_TIMER`, `macos-latest` leg | 2b, 3, 4 | high |
 | 8 | Windows: `SocketHandle`, `SelectReactor`, error mapping | 1, 2b | very high |
 

@@ -319,6 +319,75 @@ jobs:
         if: always() && needs.changes.outputs.code == 'true'
         run: ccache --show-stats || true
 
+  # The two Tier 1 Linux distributions build and run the unit suite only. They do
+  # not carry the analyser toolchain the Ubuntu 24.04 gates are pinned to, and they
+  # are not expected to: what they prove is that the C++17 floor (GCC 8+) and the
+  # packages a user actually installs are enough to compile and test the tree.
+  # The containers are the distribution's own image, so the libstdc++ and CMake the
+  # job uses are the ones that distribution ships instead of a newer host's.
+  ubuntu-22-04:
+    name: ubuntu-22.04 / gcc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    needs: [changes]
+    container: ubuntu:22.04
+    steps:
+      - name: Install toolchain
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates cmake g++ git make python3
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          cmake -S . -B build/distro \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_BUILD_TESTS=ON \
+            -DTINYRPC_BUILD_IDLC=OFF
+
+      - name: Build
+        if: needs.changes.outputs.code == 'true'
+        run: cmake --build build/distro -j "$(nproc)"
+
+      - name: Test
+        if: needs.changes.outputs.code == 'true'
+        run: ctest --test-dir build/distro --output-on-failure --parallel "$(nproc)"
+
+  centos-stream-9:
+    name: centos-stream-9 / gcc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    needs: [changes]
+    container: quay.io/centos/centos:stream9
+    steps:
+      - name: Install toolchain
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            ca-certificates cmake gcc-c++ git make python3
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          cmake -S . -B build/distro \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_BUILD_TESTS=ON \
+            -DTINYRPC_BUILD_IDLC=OFF
+
+      - name: Build
+        if: needs.changes.outputs.code == 'true'
+        run: cmake --build build/distro -j "$(nproc)"
+
+      - name: Test
+        if: needs.changes.outputs.code == 'true'
+        run: ctest --test-dir build/distro --output-on-failure --parallel "$(nproc)"
+
   # The other delivery mode. TINYRPC_HEADER_ONLY inlines what libtinyrpc.a would define,
   # from the same detail headers, so a change that only compiles one way breaks the other
   # silently -- and the people who ask for the include tree are the ones who never run the
