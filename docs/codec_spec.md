@@ -301,6 +301,19 @@ A `oneof` groups fields that are mutually exclusive:
 - A oneof member cannot be `repeated` or `required`, and a map cannot be a
   oneof member.
 
+### 4.3 Proto3 presence and unknown fields
+
+- In proto3, unlabelled scalar and enum fields have implicit presence: a default
+  value is not written and decodes back to zero. Message fields and `optional`
+  fields keep explicit presence. Repeated scalar and enum fields default to
+  packed; proto2 repeated fields default to unpacked.
+- Wire types `3` (`START_GROUP`) and `4` (`END_GROUP`) delimit proto2 groups.
+  A group field carries a synthetic nested message descriptor and encodes its
+  body between the two tags.
+- Unknown field numbers, including unknown groups, are preserved as raw
+  tag+value bytes and written back after known fields on encode. Unknown enum
+  values are kept as their `int32` bit pattern.
+
 ## 5. Size limits
 
 ### 5.1 Frame and connection limits

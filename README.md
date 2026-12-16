@@ -373,6 +373,51 @@ Messages are emitted in dependency order so nested messages are stored by
 value. Cyclic message graphs are rejected with `IDL_CYCLIC_MESSAGE`; model
 recursive data with `repeated` or a hand written descriptor instead.
 
+### Proto2 and proto3
+
+A document may declare `syntax = "proto2";` or `syntax = "proto3";`; omitting
+the declaration keeps the original proto2 rules.
+
+- **Labels and presence.** Proto2 requires an explicit label on every field and
+  accepts `required`, `optional` and `repeated`. Proto3 accepts `optional` and
+  `repeated`, rejects `required`, and treats an unlabelled scalar or enum as
+  implicit-presence: zero values are omitted on the wire and decode back to the
+  default. Message fields always have explicit presence. Repeated scalar and
+  enum fields are packed by default in proto3 and unpacked in proto2, and an
+  explicit `[packed = false]` overrides either default.
+- **Nested declarations and qualified names.** Messages and enums may be
+  declared inside a message. Type names resolve from the enclosing scope
+  outward, accept `Outer.Inner` and package-qualified forms, and an absolute
+  name starts with `.`. `Schema::find_message()`, `find_enum()` and
+  `find_service()` accept the same qualified names. The C++ generator flattens
+  nested types to `Outer_Inner` while keeping the dotted IDL name in `kIdlName`.
+- **Proto2 default values.** `[default = ...]` is accepted on proto2 scalar,
+  enum and string fields and validated at build time (range, enum member,
+  type compatibility). Repeated fields, messages, maps and all proto3 defaults
+  are rejected. Generated optional fields get a `<field>_or_default()` accessor
+  that reads the declared value when the field is absent.
+- **Imports.** `import public "x.idl";` re-exports the imported declarations
+  transitively; a plain import is visible only to the file that issues it.
+  `import weak "x.idl";` ignores a missing file (a present file loads
+  normally). Import cycles, missing strong imports and mismatched packages
+  still fail with `IDL_IMPORT_FAILED` / `IDL_DUPLICATE_SYMBOL`.
+- **Extensions and groups (proto2).** `extensions 100 to 199;` declares an
+  extension range, and `extend Target { optional int32 x = 100; }` adds
+  validated extensions to a message (`MessageDescriptor::extensions()`).
+  `optional group Name = 1 { ... }` declares a synthetic nested message and a
+  lowercase field, encoded with the group wire types (`START_GROUP` /
+  `END_GROUP`). `extend`, `extensions` and `group` are rejected in proto3.
+- **Unknown fields and enum values.** The codec preserves unknown field numbers
+  (including unknown groups) as raw bytes in `DynamicMessage::unknown_fields()`
+  and re-emits them on encode; an unknown enum value on a proto3 enum field is
+  kept as its `int32` bit pattern instead of being dropped.
+
+Options in `[...]` are parsed permissively (custom parenthesized options,
+aggregate values, `packed`, `default`, `allow_alias`). Field numbers in the
+protobuf-reserved `19000..19999` range are rejected, enum aliases require
+`option allow_alias = true;`, and proto3 enums must start with a zero value.
+The IDL error codes now run through `IDL_INVALID_ENUM_VALUE` (151).
+
 ### Retiring fields: `reserved`
 
 A field number or name that has been deleted from a message cannot be reused:
