@@ -103,6 +103,9 @@ option(TINYRPC_ENABLE_REFLECTION "Build the built-in reflection service" ON)
 #zero-link include tree. tinyrpc/detail/core_inline.hpp is what makes one body serve
 #both, and docs/compiled_core.md records why the default moved.
 option(TINYRPC_HEADER_ONLY "Inline every implementation instead of building libtinyrpc.a" OFF)
+set(TINYRPC_IO_BACKEND "auto" CACHE STRING
+    "I/O backend: auto | epoll | kqueue | poll | iocp")
+set_property(CACHE TINYRPC_IO_BACKEND PROPERTY STRINGS auto epoll kqueue poll iocp)
 set(TINYRPC_IWYU_RESOURCE_DIR "" CACHE PATH
     "clang resource directory for include-what-you-use (auto-detected when empty)")
 set(TINYRPC_IWYU_MAPPING_DIR "" CACHE PATH
@@ -111,6 +114,55 @@ set(TINYRPC_IWYU_MAPPING_DIR "" CACHE PATH
 if(TINYRPC_ENABLE_ASAN AND TINYRPC_ENABLE_TSAN)
     message(FATAL_ERROR "TINYRPC_ENABLE_ASAN and TINYRPC_ENABLE_TSAN are mutually exclusive")
 endif()
+
+# Select the runtime backend once here so the headers and the archive see the
+# same definitions. Cygwin defaults to the POSIX poll backend even though it is
+# hosted on Windows; selecting iocp there is an explicit opt-in.
+if(TINYRPC_IO_BACKEND STREQUAL "auto")
+    if(CMAKE_SYSTEM_NAME STREQUAL "CYGWIN")
+        set(_tinyrpc_io_backend "poll")
+    elseif(APPLE OR CMAKE_SYSTEM_NAME MATCHES "^(FreeBSD|NetBSD|OpenBSD|DragonFly)$")
+        set(_tinyrpc_io_backend "kqueue")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(_tinyrpc_io_backend "epoll")
+    elseif(WIN32)
+        set(_tinyrpc_io_backend "iocp")
+    else()
+        set(_tinyrpc_io_backend "poll")
+    endif()
+else()
+    set(_tinyrpc_io_backend "${TINYRPC_IO_BACKEND}")
+endif()
+
+if(NOT _tinyrpc_io_backend MATCHES "^(epoll|kqueue|poll|iocp)$")
+    message(FATAL_ERROR
+        "TINYRPC_IO_BACKEND must be auto, epoll, kqueue, poll, or iocp (got '${TINYRPC_IO_BACKEND}')")
+endif()
+if(_tinyrpc_io_backend STREQUAL "epoll" AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "TINYRPC_IO_BACKEND=epoll requires Linux")
+endif()
+if(_tinyrpc_io_backend STREQUAL "kqueue"
+   AND NOT (APPLE OR CMAKE_SYSTEM_NAME MATCHES "^(FreeBSD|NetBSD|OpenBSD|DragonFly)$"))
+    message(FATAL_ERROR "TINYRPC_IO_BACKEND=kqueue requires macOS or a BSD system")
+endif()
+if(_tinyrpc_io_backend STREQUAL "iocp"
+   AND NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "CYGWIN"))
+    message(FATAL_ERROR "TINYRPC_IO_BACKEND=iocp requires native Windows or Cygwin")
+endif()
+
+if(_tinyrpc_io_backend STREQUAL "iocp")
+    set(_tinyrpc_io_compile_definitions TINYRPC_IO_IOCP=1)
+else()
+    set(_tinyrpc_io_compile_definitions TINYRPC_IO_POSIX=1)
+    if(_tinyrpc_io_backend STREQUAL "epoll")
+        list(APPEND _tinyrpc_io_compile_definitions TINYRPC_REACTOR_EPOLL=1)
+    elseif(_tinyrpc_io_backend STREQUAL "kqueue")
+        list(APPEND _tinyrpc_io_compile_definitions TINYRPC_REACTOR_KQUEUE=1)
+    else()
+        list(APPEND _tinyrpc_io_compile_definitions TINYRPC_REACTOR_POLL=1)
+    endif()
+endif()
+message(STATUS "tinyrpc I/O backend: ${_tinyrpc_io_backend}")
 
 include(${PROJECT_SOURCE_DIR}/cmake/Dependencies.cmake)
 
@@ -257,6 +309,10 @@ target_compile_features(tinyrpc ${_tinyrpc_core_scope} cxx_std_17)
 #The async logger owns a background thread, so consumers need the thread
 #library on every platform where it is a separate link target.
 target_link_libraries(tinyrpc ${_tinyrpc_core_scope} Threads::Threads)
+target_compile_definitions(tinyrpc ${_tinyrpc_core_scope} ${_tinyrpc_io_compile_definitions})
+if(_tinyrpc_io_backend STREQUAL "iocp")
+    target_link_libraries(tinyrpc ${_tinyrpc_core_scope} ws2_32)
+endif()
 
 #The delivery mode is a build-wide decision, not a per-target one: a consumer that set
 #TINYRPC_HEADER_ONLY and also linked the archive would define every body twice.
