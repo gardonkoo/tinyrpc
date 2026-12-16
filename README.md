@@ -599,8 +599,9 @@ reactor.run();                                  // blocks until reactor.stop()
 
 The reactor is edge triggered and single threaded: one instance per IO thread,
 `add()` / `modify()` / `remove()` stay on that thread, and only `stop()` may be
-called from elsewhere. `DefaultReactor` is `EpollReactor` on Linux and
-`KqueueReactor` on macOS. A callback returns `false` to have the reactor unregister
+called from elsewhere. `DefaultReactor` is `EpollReactor` on Linux,
+`KqueueReactor` on macOS and BSD, and `PollReactor` on other POSIX Unix systems.
+A callback returns `false` to have the reactor unregister
 the descriptor; the handler stays owned by its caller. Reactor errors and hang-ups
 route to `handle_error()`, and writable readiness is delivered before readable
 readiness for the same event.
@@ -608,7 +609,8 @@ readiness for the same event.
 `include/tinyrpc/net/socket.hpp` wraps the syscalls the reactor needs: non-blocking
 listener creation with `SO_REUSEADDR`, `accept_socket()` with `TCP_NODELAY`, bounded
 `connect_tcp()`, `bound_port()` for ephemeral ports, and a `read_available()`
-drain helper. The socket helpers are POSIX; Linux selects epoll and macOS kqueue.
+drain helper. The socket helpers are POSIX; Linux selects epoll, macOS and BSD
+select kqueue, and other POSIX systems use `poll()`.
 
 ## Connections
 

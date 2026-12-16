@@ -13,6 +13,13 @@ numbers themselves are written down once, in
 
 ### Added
 
+- BSD and generic Unix support: `KqueueReactor` now covers FreeBSD, NetBSD,
+  OpenBSD and DragonFlyBSD in addition to macOS; `PollReactor` provides the
+  `poll(2)` fallback for other POSIX systems (e.g. SunOS, AIX), with
+  level-triggered read readiness, latched write/hangup re-arm and poll-timeout
+  periodic timers; `DefaultReactor` selects the backend automatically. Added a
+  `solaris / gcc` CI job for the generic Unix poll path and a `freebsd / clang`
+  CI job for BSD.
 - macOS support: `KqueueReactor` (`kevent` with `EV_CLEAR`, `EVFILT_TIMER` native
   periodic timers), a self-pipe `Wakeup` fallback where `eventfd` is unavailable,
   portable socket setup without `SOCK_NONBLOCK`/`SOCK_CLOEXEC` or `MSG_NOSIGNAL`, and

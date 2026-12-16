@@ -287,26 +287,21 @@ public:
         const std::size_t prefix = write_.size();
         const std::array<BufferView, 2> parts{write_.view(), payload};
         const std::ptrdiff_t accepted = transport_->write_scatter(parts.data(), parts.size());
-        if (accepted < 0 && errno != EINTR) {
+        const bool interrupted = accepted < 0 && errno == EINTR;
+        const bool would_block = accepted < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+        if (accepted < 0 && !interrupted && !would_block) {
+            write_.resize(start);
             return ErrorCode::SOCKET_ERROR;
         }
-        if (accepted < 0) {
-            // Interrupted before a byte moved: the frame waits like any other backlog.
+        if (accepted <= 0) {
+            // Interrupted or would-block before a byte moved: the frame waits behind its
+            // prefix, and the next write event retries it when the socket has room.
             const Expected<void> queued = append_to_backlog(payload);
             if (!queued.has_value()) {
                 write_.resize(start);
                 return queued.error();
             }
-            return flush_writes();
-        }
-        if (accepted == 0) {
-            // The socket cannot take more right now, so the frame waits behind its prefix.
-            const Expected<void> queued = append_to_backlog(payload);
-            if (!queued.has_value()) {
-                write_.resize(start);
-                return queued.error();
-            }
-            return set_write_interest(true);
+            return interrupted ? flush_writes() : set_write_interest(true);
         }
         const std::size_t moved = static_cast<std::size_t>(accepted);
         const std::size_t prefix_sent = moved < prefix ? moved : prefix;

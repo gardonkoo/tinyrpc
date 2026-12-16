@@ -1,7 +1,8 @@
 #ifndef TINYRPC_NET_KQUEUE_REACTOR_HPP
 #define TINYRPC_NET_KQUEUE_REACTOR_HPP
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || \
+    defined(__DragonFly__)
 
 #include <sys/event.h>
 #include <sys/time.h>
@@ -309,6 +310,6 @@ private:
 
 }  // namespace tinyrpc
 
-#endif  // defined(__APPLE__)
+#endif  // Apple or BSD kqueue platform
 
 #endif  // TINYRPC_NET_KQUEUE_REACTOR_HPP

@@ -1,6 +1,8 @@
 #ifndef TINYRPC_NET_EPOLL_REACTOR_HPP
 #define TINYRPC_NET_EPOLL_REACTOR_HPP
 
+#if defined(__linux__)
+
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -289,5 +291,7 @@ private:
 };
 
 }  // namespace tinyrpc
+
+#endif  // defined(__linux__)
 
 #endif  // TINYRPC_NET_EPOLL_REACTOR_HPP
