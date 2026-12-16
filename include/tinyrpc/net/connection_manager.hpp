@@ -1,7 +1,6 @@
 #ifndef TINYRPC_NET_CONNECTION_MANAGER_HPP
 #define TINYRPC_NET_CONNECTION_MANAGER_HPP
 
-#include <sys/epoll.h>
 #include <sys/timerfd.h>
 #include <time.h>
 
@@ -20,7 +19,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/connection.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/timer/timer_wheel.hpp"
@@ -33,7 +32,7 @@ namespace detail {
 // Accepts pending peers; the callback returns false to stop listening.
 class AcceptHandler : public EventHandler {
 public:
-    AcceptHandler(EpollReactor& reactor, FdGuard listener, std::function<bool()> on_accept)
+    AcceptHandler(Reactor& reactor, FdGuard listener, std::function<bool()> on_accept)
         : reactor_(reactor), listener_(std::move(listener)), on_accept_(std::move(on_accept)) {}
 
     ~AcceptHandler() override { (void)reactor_.remove(listener_.get()); }
@@ -43,14 +42,14 @@ public:
     bool handle_write() override { return true; }
 
     void handle_error() override {
-        TINYRPC_LOG_ERROR("listener reported an epoll error");
+        TINYRPC_LOG_ERROR("listener reported a reactor error");
         (void)reactor_.remove(listener_.get());
     }
 
     int fd() const override { return listener_.get(); }
 
 private:
-    EpollReactor& reactor_;
+    Reactor& reactor_;
     FdGuard listener_;
     std::function<bool()> on_accept_;
 };
@@ -58,7 +57,7 @@ private:
 // Periodic timerfd that clocks the timing wheel; one tick per advance.
 class PeriodicTimer : public EventHandler {
 public:
-    PeriodicTimer(EpollReactor& reactor, std::uint32_t interval_ms, std::function<void()> on_tick)
+    PeriodicTimer(Reactor& reactor, std::uint32_t interval_ms, std::function<void()> on_tick)
         : reactor_(reactor), on_tick_(std::move(on_tick)) {
         fd_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
         if (!fd_.valid()) {
@@ -94,14 +93,14 @@ public:
     bool handle_write() override { return true; }
 
     void handle_error() override {
-        TINYRPC_LOG_WARN("timer reported an epoll error");
+        TINYRPC_LOG_WARN("timer reported a reactor error");
         (void)reactor_.remove(fd_.get());
     }
 
     int fd() const override { return fd_.get(); }
 
 private:
-    EpollReactor& reactor_;
+    Reactor& reactor_;
     FdGuard fd_;
     std::function<void()> on_tick_;
 };
@@ -134,10 +133,10 @@ public:
         bool reuse_port = false;
     };
 
-    ConnectionManager(EpollReactor& reactor, Connection::FrameHandler handler)
+    ConnectionManager(Reactor& reactor, Connection::FrameHandler handler)
         : ConnectionManager(reactor, std::move(handler), Options{}) {}
 
-    ConnectionManager(EpollReactor& reactor, Connection::FrameHandler handler, Options options)
+    ConnectionManager(Reactor& reactor, Connection::FrameHandler handler, Options options)
         : reactor_(reactor), handler_(std::move(handler)), options_(normalize(options)) {}
 
     ~ConnectionManager() { stop(); }
@@ -164,7 +163,7 @@ public:
         auto acceptor = std::make_unique<detail::AcceptHandler>(
             reactor_, std::move(*listener), [this] { return accept_pending(); });
         const auto accepted =
-            reactor_.add(acceptor->fd(), acceptor.get(), EpollReactor::READ_EVENTS | EPOLLET);
+            reactor_.add(acceptor->fd(), acceptor.get(), EventMask::READABLE | EventMask::EDGE);
         if (!accepted.has_value()) {
             TINYRPC_LOG_ERROR("failed to register listener with the reactor: %s",
                               std::string(tinyrpc::to_string(accepted.error())).c_str());
@@ -235,7 +234,7 @@ public:
         auto connection = std::make_unique<Connection>(reactor_, std::move(transport), id, handler_,
                                                        std::move(peer));
         const auto added =
-            reactor_.add(connection->fd(), connection.get(), EpollReactor::READ_EVENTS | EPOLLET);
+            reactor_.add(connection->fd(), connection.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
             TINYRPC_LOG_ERROR("failed to register connection id=%llu: %s", id,
@@ -285,14 +284,14 @@ public:
 
     // Answers `id` on behalf of a handler that ran on another thread.
     //
-    // Reactor thread only: the caller reaches this through EpollReactor::post(),
+    // Reactor thread only: the caller reaches this through Reactor::post(),
     // the same way adopt() is used by the round robin acceptor. A missing
     // connection is reported rather than skipped, because only the caller can
     // tell an expected disconnect from a lost reply.
     //
     // The answer also closes one in-flight slot, which reopens reading when the
     // window was full. The frames that arrived meanwhile are already in the read
-    // buffer, and no epoll edge reports those, so this pumps them here.
+    // buffer, and no readiness edge reports those, so this pumps them here.
     Expected<void> send_response(std::uint64_t id, const codec::FrameHeader& header,
                                  BufferView service_name, BufferView method_name,
                                  BufferView payload) {
@@ -366,7 +365,7 @@ private:
             return ErrorCode::SOCKET_ERROR;
         }
         const auto timer_added =
-            reactor_.add(timer->fd(), timer.get(), EpollReactor::READ_EVENTS | EPOLLET);
+            reactor_.add(timer->fd(), timer.get(), EventMask::READABLE | EventMask::EDGE);
         if (!timer_added.has_value()) {
             return timer_added.error();
         }
@@ -475,7 +474,7 @@ private:
         }
     }
 
-    EpollReactor& reactor_;
+    Reactor& reactor_;
     Connection::FrameHandler handler_;
     std::function<void(std::uint64_t)> close_hook_;
     Options options_;

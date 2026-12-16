@@ -21,7 +21,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/log/logger.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/timer/timer_wheel.hpp"
@@ -33,8 +33,7 @@ namespace tinyrpc::http {
 // Periodic timerfd that clocks the timing wheel; one tick per advance.
 class HttpPeriodicTimer : public EventHandler {
 public:
-    HttpPeriodicTimer(EpollReactor& reactor, std::uint32_t interval_ms,
-                      std::function<void()> on_tick)
+    HttpPeriodicTimer(Reactor& reactor, std::uint32_t interval_ms, std::function<void()> on_tick)
         : reactor_(reactor), on_tick_(std::move(on_tick)) {
         fd_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
         if (!fd_.valid()) {
@@ -74,7 +73,7 @@ public:
     int fd() const override { return fd_.get(); }
 
 private:
-    EpollReactor& reactor_;
+    Reactor& reactor_;
     FdGuard fd_;
     std::function<void()> on_tick_;
 };
@@ -119,9 +118,9 @@ public:
 
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
 
-    explicit HttpServer(EpollReactor& reactor) : HttpServer(reactor, Options{}) {}
+    explicit HttpServer(Reactor& reactor) : HttpServer(reactor, Options{}) {}
 
-    HttpServer(EpollReactor& reactor, Options options)
+    HttpServer(Reactor& reactor, Options options)
         : reactor_(reactor), options_(std::move(options)) {}
 
     ~HttpServer() { stop(); }
@@ -150,7 +149,7 @@ public:
         acceptor_ =
             std::make_unique<Acceptor>(std::move(*listener), [this] { return accept_pending(); });
         const auto added =
-            reactor_.add(acceptor_->fd(), acceptor_.get(), EpollReactor::READ_EVENTS | EPOLLET);
+            reactor_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             acceptor_.reset();
             return added.error();
@@ -174,7 +173,7 @@ public:
             return ErrorCode::SOCKET_ERROR;
         }
         const auto clock_added =
-            reactor_.add(clock->fd(), clock.get(), EpollReactor::READ_EVENTS | EPOLLET);
+            reactor_.add(clock->fd(), clock.get(), EventMask::READABLE | EventMask::EDGE);
         if (!clock_added.has_value()) {
             return clock_added.error();
         }
@@ -196,7 +195,7 @@ public:
         const std::uint64_t id = next_id_++;
         auto connection = std::make_unique<HttpConnection>(*this, id, std::move(transport));
         HttpConnection* raw = connection.get();
-        const auto added = reactor_.add(raw->fd(), raw, EpollReactor::READ_EVENTS | EPOLLET);
+        const auto added = reactor_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             TINYRPC_LOG_DEBUG("http reactor add failed fd=%d", raw->fd());
             return false;
@@ -496,13 +495,13 @@ private:
         }
 
         void reactor_modify_write() {
-            if (!server_.reactor_.modify(fd(), EpollReactor::WRITE_EVENTS).has_value()) {
+            if (!server_.reactor_.modify(fd(), EventMask::WRITABLE).has_value()) {
                 finish();
             }
         }
 
         void reactor_modify_read() {
-            if (!server_.reactor_.modify(fd(), EpollReactor::READ_EVENTS | EPOLLET).has_value()) {
+            if (!server_.reactor_.modify(fd(), EventMask::READABLE | EventMask::EDGE).has_value()) {
                 finish();
             }
         }
@@ -630,7 +629,7 @@ private:
             }
             auto connection = std::make_unique<HttpConnection>(*this, id, std::move(transport));
             const auto added = reactor_.add(connection->fd(), connection.get(),
-                                            EpollReactor::READ_EVENTS | EPOLLET);
+                                            EventMask::READABLE | EventMask::EDGE);
             if (!added.has_value()) {
                 TINYRPC_LOG_DEBUG("http reactor add failed fd=%d", connection->fd());
                 continue;
@@ -662,7 +661,7 @@ private:
 
     std::uint64_t now_ms() const noexcept { return steady_now_ms() - wheel_ms_base_; }
 
-    EpollReactor& reactor_;
+    Reactor& reactor_;
     std::unique_ptr<Acceptor> acceptor_;
     std::unique_ptr<HttpPeriodicTimer> clock_;
     TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};

@@ -22,6 +22,7 @@ namespace {
 
 using tinyrpc::EpollReactor;
 using tinyrpc::EventHandler;
+using tinyrpc::EventMask;
 using tinyrpc::FdGuard;
 
 // Echoes everything it reads back to the peer; used to exercise epoll ET.
@@ -85,7 +86,9 @@ public:
                 return errno == EINTR;
             }
             auto handler = std::make_unique<EchoConnection>(reactor_, std::move(*connection));
-            if (!reactor_.add(handler->fd(), handler.get(), EpollReactor::ALL_EVENTS | EPOLLET)
+            if (!reactor_
+                     .add(handler->fd(), handler.get(),
+                          EventMask::READABLE | EventMask::WRITABLE | EventMask::EDGE)
                      .has_value()) {
                 delete handler.release();
                 continue;
@@ -150,7 +153,8 @@ TEST(ReactorTest, EchoRoundTripOverLoopback) {
     EpollReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     EchoServer server(reactor, std::move(*listener));
-    ASSERT_TRUE(reactor.add(server.fd(), &server, EpollReactor::READ_EVENTS | EPOLLET).has_value());
+    ASSERT_TRUE(
+        reactor.add(server.fd(), &server, EventMask::READABLE | EventMask::EDGE).has_value());
 
     std::thread loop([&reactor] { (void)reactor.run(); });
 
@@ -202,6 +206,73 @@ TEST(ReactorTest, EchoRoundTripOverLoopback) {
 
     EXPECT_GE(reactor.dispatched_event_count(), 2U);
     EXPECT_EQ(server.connection_count(), 1U);
+}
+
+TEST(ReactorTest, RejectsInvalidModify) {
+    EpollReactor reactor;
+    EXPECT_FALSE(reactor.modify(-1, EventMask::READABLE).has_value());
+    ASSERT_TRUE(reactor.open().has_value());
+    const auto result = reactor.modify(-1, EventMask::READABLE | EventMask::EDGE);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
+}
+
+// Keeps only the hang-up bit, the way a suspended reader does: the peer going
+// away must still wake the handler even without READABLE.
+class CloseWatcher : public EventHandler {
+public:
+    explicit CloseWatcher(int fd) : fd_(fd) {}
+
+    bool handle_read() override {
+        reads.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    bool handle_write() override { return true; }
+
+    void handle_error() override { errors.fetch_add(1, std::memory_order_relaxed); }
+
+    int fd() const override { return fd_; }
+
+    std::atomic<int> reads{0};
+    std::atomic<int> errors{0};
+
+private:
+    int fd_;
+};
+
+TEST(ReactorTest, HangupBitReportsPeerClose) {
+    // A TCP pair, not a unix socketpair: epoll reports a closed unix peer as
+    // EPOLLHUP (the error path), while EPOLLRDHUP -- what HANGUP maps to -- is a
+    // TCP half-close notification.
+    auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
+    ASSERT_TRUE(listener.has_value());
+    const auto port = tinyrpc::bound_port(listener->get());
+    ASSERT_TRUE(port.has_value());
+    auto client = tinyrpc::connect_tcp("127.0.0.1", port.value());
+    ASSERT_TRUE(client.has_value());
+    auto accepted = tinyrpc::accept_connection(listener->get());
+    ASSERT_TRUE(accepted.has_value());
+
+    EpollReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    CloseWatcher watcher(client->get());
+    ASSERT_TRUE(
+        reactor.add(client->get(), &watcher, EventMask::EDGE | EventMask::HANGUP).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    accepted->reset();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while ((watcher.reads.load(std::memory_order_relaxed) +
+            watcher.errors.load(std::memory_order_relaxed)) == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    reactor.stop();
+    loop.join();
+
+    EXPECT_EQ(watcher.reads.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(watcher.errors.load(std::memory_order_relaxed), 0);
 }
 
 }  // namespace

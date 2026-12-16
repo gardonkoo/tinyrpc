@@ -17,28 +17,11 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/util/blocking.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc {
-
-// Callbacks invoked by the reactor on the IO thread.
-//
-// Returning false unregisters the descriptor from the reactor; the owner is then
-// responsible for destroying the handler (and closing its socket). Handlers must
-// not delete themselves from inside a callback.
-class EventHandler {
-public:
-    virtual ~EventHandler() = default;
-
-    virtual bool handle_read() = 0;
-
-    virtual bool handle_write() = 0;
-
-    virtual void handle_error() = 0;
-
-    virtual int fd() const = 0;
-};
 
 // Single threaded epoll reactor with edge triggered notifications.
 //
@@ -46,21 +29,17 @@ public:
 // dispatches every ready descriptor. add() / modify() / remove() must be called
 // on that thread; stop() is the only method safe to call from another thread,
 // and it wakes the loop through an eventfd.
-class EpollReactor {
+class EpollReactor : public Reactor {
 public:
-    static constexpr std::uint32_t READ_EVENTS = EPOLLIN | EPOLLRDHUP;
-    static constexpr std::uint32_t WRITE_EVENTS = EPOLLOUT;
-    static constexpr std::uint32_t ALL_EVENTS = READ_EVENTS | WRITE_EVENTS;
-
     EpollReactor() = default;
 
-    ~EpollReactor() = default;
+    ~EpollReactor() override = default;
 
     EpollReactor(const EpollReactor&) = delete;
     EpollReactor& operator=(const EpollReactor&) = delete;
 
     // Creates the epoll instance and the internal wake eventfd; idempotent.
-    Expected<void> open() {
+    Expected<void> open() override {
         if (epoll_.valid()) {
             return make_ok();
         }
@@ -93,16 +72,16 @@ public:
         return make_ok();
     }
 
-    bool is_open() const noexcept { return epoll_.valid() && wake_.valid(); }
+    bool is_open() const noexcept override { return epoll_.valid() && wake_.valid(); }
 
-    // Registers fd with the given epoll events (edge triggered by default).
+    // Registers fd with the given interests (readable, edge triggered by default).
     Expected<void> add(int fd, EventHandler* handler,
-                       std::uint32_t events = READ_EVENTS | EPOLLET) {
+                       EventMask events = EventMask::READABLE | EventMask::EDGE) override {
         if (!is_open() || fd < 0 || handler == nullptr) {
             return ErrorCode::INVALID_ARGUMENT;
         }
         epoll_event event{};
-        event.events = events;
+        event.events = to_epoll_events(events);
         event.data.ptr = handler;
         if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, fd, &event) < 0) {
             return ErrorCode::SOCKET_ERROR;
@@ -110,12 +89,12 @@ public:
         return make_ok();
     }
 
-    Expected<void> modify(int fd, std::uint32_t events) {
+    Expected<void> modify(int fd, EventMask events) override {
         if (!is_open() || fd < 0) {
             return ErrorCode::INVALID_ARGUMENT;
         }
         epoll_event event{};
-        event.events = events;
+        event.events = to_epoll_events(events);
         event.data.ptr = nullptr;  // ignored by EPOLL_CTL_MOD
         if (::epoll_ctl(epoll_.get(), EPOLL_CTL_MOD, fd, &event) < 0) {
             return ErrorCode::SOCKET_ERROR;
@@ -123,7 +102,7 @@ public:
         return make_ok();
     }
 
-    Expected<void> remove(int fd) {
+    Expected<void> remove(int fd) override {
         if (!is_open() || fd < 0) {
             return ErrorCode::INVALID_ARGUMENT;
         }
@@ -135,7 +114,7 @@ public:
 
     // Blocks and dispatches until stop() is called; returns SOCKET_ERROR when
     // epoll_wait() fails for a reason other than EINTR.
-    Expected<void> run() {
+    Expected<void> run() override {
         if (!is_open()) {
             return ErrorCode::INVALID_ARGUMENT;
         }
@@ -164,7 +143,7 @@ public:
     // Thread-safe: queues a task to run on the reactor thread and wakes the
     // loop. Used to hand an accepted socket to a reactor that does not own the
     // listener.
-    void post(std::function<void()> task) {
+    void post(std::function<void()> task) override {
         {
             std::lock_guard<std::mutex> lock(tasks_mutex_);
             tasks_.push_back(std::move(task));
@@ -177,7 +156,7 @@ public:
     }
 
     // Thread-safe: flips the running flag and wakes epoll_wait().
-    void stop() {
+    void stop() override {
         running_.store(false, std::memory_order_release);
         if (wake_.valid()) {
             const std::uint64_t one = 1;
@@ -186,7 +165,7 @@ public:
         }
     }
 
-    bool running() const noexcept { return running_.load(std::memory_order_acquire); }
+    bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
 
     int epoll_fd() const noexcept { return epoll_.get(); }
 
@@ -195,6 +174,24 @@ public:
     }
 
 private:
+    // Translates the portable interest bits into epoll's event constants.
+    static std::uint32_t to_epoll_events(EventMask events) noexcept {
+        std::uint32_t mask = 0;
+        if (has_event(events, EventMask::READABLE)) {
+            mask |= EPOLLIN | EPOLLRDHUP;
+        }
+        if (has_event(events, EventMask::WRITABLE)) {
+            mask |= EPOLLOUT;
+        }
+        if (has_event(events, EventMask::EDGE)) {
+            mask |= EPOLLET;
+        }
+        if (has_event(events, EventMask::HANGUP)) {
+            mask |= EPOLLRDHUP;
+        }
+        return mask;
+    }
+
     void drain_wakeup() {
         // Posted tasks and event callbacks both run on the loop, so both are told not to park:
         // a task that sleeps out a retry backoff here would stop the connections this loop is
@@ -227,10 +224,10 @@ private:
                 continue;
             }
             bool keep = true;
-            if ((mask & WRITE_EVENTS) != 0) {
+            if ((mask & EPOLLOUT) != 0) {
                 keep = handler->handle_write();
             }
-            if (keep && (mask & READ_EVENTS) != 0) {
+            if (keep && (mask & (EPOLLIN | EPOLLRDHUP)) != 0) {
                 keep = handler->handle_read();
             }
             if (!keep) {

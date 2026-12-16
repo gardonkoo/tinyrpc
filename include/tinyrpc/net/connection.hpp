@@ -1,7 +1,6 @@
 #ifndef TINYRPC_NET_CONNECTION_HPP
 #define TINYRPC_NET_CONNECTION_HPP
 
-#include <sys/epoll.h>
 #include <sys/socket.h>
 
 #include <array>
@@ -18,7 +17,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -32,7 +31,7 @@ namespace tinyrpc {
 // drained until EAGAIN, then decoded frame by frame: every complete frame is
 // handed to the callback, incomplete tails stay buffered, and any protocol error
 // closes the connection instead of desynchronizing the stream. Writes are
-// attempted immediately and only fall back to EPOLLOUT when the socket is full.
+// attempted immediately and only ask the reactor for writability when the socket is full.
 class Connection : public EventHandler {
 public:
     // Returns false to close the connection after the frame is handled.
@@ -42,7 +41,7 @@ public:
     // when there is none to read. It is a constructor argument rather than a getpeername()
     // call here because the transport may own the descriptor by now, and because the
     // server reads it on every frame it dispatches.
-    Connection(EpollReactor& reactor, std::unique_ptr<Transport> transport, std::uint64_t id,
+    Connection(Reactor& reactor, std::unique_ptr<Transport> transport, std::uint64_t id,
                FrameHandler handler, std::string peer = {})
         : reactor_(reactor),
           transport_(std::move(transport)),
@@ -52,7 +51,7 @@ public:
           last_active_(std::chrono::steady_clock::now()) {}
 
     // Convenience for callers that have no transport of their own: plain TCP.
-    Connection(EpollReactor& reactor, FdGuard socket, std::uint64_t id, FrameHandler handler,
+    Connection(Reactor& reactor, FdGuard socket, std::uint64_t id, FrameHandler handler,
                std::string peer = {})
         : Connection(reactor, std::make_unique<PlainTransport>(std::move(socket)), id,
                      std::move(handler), std::move(peer)) {}
@@ -66,7 +65,7 @@ public:
         if (!request_window_open()) {
             // The window is still full: leave the bytes in the kernel instead of
             // reading work we would only have to queue. finish_request() re-arms
-            // the interest, and EPOLLRDHUP keeps a departing peer visible.
+            // the interest, and the hang-up bit keeps a departing peer visible.
             return true;
         }
         for (;;) {
@@ -111,7 +110,7 @@ public:
 
     // Decodes the frames already buffered and flushes once. Public because a
     // reply that frees an in-flight slot has to trigger it: the bytes it drains
-    // were read while the window was full, so no epoll edge is coming.
+    // were read while the window was full, so no readiness edge is coming.
     bool pump_frames() {
         ++batch_depth_;
         const bool keep = decode_frames();
@@ -137,8 +136,8 @@ public:
     }
 
     void handle_error() override {
-        TINYRPC_LOG_WARN("connection id=%llu reported epoll error", id_);
-        // Epoll keeps reporting the failed descriptor until it is unregistered.
+        TINYRPC_LOG_WARN("connection id=%llu reported reactor error", id_);
+        // The reactor keeps reporting the failed descriptor until it is unregistered.
         closed_ = true;
         (void)reactor_.remove(transport_->fd());
     }
@@ -206,7 +205,7 @@ public:
 
     // Reactor thread, called when an answer closed a slot. Returns true when
     // reading was re-armed, in which case the caller must pump the frames that
-    // were already decoded into the read buffer: no epoll edge reports those.
+    // were already decoded into the read buffer: no readiness edge reports those.
     bool finish_request() noexcept {
         if (outstanding_requests_ == 0) {
             return false;
@@ -481,26 +480,26 @@ private:
         return make_ok();
     }
 
-    // Recomputes the epoll mask from both interests. Edge triggered, like the
-    // registration: re-arming with EPOLL_CTL_MOD also re-arms edge detection, so
+    // Recomputes the interest from both flags. Edge triggered, like the
+    // registration: re-arming through modify() also re-arms edge detection, so
     // data that arrived while reading was suspended is reported again.
     Expected<void> update_interest() {
-        std::uint32_t events = EPOLLET;
+        EventMask events = EventMask::EDGE;
         if (read_interest_) {
-            events |= EpollReactor::READ_EVENTS;
+            events = events | EventMask::READABLE;
         } else {
             // Suspended, but a peer that goes away must still be noticed:
-            // EPOLLHUP alone would keep an aborted connection until the idle
-            // timeout reaps it.
-            events |= EPOLLRDHUP;
+            // the hang-up bit alone would keep an aborted connection until the
+            // idle timeout reaps it.
+            events = events | EventMask::HANGUP;
         }
         if (write_interest_) {
-            events |= EpollReactor::WRITE_EVENTS;
+            events = events | EventMask::WRITABLE;
         }
         return reactor_.modify(transport_->fd(), events);
     }
 
-    EpollReactor& reactor_;
+    Reactor& reactor_;
     std::unique_ptr<Transport> transport_;
     std::uint64_t id_ = 0;
     FrameHandler handler_;

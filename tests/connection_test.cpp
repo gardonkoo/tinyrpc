@@ -4,6 +4,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -415,10 +416,10 @@ protected:
         ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
         socket_.reset(fds[0]);
         peer_.reset(fds[1]);
-        ASSERT_TRUE(
-            reactor_
-                .add(socket_.get(), &registration_, tinyrpc::EpollReactor::READ_EVENTS | EPOLLET)
-                .has_value());
+        ASSERT_TRUE(reactor_
+                        .add(socket_.get(), &registration_,
+                             tinyrpc::EventMask::READABLE | tinyrpc::EventMask::EDGE)
+                        .has_value());
         arm_transport();
     }
 
