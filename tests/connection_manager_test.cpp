@@ -12,6 +12,7 @@
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -153,8 +154,8 @@ TEST(AcceptHandlerTest, ReportsThroughItsOwner) {
         ++calls;
         return true;
     });
-    ASSERT_TRUE(
-        reactor.add(fd, &handler, tinyrpc::EpollReactor::READ_EVENTS | EPOLLET).has_value());
+    ASSERT_TRUE(reactor.add(fd, &handler, tinyrpc::EventMask::READABLE | tinyrpc::EventMask::EDGE)
+                    .has_value());
 
     EXPECT_TRUE(handler.handle_read());
     EXPECT_EQ(calls, 1);
@@ -185,7 +186,8 @@ TEST(PeriodicTimerTest, TicksOnEveryRead) {
     tinyrpc::detail::PeriodicTimer timer(reactor, 50, [&ticks] { ++ticks; });
     ASSERT_TRUE(timer.valid());
     ASSERT_TRUE(
-        reactor.add(timer.fd(), &timer, tinyrpc::EpollReactor::READ_EVENTS | EPOLLET).has_value());
+        reactor.add(timer.fd(), &timer, tinyrpc::EventMask::READABLE | tinyrpc::EventMask::EDGE)
+            .has_value());
 
     EXPECT_TRUE(timer.handle_read());
     EXPECT_EQ(ticks, 1);

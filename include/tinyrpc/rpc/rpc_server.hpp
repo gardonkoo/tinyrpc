@@ -34,6 +34,7 @@
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/trace/exporter.hpp"
@@ -49,7 +50,7 @@ namespace tinyrpc::rpc {
 // same request id.
 //
 // Two modes are supported:
-//  - external reactor: the caller owns one EpollReactor, calls start() and then
+//  - external reactor: the caller owns one Reactor, calls start() and then
 //    runs reactor.run() on its own thread (used by the unit tests);
 //  - own reactor pool: construct with a reactor count, call start() and then
 //    start_background(). One listener accepts on the first reactor and hands
@@ -158,7 +159,7 @@ public:
         // peer, past its deadline, refused for going over a limit, or its connection died.
         Expected<bool> recv(Buffer& out) override {
             std::shared_ptr<ConnectionManager> manager;
-            EpollReactor* reactor = nullptr;
+            Reactor* reactor = nullptr;
             std::uint64_t connection_id = 0;
             std::uint64_t request_id = 0;
             std::uint32_t credit = 0;
@@ -216,7 +217,7 @@ public:
             std::shared_ptr<ConnectionManager> manager;
             std::shared_ptr<const codec::Compressor> compressor;
             std::uint32_t peer_features = 0;
-            EpollReactor* reactor = nullptr;
+            Reactor* reactor = nullptr;
             std::uint64_t connection_id = 0;
             {
                 std::unique_lock<std::mutex> lock(state_->mutex);
@@ -321,7 +322,7 @@ public:
             std::uint64_t request_id = 0;
             std::uint64_t connection_id = 0;
             std::weak_ptr<ConnectionManager> manager;
-            EpollReactor* reactor = nullptr;
+            Reactor* reactor = nullptr;
             std::size_t bytes_in = 0;
             std::size_t bytes_out = 0;
             // Credit based window, agreed when the stream started. `flow_controlled` is
@@ -369,7 +370,7 @@ public:
             header.type = codec::MessageType::STREAM_END;
             header.status = status;
             std::shared_ptr<ConnectionManager> manager;
-            EpollReactor* reactor = nullptr;
+            Reactor* reactor = nullptr;
             std::uint64_t connection_id = 0;
             {
                 std::lock_guard<std::mutex> lock(state_->mutex);
@@ -460,12 +461,12 @@ public:
         std::shared_ptr<const codec::Compressor> compressor;
     };
 
-    explicit RpcServer(EpollReactor& reactor,
+    explicit RpcServer(Reactor& reactor,
                        ConnectionManager::Options options = ConnectionManager::Options{})
         : RpcServer(reactor, only_connections(std::move(options))) {}
 
     // External reactor mode with an async handler pool.
-    explicit RpcServer(EpollReactor& reactor, Options options) : options_(std::move(options)) {
+    explicit RpcServer(Reactor& reactor, Options options) : options_(std::move(options)) {
         interceptors_ = options_.interceptors;
         Endpoint endpoint;
         endpoint.reactor = &reactor;
@@ -729,7 +730,7 @@ public:
         acceptor_ = std::make_unique<tinyrpc::detail::AcceptHandler>(
             *endpoints_[0].reactor, std::move(*listener), [this] { return accept_round_robin(); });
         const Expected<void> added = endpoints_[0].reactor->add(
-            acceptor_->fd(), acceptor_.get(), EpollReactor::READ_EVENTS | EPOLLET);
+            acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             acceptor_.reset();
             rollback_start(started_endpoints);
@@ -1445,7 +1446,7 @@ private:
 
     struct Endpoint {
         std::unique_ptr<EpollReactor> owned;
-        EpollReactor* reactor = nullptr;
+        Reactor* reactor = nullptr;
         std::unique_ptr<EndpointCounters> counters;
         std::shared_ptr<ConnectionManager> manager;
     };
@@ -2038,7 +2039,7 @@ private:
         header.type = codec::MessageType::STREAM_END;
         header.status = codec::to_rpc_status(error);
         std::shared_ptr<ConnectionManager> manager;
-        EpollReactor* reactor = nullptr;
+        Reactor* reactor = nullptr;
         std::uint64_t connection_id = 0;
         {
             std::lock_guard<std::mutex> lock(state->mutex);

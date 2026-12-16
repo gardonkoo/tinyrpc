@@ -125,15 +125,35 @@ inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t 
     return guard;
 }
 
-// Accepts one pending connection as a non-blocking descriptor.
-inline Expected<FdGuard> accept_connection(int listener_fd) {
-    const int fd = ::accept4(listener_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+// Accepts one pending connection as a non-blocking, close-on-exec descriptor.
+// Spelled with accept() plus fcntl() rather than accept4(), so a second POSIX
+// platform without accept4() only supplies this function instead of branching
+// inside every caller.
+inline Expected<FdGuard> accept_socket(int listener_fd) {
+    const int fd = ::accept(listener_fd, nullptr, nullptr);
     if (fd < 0) {
         return ErrorCode::SOCKET_ERROR;
     }
     FdGuard guard(fd);
+    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    const Expected<void> non_blocking = set_nonblocking(fd);
+    if (!non_blocking.has_value()) {
+        return non_blocking.error();
+    }
+    return guard;
+}
+
+// Accepts one pending connection as a non-blocking descriptor tuned for RPC
+// traffic.
+inline Expected<FdGuard> accept_connection(int listener_fd) {
+    auto guard = accept_socket(listener_fd);
+    if (!guard.has_value()) {
+        return guard.error();
+    }
     int nodelay = 1;
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    (void)::setsockopt(guard->get(), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     return guard;
 }
 

@@ -25,7 +25,7 @@
 #include "tinyrpc/http2/frame.hpp"
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/log/logger.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -70,9 +70,9 @@ public:
         std::uint32_t decision_timeout_ms = HTTP2_IDLE_TIMEOUT_SECONDS * 1000U;
     };
 
-    explicit ProtocolMux(EpollReactor& reactor) : ProtocolMux(reactor, Options{}) {}
+    explicit ProtocolMux(Reactor& reactor) : ProtocolMux(reactor, Options{}) {}
 
-    ProtocolMux(EpollReactor& reactor, Options options)
+    ProtocolMux(Reactor& reactor, Options options)
         : reactor_(reactor), options_(std::move(options)) {}
 
     ~ProtocolMux() { stop(); }
@@ -116,7 +116,7 @@ public:
         acceptor_ =
             std::make_unique<Acceptor>(std::move(*listener), [this] { return accept_pending(); });
         const auto added =
-            reactor_.add(acceptor_->fd(), acceptor_.get(), EpollReactor::READ_EVENTS | EPOLLET);
+            reactor_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             acceptor_.reset();
             return added.error();
@@ -130,7 +130,7 @@ public:
             return ErrorCode::SOCKET_ERROR;
         }
         const auto clock_added =
-            reactor_.add(clock_->fd(), clock_.get(), EpollReactor::READ_EVENTS | EPOLLET);
+            reactor_.add(clock_->fd(), clock_.get(), EventMask::READABLE | EventMask::EDGE);
         if (!clock_added.has_value()) {
             (void)reactor_.remove(acceptor_->fd());
             acceptor_.reset();
@@ -206,8 +206,7 @@ private:
 
     class PeriodicTimer : public EventHandler {
     public:
-        PeriodicTimer(EpollReactor& reactor, std::uint32_t interval_ms,
-                      std::function<void()> on_tick)
+        PeriodicTimer(Reactor& reactor, std::uint32_t interval_ms, std::function<void()> on_tick)
             : reactor_(reactor), on_tick_(std::move(on_tick)) {
             fd_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
             if (!fd_.valid()) {
@@ -248,7 +247,7 @@ private:
         int fd() const override { return fd_.get(); }
 
     private:
-        EpollReactor& reactor_;
+        Reactor& reactor_;
         FdGuard fd_;
         std::function<void()> on_tick_;
     };
@@ -429,7 +428,7 @@ private:
                 *this, id, std::move(transport),
                 steady_now_ms() + static_cast<std::uint64_t>(options_.decision_timeout_ms));
             Pending* raw = connection.get();
-            const auto added = reactor_.add(raw->fd(), raw, EpollReactor::READ_EVENTS | EPOLLET);
+            const auto added = reactor_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
             if (!added.has_value()) {
                 TINYRPC_LOG_DEBUG("http mux reactor add failed fd=%d", raw->fd());
                 continue;
@@ -477,7 +476,7 @@ private:
         return text;
     }
 
-    EpollReactor& reactor_;
+    Reactor& reactor_;
     std::unique_ptr<Acceptor> acceptor_;
     std::unique_ptr<PeriodicTimer> clock_;
     std::unordered_map<std::uint64_t, std::unique_ptr<Pending>> pending_;

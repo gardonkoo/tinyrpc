@@ -27,7 +27,7 @@
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/version.hpp"
@@ -136,7 +136,7 @@ public:
         AdminRole role = AdminRole::Admin;
     };
 
-    AdminServer(EpollReactor& reactor, metrics::Registry& registry,
+    AdminServer(Reactor& reactor, metrics::Registry& registry,
                 AdminServerOptions options = AdminServerOptions{})
         : http_(reactor, http_options_for(options)),
           registry_(registry),
