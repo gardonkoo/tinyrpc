@@ -33,6 +33,7 @@ add_executable(tinyrpc_tests
     frame_test.cpp
     idl_codec_test.cpp
     idl_parser_test.cpp
+    idl_proto_gap_test.cpp
     idl_reserved_test.cpp
     idl_import_test.cpp
     idl_generator_test.cpp
