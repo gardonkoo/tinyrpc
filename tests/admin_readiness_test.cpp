@@ -14,11 +14,11 @@
 #include "tinyrpc/http/admin_server.hpp"
 #include "tinyrpc/http/http_client.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 
 namespace {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::http::AdminServer;
@@ -46,7 +46,7 @@ protected:
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     Registry registry_;
     std::unique_ptr<AdminServer> admin_;
     std::thread loop_;
@@ -108,7 +108,7 @@ TEST_F(AdminReadinessTest, DrainingThePlaneTakesReadyOutOfRotation) {
 // A remote bind in plaintext would put the bearer token on the wire: refused, and refused
 // before any socket is created.
 TEST(AdminBindGateTest, RefusesAPlaintextRemoteBind) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     Registry registry;
     AdminServerOptions options;
@@ -121,7 +121,7 @@ TEST(AdminBindGateTest, RefusesAPlaintextRemoteBind) {
 }
 
 TEST(AdminBindGateTest, AcceptsAPlaintextRemoteBindWhenExplicitlyAllowed) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     Registry registry;
     AdminServerOptions options;
@@ -137,7 +137,7 @@ TEST(AdminBindGateTest, AcceptsAPlaintextRemoteBindWhenExplicitlyAllowed) {
 // A remote bind without any token stays refused: that gate predates this change and must
 // not have been loosened by it.
 TEST(AdminBindGateTest, StillRequiresATokenForRemote) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     Registry registry;
     AdminServerOptions options;

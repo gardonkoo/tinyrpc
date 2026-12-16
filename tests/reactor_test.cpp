@@ -14,14 +14,15 @@
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/wakeup.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::EventHandler;
 using tinyrpc::EventMask;
 using tinyrpc::FdGuard;
@@ -30,7 +31,7 @@ using tinyrpc::Wakeup;
 // Echoes everything it reads back to the peer; used to exercise epoll ET.
 class EchoConnection : public EventHandler {
 public:
-    EchoConnection(EpollReactor& reactor, FdGuard socket)
+    EchoConnection(DefaultReactor& reactor, FdGuard socket)
         : reactor_(reactor), socket_(std::move(socket)) {}
 
     ~EchoConnection() override { (void)reactor_.remove(socket_.get()); }
@@ -45,8 +46,8 @@ public:
         }
         std::size_t offset = 0;
         while (offset < received.value()) {
-            const ssize_t sent =
-                ::send(socket_.get(), buffer + offset, received.value() - offset, MSG_NOSIGNAL);
+            const ssize_t sent = ::send(socket_.get(), buffer + offset, received.value() - offset,
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent > 0) {
                 offset += static_cast<std::size_t>(sent);
                 continue;
@@ -69,13 +70,13 @@ public:
     int fd() const override { return socket_.get(); }
 
 private:
-    EpollReactor& reactor_;
+    DefaultReactor& reactor_;
     FdGuard socket_;
 };
 
 class EchoServer : public EventHandler {
 public:
-    EchoServer(EpollReactor& reactor, FdGuard listener)
+    EchoServer(DefaultReactor& reactor, FdGuard listener)
         : reactor_(reactor), listener_(std::move(listener)) {}
 
     bool handle_read() override {
@@ -108,7 +109,7 @@ public:
     std::size_t connection_count() const { return connections_.size(); }
 
 private:
-    EpollReactor& reactor_;
+    DefaultReactor& reactor_;
     FdGuard listener_;
     std::vector<std::unique_ptr<EchoConnection>> connections_;
 };
@@ -132,15 +133,17 @@ TEST(WakeupTest, NotifyDrainsOnce) {
 }
 
 TEST(ReactorTest, OpensDescriptors) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     EXPECT_TRUE(reactor.is_open());
+#if defined(__linux__)
     EXPECT_GE(reactor.epoll_fd(), 0);
+#endif
     EXPECT_TRUE(reactor.open().has_value());  // idempotent
 }
 
 TEST(ReactorTest, RejectsInvalidHandler) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     const auto result = reactor.add(-1, nullptr);
     ASSERT_FALSE(result.has_value());
@@ -148,7 +151,7 @@ TEST(ReactorTest, RejectsInvalidHandler) {
 }
 
 TEST(ReactorTest, StopWakesBlockedLoop) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     std::atomic<bool> finished{false};
     std::thread loop([&reactor, &finished] {
@@ -170,7 +173,7 @@ TEST(ReactorTest, EchoRoundTripOverLoopback) {
     ASSERT_TRUE(port.has_value());
     ASSERT_NE(port.value(), 0);
 
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     EchoServer server(reactor, std::move(*listener));
     ASSERT_TRUE(
@@ -182,7 +185,7 @@ TEST(ReactorTest, EchoRoundTripOverLoopback) {
     ASSERT_TRUE(client.has_value());
 
     const char* first = "hello";
-    ASSERT_EQ(::send(client->get(), first, 5, MSG_NOSIGNAL), 5);
+    ASSERT_EQ(::send(client->get(), first, 5, tinyrpc::SEND_NO_SIGNAL_FLAGS), 5);
 
     std::uint8_t reply[64] = {};
     std::size_t received = 0;
@@ -203,7 +206,7 @@ TEST(ReactorTest, EchoRoundTripOverLoopback) {
     EXPECT_EQ(std::string(reinterpret_cast<char*>(reply), received), "hello");
 
     const char* second = "world";
-    ASSERT_EQ(::send(client->get(), second, 5, MSG_NOSIGNAL), 5);
+    ASSERT_EQ(::send(client->get(), second, 5, tinyrpc::SEND_NO_SIGNAL_FLAGS), 5);
     received = 0;
     while (received < 5 && std::chrono::steady_clock::now() < deadline) {
         const ssize_t count = ::recv(client->get(), reply + received, 5 - received, 0);
@@ -229,7 +232,7 @@ TEST(ReactorTest, EchoRoundTripOverLoopback) {
 }
 
 TEST(ReactorTest, RejectsInvalidModify) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     EXPECT_FALSE(reactor.modify(-1, EventMask::READABLE).has_value());
     ASSERT_TRUE(reactor.open().has_value());
     const auto result = reactor.modify(-1, EventMask::READABLE | EventMask::EDGE);
@@ -274,7 +277,7 @@ TEST(ReactorTest, HangupBitReportsPeerClose) {
     auto accepted = tinyrpc::accept_connection(listener->get());
     ASSERT_TRUE(accepted.has_value());
 
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     CloseWatcher watcher(client->get());
     ASSERT_TRUE(
@@ -293,6 +296,42 @@ TEST(ReactorTest, HangupBitReportsPeerClose) {
 
     EXPECT_EQ(watcher.reads.load(std::memory_order_relaxed), 1);
     EXPECT_EQ(watcher.errors.load(std::memory_order_relaxed), 0);
+}
+
+TEST(ReactorTest, RejectsInvalidTimers) {
+    DefaultReactor reactor;
+    CloseWatcher watcher(-1);
+    EXPECT_EQ(reactor.add_timer(nullptr, 10).error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
+    ASSERT_TRUE(reactor.open().has_value());
+    EXPECT_EQ(reactor.add_timer(nullptr, 10).error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(reactor.add_timer(&watcher, 0).error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
+    ASSERT_TRUE(reactor.add_timer(&watcher, 10).has_value());
+    EXPECT_EQ(reactor.add_timer(&watcher, 10).error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
+    reactor.remove_timer(&watcher);
+    reactor.remove_timer(&watcher);
+}
+
+TEST(ReactorTest, PeriodicTimerFiresOnTheLoop) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    std::atomic<int> ticks{0};
+    tinyrpc::PeriodicTimer timer(reactor, 10,
+                                 [&ticks] { ticks.fetch_add(1, std::memory_order_relaxed); });
+    ASSERT_TRUE(timer.valid());
+    std::atomic<bool> finished{false};
+    std::thread loop([&reactor, &finished] {
+        (void)reactor.run();
+        finished.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (ticks.load(std::memory_order_relaxed) == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    reactor.stop();
+    loop.join();
+    EXPECT_GE(ticks.load(std::memory_order_relaxed), 1);
+    EXPECT_TRUE(finished.load(std::memory_order_acquire));
 }
 
 }  // namespace

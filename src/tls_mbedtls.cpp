@@ -38,6 +38,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/provider_abi.h"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -342,7 +343,8 @@ private:
         while (out_offset_ < out_.size()) {
             const char* data = out_.data() + out_offset_;
             const std::size_t remaining = out_.size() - out_offset_;
-            const ssize_t sent = ::send(socket_.get(), data, remaining, MSG_NOSIGNAL);
+            const ssize_t sent =
+                ::send(socket_.get(), data, remaining, tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent > 0) {
                 out_offset_ += static_cast<std::size_t>(sent);
                 continue;

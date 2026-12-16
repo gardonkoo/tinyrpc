@@ -20,12 +20,12 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 
 namespace {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::http::AdminIdentity;
 using tinyrpc::http::AdminRole;
@@ -40,8 +40,8 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent =
-            ::send(socket->get(), request.data() + offset, request.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
+                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return std::string();
         }
@@ -128,7 +128,7 @@ protected:
         return http_exchange(admin_->port(), request);
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     Registry registry_;
     std::unique_ptr<AdminServer> admin_;
     std::thread loop_;
@@ -241,7 +241,7 @@ TEST_F(AdminIdentityTest, StatusNamesTheIdentitiesAndTheirRoles) {
 }
 
 TEST(AdminIdentityOptionsTest, ASingleTokenBecomesTheDefaultIdentity) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     Registry registry;
     AdminServerOptions options;
@@ -263,7 +263,7 @@ TEST(AdminIdentityOptionsTest, ASingleTokenBecomesTheDefaultIdentity) {
 }
 
 TEST(AdminIdentityOptionsTest, RefusesASingleTokenNextToATable) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     Registry registry;
     AdminServerOptions options;
@@ -276,7 +276,7 @@ TEST(AdminIdentityOptionsTest, RefusesASingleTokenNextToATable) {
 }
 
 TEST(AdminIdentityOptionsTest, RefusesATableThatCannotAuthenticateAnyone) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     Registry registry;
 
@@ -296,7 +296,7 @@ TEST(AdminIdentityOptionsTest, RefusesATableThatCannotAuthenticateAnyone) {
 }
 
 TEST(AdminIdentityOptionsTest, RefusesARemoteBindWithoutAnyIdentity) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     Registry registry;
     AdminServerOptions options;

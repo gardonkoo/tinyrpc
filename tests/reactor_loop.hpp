@@ -3,7 +3,7 @@
 
 #include <thread>
 
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 
 namespace tinyrpc::test {
 
@@ -15,7 +15,7 @@ namespace tinyrpc::test {
 // nothing about what went wrong. An object whose destructor joins cannot be skipped.
 class ReactorLoop {
 public:
-    explicit ReactorLoop(EpollReactor& reactor)
+    explicit ReactorLoop(DefaultReactor& reactor)
         : reactor_(reactor), thread_([&reactor] { (void)reactor.run(); }) {}
     ~ReactorLoop() { stop(); }
 
@@ -33,7 +33,7 @@ public:
     }
 
 private:
-    EpollReactor& reactor_;
+    DefaultReactor& reactor_;
     std::thread thread_;
 };
 

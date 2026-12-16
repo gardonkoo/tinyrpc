@@ -129,14 +129,6 @@ public:
             clock_.reset();
             return ErrorCode::SOCKET_ERROR;
         }
-        const auto clock_added =
-            reactor_.add(clock_->fd(), clock_.get(), EventMask::READABLE | EventMask::EDGE);
-        if (!clock_added.has_value()) {
-            (void)reactor_.remove(acceptor_->fd());
-            acceptor_.reset();
-            clock_.reset();
-            return clock_added.error();
-        }
         port_ = bound.value();
         TINYRPC_LOG_INFO("http listener on %s:%u answers %s", std::string(ip).c_str(), port_,
                          describe_versions().c_str());
@@ -151,7 +143,6 @@ public:
             acceptor_.reset();
         }
         if (clock_ != nullptr) {
-            (void)reactor_.remove(clock_->fd());
             clock_.reset();
         }
         for (auto& entry : pending_) {

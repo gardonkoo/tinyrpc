@@ -27,7 +27,7 @@
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/hpack.hpp"
 #include "tinyrpc/http2/server.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -35,7 +35,7 @@
 namespace {
 
 using tinyrpc::BufferView;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::Expected;
 using tinyrpc::http2::append_frame;
 using tinyrpc::http2::CLIENT_PREFACE;
@@ -142,8 +142,8 @@ public:
     bool write_raw(std::string_view bytes) {
         std::size_t offset = 0;
         while (offset < bytes.size()) {
-            const ssize_t sent =
-                ::send(fd(), bytes.data() + offset, bytes.size() - offset, MSG_NOSIGNAL);
+            const ssize_t sent = ::send(fd(), bytes.data() + offset, bytes.size() - offset,
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent > 0) {
                 offset += static_cast<std::size_t>(sent);
                 continue;
@@ -426,7 +426,7 @@ protected:
 
     std::uint16_t port() const { return server_->port(); }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     std::unique_ptr<Http2Server> server_;
     std::thread loop_;
 };

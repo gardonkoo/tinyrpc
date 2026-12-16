@@ -16,13 +16,13 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/trace/batch_exporter.hpp"
 #include "tinyrpc/trace/span.hpp"
 
 namespace {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::codec::RpcStatus;
 using tinyrpc::codec::TraceId;
 using tinyrpc::http::HttpMethod;
@@ -66,7 +66,7 @@ public:
     std::uint16_t port() const noexcept { return server_.port(); }
 
 private:
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     HttpServer server_{reactor_};
     std::thread loop_;
     bool started_ = false;

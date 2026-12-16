@@ -46,7 +46,9 @@ that is a documented toolchain floor rather than a port. The work is two CI jobs
 readiness contract maps cleanly onto `kevent`; what has to be abstracted is the reactor
 itself, the cross-thread wakeup (`eventfd` → `EVFILT_USER` or a self-pipe), the periodic
 timer (`timerfd` → `EVFILT_TIMER`) and `accept4` (`accept` + `fcntl`). `MSG_NOSIGNAL` and
-`SO_REUSEPORT` both exist on macOS and stay.
+`SO_REUSEPORT` are handled per platform (`SO_NOSIGPIPE` on macOS). The implemented path is
+`net/kqueue_reactor.hpp` with a self-pipe `Wakeup`, `Reactor::add_timer`/`remove_timer`
+using `EVFILT_TIMER`, and a `macos / clang` CI job.
 
 **Tier 3 — Windows: a transport rewrite, and the only completion model in the plan.** epoll
 and kqueue both report readiness, so `Connection`'s "try the write, arm `EPOLLOUT` only when

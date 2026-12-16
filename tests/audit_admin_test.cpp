@@ -20,12 +20,12 @@
 #include "tinyrpc/governance/circuit_breaker.hpp"
 #include "tinyrpc/governance/config_apply.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 
 namespace {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::audit::Record;
 using tinyrpc::audit::RingLog;
 using tinyrpc::governance::attach_circuit_breaker;
@@ -42,8 +42,8 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent =
-            ::send(socket->get(), request.data() + offset, request.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
+                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return std::string();
         }
@@ -114,7 +114,7 @@ protected:
         return http_exchange(admin_->port(), request);
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     Registry registry_;
     std::unique_ptr<AdminServer> admin_;
     std::shared_ptr<RingLog> ring_;

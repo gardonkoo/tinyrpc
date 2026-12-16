@@ -1054,7 +1054,7 @@ private:
         if (io.transport != nullptr) {
             return io.transport->write(data);
         }
-        return ::send(io.fd, data.data(), data.size(), MSG_NOSIGNAL);
+        return ::send(io.fd, data.data(), data.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS);
     }
 
     // Waits briefly for anything that could move a record layer: readable (a handshake

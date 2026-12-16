@@ -16,6 +16,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/provider_abi.h"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -390,8 +391,8 @@ private:
             std::size_t offset = 0;
             const std::size_t total = static_cast<std::size_t>(read);
             while (offset < total) {
-                const ssize_t sent =
-                    ::send(socket_.get(), chunk + offset, total - offset, MSG_NOSIGNAL);
+                const ssize_t sent = ::send(socket_.get(), chunk + offset, total - offset,
+                                            tinyrpc::SEND_NO_SIGNAL_FLAGS);
                 if (sent > 0) {
                     offset += static_cast<std::size_t>(sent);
                     continue;
@@ -413,7 +414,7 @@ private:
         std::size_t offset = 0;
         while (offset < leftover_.size()) {
             const ssize_t sent = ::send(socket_.get(), leftover_.data() + offset,
-                                        leftover_.size() - offset, MSG_NOSIGNAL);
+                                        leftover_.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent > 0) {
                 offset += static_cast<std::size_t>(sent);
                 continue;

@@ -22,11 +22,11 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 
 namespace {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::http::HttpMethod;
@@ -142,7 +142,7 @@ public:
     }
 
 private:
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     HttpServer server_{reactor_};
     mutable std::mutex mutex_;
     std::string last_body_;

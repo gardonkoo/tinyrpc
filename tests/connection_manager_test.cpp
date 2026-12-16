@@ -11,7 +11,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -38,7 +38,7 @@ tinyrpc::FdGuard make_peer() {
 }
 
 TEST(ConnectionManagerTest, RefusesAPeerBeforeTheClockRuns) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::ConnectionManager manager(reactor, ignore_frames());
 
@@ -49,7 +49,7 @@ TEST(ConnectionManagerTest, RefusesAPeerBeforeTheClockRuns) {
 }
 
 TEST(ConnectionManagerTest, RefusesAnEmptyDescriptorOnceStarted) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::ConnectionManager manager(reactor, ignore_frames());
     ASSERT_TRUE(manager.start_shared(0).has_value());
@@ -60,7 +60,7 @@ TEST(ConnectionManagerTest, RefusesAnEmptyDescriptorOnceStarted) {
 }
 
 TEST(ConnectionManagerTest, StartsTheClockWithoutAListener) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::ConnectionManager manager(reactor, ignore_frames());
 
@@ -78,7 +78,7 @@ TEST(ConnectionManagerTest, StartsTheClockWithoutAListener) {
 }
 
 TEST(ConnectionManagerTest, AdoptsPeersOnceStarted) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::ConnectionManager manager(reactor, ignore_frames());
     ASSERT_TRUE(manager.start_shared(0).has_value());
@@ -93,7 +93,7 @@ TEST(ConnectionManagerTest, AdoptsPeersOnceStarted) {
 }
 
 TEST(ConnectionManagerTest, ReportsAnAnswerForAnUnknownPeer) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::ConnectionManager manager(reactor, ignore_frames());
     ASSERT_TRUE(manager.start_shared(0).has_value());
@@ -106,7 +106,7 @@ TEST(ConnectionManagerTest, ReportsAnAnswerForAnUnknownPeer) {
 }
 
 TEST(ConnectionManagerTest, NormalisesTheOptionsThatCannotBeZero) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     tinyrpc::ConnectionManager::Options options;
     options.max_connections = 0;
     options.idle_sweep_interval_ms = 0;
@@ -119,7 +119,7 @@ TEST(ConnectionManagerTest, NormalisesTheOptionsThatCannotBeZero) {
 }
 
 TEST(ConnectionManagerTest, ReportsAnAddressItCannotBind) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::ConnectionManager manager(reactor, ignore_frames());
 
@@ -130,7 +130,7 @@ TEST(ConnectionManagerTest, ReportsAnAddressItCannotBind) {
 }
 
 TEST(ConnectionManagerTest, StartsTwiceWithoutRebinding) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::ConnectionManager manager(reactor, ignore_frames());
     ASSERT_TRUE(manager.start("127.0.0.1", 0).has_value());
@@ -145,7 +145,7 @@ TEST(ConnectionManagerTest, StartsTwiceWithoutRebinding) {
 // callback decides, and an error report unregisters the listener instead of
 // leaving a broken descriptor in the set.
 TEST(AcceptHandlerTest, ReportsThroughItsOwner) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::FdGuard listener = make_peer();
     const int fd = listener.get();
@@ -171,7 +171,7 @@ TEST(AcceptHandlerTest, ReportsThroughItsOwner) {
 }
 
 TEST(AcceptHandlerTest, StopsListeningWithoutACallback) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     tinyrpc::FdGuard listener = make_peer();
     tinyrpc::detail::AcceptHandler handler(reactor, std::move(listener), nullptr);
@@ -180,15 +180,12 @@ TEST(AcceptHandlerTest, StopsListeningWithoutACallback) {
 }
 
 TEST(PeriodicTimerTest, TicksOnEveryRead) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
 
     int ticks = 0;
     tinyrpc::PeriodicTimer timer(reactor, 50, [&ticks] { ++ticks; });
     ASSERT_TRUE(timer.valid());
-    ASSERT_TRUE(
-        reactor.add(timer.fd(), &timer, tinyrpc::EventMask::READABLE | tinyrpc::EventMask::EDGE)
-            .has_value());
 
     EXPECT_TRUE(timer.handle_read());
     EXPECT_EQ(ticks, 1);

@@ -18,13 +18,13 @@
 #include <gtest/gtest.h>
 
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/version.hpp"
 
 namespace {
 
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::http::AdminServer;
 using tinyrpc::http::AdminServerOptions;
 using tinyrpc::metrics::Registry;
@@ -36,8 +36,8 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent =
-            ::send(socket->get(), request.data() + offset, request.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
+                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return std::string();
         }
@@ -130,7 +130,7 @@ protected:
 
     std::string status() const { return get("/admin/status"); }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     Registry registry_;
     std::unique_ptr<AdminServer> admin_;
     std::thread loop_;

@@ -13,6 +13,11 @@ numbers themselves are written down once, in
 
 ### Added
 
+- macOS support: `KqueueReactor` (`kevent` with `EV_CLEAR`, `EVFILT_TIMER` native
+  periodic timers), a self-pipe `Wakeup` fallback where `eventfd` is unavailable,
+  portable socket setup without `SOCK_NONBLOCK`/`SOCK_CLOEXEC` or `MSG_NOSIGNAL`, and
+  a `macos / clang` CI job. `DefaultReactor` selects epoll on Linux and kqueue on
+  macOS; the Conan recipe accepts `Macos` as well as `Linux`.
 - Full proto2 and proto3 IDL support: explicit `syntax` selection with proto2
   defaults, implicit and explicit presence, proto3 packed defaults, nested
   message/enum definitions with qualified name resolution, validated proto2

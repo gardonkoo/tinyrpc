@@ -82,6 +82,14 @@ public:
 
     virtual Expected<void> remove(int fd) = 0;
 
+    // Arms a periodic timer owned by the reactor itself. The handler's
+    // handle_read() runs once per interval; descriptor-based reactors build a
+    // timerfd around it and kqueue maps it to EVFILT_TIMER.
+    virtual Expected<void> add_timer(EventHandler* handler, std::uint32_t interval_ms) = 0;
+
+    // Disarms a timer previously passed to add_timer(). Idempotent.
+    virtual void remove_timer(EventHandler* handler) = 0;
+
     // Blocks and dispatches until stop() is called.
     virtual Expected<void> run() = 0;
 

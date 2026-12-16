@@ -28,6 +28,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cpu_count="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
 
 MODE="release"
 TOOLCHAIN=""
@@ -135,9 +136,9 @@ cmake "${CONFIGURE_ARGS[@]}" -B "${BUILD_DIR}"
 # next unit will say. Keep going there so a single run lists every unit at once;
 # the exit status still reflects the failures.
 if [ "${MODE}" = "iwyu" ]; then
-    cmake --build "${BUILD_DIR}" -j "$(nproc)" -- -k
+    cmake --build "${BUILD_DIR}" -j "${cpu_count}" -- -k
 else
-    cmake --build "${BUILD_DIR}" -j "$(nproc)"
+    cmake --build "${BUILD_DIR}" -j "${cpu_count}"
 fi
 
 if [ "${MODE}" = "release" ] || [ "${MODE}" = "asan" ] || [ "${MODE}" = "san" ] \
@@ -147,7 +148,7 @@ if [ "${MODE}" = "release" ] || [ "${MODE}" = "asan" ] || [ "${MODE}" = "san" ] 
     # sanitizer as well — a report names the case that made it, and ctest keeps a
     # failing test's output whole even when the run is concurrent — so every mode
     # takes all cores instead of leaving the slowest ones serial.
-    ctest --test-dir "${BUILD_DIR}" --output-on-failure --parallel "$(nproc)"
+    ctest --test-dir "${BUILD_DIR}" --output-on-failure --parallel "${cpu_count}"
 fi
 
 # The bench mode runs its binaries by default so a developer gets numbers from one command.

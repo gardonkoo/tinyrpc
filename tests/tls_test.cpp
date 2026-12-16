@@ -25,7 +25,6 @@
 #include <vector>
 
 #include "tinyrpc/error_code.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_options.hpp"

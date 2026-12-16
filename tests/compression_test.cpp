@@ -24,7 +24,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
@@ -35,7 +35,7 @@ namespace {
 
 using tinyrpc::Buffer;
 using tinyrpc::BufferView;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::codec::Compressor;
@@ -623,7 +623,7 @@ protected:
             return false;
         }
         const int fd = peer->get();
-        if (::send(fd, frame.data(), frame.size(), MSG_NOSIGNAL) !=
+        if (::send(fd, frame.data(), frame.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS) !=
             static_cast<ssize_t>(frame.size())) {
             return false;
         }
@@ -649,7 +649,7 @@ protected:
         return false;
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     std::unique_ptr<RpcServer> server_;
     std::thread loop_;
 };

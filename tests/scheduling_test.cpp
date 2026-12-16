@@ -17,7 +17,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/accept_dispatcher.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -250,7 +250,7 @@ TEST(WeightedAcceptTest, SpreadsConnectionsAcrossReactors) {
 // The reply path: an in-place handler encodes into the connection's scratch, and that
 // scratch is handed back for the next request with its capacity intact.
 TEST(InPlaceServiceTest, ReusesTheConnectionScratchBetweenRequests) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     RpcServer server(reactor);
 
@@ -312,7 +312,7 @@ TEST(InPlaceServiceTest, ReusesTheConnectionScratchBetweenRequests) {
 }
 
 TEST(InPlaceServiceTest, RejectsAnEmptyHandler) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     RpcServer server(reactor);
     EXPECT_FALSE(
@@ -320,7 +320,7 @@ TEST(InPlaceServiceTest, RejectsAnEmptyHandler) {
 }
 
 TEST(InPlaceServiceTest, AnInPlaceHandlerBehindAChainStillAnswers) {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     RpcServer::Options options;
     options.interceptors.add(

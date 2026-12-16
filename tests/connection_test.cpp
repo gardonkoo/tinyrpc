@@ -3,7 +3,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -55,7 +55,8 @@ bool send_all(int fd, tinyrpc::BufferView data) {
     std::size_t offset = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (offset < data.size() && std::chrono::steady_clock::now() < deadline) {
-        const ssize_t sent = ::send(fd, data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent =
+            ::send(fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent > 0) {
             offset += static_cast<std::size_t>(sent);
             continue;
@@ -137,7 +138,7 @@ tinyrpc::Connection::FrameHandler echo_handler() {
 }
 
 struct ServerHarness {
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     tinyrpc::ConnectionManager manager;
     std::thread loop;
 
@@ -289,7 +290,7 @@ TEST(ConnectionTest, SuspendsReadsWhenTheInflightWindowIsFull) {
     std::atomic<std::size_t> handled{0};
     std::atomic<std::uint64_t> connection_id{0};
 
-    tinyrpc::EpollReactor reactor;
+    tinyrpc::DefaultReactor reactor;
     tinyrpc::ConnectionManager manager(
         reactor,
         [&handled, &connection_id](tinyrpc::Connection& connection, const Frame& frame) {
@@ -492,7 +493,7 @@ protected:
 
     static constexpr std::uint64_t kConnectionId = 7;
 
-    tinyrpc::EpollReactor reactor_;
+    tinyrpc::DefaultReactor reactor_;
     NullEventHandler registration_;
     tinyrpc::FdGuard socket_;
     tinyrpc::FdGuard peer_;

@@ -93,11 +93,12 @@ public:
         if (!address.has_value()) {
             return ErrorCode::ADDRESS_INVALID;
         }
-        const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (fd < 0) {
+        auto socket = create_tcp_socket();
+        if (!socket.has_value()) {
             return ErrorCode::SOCKET_ERROR;
         }
-        FdGuard guard(fd);
+        FdGuard guard = std::move(*socket);
+        const int fd = guard.get();
         if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) != 0) {
             if (errno != EINPROGRESS) {
                 return ErrorCode::HTTP_CONNECTION_REFUSED;

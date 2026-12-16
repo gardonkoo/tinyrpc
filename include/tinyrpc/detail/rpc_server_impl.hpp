@@ -37,7 +37,7 @@
 #include "tinyrpc/net/accept_dispatcher.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
@@ -371,7 +371,7 @@ public:
         }
         endpoints_.reserve(reactor_count);
         for (std::size_t index = 0; index < reactor_count; ++index) {
-            auto reactor = std::make_unique<EpollReactor>();
+            auto reactor = std::make_unique<DefaultReactor>();
             if (!reactor->open().has_value()) {
                 TINYRPC_LOG_ERROR("cannot open reactor %zu", index);
                 failed_ = true;
@@ -1315,7 +1315,7 @@ private:
     }
 
     struct Endpoint {
-        std::unique_ptr<EpollReactor> owned;
+        std::unique_ptr<DefaultReactor> owned;
         Reactor* reactor = nullptr;
         std::unique_ptr<EndpointCounters> counters;
         std::shared_ptr<ConnectionManager> manager;

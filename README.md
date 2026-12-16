@@ -587,27 +587,28 @@ without bound. Payloads larger than one block must not use the pool.
 ## Reactor
 
 ```cpp
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 
-tinyrpc::EpollReactor reactor;
+tinyrpc::DefaultReactor reactor;
 reactor.open();
 auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 9000);
-reactor.add(listener->get(), &handler, tinyrpc::EpollReactor::READ_EVENTS | EPOLLET);
+reactor.add(listener->get(), &handler, tinyrpc::EventMask::READABLE | tinyrpc::EventMask::EDGE);
 reactor.run();                                  // blocks until reactor.stop()
 ```
 
 The reactor is edge triggered and single threaded: one instance per IO thread,
 `add()` / `modify()` / `remove()` stay on that thread, and only `stop()` may be
-called from elsewhere. A callback returns `false` to have the reactor unregister
-the descriptor; the handler stays owned by its caller. `EPOLLERR` and `EPOLLHUP`
+called from elsewhere. `DefaultReactor` is `EpollReactor` on Linux and
+`KqueueReactor` on macOS. A callback returns `false` to have the reactor unregister
+the descriptor; the handler stays owned by its caller. Reactor errors and hang-ups
 route to `handle_error()`, and writable readiness is delivered before readable
 readiness for the same event.
 
 `include/tinyrpc/net/socket.hpp` wraps the syscalls the reactor needs: non-blocking
-listener creation with `SO_REUSEADDR`, `accept4()` with `TCP_NODELAY`, bounded
+listener creation with `SO_REUSEADDR`, `accept_socket()` with `TCP_NODELAY`, bounded
 `connect_tcp()`, `bound_port()` for ephemeral ports, and a `read_available()`
-drain helper. These headers are Linux only, matching the reactor.
+drain helper. The socket helpers are POSIX; Linux selects epoll and macOS kqueue.
 
 ## Connections
 
@@ -2161,11 +2162,12 @@ Two caveats worth knowing:
   that rejects double releases with `MEMORY_POOL_INVALID_BLOCK`, preallocation
   plus on-demand growth up to a global block cap, and `MemoryBlock` RAII handles
   that return the block on scope exit.
-- epoll reactor (`include/tinyrpc/net/epoll_reactor.hpp`): edge triggered
-  `epoll_wait()` loop, `eventfd` wakeup for `stop()`, handler registration with
-  `EPOLL_CTL_ADD/MOD/DEL`, callbacks that return `false` to unregister, and error
-  and hangup routing. Socket helpers cover listener setup, `accept4()`,
-  bounded connect and `read_available()` draining.
+- Reactor (`include/tinyrpc/net/epoll_reactor.hpp`,
+  `include/tinyrpc/net/kqueue_reactor.hpp`): edge triggered `epoll_wait()` /
+  `kevent()` loops, `eventfd` or self-pipe wakeup for `stop()`, native periodic
+  timers (`timerfd` / `EVFILT_TIMER`), handler registration, callbacks that return
+  `false` to unregister, and error and hangup routing. Socket helpers cover listener
+  setup, `accept_socket()`, bounded connect and `read_available()` draining.
 - Connection layer (`include/tinyrpc/net/connection.hpp`,
   `connection_manager.hpp`): incremental frame decoding per connection, bounded
   read and write buffers, inline writes with `EPOLLOUT` fallback, protocol errors

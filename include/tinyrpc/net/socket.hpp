@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -21,6 +22,12 @@
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc {
+
+#if defined(MSG_NOSIGNAL)
+inline constexpr int SEND_NO_SIGNAL_FLAGS = MSG_NOSIGNAL;
+#else
+inline constexpr int SEND_NO_SIGNAL_FLAGS = 0;
+#endif
 
 // Switches fd to non-blocking mode; every reactor managed socket needs it.
 inline Expected<void> set_nonblocking(int fd) {
@@ -32,6 +39,41 @@ inline Expected<void> set_nonblocking(int fd) {
         return ErrorCode::SOCKET_ERROR;
     }
     return make_ok();
+}
+
+// Prepares a socket descriptor the way every tinyrpc socket expects: non-blocking,
+// close-on-exec and, on systems that need it, immune to SIGPIPE. Spelled with
+// fcntl() rather than SOCK_NONBLOCK/SOCK_CLOEXEC so POSIX targets without those
+// Linux socket flags (macOS) can use the same path.
+inline Expected<void> prepare_socket(int fd) {
+    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    const Expected<void> non_blocking = set_nonblocking(fd);
+    if (!non_blocking.has_value()) {
+        return non_blocking.error();
+    }
+#if defined(SO_NOSIGPIPE)
+    int no_sigpipe = 1;
+    if (::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+#endif
+    return make_ok();
+}
+
+// Creates an unconnected IPv4 TCP socket with the project's default flags.
+inline Expected<FdGuard> create_tcp_socket() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return ErrorCode::SOCKET_ERROR;
+    }
+    FdGuard guard(fd);
+    const Expected<void> prepared = prepare_socket(fd);
+    if (!prepared.has_value()) {
+        return prepared.error();
+    }
+    return guard;
 }
 
 // Builds a sockaddr_in from a dotted IPv4 literal; the port is host byte order.
@@ -101,11 +143,12 @@ inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t 
         return address.error();
     }
 
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return ErrorCode::SOCKET_ERROR;
+    auto socket = create_tcp_socket();
+    if (!socket.has_value()) {
+        return socket.error();
     }
-    FdGuard guard(fd);
+    FdGuard guard = std::move(*socket);
+    const int fd = guard.get();
 
     int reuse = 1;
     if (::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
@@ -135,12 +178,9 @@ inline Expected<FdGuard> accept_socket(int listener_fd) {
         return ErrorCode::SOCKET_ERROR;
     }
     FdGuard guard(fd);
-    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
-        return ErrorCode::SOCKET_ERROR;
-    }
-    const Expected<void> non_blocking = set_nonblocking(fd);
-    if (!non_blocking.has_value()) {
-        return non_blocking.error();
+    const Expected<void> prepared = prepare_socket(fd);
+    if (!prepared.has_value()) {
+        return prepared.error();
     }
     return guard;
 }
@@ -165,11 +205,12 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
         return address.error();
     }
 
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return ErrorCode::SOCKET_ERROR;
+    auto socket = create_tcp_socket();
+    if (!socket.has_value()) {
+        return socket.error();
     }
-    FdGuard guard(fd);
+    FdGuard guard = std::move(*socket);
+    const int fd = guard.get();
 
     if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) == 0) {
         return guard;

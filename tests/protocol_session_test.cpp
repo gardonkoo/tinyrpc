@@ -2,7 +2,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -24,7 +24,7 @@ namespace protocol_session_test {
 
 using tinyrpc::Buffer;
 using tinyrpc::BufferView;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::rpc::RpcServer;
@@ -126,7 +126,7 @@ protected:
         Buffer encoded;
         ASSERT_TRUE(
             tinyrpc::codec::encode_frame(header, service, method, payload, encoded).has_value());
-        ASSERT_EQ(::send(fd, encoded.data(), encoded.size(), MSG_NOSIGNAL),
+        ASSERT_EQ(::send(fd, encoded.data(), encoded.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
                   static_cast<ssize_t>(encoded.size()));
     }
 
@@ -152,7 +152,7 @@ protected:
         offset += method.size();
         std::copy(payload.data(), payload.data() + payload.size(),
                   bytes.begin() + static_cast<std::ptrdiff_t>(offset));
-        ASSERT_EQ(::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL),
+        ASSERT_EQ(::send(fd, bytes.data(), bytes.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
                   static_cast<ssize_t>(bytes.size()));
     }
 
@@ -180,7 +180,7 @@ protected:
         return !answer.has_value() && answer.error() == ErrorCode::CONNECTION_CLOSED;
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     std::unique_ptr<RpcServer> server_;
     std::thread loop_;
 };

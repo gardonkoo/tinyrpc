@@ -21,7 +21,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/server.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/rpc/grpc_bridge.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
@@ -31,7 +31,7 @@
 namespace {
 
 using tinyrpc::BufferView;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::Expected;
 using tinyrpc::http2::Client;
 using tinyrpc::http2::ClientOptions;
@@ -71,7 +71,7 @@ protected:
 
     std::uint16_t port() const { return server_->port(); }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     std::unique_ptr<Http2Server> server_;
     std::thread loop_;
 };
@@ -148,7 +148,7 @@ TEST_F(ClientTest, RefusesAnOversizedMessageBeforeSendingIt) {
 // ---------------------------------------------------------------------------
 
 TEST(GrpcBridgeTest, ReachesTheHandlerTheNativeProtocolRegistered) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     RpcServer rpc(reactor);
     ASSERT_TRUE(rpc.register_service("echo.Echo",
@@ -180,7 +180,7 @@ TEST(GrpcBridgeTest, ReachesTheHandlerTheNativeProtocolRegistered) {
 // A service whose handler answers from a worker thread cannot be waited for by a reactor
 // caller, so the bridge declines instead of hanging the stream.
 TEST(GrpcBridgeTest, DeclinesAServiceItCannotServeSynchronously) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     RpcServer::Options options;
     options.worker_count = 1;
@@ -205,7 +205,7 @@ TEST(GrpcBridgeTest, DeclinesAServiceItCannotServeSynchronously) {
 }
 
 TEST(GrpcBridgeTest, CarriesTheBearerTokenIntoTheInterceptorChain) {
-    EpollReactor reactor;
+    DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     RpcServer::Options options;
     tinyrpc::rpc::AuthOptions auth;

@@ -27,7 +27,7 @@
 #include "tinyrpc/http2/client.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/server.hpp"
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
@@ -38,7 +38,7 @@
 namespace {
 
 using tinyrpc::BufferView;
-using tinyrpc::EpollReactor;
+using tinyrpc::DefaultReactor;
 using tinyrpc::Expected;
 using tinyrpc::http::HttpClient;
 using tinyrpc::http::HttpClientOptions;
@@ -62,8 +62,8 @@ std::string raw_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent =
-            ::send(socket->get(), request.data() + offset, request.size() - offset, MSG_NOSIGNAL);
+        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
+                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return {};
         }
@@ -129,7 +129,7 @@ protected:
         http2_->stop();
     }
 
-    EpollReactor reactor_;
+    DefaultReactor reactor_;
     std::unique_ptr<HttpServer> http1_;
     std::unique_ptr<Http2Server> http2_;
     std::unique_ptr<ProtocolMux> mux_;
@@ -177,7 +177,7 @@ TEST_F(ProtocolMuxTest, ChoosesByAlpnAcrossEveryProvider) {
     for (std::string_view provider : providers) {
         SCOPED_TRACE(std::string(provider));
 
-        EpollReactor reactor;
+        DefaultReactor reactor;
         ASSERT_TRUE(reactor.open().has_value());
 
         auto server_settings = tinyrpc::test::server_settings(provider, files);
