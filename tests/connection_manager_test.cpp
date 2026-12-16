@@ -12,6 +12,7 @@
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -183,7 +184,7 @@ TEST(PeriodicTimerTest, TicksOnEveryRead) {
     ASSERT_TRUE(reactor.open().has_value());
 
     int ticks = 0;
-    tinyrpc::detail::PeriodicTimer timer(reactor, 50, [&ticks] { ++ticks; });
+    tinyrpc::PeriodicTimer timer(reactor, 50, [&ticks] { ++ticks; });
     ASSERT_TRUE(timer.valid());
     ASSERT_TRUE(
         reactor.add(timer.fd(), &timer, tinyrpc::EventMask::READABLE | tinyrpc::EventMask::EDGE)

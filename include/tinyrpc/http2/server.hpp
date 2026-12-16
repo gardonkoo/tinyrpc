@@ -1,7 +1,6 @@
 #ifndef TINYRPC_HTTP2_SERVER_HPP
 #define TINYRPC_HTTP2_SERVER_HPP
 
-#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -29,6 +28,7 @@
 #include "tinyrpc/http2/headers.hpp"
 #include "tinyrpc/http2/hpack.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -280,56 +280,6 @@ private:
         }
         return best;
     }
-    // A timerfd as an event handler: the reactor's only source of time, since everything
-    // else here is edge triggered and would never wake up on its own.
-    class PeriodicTimer : public EventHandler {
-    public:
-        PeriodicTimer(Reactor& reactor, std::uint32_t interval_ms, std::function<void()> on_tick)
-            : reactor_(reactor), on_tick_(std::move(on_tick)) {
-            fd_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
-            if (!fd_.valid()) {
-                return;
-            }
-            itimerspec spec{};
-            spec.it_interval.tv_sec = interval_ms / 1000U;
-            spec.it_interval.tv_nsec = static_cast<long>(interval_ms % 1000U) * 1000000L;
-            spec.it_value = spec.it_interval;
-            if (::timerfd_settime(fd_.get(), 0, &spec, nullptr) < 0) {
-                fd_.reset();
-            }
-        }
-
-        ~PeriodicTimer() override {
-            if (fd_.valid()) {
-                (void)reactor_.remove(fd_.get());
-            }
-        }
-
-        PeriodicTimer(const PeriodicTimer&) = delete;
-        PeriodicTimer& operator=(const PeriodicTimer&) = delete;
-
-        bool valid() const noexcept { return fd_.valid(); }
-
-        bool handle_read() override {
-            std::uint64_t expirations = 0;
-            const ssize_t ignored = ::read(fd_.get(), &expirations, sizeof(expirations));
-            (void)ignored;
-            if (on_tick_) {
-                on_tick_();
-            }
-            return true;
-        }
-
-        bool handle_write() override { return true; }
-        void handle_error() override { (void)reactor_.remove(fd_.get()); }
-        int fd() const override { return fd_.get(); }
-
-    private:
-        Reactor& reactor_;
-        FdGuard fd_;
-        std::function<void()> on_tick_;
-    };
-
     static std::uint64_t steady_now_ms() noexcept {
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                               std::chrono::steady_clock::now().time_since_epoch())

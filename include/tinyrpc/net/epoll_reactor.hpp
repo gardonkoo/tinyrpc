@@ -2,8 +2,6 @@
 #define TINYRPC_NET_EPOLL_REACTOR_HPP
 
 #include <sys/epoll.h>
-#include <sys/eventfd.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
@@ -18,6 +16,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/wakeup.hpp"
 #include "tinyrpc/util/blocking.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
@@ -28,7 +27,7 @@ namespace tinyrpc {
 // One reactor belongs to one IO thread: run() blocks on epoll_wait() and
 // dispatches every ready descriptor. add() / modify() / remove() must be called
 // on that thread; stop() is the only method safe to call from another thread,
-// and it wakes the loop through an eventfd.
+// and it wakes the loop through a Wakeup descriptor.
 class EpollReactor : public Reactor {
 public:
     EpollReactor() = default;
@@ -38,7 +37,7 @@ public:
     EpollReactor(const EpollReactor&) = delete;
     EpollReactor& operator=(const EpollReactor&) = delete;
 
-    // Creates the epoll instance and the internal wake eventfd; idempotent.
+    // Creates the epoll instance and the internal wakeup descriptor; idempotent.
     Expected<void> open() override {
         if (epoll_.valid()) {
             return make_ok();
@@ -49,22 +48,20 @@ public:
         }
         epoll_.reset(epoll_fd);
 
-        const int wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (wake_fd < 0) {
+        if (!wake_.open()) {
             epoll_.reset();
             return ErrorCode::SOCKET_ERROR;
         }
-        wake_.reset(wake_fd);
 
         epoll_event wake_event{};
         wake_event.events = EPOLLIN;
         wake_event.data.ptr = nullptr;
-        if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, wake_.get(), &wake_event) < 0) {
+        if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, wake_.fd(), &wake_event) < 0) {
             wake_.reset();
             epoll_.reset();
             return ErrorCode::SOCKET_ERROR;
         }
-        TINYRPC_LOG_DEBUG("reactor opened: epoll_fd=%d wake_fd=%d", epoll_.get(), wake_.get());
+        TINYRPC_LOG_DEBUG("reactor opened: epoll_fd=%d wake_fd=%d", epoll_.get(), wake_.fd());
         // The running flag is armed here rather than in run(): a stop() that
         // lands before the thread enters run() must still win, otherwise the
         // loop would re-arm itself and never exit.
@@ -148,21 +145,13 @@ public:
             std::lock_guard<std::mutex> lock(tasks_mutex_);
             tasks_.push_back(std::move(task));
         }
-        if (wake_.valid()) {
-            const std::uint64_t one = 1;
-            const ssize_t written = ::write(wake_.get(), &one, sizeof(one));
-            (void)written;
-        }
+        wake_.notify();
     }
 
     // Thread-safe: flips the running flag and wakes epoll_wait().
     void stop() override {
         running_.store(false, std::memory_order_release);
-        if (wake_.valid()) {
-            const std::uint64_t one = 1;
-            const ssize_t written = ::write(wake_.get(), &one, sizeof(one));
-            (void)written;
-        }
+        wake_.notify();
     }
 
     bool running() const noexcept override { return running_.load(std::memory_order_acquire); }
@@ -197,9 +186,7 @@ private:
         // a task that sleeps out a retry backoff here would stop the connections this loop is
         // supposed to be serving.
         const BlockingForbiddenScope no_blocking;
-        std::uint64_t value = 0;
-        while (::read(wake_.get(), &value, sizeof(value)) > 0) {
-        }
+        (void)wake_.drain();
         std::deque<std::function<void()>> pending;
         {
             std::lock_guard<std::mutex> lock(tasks_mutex_);
@@ -237,7 +224,7 @@ private:
     }
 
     FdGuard epoll_;
-    FdGuard wake_;
+    Wakeup wake_;
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> dispatched_{0};
     std::mutex tasks_mutex_;

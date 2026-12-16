@@ -1,4 +1,4 @@
-# From a header-only core to a compiled one
+#From a header - only core to a compiled one
 
 This is the plan issue [#86](https://github.com/gardonkoo/tinyrpc/issues/86) describes,
 kept in the tree so it does not live only in a closed browser tab. The numbers below were
@@ -97,9 +97,9 @@ because `ConnectionManager` taking a `Reactor&` still accepts an `EpollReactor&`
 | --- | --- | --- | --- |
 | 0 | This document and `cross_platform.md`, numbers backfilled | — | done |
 | 1 | Build scaffolding, `config/json` + `config/ini` out of line, header-only gate | — | done |
-| 2a | `net/reactor.hpp`, `EpollReactor : Reactor`, net layer takes `Reactor&` | — | medium |
-| 2b | The five server files take `Reactor&`, 22 raw `EPOLL*` uses become `EventMask`, `accept_socket()` | 2a | medium |
-| 3 | One `PeriodicTimer` instead of four, `Wakeup` seam for `eventfd` | 2a | medium |
+| 2a | `net/reactor.hpp`, `EpollReactor : Reactor`, net layer takes `Reactor&` | — | done |
+| 2b | The five server files take `Reactor&`, 22 raw `EPOLL*` uses become `EventMask`, `accept_socket()` | 2a | done |
+| 3 | One `PeriodicTimer` instead of four, `Wakeup` seam for `eventfd` | 2a | done |
 | 4 | `idl/parser` (1,633 lines) and `idl/loader` out of line | 1 | medium |
 | 5a | `rpc_server` pimpl (2,789 lines, 93 in-class bodies) | 1, 2b | high |
 | 5b | `rpc_channel` + `rpc_client` pimpl | 5a | medium-high |

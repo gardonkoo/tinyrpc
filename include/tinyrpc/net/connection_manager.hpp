@@ -1,7 +1,6 @@
 #ifndef TINYRPC_NET_CONNECTION_MANAGER_HPP
 #define TINYRPC_NET_CONNECTION_MANAGER_HPP
 
-#include <sys/timerfd.h>
 #include <time.h>
 
 #include <atomic>
@@ -19,6 +18,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/connection.hpp"
+#include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -54,57 +54,6 @@ private:
     std::function<bool()> on_accept_;
 };
 
-// Periodic timerfd that clocks the timing wheel; one tick per advance.
-class PeriodicTimer : public EventHandler {
-public:
-    PeriodicTimer(Reactor& reactor, std::uint32_t interval_ms, std::function<void()> on_tick)
-        : reactor_(reactor), on_tick_(std::move(on_tick)) {
-        fd_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
-        if (!fd_.valid()) {
-            return;
-        }
-        itimerspec spec{};
-        spec.it_interval.tv_sec = interval_ms / 1000U;
-        spec.it_interval.tv_nsec = static_cast<long>(interval_ms % 1000U) * 1000000L;
-        spec.it_value = spec.it_interval;
-        if (::timerfd_settime(fd_.get(), 0, &spec, nullptr) < 0) {
-            fd_.reset();
-        }
-    }
-
-    ~PeriodicTimer() override {
-        if (fd_.valid()) {
-            (void)reactor_.remove(fd_.get());
-        }
-    }
-
-    bool valid() const noexcept { return fd_.valid(); }
-
-    bool handle_read() override {
-        std::uint64_t expirations = 0;
-        const ssize_t ignored = ::read(fd_.get(), &expirations, sizeof(expirations));
-        (void)ignored;
-        if (on_tick_) {
-            on_tick_();
-        }
-        return true;
-    }
-
-    bool handle_write() override { return true; }
-
-    void handle_error() override {
-        TINYRPC_LOG_WARN("timer reported a reactor error");
-        (void)reactor_.remove(fd_.get());
-    }
-
-    int fd() const override { return fd_.get(); }
-
-private:
-    Reactor& reactor_;
-    FdGuard fd_;
-    std::function<void()> on_tick_;
-};
-
 }  // namespace detail
 
 // Owns every accepted server side connection of one endpoint.
@@ -112,7 +61,7 @@ private:
 // The manager accepts on its listener, builds a Connection per peer, enforces
 // the connection cap, and drives all time based work from a TimerWheel: every
 // connection gets its own idle deadline and closed connections are reaped on a
-// periodic wheel timer. One low frequency timerfd only ticks the wheel; there
+// periodic wheel timer. One low frequency timer only ticks the wheel; there
 // is no per tick table scan. Like the reactor it is single threaded: start()
 // and stop() must run on the reactor thread, while the counter accessors are
 // safe to read from anywhere.
@@ -358,8 +307,8 @@ private:
     }
 
     Expected<void> start_clock() {
-        auto timer = std::make_unique<detail::PeriodicTimer>(reactor_, options_.tick_ms,
-                                                             [this] { wheel_.advance(now_ms()); });
+        auto timer = std::make_unique<PeriodicTimer>(reactor_, options_.tick_ms,
+                                                     [this] { wheel_.advance(now_ms()); });
         if (!timer->valid()) {
             TINYRPC_LOG_ERROR("failed to create the timer wheel clock");
             return ErrorCode::SOCKET_ERROR;
@@ -479,7 +428,7 @@ private:
     std::function<void(std::uint64_t)> close_hook_;
     Options options_;
     std::unique_ptr<detail::AcceptHandler> acceptor_;
-    std::unique_ptr<detail::PeriodicTimer> clock_;
+    std::unique_ptr<PeriodicTimer> clock_;
     TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};
     std::unordered_map<std::uint64_t, std::unique_ptr<Connection>> connections_;
     std::uint64_t next_id_ = 1;
