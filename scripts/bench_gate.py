@@ -103,13 +103,22 @@ def numbers_of(entry: dict[str, Any]) -> dict[str, float]:
             value = entry.get(name)
             if isinstance(value, (int, float)):
                 metrics[f"{name}_ns"] = float(value) * scale
-    for name in ("items_per_second", "bytes_per_second"):
+    for name in ("items_per_second", "bytes_per_second", "qps"):
         value = entry.get(name)
         if isinstance(value, dict):
             value = value.get("value")
         if isinstance(value, (int, float)):
             metrics[name] = float(value)
     return metrics
+
+
+def qps_of(metrics: dict[str, float]) -> float | None:
+    """The request rate for a benchmark, from its explicit counter or Google Benchmark's rate."""
+    for name in ("qps", "items_per_second"):
+        value = metrics.get(name)
+        if isinstance(value, (int, float)):
+            return float(value)
+    return None
 
 
 def binary_directory(tree: str) -> str | None:
@@ -183,12 +192,17 @@ def command_run(args: argparse.Namespace) -> int:
     anchor = anchor_value(report)
     anchor_text = f"{anchor:,.2f} ns" if anchor else "missing"
     print(f"bench_gate: anchor {anchor_text} (geometric mean of the codec benchmarks)")
-    lines = ["| Benchmark | CPU time | Real time |", "| --- | --- | --- |"]
+    lines = [
+        "| Benchmark | CPU time | Real time | QPS |",
+        "| --- | --- | --- | --- |",
+    ]
     for name in sorted(report):
         metrics = report[name]
         cpu_text = f"{metrics['cpu_time_ns']:,.0f} ns" if "cpu_time_ns" in metrics else "-"
         real_text = f"{metrics['real_time_ns']:,.0f} ns" if "real_time_ns" in metrics else "-"
-        lines.append(f"| `{name}` | {cpu_text} | {real_text} |")
+        qps = qps_of(metrics)
+        qps_text = f"{qps:,.0f}" if qps is not None else "-"
+        lines.append(f"| `{name}` | {cpu_text} | {real_text} | {qps_text} |")
     table = "\n".join(lines)
     print(table)
     if args.summary:

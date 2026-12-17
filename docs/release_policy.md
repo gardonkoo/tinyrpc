@@ -105,8 +105,9 @@ changing behavior.
    the notes have to be edited, the changelog is edited first and the tag re-cut — the
    tag is never the only place a change is described.
 7. Verify the release from the outside: build against the tag in a fresh clone with
-   `TINYRPC_BUILD_TESTS=ON`, run `scripts/check_package.sh` and `scripts/check_conan.sh`,
-   and confirm `tinyrpc::version()` prints the tag without the `v`.
+   `TINYRPC_BUILD_TESTS=ON`, run `scripts/check_package.sh`, `scripts/check_conan.sh`
+   and `scripts/check_vcpkg.sh`, and confirm `tinyrpc::version()` prints the tag without
+   the `v`.
 
 ## Distribution through Conan and vcpkg
 
@@ -117,8 +118,9 @@ release they are using.
 
 - **Package.** The `include/` tree, `tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`,
   `tinyrpcTargets.cmake`, `tinyrpcVendored.cmake` (installed by the project's own rules,
-  not copied by the recipe), `LICENSE` under `licenses/`, and the README, changelog and
-  third-party notices. The core is `tinyrpc::tinyrpc`.
+  not copied by the recipe), `LICENSE` and `THIRD_PARTY_NOTICES.md` under `licenses/`
+  (the CMake install also places both under `share/doc/tinyrpc/`), and the README and
+  changelog. The core is `tinyrpc::tinyrpc`.
 - **Components.** `compression=True` and `tls=True` are options, off by default. With either
   on, the package also carries that component's archive and the third-party statics it was
   built against, and offers `tinyrpc::compress` / `tinyrpc::tls` as Conan components. The
@@ -129,16 +131,20 @@ release they are using.
   shipping a package whose reactor cannot compile.
 
 [vcpkg/](../vcpkg/README.md) carries an overlay port with the same two features, built
-against vcpkg's own zlib/zstd/lz4/openssl/mbedtls through `TINYRPC_DEPS_USE_SYSTEM=ON`. It
-is an overlay rather than a registry entry because a registry portfile pins a release
-archive and its SHA512, and there is no tag to pin yet.
+against vcpkg's own zlib/zstd/lz4/openssl/mbedtls through `TINYRPC_DEPS_USE_SYSTEM=ON`.
+Its `vcpkg_install_copyright` call installs `LICENSE` and `THIRD_PARTY_NOTICES.md`
+together as `share/tinyrpc/copyright`, and the CMake install also places both under
+`share/doc/tinyrpc/`. It is an overlay rather than a registry entry because a registry
+portfile pins a release archive and its SHA512, and there is no tag to pin yet.
 
 `scripts/check_conan.sh` is what keeps this honest: it creates the package, then resolves
 it from a generated `conanfile.txt`, builds a consumer against `find_package(tinyrpc 0.9
 CONFIG)`, runs it, and checks the installed layout and that the default package carries no
 archives. It then creates a second package with `compression=True` and builds a consumer
 that asks for the component by name. `scripts/check_components.sh` and
-`scripts/check_system_deps.sh` cover the two `cmake --install` shapes. CI runs all three on
+`scripts/check_system_deps.sh` cover the two `cmake --install` shapes, while
+`scripts/check_vcpkg.sh` installs the overlay port with `compression` and `tls` enabled and
+builds the same separate component consumer against vcpkg's packages. CI runs all four on
 every change.
 
 **Not published.** The recipe lives in this repository; there is no Conan Center entry

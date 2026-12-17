@@ -2,11 +2,11 @@
 
 What is packaged: the `include/` tree, `libtinyrpc.a` (the compiled core), the CMake package
 files the project installs (`tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`,
-`tinyrpcTargets.cmake`, `tinyrpcVendored.cmake`), the license and the changelog. With
-`compression=True` and/or `tls=True` it also carries the component archives and the
-third-party statics they were built against, so a Conan consumer gets the same
-self-contained package a `cmake --install` produces. What is never packaged: `idlc`, the
-tests, the benchmarks and the fuzz targets.
+`tinyrpcTargets.cmake`, `tinyrpcVendored.cmake`), `LICENSE` and `THIRD_PARTY_NOTICES.md`
+under `licenses/`, and the README and changelog. With `compression=True` and/or `tls=True`
+it also carries the component archives and the third-party statics they were built
+against, so a Conan consumer gets the same self-contained package a `cmake --install`
+produces. What is never packaged: `idlc`, the tests, the benchmarks and the fuzz targets.
 
 The header-only delivery mode is a build-from-source choice (`-DTINYRPC_HEADER_ONLY=ON`),
 not a package shape: a package carries one binary, and which mode produced it would be a
@@ -141,20 +141,17 @@ class TinyrpcConan(ConanFile):
         cmake.build()
 
     def package(self):
-        copy(
-            self,
-            "LICENSE",
-            src=self.source_folder,
-            dst=os.path.join(self.package_folder, "licenses"),
-        )
+        licenses = os.path.join(self.package_folder, "licenses")
+        copy(self, "LICENSE", src=self.source_folder, dst=licenses)
+        copy(self, "THIRD_PARTY_NOTICES.md", src=self.source_folder, dst=licenses)
         cmake = CMake(self)
-        # The project's own install rules produce the header tree, tinyrpcConfig.cmake and
-        # tinyrpcConfigVersion.cmake. Using them instead of a copy(self, "include/*") keeps
-        # a CMake consumer and a Conan consumer of the same release on the same files.
+        # The project's own install rules produce the header tree, the CMake package files
+        # and the share/doc/tinyrpc copies of LICENSE and THIRD_PARTY_NOTICES.md. Using them
+        # instead of a copy(self, "include/*") keeps a CMake consumer and a Conan consumer of
+        # the same release on the same files.
         cmake.install()
         copy(self, "README.md", src=self.source_folder, dst=self.package_folder)
         copy(self, "CHANGELOG.md", src=self.source_folder, dst=self.package_folder)
-        copy(self, "THIRD_PARTY_NOTICES.md", src=self.source_folder, dst=self.package_folder)
 
     def package_id(self):
         # Nothing is collapsed any more. The package used to carry only headers when the

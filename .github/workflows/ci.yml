@@ -941,6 +941,45 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         run: bash scripts/check_conan.sh "$RUNNER_TEMP/conan/bin/conan"
 
+  # The vcpkg overlay port is the other packaging recipe a stranger can consume without
+  # reading this repository. It resolves zlib/zstd/lz4/OpenSSL/mbedTLS through vcpkg's
+  # toolchain with TINYRPC_DEPS_USE_SYSTEM=ON, so installing it with both features
+  # exercises the packager shape and the component exports together.
+  #
+  # vcpkg is bootstrapped from a pinned release tag: the tool is part of the gate, not
+  # a property of the runner image, and the commit assertion prevents a moved tag from
+  # silently changing what the job measured.
+  vcpkg:
+    name: vcpkg package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [changes]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install toolchain
+        if: needs.changes.outputs.code == 'true'
+        uses: ./.github/actions/setup
+        with:
+          # vcpkg's bootstrap and its OpenSSL/mbedTLS ports need the archive tools and
+          # perl; cmake/make plus the compiler are the same toolchain the other package
+          # jobs use.
+          packages: g++ cmake make curl zip unzip tar pkg-config perl
+
+      - name: Install vcpkg
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          git clone --depth 1 --branch 2026.10.16 \
+            https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          test "$(git -C "$RUNNER_TEMP/vcpkg" rev-parse HEAD)" = \
+            "9eec002df1cd109f8f104cd966a763daf9751489"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          "$RUNNER_TEMP/vcpkg/vcpkg" version
+
+      - name: Create the package and consume it
+        if: needs.changes.outputs.code == 'true'
+        run: bash scripts/check_vcpkg.sh "$RUNNER_TEMP/vcpkg"
+
   # TLS is an optional component, and the default matrix builds with it off. That
   # leaves the whole record layer, the provider registry and the two seams it plugs
   # into untested on every other job, which is exactly how an optional feature rots.

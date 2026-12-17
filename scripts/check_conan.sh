@@ -104,6 +104,14 @@ package_root="$(sed -n 's/^set(tinyrpc_PACKAGE_FOLDER_[A-Z]* "\(.*\)")$/\1/p' "$
 [ -f "${package_root}/include/tinyrpc/version.hpp" ] || fail "no headers in ${package_root}"
 [ -f "${package_root}/lib/cmake/tinyrpc/tinyrpcConfig.cmake" ] || fail "no CMake config in ${package_root}"
 [ -f "${package_root}/licenses/LICENSE" ] || fail "no license in ${package_root}"
+[ -f "${package_root}/licenses/THIRD_PARTY_NOTICES.md" ] ||
+    fail "no third-party notices under licenses/ in ${package_root}"
+[ -f "${package_root}/share/doc/tinyrpc/LICENSE" ] ||
+    fail "no CMake-installed LICENSE in ${package_root}"
+[ -f "${package_root}/share/doc/tinyrpc/THIRD_PARTY_NOTICES.md" ] ||
+    fail "no CMake-installed THIRD_PARTY_NOTICES.md in ${package_root}"
+grep -q "Apache License" "${package_root}/licenses/THIRD_PARTY_NOTICES.md" ||
+    fail "the packaged third-party notices have no complete license texts"
 
 # The version file the package carries is generated from the header by CMake, so this
 # catches a package built from a header whose number CMake never read.

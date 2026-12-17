@@ -64,6 +64,10 @@ else
 fi
 rm -rf build/gcc/system-deps-mbedtls2
 
+for file in share/doc/tinyrpc/LICENSE share/doc/tinyrpc/THIRD_PARTY_NOTICES.md; do
+    [ -s "${prefix}/${file}" ] || fail "the installed package is missing ${file}"
+done
+
 # The whole point of the switch: nothing of the host's libraries is copied into the
 # package, so the config file must not contain frozen paths to this build either.
 [ ! -e "${prefix}/lib/tinyrpc/vendor" ] ||
