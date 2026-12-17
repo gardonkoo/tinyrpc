@@ -135,6 +135,7 @@ vcpkg/                  overlay port with compression and tls features
 | Document | Contents |
 | --- | --- |
 | [docs/design.md](docs/design.md) | Layered structure, thread model, ownership/RAII conventions, error propagation, backpressure and limits |
+| [docs/public_api.md](docs/public_api.md) | Public entry point, header/namespace boundary, stability tiers, API conventions and compatibility rules |
 | [docs/codec_spec.md](docs/codec_spec.md) | Frame header layout, varint and ZigZag encoding, message limits, validation checkpoints and illegal-input handling |
 | [docs/config_spec.md](docs/config_spec.md) | Static INI keys and HTTP dynamic config keys, defaults, ranges and read-only parameters |
 | [docs/security.md](docs/security.md) | Boundary checkpoints, enforced upper bounds, DoS surface and mitigations, known gaps |
