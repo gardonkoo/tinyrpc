@@ -1,0 +1,256 @@
+name: CI quality
+
+on:
+  workflow_call:
+    inputs:
+      tier:
+        description: pr or full
+        required: true
+        type: string
+      code:
+        description: Whether build and test jobs should run
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: version agreement
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check the header, the changelog and the tag agree
+        run: bash scripts/check_version.sh
+
+  format:
+    name: clang-format
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: clang-format-18
+      - name: Check formatting
+        run: |
+          mapfile -d '' files < <(git ls-files -z -- '*.hpp' '*.cpp' '*.cc' '*.cxx')
+          echo "checking ${#files[@]} file(s)"
+          clang-format-18 --dry-run -Werror "${files[@]}"
+
+  headers:
+    name: standalone headers (${{ matrix.toolchain }})
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [gcc, clang]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ clang
+      - name: Compile every public header on its own
+        run: bash scripts/check_headers.sh --toolchain "${{ matrix.toolchain }}"
+
+  includes:
+    name: include-what-you-use
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make clang iwyu
+      - name: Check for unused includes
+        run: bash scripts/build.sh iwyu
+
+  tidy:
+    name: clang-tidy (${{ matrix.shard }})
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make clang-tidy-18
+      - name: Cache fetched dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/gcc/tidy/_deps
+          key: deps-${{ runner.os }}-tidy-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-tidy-
+      - name: Run clang-tidy over what this change reaches
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            TIDY=clang-tidy-18 bash scripts/tidy.sh --changed --base "${BASE_SHA}" \
+              --shard "${{ matrix.shard }}"
+          else
+            TIDY=clang-tidy-18 bash scripts/tidy.sh --shard "${{ matrix.shard }}"
+          fi
+
+  coverage:
+    name: coverage
+    if: inputs.code && inputs.tier == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make gcovr python3
+      - name: Cache fetched dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/gcc/coverage/_deps
+          key: deps-${{ runner.os }}-coverage-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-coverage-
+      - name: Measure coverage
+        run: bash scripts/coverage.sh
+      - name: Upload the coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report
+          path: |
+            build/gcc/coverage/coverage.txt
+            build/gcc/coverage/coverage.xml
+            build/gcc/coverage/coverage-summary.json
+          if-no-files-found: warn
+
+  fuzz-targets:
+    name: fuzz targets
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      include: ${{ steps.list.outputs.include }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Read the entry points the fuzz tree declares
+        id: list
+        env:
+          TIER: ${{ inputs.tier }}
+        run: |
+          mapfile -t names < <(bash scripts/fuzz.sh --list-targets)
+          if [ "${#names[@]}" -eq 0 ]; then
+            echo "::error::scripts/fuzz.sh --list-targets printed no target"
+            exit 1
+          fi
+          printf 'targets: %s\n' "${names[*]}"
+          python3 - "${TIER}" "${names[@]}" <<'PY' >>"${GITHUB_OUTPUT}"
+          import json
+          import sys
+
+          tier = sys.argv[1]
+          targets = sys.argv[2:]
+          if tier == "full":
+              include = [
+                  {"toolchain": toolchain, "target": target, "seconds": 60}
+                  for toolchain in ("gcc", "clang")
+                  for target in targets
+              ]
+          else:
+              include = [{"toolchain": "gcc", "target": targets[0], "seconds": 30}]
+          print("include=" + json.dumps(include))
+          PY
+
+  fuzz:
+    name: fuzz (${{ matrix.toolchain }} / ${{ matrix.target }}, ${{ matrix.seconds }}s)
+    if: inputs.code
+    needs: [fuzz-targets]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.fuzz-targets.outputs.include) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ clang cmake make libunwind-dev binutils-dev
+      - uses: ./.github/actions/fuzz-run
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          target: ${{ matrix.target }}
+          seconds: ${{ matrix.seconds }}
+
+  fault-injection:
+    name: fault injection
+    if: inputs.code && inputs.tier == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make ccache
+      - name: Cache fetched dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/gcc/release/_deps
+          key: deps-${{ runner.os }}-x86-64-gcc-release-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-x86-64-gcc-release-
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-x86-64-gcc-release-v1-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-x86-64-gcc-release-v1-
+      - name: Build release tests
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: "1"
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
+          CCACHE_MAXSIZE: 500M
+        run: bash scripts/build.sh release
+      - name: Run focused fault-injection cases
+        run: bash scripts/fault_injection.sh build/gcc/release | tee fault-injection-report.txt
+      - name: Upload the fault-injection report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fault-injection-report
+          path: fault-injection-report.txt
+          if-no-files-found: warn
+      - name: Save the compiler cache
+        if: github.event_name == 'push'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-x86-64-gcc-release-v1-${{ github.sha }}
+      - name: Report the compiler cache
+        if: always()
+        run: ccache --show-stats || true

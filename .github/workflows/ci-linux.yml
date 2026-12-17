@@ -1,0 +1,204 @@
+name: CI Linux and Unix
+
+on:
+  workflow_call:
+    inputs:
+      tier:
+        description: pr or full
+        required: true
+        type: string
+      code:
+        description: Whether build and test jobs should run
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: select Linux matrix
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      include: ${{ steps.select.outputs.include }}
+    steps:
+      - name: Select the matrix for this tier
+        id: select
+        env:
+          TIER: ${{ inputs.tier }}
+        run: |
+          python3 - <<'PY' >>"${GITHUB_OUTPUT}"
+          import json
+          import os
+
+          if os.environ["TIER"] == "full":
+              include = [
+                  {
+                      "toolchain": toolchain,
+                      "mode": mode,
+                      "arch": arch,
+                      "runner": "ubuntu-24.04-arm" if arch == "arm64" else "ubuntu-24.04",
+                  }
+                  for toolchain in ("gcc", "clang")
+                  for mode in ("release", "san", "tsan")
+                  for arch in ("x86-64", "arm64")
+              ]
+          else:
+              include = [
+                  {"toolchain": "gcc", "mode": "release", "arch": "x86-64", "runner": "ubuntu-24.04"},
+                  {"toolchain": "clang", "mode": "san", "arch": "x86-64", "runner": "ubuntu-24.04"},
+                  {"toolchain": "gcc", "mode": "release", "arch": "arm64", "runner": "ubuntu-24.04-arm"},
+                  {"toolchain": "clang", "mode": "san", "arch": "arm64", "runner": "ubuntu-24.04-arm"},
+              ]
+          print("include=" + json.dumps(include))
+          PY
+
+  test:
+    name: ${{ matrix.toolchain }} / ${{ matrix.mode }} (${{ matrix.arch }})
+    if: inputs.code
+    needs: [matrix]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.include) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ clang cmake make util-linux ccache
+      - uses: ./.github/actions/linux-build-test
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          mode: ${{ matrix.mode }}
+          arch: ${{ matrix.arch }}
+
+  macos:
+    name: macos / clang
+    if: inputs.code
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test
+        run: bash scripts/build.sh --toolchain clang release
+
+  freebsd:
+    name: freebsd / clang
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test in FreeBSD
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y cmake ninja
+          run: |
+            cmake -S . -B build/freebsd -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DTINYRPC_BUILD_TESTS=ON \
+              -DTINYRPC_BUILD_IDLC=OFF
+            cmake --build build/freebsd -j "$(sysctl -n hw.ncpu)"
+            ctest --test-dir build/freebsd --output-on-failure --parallel "$(sysctl -n hw.ncpu)"
+
+  solaris:
+    name: solaris / gcc
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test in Solaris
+        uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7 # v1
+        with:
+          release: "11.4-gcc"
+          run: |
+            cmake -S . -B build/solaris -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DTINYRPC_BUILD_TESTS=ON \
+              -DTINYRPC_BUILD_IDLC=OFF
+            cmake --build build/solaris --target tinyrpc_tests tinyrpc_conformance
+            ctest --test-dir build/solaris --output-on-failure --parallel "$(psrinfo | wc -l)"
+
+  ubuntu-22-04:
+    name: ubuntu-22.04 / gcc
+    if: inputs.code && inputs.tier == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: ubuntu:22.04
+    steps:
+      - name: Install toolchain
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates cmake g++ git make python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure
+        run: |
+          cmake -S . -B build/distro \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_BUILD_TESTS=ON \
+            -DTINYRPC_BUILD_IDLC=OFF
+      - name: Build
+        run: cmake --build build/distro -j "$(nproc)"
+      - name: Test
+        run: ctest --test-dir build/distro --output-on-failure --parallel "$(nproc)"
+
+  centos-stream-9:
+    name: centos-stream-9 / gcc
+    if: inputs.code && inputs.tier == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: quay.io/centos/centos:stream9
+    steps:
+      - name: Install toolchain
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            ca-certificates cmake gcc-c++ git make python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure
+        run: |
+          cmake -S . -B build/distro \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_BUILD_TESTS=ON \
+            -DTINYRPC_BUILD_IDLC=OFF
+      - name: Build
+        run: cmake --build build/distro -j "$(nproc)"
+      - name: Test
+        run: ctest --test-dir build/distro --output-on-failure --parallel "$(nproc)"
+
+  header-only:
+    name: header-only build
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make
+      - name: Configure with the header-only switch on
+        run: |
+          cmake -S . -B build/header-only \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_HEADER_ONLY=ON \
+            -DTINYRPC_BUILD_TESTS=ON \
+            -DTINYRPC_BUILD_IDLC=OFF
+      - name: Build the two targets that prove the mode
+        run: |
+          cmake --build build/header-only -j "$(nproc)" \
+            --target tinyrpc_header_only_link tinyrpc_conformance
+      - name: Test
+        run: |
+          ctest --test-dir build/header-only --output-on-failure -R 'HeaderOnlyLinkTest'
+          ./build/header-only/tests/tinyrpc_conformance
+      - name: Report what each header costs to include
+        run: bash scripts/compile_cost.sh

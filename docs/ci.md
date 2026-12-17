@@ -1,0 +1,102 @@
+# Continuous integration
+
+The CI entry point is `.github/workflows/ci.yml`. It classifies the change, calls the
+platform/quality/packaging reusable workflows, and exposes one aggregate check named
+`ci-required`. Branch protection should require only `ci-required`; the jobs inside the
+called workflows stay visible for diagnosis.
+
+## Tiers
+
+| Tier | Trigger | What runs |
+| --- | --- | --- |
+| `pr` | Pull request without `ci:full` | Representative coverage: gcc/clang release and sanitizer legs on x86-64 and arm64, macOS, FreeBSD, Solaris, one Windows MSVC leg, one Cygwin poll leg, formatting, standalone headers, IWYU, clang-tidy shards, installed-package smoke, a 30-second fuzz smoke, and packaging/TLS jobs when the changed paths ask for them |
+| `full` | Push to `main`, nightly schedule (`43 1 * * *`), `workflow_dispatch`, `ci:full` label, or any CI/build-system change | All 12 Linux test combinations, MinGW, Cygwin poll + IOCP, distro containers, coverage, all fuzz targets on both compilers, fault injection, Conan, vcpkg, system-deps packaging, both TLS backends, benchmark gate and the 10-minute soak |
+
+The full tier keeps every platform, backend, compiler, sanitizer, fuzz target, packaging
+channel and optional job that existed before, plus the fault-injection, benchmark and
+soak gates. A documentation-only PR runs only the cheap version check; an empty diff,
+a failed diff, or an unrecognized path selects the full tier, never a reduced one.
+
+The classifier is `scripts/ci_classify.py`, called from the `changes` job. It emits
+`tier`, `code`, `docs`, `core_net`, `http_grpc`, `packaging`, `ci`, `tls_compress` and
+`windows`. Packaging recipes, system dependency checks and TLS/compression jobs run on
+a normal pull request only when those path flags are set; a full-tier run includes
+them unconditionally. CI and build-system changes force the full tier.
+
+## Workflows
+
+- `.github/workflows/ci-linux.yml` — Linux test matrices, macOS, FreeBSD, Solaris,
+  Ubuntu 22.04 and CentOS Stream 9 containers, header-only build.
+- `.github/workflows/ci-windows.yml` — MSVC, MinGW UCRT64, and Cygwin poll/IOCP.
+  Cygwin uses `.github/actions/cygwin-build`, which builds the compiled core
+  (`TINYRPC_HEADER_ONLY=OFF`), restores/saves dependency and ccache entries per
+  backend, and runs `ctest --parallel`. The same job shape is ready for the winpoll
+  backend when #111 adds it.
+- `.github/workflows/ci-quality.yml` — version, format, standalone headers, IWYU,
+  clang-tidy, coverage (full tier), fuzz smoke/full, focused fault-injection cases.
+- `.github/workflows/ci-packaging.yml` — installed package, Conan, vcpkg, system
+  dependencies and both TLS backends.
+- `.github/workflows/benchmark.yml` and `.github/workflows/soak.yml` — reusable
+  full-tier gates, also dispatchable manually.
+
+Linux test legs run through `.github/actions/linux-build-test`, which owns dependency
+and ccache keys per arch/toolchain/mode and prints `ccache --show-stats` on every run.
+MSVC and MinGW cache `_deps`; MSVC and Cygwin run `ctest --parallel`.
+
+## Local reproduction
+
+```bash
+bash scripts/build.sh --toolchain gcc release
+bash scripts/build.sh --toolchain clang san
+setarch "$(uname -m)" -R bash scripts/build.sh --toolchain clang tsan
+bash scripts/coverage.sh
+bash scripts/fault_injection.sh build/gcc/release
+bash scripts/tidy.sh --changed --base origin/main --shard 1/2
+bash scripts/check_headers.sh --toolchain gcc
+bash scripts/check_package.sh
+```
+
+Cygwin (inside Cygwin bash):
+
+```bash
+CCACHE_DIR="$PWD/.ccache" bash scripts/ci_cygwin.sh --backend poll --build-dir build/cygwin
+CCACHE_DIR="$PWD/.ccache" bash scripts/ci_cygwin.sh --backend iocp --build-dir build/cygwin-iocp
+```
+
+Windows:
+
+```powershell
+cmake -S . -B build/msvc -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release `
+  -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF `
+  -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF `
+  -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
+cmake --build build/msvc --config Release --parallel
+ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBER_OF_PROCESSORS
+```
+
+## Quality gates and tolerances
+
+- **Coverage**: `scripts/coverage.sh` runs the full suite and enforces the 90% library
+  line floor. It runs in the full tier; run it locally before opening a PR.
+- **Fuzz**: PR tier runs the first declared target for 30 seconds as a smoke; full tier
+  runs every target on gcc and clang for 60 seconds each. Targets are read from
+  `fuzz/CMakeLists.txt` via `scripts/fuzz.sh --list-targets`.
+- **Fault injection**: `scripts/fault_injection.sh` runs the focused cases covering
+  peer disconnect, slow readers, malformed frames, timeouts, drain and reconnect. It
+  runs in the full tier and uploads `fault-injection-report.txt`.
+- **Soak**: `scripts/soak.sh` repeats the suite and fails if RSS grows by more than
+  `max(25%, 32 MiB)` or the open descriptor count grows by more than 8. The summary
+  is written to `$GITHUB_STEP_SUMMARY` and uploaded as `soak-report`.
+- **Benchmark**: `scripts/bench_gate.py check` compares against
+  `bench/baseline.json` using each benchmark's recorded `tolerance_percent` (default
+  25%). Results are in the step summary and uploaded as `benchmark-report`; a
+  benchmark without a baseline entry is printed and not judged.
+- **Timing**: `ci-required` runs `scripts/ci_metrics.py`, writes the per-job wall time
+  and runner-minute totals to `$GITHUB_STEP_SUMMARY`, and uploads `ci-metrics.json`.
+  These numbers are the before/after record for CI cost and the critical path.
+
+## Requesting the full CI
+
+Add the `ci:full` label to a pull request, push to `main`, use
+`workflow_dispatch`, or wait for the nightly schedule. Do not use `paths-ignore` to
+hide a required check: `ci-required` must always report on a pull request.

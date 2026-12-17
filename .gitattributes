@@ -1,0 +1,7 @@
+# Shell and Python helpers run inside Cygwin/Windows checkouts; keep their
+# working-tree line endings LF so bash does not see trailing carriage returns
+# as part of option names such as `set -euo pipefail`.
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

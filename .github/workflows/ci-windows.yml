@@ -1,0 +1,109 @@
+name: CI Windows
+
+on:
+  workflow_call:
+    inputs:
+      tier:
+        description: pr or full
+        required: true
+        type: string
+      code:
+        description: Whether build and test jobs should run
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    name: windows / msvc (Release)
+    if: inputs.code
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/msvc/_deps
+          key: deps-${{ runner.os }}-msvc-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-msvc-
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build/msvc -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF `
+            -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF `
+            -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
+      - name: Build core and tests
+        shell: pwsh
+        run: cmake --build build/msvc --config Release --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel
+      - name: Test full gtest suite, platform layer and Windows smoke
+        shell: pwsh
+        run: |
+          $jobs = [Environment]::ProcessorCount
+          ctest --test-dir build/msvc -C Release --output-on-failure --parallel $jobs -E "_NOT_BUILT$"
+
+  windows-mingw:
+    name: windows / mingw (ucrt64)
+    if: inputs.code && inputs.tier == 'full'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/mingw/_deps
+          key: deps-${{ runner.os }}-mingw-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-mingw-
+      - name: Configure
+        run: |
+          cmake -S . -B build/mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF \
+            -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF \
+            -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
+      - name: Build core and tests
+        run: cmake --build build/mingw --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel
+      - name: Test full gtest suite, platform layer and Windows smoke
+        run: ctest --test-dir build/mingw --output-on-failure --parallel "$(nproc 2>/dev/null || echo 2)" -E "_NOT_BUILT$"
+
+  windows-cygwin:
+    name: windows / cygwin (poll reactor)
+    if: inputs.code
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cygwin-build
+        with:
+          backend: poll
+          build-dir: build/cygwin
+          ccache-key: poll
+
+  windows-cygwin-iocp:
+    name: windows / cygwin (iocp backend)
+    if: inputs.code && inputs.tier == 'full'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cygwin-build
+        with:
+          backend: iocp
+          build-dir: build/cygwin-iocp
+          ccache-key: iocp

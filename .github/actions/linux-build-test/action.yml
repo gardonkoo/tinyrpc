@@ -1,0 +1,69 @@
+name: Linux build and test
+description: Cache dependencies and ccache, build and run one Linux test leg.
+
+inputs:
+  toolchain:
+    description: gcc or clang
+    required: true
+  mode:
+    description: release, san or tsan
+    required: true
+  arch:
+    description: x86-64 or arm64 (part of cache keys)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Cache fetched dependencies
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build/${{ inputs.toolchain }}/${{ inputs.mode }}/_deps
+        key: deps-${{ runner.os }}-${{ inputs.arch }}-${{ inputs.toolchain }}-${{ inputs.mode }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+        restore-keys: |
+          deps-${{ runner.os }}-${{ inputs.arch }}-${{ inputs.toolchain }}-${{ inputs.mode }}-
+
+    - name: Restore the compiler cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .ccache
+        key: ccache-${{ runner.os }}-${{ inputs.arch }}-${{ inputs.toolchain }}-${{ inputs.mode }}-v1-${{ github.sha }}
+        restore-keys: |
+          ccache-${{ runner.os }}-${{ inputs.arch }}-${{ inputs.toolchain }}-${{ inputs.mode }}-v1-
+
+    - name: Build and test
+      shell: bash
+      env:
+        CCACHE_DIR: ${{ github.workspace }}/.ccache
+        CCACHE_BASEDIR: ${{ github.workspace }}
+        CCACHE_NOHASHDIR: "1"
+        CCACHE_COMPILERCHECK: content
+        CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
+        CCACHE_MAXSIZE: 500M
+      run: |
+        case "${{ inputs.mode }}" in
+          release|san)
+            bash scripts/build.sh --toolchain "${{ inputs.toolchain }}" "${{ inputs.mode }}"
+            ;;
+          tsan)
+            setarch "$(uname -m)" -R \
+              bash scripts/build.sh --toolchain "${{ inputs.toolchain }}" tsan
+            ;;
+          *)
+            echo "unknown mode: ${{ inputs.mode }}" >&2
+            exit 2
+            ;;
+        esac
+
+    - name: Save the compiler cache
+      if: github.event_name == 'push'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .ccache
+        key: ccache-${{ runner.os }}-${{ inputs.arch }}-${{ inputs.toolchain }}-${{ inputs.mode }}-v1-${{ github.sha }}
+
+    - name: Report the compiler cache
+      if: always()
+      shell: bash
+      run: ccache --show-stats || true
