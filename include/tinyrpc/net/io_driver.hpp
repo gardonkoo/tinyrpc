@@ -50,12 +50,11 @@ struct IoResult {
 
 // The seam between the network state machines and the platform I/O backend.
 //
-// On POSIX the driver is a readiness reactor (ReactorIoDriver): it runs one
-// non-blocking attempt and reports whether the caller should wait for the socket
-// to become ready. On a completion backend the same interface is implemented by
-// starting an overlapped operation and resolving to one of these outcomes when
-// the kernel reports it, so Connection and the servers stop depending on errno,
-// epoll flags or a concrete reactor type.
+// On POSIX the driver is a readiness reactor (::tinyrpc::net::internal::ReactorIoDriver): it runs
+// one non-blocking attempt and reports whether the caller should wait for the socket to become
+// ready. On a completion backend the same interface is implemented by starting an overlapped
+// operation and resolving to one of these outcomes when the kernel reports it, so Connection and
+// the servers stop depending on errno, epoll flags or a concrete reactor type.
 class IoDriver {
 public:
     IoDriver(const IoDriver&) = delete;

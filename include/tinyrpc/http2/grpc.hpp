@@ -11,7 +11,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
-#include "tinyrpc/http2/hpack.hpp"
+#include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
 namespace tinyrpc::http2 {

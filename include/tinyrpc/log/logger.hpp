@@ -19,7 +19,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
-#include "tinyrpc/util/mpsc_queue.hpp"
+#include "tinyrpc/util/internal/mpsc_queue.hpp"
 
 namespace tinyrpc::log {
 
@@ -82,7 +82,7 @@ inline void format_timestamp(std::chrono::system_clock::time_point now, char* bu
 }  // namespace detail
 
 // Queue used by the logger; also exercised directly by the unit tests.
-using LogQueue = tinyrpc::MpscQueue<std::string>;
+using LogQueue = ::tinyrpc::util::internal::MpscQueue<std::string>;
 
 // Lightweight asynchronous logger.
 //

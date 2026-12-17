@@ -1,10 +1,10 @@
 #ifndef TINYRPC_NET_SOCKET_HPP
 #define TINYRPC_NET_SOCKET_HPP
 
-#include "tinyrpc/net/io_backend.hpp"
+#include "tinyrpc/net/internal/io_backend.hpp"
 
 #if defined(TINYRPC_IO_IOCP)
-#include "tinyrpc/net/winsock_headers.hpp"
+#include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -25,10 +25,10 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
-#include "tinyrpc/net/io_backend.hpp"
-#include "tinyrpc/net/socket_error.hpp"
+#include "tinyrpc/net/internal/io_backend.hpp"
+#include "tinyrpc/net/internal/socket_error.hpp"
+#include "tinyrpc/net/internal/winsock.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
-#include "tinyrpc/net/winsock.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc {
@@ -45,8 +45,8 @@ inline constexpr int SEND_NO_SIGNAL_FLAGS = 0;
 // Switches a socket to non-blocking mode; every reactor managed socket needs it.
 inline Expected<void> set_nonblocking(NativeSocket fd) {
 #if defined(TINYRPC_IO_IOCP)
-    WinsockUlong mode = 1;
-    if (::ioctlsocket(fd, FIONBIO, &mode) == NATIVE_SOCKET_ERROR) {
+    ::tinyrpc::net::internal::WinsockUlong mode = 1;
+    if (::ioctlsocket(fd, FIONBIO, &mode) == ::tinyrpc::net::internal::NATIVE_SOCKET_ERROR) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
     return make_ok();
@@ -89,7 +89,7 @@ inline Expected<void> prepare_socket(NativeSocket fd) {
 // Creates an unconnected IPv4 TCP socket with the project's default flags.
 inline Expected<FdGuard> create_tcp_socket() {
 #if defined(TINYRPC_IO_IOCP)
-    if (!ensure_winsock().has_value()) {
+    if (!::tinyrpc::net::internal::ensure_winsock().has_value()) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
     const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -254,7 +254,7 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
                            sizeof(nodelay));
         return guard;
     }
-    const int connect_error = last_socket_error();
+    const int connect_error = ::tinyrpc::net::internal::last_socket_error();
 #if defined(TINYRPC_IO_IOCP)
     if (connect_error != WSAEWOULDBLOCK && connect_error != WSAEINPROGRESS) {
         return ErrorCode::SOCKET_IO_ERROR;
@@ -367,7 +367,7 @@ inline int wait_socket_ready(NativeSocket fd, bool readable, bool writable,
         const int ready =
             ::select(0, readable ? &read_set : nullptr, writable ? &write_set : nullptr,
                      writable ? &except_set : nullptr, &wait);
-        if (ready < 0 && last_socket_error() == WSAEINTR) {
+        if (ready < 0 && ::tinyrpc::net::internal::last_socket_error() == WSAEINTR) {
             continue;
         }
         return ready;
@@ -434,7 +434,7 @@ inline Expected<std::size_t> read_available(NativeSocket fd, std::uint8_t* buffe
             peer_closed = true;
             return total;
         }
-        const int error = last_socket_error();
+        const int error = ::tinyrpc::net::internal::last_socket_error();
         if (error == WSAEINTR) {
             continue;
         }

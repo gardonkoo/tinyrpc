@@ -4,8 +4,8 @@
 #include <string_view>
 #include <vector>
 
-#include "tinyrpc/net/tls/abi_adapter.hpp"
-#include "tinyrpc/net/tls/provider_abi.h"
+#include "tinyrpc/net/tls/internal/abi_adapter.hpp"
+#include "tinyrpc/net/tls/internal/provider_abi.h"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_options.hpp"
 
@@ -194,7 +194,7 @@ Expected<std::shared_ptr<Context>> make_context(const TlsSettings& settings) {
 
     std::vector<const char*> alpn;
     const tinyrpc_tls_config_v1 config = to_abi(settings.options, alpn);
-    std::shared_ptr<Context> context = adapt_context(provider, config);
+    std::shared_ptr<Context> context = ::tinyrpc::tls::internal::adapt_context(provider, config);
     if (context == nullptr) {
         return ErrorCode::INVALID_ARGUMENT;
     }

@@ -39,7 +39,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/socket.hpp"
-#include "tinyrpc/net/tls/provider_abi.h"
+#include "tinyrpc/net/tls/internal/provider_abi.h"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"

@@ -5,7 +5,7 @@
 #include <string_view>
 
 #include "tinyrpc/codec/frame.hpp"
-#include "tinyrpc/codec/varint.hpp"
+#include "tinyrpc/codec/internal/varint.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -21,7 +21,7 @@ void bm_varint_encode(benchmark::State& state) {
     buffer.reserve(16);
     for (auto _ : state) {
         buffer.clear();
-        tinyrpc::codec::append_varint(BENCHMARK_VARINT_VALUE, buffer);
+        ::tinyrpc::codec::internal::append_varint(BENCHMARK_VARINT_VALUE, buffer);
         benchmark::DoNotOptimize(buffer.data());
         benchmark::ClobberMemory();
     }
@@ -32,12 +32,12 @@ BENCHMARK(bm_varint_encode);
 
 void bm_varint_decode(benchmark::State& state) {
     Buffer buffer;
-    tinyrpc::codec::append_varint(BENCHMARK_VARINT_VALUE, buffer);
+    ::tinyrpc::codec::internal::append_varint(BENCHMARK_VARINT_VALUE, buffer);
     const BufferView input = buffer.view();
 
     for (auto _ : state) {
         std::uint64_t value = 0;
-        const auto consumed = tinyrpc::codec::decode_varint(input, value);
+        const auto consumed = ::tinyrpc::codec::internal::decode_varint(input, value);
         benchmark::DoNotOptimize(value);
         benchmark::DoNotOptimize(consumed.has_value());
     }

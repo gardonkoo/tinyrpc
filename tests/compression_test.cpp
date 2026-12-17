@@ -14,13 +14,13 @@
 #include <vector>
 
 #include "tinyrpc/codec/compression.hpp"
-#include "tinyrpc/codec/endian.hpp"
+#include "tinyrpc/codec/internal/endian.hpp"
 #include "tinyrpc/compress/compression_options.hpp"
-#include "tinyrpc/compress/estimator.hpp"
-#include "tinyrpc/compress/gzip_compressor.hpp"
-#include "tinyrpc/compress/lz4_compressor.hpp"
+#include "tinyrpc/compress/internal/estimator.hpp"
+#include "tinyrpc/compress/internal/gzip_compressor.hpp"
+#include "tinyrpc/compress/internal/lz4_compressor.hpp"
+#include "tinyrpc/compress/internal/zstd_compressor.hpp"
 #include "tinyrpc/compress/registry.hpp"
-#include "tinyrpc/compress/zstd_compressor.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -317,7 +317,7 @@ TEST_F(CompressionOptionsTest, ReadsTheProviderFromTheEnvironment) {
 
 class ZstdCompressorTest : public ::testing::Test {
 protected:
-    void SetUp() override { compressor_ = tinyrpc::compress::make_zstd_compressor(); }
+    void SetUp() override { compressor_ = ::tinyrpc::compress::internal::make_zstd_compressor(); }
 
     std::shared_ptr<const Compressor> compressor_;
 };
@@ -373,7 +373,7 @@ TEST_F(ZstdCompressorTest, RefusesBytesThatAreNotABlock) {
 TEST_F(ZstdCompressorTest, ClampsALevelOutsideTheAcceptedRange) {
     // A level of 1000 is nonsense, but the factory takes it and runs at the top of the
     // scale rather than refusing to build a compressor the process asked for.
-    const auto extreme = tinyrpc::compress::make_zstd_compressor(1000);
+    const auto extreme = ::tinyrpc::compress::internal::make_zstd_compressor(1000);
     ASSERT_NE(extreme, nullptr);
     const std::string plain = repetitive(4096);
     Buffer request;
@@ -458,7 +458,7 @@ TEST_F(GzipCompressorTest, CarriesItsOwnFeatureBit) {
 TEST_F(GzipCompressorTest, ClampsALevelOutsideTheAcceptedRange) {
     // gzip's scale is 1..9; a caller asking for 1000 gets the top of the scale, the same way
     // zstd does with its own range, rather than a compressor that refuses to exist.
-    const auto extreme = tinyrpc::compress::make_gzip_compressor(1000);
+    const auto extreme = ::tinyrpc::compress::internal::make_gzip_compressor(1000);
     ASSERT_NE(extreme, nullptr);
     const std::string plain = repetitive(4096);
     Buffer request;
@@ -496,11 +496,11 @@ TEST_F(GzipCompressorTest, RefusesBytesAfterTheEndOfTheMember) {
 // The estimator decides before any compressor is called, so its own decision is what these
 // cases pin: the wire cases below prove the decision reaches the four call sites.
 TEST(CompressionEstimateTest, LikesTextACompressorCanShrink) {
-    EXPECT_TRUE(tinyrpc::compress::worth_compressing(BufferView(repetitive(4096))));
+    EXPECT_TRUE(::tinyrpc::compress::internal::worth_compressing(BufferView(repetitive(4096))));
 }
 
 TEST(CompressionEstimateTest, RefusesEntropyCodedBytes) {
-    EXPECT_FALSE(tinyrpc::compress::worth_compressing(BufferView(entropy_coded(4096))));
+    EXPECT_FALSE(::tinyrpc::compress::internal::worth_compressing(BufferView(entropy_coded(4096))));
 }
 
 TEST(CompressionEstimateTest, RefusesAPayloadAlreadyInACompressedContainer) {
@@ -509,14 +509,14 @@ TEST(CompressionEstimateTest, RefusesAPayloadAlreadyInACompressedContainer) {
     std::string gzipped = entropy_coded(4096);
     gzipped[0] = static_cast<char>(0x1F);
     gzipped[1] = static_cast<char>(0x8B);
-    EXPECT_FALSE(tinyrpc::compress::worth_compressing(BufferView(gzipped)));
+    EXPECT_FALSE(::tinyrpc::compress::internal::worth_compressing(BufferView(gzipped)));
 
     std::string zstd_block = entropy_coded(4096);
     zstd_block[0] = static_cast<char>(0x28);
     zstd_block[1] = static_cast<char>(0xB5);
     zstd_block[2] = static_cast<char>(0x2F);
     zstd_block[3] = static_cast<char>(0xFD);
-    EXPECT_FALSE(tinyrpc::compress::worth_compressing(BufferView(zstd_block)));
+    EXPECT_FALSE(::tinyrpc::compress::internal::worth_compressing(BufferView(zstd_block)));
 }
 
 // Two containers carry their tag a few bytes in, so the match has to be checked at that
@@ -528,7 +528,7 @@ TEST(CompressionEstimateTest, RefusesAVideoThatCarriesItsBrandInTheHeader) {
     mp4[5] = 't';
     mp4[6] = 'y';
     mp4[7] = 'p';
-    EXPECT_FALSE(tinyrpc::compress::worth_compressing(BufferView(mp4)));
+    EXPECT_FALSE(::tinyrpc::compress::internal::worth_compressing(BufferView(mp4)));
 }
 
 TEST(CompressionEstimateTest, KeepsRiffAudioThatIsNotWebp) {
@@ -541,7 +541,7 @@ TEST(CompressionEstimateTest, KeepsRiffAudioThatIsNotWebp) {
     wav[9] = 'A';
     wav[10] = 'V';
     wav[11] = 'E';
-    EXPECT_TRUE(tinyrpc::compress::worth_compressing(BufferView(wav)));
+    EXPECT_TRUE(::tinyrpc::compress::internal::worth_compressing(BufferView(wav)));
 }
 
 // A payload that merely starts with a letter a container header also uses is not a
@@ -550,13 +550,13 @@ TEST(CompressionEstimateTest, KeepsTextThatOnlyStartsWithALetterAHeaderUses) {
     std::string text = repetitive(4096);
     text[0] = 'x';
     text[1] = 'y';
-    EXPECT_TRUE(tinyrpc::compress::worth_compressing(BufferView(text)));
+    EXPECT_TRUE(::tinyrpc::compress::internal::worth_compressing(BufferView(text)));
 }
 
 TEST(CompressionEstimateTest, RefusesAnythingBelowTheMinimum) {
-    EXPECT_FALSE(tinyrpc::compress::worth_compressing(
+    EXPECT_FALSE(::tinyrpc::compress::internal::worth_compressing(
         BufferView(repetitive(tinyrpc::RPC_COMPRESSION_MIN_PAYLOAD_SIZE - 1))));
-    EXPECT_FALSE(tinyrpc::compress::worth_compressing(BufferView()));
+    EXPECT_FALSE(::tinyrpc::compress::internal::worth_compressing(BufferView()));
 }
 
 // The wire behaviour, end to end: a compressed payload is only allowed once both sides
@@ -655,10 +655,10 @@ protected:
 };
 
 TEST_F(CompressionWireTest, CompressesWhenBothSidesAdvertiseIt) {
-    Start(tinyrpc::compress::make_zstd_compressor());
+    Start(::tinyrpc::compress::internal::make_zstd_compressor());
 
     RpcChannel channel("127.0.0.1", server_->port(), 5000);
-    channel.set_compressor(tinyrpc::compress::make_zstd_compressor());
+    channel.set_compressor(::tinyrpc::compress::internal::make_zstd_compressor());
 
     const std::string plain = repetitive(16 * 1024);
     Buffer request;
@@ -675,7 +675,7 @@ TEST_F(CompressionWireTest, StaysPlainWhenTheServerHasNoCompressor) {
     Start(nullptr);
 
     RpcChannel channel("127.0.0.1", server_->port(), 5000);
-    channel.set_compressor(tinyrpc::compress::make_zstd_compressor());
+    channel.set_compressor(::tinyrpc::compress::internal::make_zstd_compressor());
 
     const std::string plain = repetitive(16 * 1024);
     Buffer request;
@@ -710,7 +710,8 @@ TEST_F(Lz4CompressorTest, RoundTripsAPayloadWithItsSizePrefix) {
     // reason the receiver can bound itself.
     ASSERT_GE(packed.size(), tinyrpc::RPC_LZ4_SIZE_PREFIX);
     const BufferView view = packed.view();
-    EXPECT_EQ(tinyrpc::codec::load_u32_le(view.data()), static_cast<std::uint32_t>(plain.size()));
+    EXPECT_EQ(::tinyrpc::codec::internal::load_u32_le(view.data()),
+              static_cast<std::uint32_t>(plain.size()));
 
     Buffer unpacked;
     const auto restored = compressor_->decompress(
@@ -768,7 +769,7 @@ TEST_F(Lz4CompressorTest, CarriesItsOwnFeatureBit) {
 TEST_F(Lz4CompressorTest, ClampsALevelOutsideTheAcceptedRange) {
     // On lz4 the level is an acceleration factor, 1..9; anything above is the slowest
     // setting rather than an error, because the operator's intent is unambiguous.
-    const auto extreme = tinyrpc::compress::make_lz4_compressor(1000);
+    const auto extreme = ::tinyrpc::compress::internal::make_lz4_compressor(1000);
     ASSERT_NE(extreme, nullptr);
     const std::string plain = repetitive(4096);
     Buffer request;
@@ -787,7 +788,7 @@ TEST_F(Lz4CompressorTest, RefusesABlockAnotherAlgorithmWrote) {
     // replayed against the wrong provider. The size prefix is what makes that an immediate
     // refusal instead of a decode that runs until the reader's bound.
     Buffer zstd_block;
-    const auto zstd = tinyrpc::compress::make_zstd_compressor();
+    const auto zstd = ::tinyrpc::compress::internal::make_zstd_compressor();
     const std::string plain = repetitive(4096);
     Buffer request;
     request.append(plain);
@@ -836,7 +837,7 @@ TEST_F(CompressionWireTest, FallsBackToPlainWhenTheAlgorithmsDiffer) {
     Start(tinyrpc::compress::make_compressor("gzip", 6));
 
     RpcChannel channel("127.0.0.1", server_->port(), 5000);
-    channel.set_compressor(tinyrpc::compress::make_zstd_compressor());
+    channel.set_compressor(::tinyrpc::compress::internal::make_zstd_compressor());
 
     const std::string plain = repetitive(16 * 1024);
     Buffer request;
@@ -858,9 +859,9 @@ TEST_F(CompressionWireTest, WorksWithNoCompressorOnEitherSide) {
 }
 
 TEST_F(CompressionWireTest, SkipsAPayloadBelowTheThreshold) {
-    Start(tinyrpc::compress::make_zstd_compressor());
+    Start(::tinyrpc::compress::internal::make_zstd_compressor());
     const auto spy =
-        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+        std::make_shared<CountingCompressor>(::tinyrpc::compress::internal::make_zstd_compressor());
 
     RpcChannel channel("127.0.0.1", server_->port(), 5000);
     channel.set_compressor(spy);
@@ -878,9 +879,9 @@ TEST_F(CompressionWireTest, SkipsAPayloadBelowTheThreshold) {
 }
 
 TEST_F(CompressionWireTest, CompressesOnceThePayloadReachesTheThreshold) {
-    Start(tinyrpc::compress::make_zstd_compressor());
+    Start(::tinyrpc::compress::internal::make_zstd_compressor());
     const auto spy =
-        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+        std::make_shared<CountingCompressor>(::tinyrpc::compress::internal::make_zstd_compressor());
 
     RpcChannel channel("127.0.0.1", server_->port(), 5000);
     channel.set_compressor(spy);
@@ -898,11 +899,12 @@ TEST_F(CompressionWireTest, KeepsThePayloadPlainWhenTheBlockWouldNotShrink) {
     // The client's compressor pads its output, so every block it produces is bigger than the
     // payload it came from. A compressed frame must not appear: the server's counter stays at
     // zero, and the call still reads the bytes that were written.
-    Start(std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor()));
+    Start(std::make_shared<CountingCompressor>(
+        ::tinyrpc::compress::internal::make_zstd_compressor()));
     // The pad is wider than the payload, so no block this client produces is smaller than
     // what it started from, whatever the data looks like.
-    const auto client =
-        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor(), 8192);
+    const auto client = std::make_shared<CountingCompressor>(
+        ::tinyrpc::compress::internal::make_zstd_compressor(), 8192);
 
     RpcChannel channel("127.0.0.1", server_->port(), 5000);
     channel.set_compressor(client);
@@ -916,11 +918,11 @@ TEST_F(CompressionWireTest, KeepsThePayloadPlainWhenTheBlockWouldNotShrink) {
 }
 
 TEST_F(CompressionWireTest, CompressesTheReplyOnTheAsyncPath) {
-    StartAsync(tinyrpc::compress::make_zstd_compressor());
+    StartAsync(::tinyrpc::compress::internal::make_zstd_compressor());
 
     RpcChannel channel("127.0.0.1", server_->port(), 5000);
     const auto client =
-        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+        std::make_shared<CountingCompressor>(::tinyrpc::compress::internal::make_zstd_compressor());
     channel.set_compressor(client);
 
     const std::string plain = repetitive(16 * 1024);
@@ -940,9 +942,9 @@ TEST_F(CompressionWireTest, CompressesTheReplyOnTheAsyncPath) {
 // echoed back, so the same decision holds on the server side, which is why the channel's
 // decompressor count stays at zero as well.
 TEST_F(CompressionWireTest, DoesNotAskACompressorForEntropyCodedBytes) {
-    Start(tinyrpc::compress::make_zstd_compressor());
+    Start(::tinyrpc::compress::internal::make_zstd_compressor());
     const auto spy =
-        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+        std::make_shared<CountingCompressor>(::tinyrpc::compress::internal::make_zstd_compressor());
 
     RpcChannel channel("127.0.0.1", server_->port(), 5000);
     channel.set_compressor(spy);
@@ -959,7 +961,7 @@ TEST_F(CompressionWireTest, DoesNotAskACompressorForEntropyCodedBytes) {
 }
 
 TEST_F(CompressionWireTest, ClosesTheConnectionOnACompressedControlFrame) {
-    Start(tinyrpc::compress::make_zstd_compressor());
+    Start(::tinyrpc::compress::internal::make_zstd_compressor());
 
     // Only a request payload may travel compressed. A PING that claims it did would be
     // answered from bytes nobody compressed, so the frame is refused.

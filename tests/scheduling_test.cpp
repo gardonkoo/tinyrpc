@@ -16,8 +16,8 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/accept_dispatcher.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/internal/accept_dispatcher.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -180,30 +180,30 @@ TEST(ServicePoolTest, PublishesTheIsolatedPoolAsAMetric) {
 
 TEST(WeightedPickTest, ChoosesTheCheapestEndpoint) {
     const std::uint64_t costs[] = {4, 2, 7};
-    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 0, 3), 1U);
+    EXPECT_EQ(tinyrpc::net::internal::weighted_pick(costs, 0, 3), 1U);
     const std::uint64_t reversed[] = {9, 8, 1};
-    EXPECT_EQ(tinyrpc::net::weighted_pick(reversed, 0, 3), 2U);
+    EXPECT_EQ(tinyrpc::net::internal::weighted_pick(reversed, 0, 3), 2U);
 }
 
 TEST(WeightedPickTest, KeepsTheCursorOnATie) {
     const std::uint64_t costs[] = {3, 3, 3};
     // Equal cost falls back to the round robin cursor, so the spread stays in turn.
-    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 0, 3), 0U);
-    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 1, 3), 1U);
-    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 2, 3), 2U);
+    EXPECT_EQ(tinyrpc::net::internal::weighted_pick(costs, 0, 3), 0U);
+    EXPECT_EQ(tinyrpc::net::internal::weighted_pick(costs, 1, 3), 1U);
+    EXPECT_EQ(tinyrpc::net::internal::weighted_pick(costs, 2, 3), 2U);
 }
 
 TEST(WeightedPickTest, HandlesAnEmptyAndASingleEndpoint) {
-    EXPECT_EQ(tinyrpc::net::weighted_pick(nullptr, 0, 0), 0U);
+    EXPECT_EQ(tinyrpc::net::internal::weighted_pick(nullptr, 0, 0), 0U);
     const std::uint64_t costs[] = {5};
-    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 4, 1), 0U);
+    EXPECT_EQ(tinyrpc::net::internal::weighted_pick(costs, 4, 1), 0U);
 }
 
 TEST(WeightedPickTest, ClampsACursorOutsideTheEndpointCount) {
     const std::uint64_t costs[] = {1, 1, 1};
     // A cursor that is not a reactor index is clamped to the first one rather than read
     // outside the array.
-    EXPECT_EQ(tinyrpc::net::weighted_pick(costs, 5, 3), 0U);
+    EXPECT_EQ(tinyrpc::net::internal::weighted_pick(costs, 5, 3), 0U);
 }
 
 // Wiring: a weighted server spreads connections and still answers every one of them.

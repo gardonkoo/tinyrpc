@@ -17,8 +17,8 @@
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
-#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -170,7 +170,7 @@ TEST(IoResultTest, ExposesEveryOutcome) {
 TEST(ReactorIoDriverTest, TranslatesReadOutcomes) {
     tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
-    tinyrpc::ReactorIoDriver driver(reactor);
+    ::tinyrpc::net::internal::ReactorIoDriver driver(reactor);
     tinyrpc::test::ScriptedTransport transport;
     std::uint8_t buffer[8] = {};
     const tinyrpc::MutableBufferView destination(buffer, sizeof(buffer));
@@ -213,7 +213,7 @@ TEST(ReactorIoDriverTest, TranslatesReadOutcomes) {
 TEST(ReactorIoDriverTest, TranslatesWriteAndScatterOutcomes) {
     tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
-    tinyrpc::ReactorIoDriver driver(reactor);
+    ::tinyrpc::net::internal::ReactorIoDriver driver(reactor);
     tinyrpc::test::ScriptedTransport transport;
     const tinyrpc::BufferView source("hello");
 
@@ -244,7 +244,7 @@ TEST(ReactorIoDriverTest, TranslatesWriteAndScatterOutcomes) {
 TEST(ReactorIoDriverTest, ForwardsInterestTimerAndPostCalls) {
     tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
-    tinyrpc::ReactorIoDriver driver(reactor);
+    ::tinyrpc::net::internal::ReactorIoDriver driver(reactor);
 
     tinyrpc::NativeSocket fds[2] = {tinyrpc::INVALID_NATIVE_SOCKET, tinyrpc::INVALID_NATIVE_SOCKET};
     ASSERT_TRUE(tinyrpc::test::socket_pair(fds[0], fds[1]));

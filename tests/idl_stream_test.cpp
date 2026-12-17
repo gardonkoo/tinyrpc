@@ -9,7 +9,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/idl/descriptor.hpp"
-#include "tinyrpc/idl/generator.hpp"
+#include "tinyrpc/idl/internal/generator.hpp"
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
 
@@ -17,11 +17,11 @@ namespace {
 
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
-using tinyrpc::idl::GeneratorOptions;
 using tinyrpc::idl::MethodDescriptor;
 using tinyrpc::idl::Schema;
 using tinyrpc::idl::ServiceDescriptor;
-using tinyrpc::idl::ServiceRole;
+using ::tinyrpc::idl::internal::GeneratorOptions;
+using ::tinyrpc::idl::internal::ServiceRole;
 
 const char* const kAllFourKinds = R"(
 package demo.kinds;
@@ -38,14 +38,16 @@ service Chat {
 }
 )";
 
-std::string generate(const Schema& schema, ServiceRole role) {
-    GeneratorOptions options;
+std::string generate(const Schema& schema, ::tinyrpc::idl::internal::ServiceRole role) {
+    ::tinyrpc::idl::internal::GeneratorOptions options;
     options.namespace_name = "demo::kinds";
-    options.header_guard = role == ServiceRole::Client ? "KINDS_CLIENT_HPP_" : "KINDS_SERVER_HPP_";
+    options.header_guard = role == ::tinyrpc::idl::internal::ServiceRole::Client
+                               ? "KINDS_CLIENT_HPP_"
+                               : "KINDS_SERVER_HPP_";
     options.source_name = "kinds.idl";
     options.include_name = "kinds.idl.hpp";
     const Expected<std::string> header =
-        tinyrpc::idl::generate_service_header(schema, options, role);
+        ::tinyrpc::idl::internal::generate_service_header(schema, options, role);
     return header.has_value() ? header.value() : std::string("<generation failed>");
 }
 
@@ -100,7 +102,7 @@ TEST(IdlStreamTest, RefusesAStreamWithNoType) {
 TEST(IdlStreamTest, ClientStubCarriesOpenSendAndReceive) {
     Schema schema;
     ASSERT_TRUE(tinyrpc::idl::parse_idl(kAllFourKinds, schema).has_value());
-    const std::string client = generate(schema, ServiceRole::Client);
+    const std::string client = generate(schema, ::tinyrpc::idl::internal::ServiceRole::Client);
 
     EXPECT_NE(client.find("using OpenStream = std::function<"), std::string::npos);
     EXPECT_NE(client.find("tinyrpc::idl::MessageStream>> open_Both("), std::string::npos);
@@ -118,7 +120,7 @@ TEST(IdlStreamTest, ClientStubCarriesOpenSendAndReceive) {
 TEST(IdlStreamTest, ServerStubDispatchesAndRegistersStreams) {
     Schema schema;
     ASSERT_TRUE(tinyrpc::idl::parse_idl(kAllFourKinds, schema).has_value());
-    const std::string server = generate(schema, ServiceRole::Server);
+    const std::string server = generate(schema, ::tinyrpc::idl::internal::ServiceRole::Server);
 
     // The interface takes the bytes stream, so a handler of any kind is one virtual.
     EXPECT_NE(server.find("virtual tinyrpc::Expected<void> Both("), std::string::npos);
@@ -144,11 +146,11 @@ TEST(IdlStreamTest, UnaryOnlyServiceIsUnchanged) {
                                         schema)
                     .has_value());
 
-    const std::string client = generate(schema, ServiceRole::Client);
+    const std::string client = generate(schema, ::tinyrpc::idl::internal::ServiceRole::Client);
     EXPECT_EQ(client.find("OpenStream"), std::string::npos);
     EXPECT_EQ(client.find("MessageStream"), std::string::npos);
 
-    const std::string server = generate(schema, ServiceRole::Server);
+    const std::string server = generate(schema, ::tinyrpc::idl::internal::ServiceRole::Server);
     EXPECT_EQ(server.find("dispatch_stream"), std::string::npos);
     EXPECT_EQ(server.find("register_mixed_service"), std::string::npos);
 }

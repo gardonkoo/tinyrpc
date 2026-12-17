@@ -1,7 +1,7 @@
 #include "tinyrpc/audit/audit_log.hpp"
 #include "tinyrpc/codec/compression.hpp"
 #if defined(TINYRPC_TEST_COMPRESSION)
-#include "tinyrpc/compress/zstd_compressor.hpp"
+#include "tinyrpc/compress/internal/zstd_compressor.hpp"
 #endif
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -487,12 +487,12 @@ protected:
 
 TEST_F(StreamCompressionTest, MessagesTravelCompressedBothWays) {
     const auto server_spy =
-        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+        std::make_shared<CountingCompressor>(::tinyrpc::compress::internal::make_zstd_compressor());
     Start(server_spy);
 
     RpcChannel channel("127.0.0.1", port(), 5000);
     const auto client_spy =
-        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+        std::make_shared<CountingCompressor>(::tinyrpc::compress::internal::make_zstd_compressor());
     channel.set_compressor(client_spy);
 
     Expected<RpcChannel::Stream> opened = channel.open_stream("Echo", "Chat");
@@ -529,7 +529,7 @@ TEST_F(StreamCompressionTest, StaysPlainWhenTheServerHasNoCompressor) {
 
     RpcChannel channel("127.0.0.1", port(), 5000);
     const auto client_spy =
-        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+        std::make_shared<CountingCompressor>(::tinyrpc::compress::internal::make_zstd_compressor());
     channel.set_compressor(client_spy);
 
     Expected<RpcChannel::Stream> opened = channel.open_stream("Echo", "Chat");
@@ -557,7 +557,7 @@ TEST_F(StreamCompressionTest, StaysPlainWhenTheServerHasNoCompressor) {
 // time, and a mismatch between the two sides' units would end in a deadline instead.
 TEST_F(StreamCompressionTest, CompressionDoesNotChangeWhatTheWindowCounts) {
     const auto server_spy =
-        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+        std::make_shared<CountingCompressor>(::tinyrpc::compress::internal::make_zstd_compressor());
     Start(server_spy);
     const Expected<void> registered =
         server_->register_stream_service("Burst", [](RpcServer::ServerStream stream) {
@@ -574,7 +574,7 @@ TEST_F(StreamCompressionTest, CompressionDoesNotChangeWhatTheWindowCounts) {
 
     RpcChannel channel("127.0.0.1", port(), 5000);
     const auto client_spy =
-        std::make_shared<CountingCompressor>(tinyrpc::compress::make_zstd_compressor());
+        std::make_shared<CountingCompressor>(::tinyrpc::compress::internal::make_zstd_compressor());
     channel.set_compressor(client_spy);
     Expected<RpcChannel::Stream> opened = channel.open_stream("Burst", "Go");
     ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));

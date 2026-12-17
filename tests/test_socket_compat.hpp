@@ -7,8 +7,8 @@
 #include <cstdint>
 #include <utility>
 
+#include "tinyrpc/net/internal/winsock.hpp"
 #include "tinyrpc/net/socket.hpp"
-#include "tinyrpc/net/winsock.hpp"
 
 #if defined(TINYRPC_IO_IOCP)
 #if defined(__CYGWIN__)
@@ -140,7 +140,7 @@ inline void set_socket_error(int posix_code) {
 #endif
 
 inline bool socket_pair(NativeSocket& first, NativeSocket& second) {
-    const Expected<void> winsock = ensure_winsock();
+    const Expected<void> winsock = ::tinyrpc::net::internal::ensure_winsock();
     if (!winsock.has_value()) {
         return false;
     }

@@ -14,7 +14,7 @@ bool is_closed(tinyrpc::NativeSocket fd) {
     int type = 0;
     int length = static_cast<int>(sizeof(type));
     return ::getsockopt(fd, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) ==
-               tinyrpc::NATIVE_SOCKET_ERROR &&
+               ::tinyrpc::net::internal::NATIVE_SOCKET_ERROR &&
            ::WSAGetLastError() == WSAENOTSOCK;
 #else
     errno = 0;

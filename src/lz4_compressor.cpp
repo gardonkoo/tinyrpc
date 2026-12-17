@@ -1,4 +1,4 @@
-#include "tinyrpc/compress/lz4_compressor.hpp"
+#include "tinyrpc/compress/internal/lz4_compressor.hpp"
 
 #include <lz4.h>
 
@@ -8,13 +8,13 @@
 #include <memory>
 
 #include "tinyrpc/codec/compression.hpp"
-#include "tinyrpc/codec/endian.hpp"
+#include "tinyrpc/codec/internal/endian.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
-namespace tinyrpc::compress {
+namespace tinyrpc::compress::internal {
 namespace {
 
 // The only translation unit that sees <lz4.h>.
@@ -40,7 +40,8 @@ public:
             output.writable(RPC_LZ4_SIZE_PREFIX + static_cast<std::size_t>(bound));
         // The block format carries no size of its own, so the prefix is what lets the reader
         // refuse an over-large payload before it allocates anything.
-        codec::store_u32_le(room.data(), static_cast<std::uint32_t>(input.size()));
+        ::tinyrpc::codec::internal::store_u32_le(room.data(),
+                                                 static_cast<std::uint32_t>(input.size()));
         const int written =
             LZ4_compress_fast(reinterpret_cast<const char*>(input.data()),
                               reinterpret_cast<char*>(room.data() + RPC_LZ4_SIZE_PREFIX),
@@ -57,7 +58,7 @@ public:
         if (input.size() <= RPC_LZ4_SIZE_PREFIX) {
             return ErrorCode::MALFORMED_FRAME;
         }
-        const std::uint32_t declared = codec::load_u32_le(input.data());
+        const std::uint32_t declared = ::tinyrpc::codec::internal::load_u32_le(input.data());
         if (declared == 0) {
             // An empty payload is never compressed in the first place, so a zero here means
             // the prefix is not one this sender wrote.
@@ -113,4 +114,4 @@ std::shared_ptr<const codec::Compressor> make_lz4_compressor(int level) {
     return std::make_shared<const Lz4Compressor>(level);
 }
 
-}  // namespace tinyrpc::compress
+}  // namespace tinyrpc::compress::internal

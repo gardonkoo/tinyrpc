@@ -1,13 +1,13 @@
 #include <gtest/gtest.h>
 
-#include "tinyrpc/net/accept_dispatcher.hpp"
+#include "tinyrpc/net/internal/accept_dispatcher.hpp"
 
 namespace {
 
-using tinyrpc::net::AcceptDispatcher;
+using ::tinyrpc::net::internal::AcceptDispatcher;
 
 TEST(AcceptDispatcherTest, CyclesThroughReactors) {
-    AcceptDispatcher dispatcher(3);
+    ::tinyrpc::net::internal::AcceptDispatcher dispatcher(3);
     EXPECT_EQ(dispatcher.reactor_count(), 3U);
     EXPECT_EQ(dispatcher.next(), 0U);
     EXPECT_EQ(dispatcher.next(), 1U);
@@ -17,14 +17,14 @@ TEST(AcceptDispatcherTest, CyclesThroughReactors) {
 }
 
 TEST(AcceptDispatcherTest, SingleReactorAlwaysReturnsZero) {
-    AcceptDispatcher dispatcher(1);
+    ::tinyrpc::net::internal::AcceptDispatcher dispatcher(1);
     EXPECT_EQ(dispatcher.next(), 0U);
     EXPECT_EQ(dispatcher.next(), 0U);
     EXPECT_EQ(dispatcher.next(), 0U);
 }
 
 TEST(AcceptDispatcherTest, ResetRestartsAtFirstReactor) {
-    AcceptDispatcher dispatcher(2);
+    ::tinyrpc::net::internal::AcceptDispatcher dispatcher(2);
     (void)dispatcher.next();
     (void)dispatcher.next();
     dispatcher.reset();
@@ -32,7 +32,7 @@ TEST(AcceptDispatcherTest, ResetRestartsAtFirstReactor) {
 }
 
 TEST(AcceptDispatcherTest, ZeroReactorsFallsBackToOne) {
-    AcceptDispatcher dispatcher(0);
+    ::tinyrpc::net::internal::AcceptDispatcher dispatcher(0);
     EXPECT_EQ(dispatcher.reactor_count(), 1U);
     EXPECT_EQ(dispatcher.next(), 0U);
 }

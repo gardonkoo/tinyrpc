@@ -5,8 +5,8 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
-#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -415,7 +415,7 @@ protected:
         ASSERT_TRUE(tinyrpc::test::socket_pair(fds[0], fds[1]));
         socket_.reset(fds[0]);
         peer_.reset(fds[1]);
-        driver_ = std::make_unique<tinyrpc::ReactorIoDriver>(reactor_);
+        driver_ = std::make_unique<::tinyrpc::net::internal::ReactorIoDriver>(reactor_);
         ASSERT_TRUE(reactor_
                         .add(socket_.get(), &registration_,
                              tinyrpc::EventMask::READABLE | tinyrpc::EventMask::EDGE)
@@ -480,7 +480,7 @@ protected:
     static constexpr std::uint64_t kConnectionId = 7;
 
     tinyrpc::DefaultReactor reactor_;
-    std::unique_ptr<tinyrpc::ReactorIoDriver> driver_;
+    std::unique_ptr<::tinyrpc::net::internal::ReactorIoDriver> driver_;
     NullEventHandler registration_;
     tinyrpc::FdGuard socket_;
     tinyrpc::FdGuard peer_;

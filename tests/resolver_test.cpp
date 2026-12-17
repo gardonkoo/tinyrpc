@@ -22,7 +22,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/net/async_resolver.hpp"
-#include "tinyrpc/util/blocking.hpp"
+#include "tinyrpc/util/internal/blocking.hpp"
 
 namespace {
 
@@ -145,7 +145,7 @@ TEST(ResolverTest, EvictsTheOldestEntryWhenTheCacheIsFull) {
 // AsyncResolver, or move the lookup to a thread that may wait.
 TEST(ResolverTest, RefusesToResolveOnAThreadThatMustNotBlock) {
     Resolver resolver;
-    tinyrpc::BlockingForbiddenScope scope;
+    ::tinyrpc::util::internal::BlockingForbiddenScope scope;
     EXPECT_EQ(resolver.resolve("localhost", 80).error(), ErrorCode::WOULD_BLOCK);
     // A refusal is not an answer, so nothing was remembered for it: the next call on a
     // thread that may block does the lookup.

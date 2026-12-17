@@ -21,13 +21,13 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_server.hpp"
-#include "tinyrpc/http2/frame.hpp"
+#include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/internal/periodic_timer.hpp"
+#include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
-#include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
-#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -128,8 +128,8 @@ public:
             acceptor_.reset();
             return added.error();
         }
-        clock_ =
-            std::make_unique<PeriodicTimer>(driver_, TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
+        clock_ = std::make_unique<::tinyrpc::net::internal::PeriodicTimer>(
+            driver_, TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
         if (!clock_->valid()) {
             (void)driver_.remove(acceptor_->fd());
             acceptor_.reset();
@@ -294,7 +294,7 @@ private:
                 return Decision::Unsupported;
             }
             const BufferView head = buffer_.view();
-            const std::string_view preface = http2::CLIENT_PREFACE;
+            const std::string_view preface = ::tinyrpc::http2::internal::CLIENT_PREFACE;
             for (std::size_t index = 0; index < head.size() && index < SNIFF_BYTES; ++index) {
                 if (head[index] != static_cast<std::uint8_t>(preface[index])) {
                     return Decision::Http1;
@@ -426,10 +426,10 @@ private:
         return text;
     }
 
-    IoDriverHolder driver_holder_;
+    ::tinyrpc::net::internal::IoDriverHolder driver_holder_;
     IoDriver& driver_;
     std::unique_ptr<Acceptor> acceptor_;
-    std::unique_ptr<PeriodicTimer> clock_;
+    std::unique_ptr<::tinyrpc::net::internal::PeriodicTimer> clock_;
     std::unordered_map<std::uint64_t, std::unique_ptr<Pending>> pending_;
     HttpServer* http1_ = nullptr;
     http2::Http2Server* http2_ = nullptr;

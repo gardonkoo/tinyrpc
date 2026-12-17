@@ -1,30 +1,30 @@
 #ifndef TINYRPC_NET_DEFAULT_REACTOR_HPP
 #define TINYRPC_NET_DEFAULT_REACTOR_HPP
 
-#include "tinyrpc/net/io_backend.hpp"
+#include "tinyrpc/net/internal/io_backend.hpp"
 
 // Backend selection is shared with the platform-guarded backend headers: Linux
 // uses epoll/timerfd, Apple and the BSD families use kqueue, and every other
 // POSIX system falls back to poll().
 #if defined(TINYRPC_IO_IOCP)
-#include "tinyrpc/net/iocp_reactor.hpp"
+#include "tinyrpc/net/internal/iocp_reactor.hpp"
 namespace tinyrpc {
-using DefaultReactor = IocpReactor;
+using DefaultReactor = ::tinyrpc::net::internal::IocpReactor;
 }  // namespace tinyrpc
 #elif defined(TINYRPC_REACTOR_KQUEUE)
-#include "tinyrpc/net/kqueue_reactor.hpp"
+#include "tinyrpc/net/internal/kqueue_reactor.hpp"
 namespace tinyrpc {
-using DefaultReactor = KqueueReactor;
+using DefaultReactor = ::tinyrpc::net::internal::KqueueReactor;
 }  // namespace tinyrpc
 #elif defined(TINYRPC_REACTOR_EPOLL)
-#include "tinyrpc/net/epoll_reactor.hpp"
+#include "tinyrpc/net/internal/epoll_reactor.hpp"
 namespace tinyrpc {
-using DefaultReactor = EpollReactor;
+using DefaultReactor = ::tinyrpc::net::internal::EpollReactor;
 }  // namespace tinyrpc
 #else
-#include "tinyrpc/net/poll_reactor.hpp"
+#include "tinyrpc/net/internal/poll_reactor.hpp"
 namespace tinyrpc {
-using DefaultReactor = PollReactor;
+using DefaultReactor = ::tinyrpc::net::internal::PollReactor;
 }  // namespace tinyrpc
 #endif
 

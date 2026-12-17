@@ -1,10 +1,10 @@
 #ifndef TINYRPC_NET_TRANSPORT_HPP
 #define TINYRPC_NET_TRANSPORT_HPP
 
-#include "tinyrpc/net/io_backend.hpp"
+#include "tinyrpc/net/internal/io_backend.hpp"
 
 #if defined(TINYRPC_IO_IOCP)
-#include "tinyrpc/net/winsock_headers.hpp"
+#include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <sys/socket.h>
 #include <sys/types.h>

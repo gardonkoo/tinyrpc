@@ -18,9 +18,9 @@
 
 #include <gtest/gtest.h>
 
-#include "tinyrpc/http2/frame.hpp"
 #include "tinyrpc/http2/grpc.hpp"
-#include "tinyrpc/http2/hpack.hpp"
+#include "tinyrpc/http2/internal/frame.hpp"
+#include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -30,39 +30,39 @@ namespace {
 using tinyrpc::BufferView;
 using tinyrpc::DefaultReactor;
 using tinyrpc::Expected;
-using tinyrpc::http2::append_frame;
-using tinyrpc::http2::CLIENT_PREFACE;
 using tinyrpc::http2::encode_grpc_message;
-using tinyrpc::http2::FLAG_ACK;
-using tinyrpc::http2::FLAG_END_HEADERS;
-using tinyrpc::http2::FLAG_END_STREAM;
-using tinyrpc::http2::FLAG_PADDED;
-using tinyrpc::http2::FRAME_HEADER_SIZE;
-using tinyrpc::http2::FrameError;
-using tinyrpc::http2::FrameHeader;
-using tinyrpc::http2::FrameType;
-using tinyrpc::http2::GoAway;
 using tinyrpc::http2::GRPC_PREFIX_SIZE;
 using tinyrpc::http2::GrpcReply;
 using tinyrpc::http2::GrpcRequest;
 using tinyrpc::http2::GrpcStatus;
-using tinyrpc::http2::has_flag;
-using tinyrpc::http2::header_fragment;
-using tinyrpc::http2::HpackDecoder;
-using tinyrpc::http2::HpackEncoder;
 using tinyrpc::http2::Http2Server;
-using tinyrpc::http2::make_goaway;
-using tinyrpc::http2::make_ping;
-using tinyrpc::http2::make_rst_stream;
-using tinyrpc::http2::make_settings_ack;
-using tinyrpc::http2::make_settings_frame;
-using tinyrpc::http2::make_window_update;
-using tinyrpc::http2::parse_frame_header;
-using tinyrpc::http2::parse_goaway;
-using tinyrpc::http2::parse_rst_stream;
 using tinyrpc::http2::Setting;
-using tinyrpc::http2::SETTING_INITIAL_WINDOW_SIZE;
-using tinyrpc::http2::SETTING_MAX_FRAME_SIZE;
+using ::tinyrpc::http2::internal::append_frame;
+using ::tinyrpc::http2::internal::CLIENT_PREFACE;
+using ::tinyrpc::http2::internal::FLAG_ACK;
+using ::tinyrpc::http2::internal::FLAG_END_HEADERS;
+using ::tinyrpc::http2::internal::FLAG_END_STREAM;
+using ::tinyrpc::http2::internal::FLAG_PADDED;
+using ::tinyrpc::http2::internal::FRAME_HEADER_SIZE;
+using ::tinyrpc::http2::internal::FrameError;
+using ::tinyrpc::http2::internal::FrameHeader;
+using ::tinyrpc::http2::internal::FrameType;
+using ::tinyrpc::http2::internal::GoAway;
+using ::tinyrpc::http2::internal::has_flag;
+using ::tinyrpc::http2::internal::header_fragment;
+using ::tinyrpc::http2::internal::HpackDecoder;
+using ::tinyrpc::http2::internal::HpackEncoder;
+using ::tinyrpc::http2::internal::make_goaway;
+using ::tinyrpc::http2::internal::make_ping;
+using ::tinyrpc::http2::internal::make_rst_stream;
+using ::tinyrpc::http2::internal::make_settings_ack;
+using ::tinyrpc::http2::internal::make_settings_frame;
+using ::tinyrpc::http2::internal::make_window_update;
+using ::tinyrpc::http2::internal::parse_frame_header;
+using ::tinyrpc::http2::internal::parse_goaway;
+using ::tinyrpc::http2::internal::parse_rst_stream;
+using ::tinyrpc::http2::internal::SETTING_INITIAL_WINDOW_SIZE;
+using ::tinyrpc::http2::internal::SETTING_MAX_FRAME_SIZE;
 
 using Fields = std::vector<std::pair<std::string, std::string>>;
 
@@ -95,10 +95,10 @@ std::string field_or(const Fields& fields, std::string_view name, std::string_vi
 }
 
 // One frame on its own, for the tests that answer a frame with a verdict instead of a call.
-std::string frame_bytes(FrameType type, std::uint8_t flags, std::uint32_t stream,
-                        std::string_view payload) {
+std::string frame_bytes(::tinyrpc::http2::internal::FrameType type, std::uint8_t flags,
+                        std::uint32_t stream, std::string_view payload) {
     std::string out;
-    append_frame(out, type, flags, stream, payload);
+    ::tinyrpc::http2::internal::append_frame(out, type, flags, stream, payload);
     return out;
 }
 
@@ -145,36 +145,37 @@ public:
     }
 
     bool handshake(std::vector<Setting> settings = {}) {
-        std::string bytes(CLIENT_PREFACE);
-        bytes += make_settings_frame(settings, 0);
+        std::string bytes(::tinyrpc::http2::internal::CLIENT_PREFACE);
+        bytes += ::tinyrpc::http2::internal::make_settings_frame(settings, 0);
         if (!write_raw(bytes)) {
             return false;
         }
-        FrameHeader header;
+        ::tinyrpc::http2::internal::FrameHeader header;
         std::string payload;
         if (!read_frame(header, payload)) {
             return false;
         }
-        if (header.type != FrameType::Settings || has_flag(header, FLAG_ACK)) {
+        if (header.type != ::tinyrpc::http2::internal::FrameType::Settings ||
+            ::tinyrpc::http2::internal::has_flag(header, ::tinyrpc::http2::internal::FLAG_ACK)) {
             return false;
         }
-        return write_raw(make_settings_ack());
+        return write_raw(::tinyrpc::http2::internal::make_settings_ack());
     }
 
-    bool read_frame(FrameHeader& header, std::string& payload) {
-        if (!fill(FRAME_HEADER_SIZE)) {
+    bool read_frame(::tinyrpc::http2::internal::FrameHeader& header, std::string& payload) {
+        if (!fill(::tinyrpc::http2::internal::FRAME_HEADER_SIZE)) {
             return false;
         }
-        const auto parsed = parse_frame_header(BufferView(buffer_));
+        const auto parsed = ::tinyrpc::http2::internal::parse_frame_header(BufferView(buffer_));
         if (!parsed.has_value()) {
             return false;
         }
         header = parsed.value();
-        if (!fill(FRAME_HEADER_SIZE + header.length)) {
+        if (!fill(::tinyrpc::http2::internal::FRAME_HEADER_SIZE + header.length)) {
             return false;
         }
-        payload = buffer_.substr(FRAME_HEADER_SIZE, header.length);
-        buffer_.erase(0, FRAME_HEADER_SIZE + header.length);
+        payload = buffer_.substr(::tinyrpc::http2::internal::FRAME_HEADER_SIZE, header.length);
+        buffer_.erase(0, ::tinyrpc::http2::internal::FRAME_HEADER_SIZE + header.length);
         return true;
     }
 
@@ -186,8 +187,12 @@ public:
         next_stream_ += 2;
         std::string request;
         const std::string block = encoder_.encode(request_fields(path, content_type));
-        append_frame(request, FrameType::Headers, FLAG_END_HEADERS, stream, block);
-        append_frame(request, FrameType::Data, FLAG_END_STREAM, stream, body);
+        ::tinyrpc::http2::internal::append_frame(
+            request, ::tinyrpc::http2::internal::FrameType::Headers,
+            ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream, block);
+        ::tinyrpc::http2::internal::append_frame(
+            request, ::tinyrpc::http2::internal::FrameType::Data,
+            ::tinyrpc::http2::internal::FLAG_END_STREAM, stream, body);
         CallResult result;
         if (!write_raw(request)) {
             return result;
@@ -202,8 +207,12 @@ public:
         next_stream_ += 2;
         const std::string block = encoder_.encode(request_fields(path, "application/grpc"));
         std::string request;
-        append_frame(request, FrameType::Headers, FLAG_END_HEADERS, stream, block);
-        append_frame(request, FrameType::Data, FLAG_END_STREAM, stream, body);
+        ::tinyrpc::http2::internal::append_frame(
+            request, ::tinyrpc::http2::internal::FrameType::Headers,
+            ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream, block);
+        ::tinyrpc::http2::internal::append_frame(
+            request, ::tinyrpc::http2::internal::FrameType::Data,
+            ::tinyrpc::http2::internal::FLAG_END_STREAM, stream, body);
         return write_raw(request);
     }
 
@@ -215,10 +224,15 @@ public:
         const std::string block = encoder_.encode(request_fields(path, "application/grpc"));
         const std::size_t half = block.size() / 2;
         std::string request;
-        append_frame(request, FrameType::Headers, 0, stream, block.substr(0, half));
-        append_frame(request, FrameType::Continuation, FLAG_END_HEADERS, stream,
-                     block.substr(half));
-        append_frame(request, FrameType::Data, FLAG_END_STREAM, stream, body);
+        ::tinyrpc::http2::internal::append_frame(request,
+                                                 ::tinyrpc::http2::internal::FrameType::Headers, 0,
+                                                 stream, block.substr(0, half));
+        ::tinyrpc::http2::internal::append_frame(
+            request, ::tinyrpc::http2::internal::FrameType::Continuation,
+            ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream, block.substr(half));
+        ::tinyrpc::http2::internal::append_frame(
+            request, ::tinyrpc::http2::internal::FrameType::Data,
+            ::tinyrpc::http2::internal::FLAG_END_STREAM, stream, body);
         CallResult result;
         if (!write_raw(request)) {
             return result;
@@ -246,39 +260,42 @@ public:
 
     // Sends a PING and reports whether the answer was an ACK with the same eight bytes.
     bool ping_round_trip() {
-        const std::string ping = make_ping(false, {1, 2, 3, 4, 5, 6, 7, 8});
+        const std::string ping =
+            ::tinyrpc::http2::internal::make_ping(false, {1, 2, 3, 4, 5, 6, 7, 8});
         if (!write_raw(ping)) {
             return false;
         }
         for (;;) {
-            FrameHeader header;
+            ::tinyrpc::http2::internal::FrameHeader header;
             std::string payload;
             if (!read_frame(header, payload)) {
                 return false;
             }
             // The server acks our own SETTINGS somewhere after the handshake, and a real
             // client carries on past that rather than mistaking it for the ping answer.
-            if (header.type == FrameType::Settings) {
+            if (header.type == ::tinyrpc::http2::internal::FrameType::Settings) {
                 continue;
             }
-            return header.type == FrameType::Ping && has_flag(header, FLAG_ACK) &&
+            return header.type == ::tinyrpc::http2::internal::FrameType::Ping &&
+                   ::tinyrpc::http2::internal::has_flag(header,
+                                                        ::tinyrpc::http2::internal::FLAG_ACK) &&
                    payload == std::string("\x01\x02\x03\x04\x05\x06\x07\x08", 8);
         }
     }
 
     // Reads until the peer hangs up, and reports the GOAWAY that came first: the reason is
     // the assertion in most of the refusal tests, and a bare EOF without one is a finding.
-    std::optional<GoAway> wait_for_goaway() {
+    std::optional<::tinyrpc::http2::internal::GoAway> wait_for_goaway() {
         for (;;) {
-            FrameHeader header;
+            ::tinyrpc::http2::internal::FrameHeader header;
             std::string payload;
             if (!read_frame(header, payload)) {
                 return std::nullopt;
             }
-            if (header.type != FrameType::GoAway) {
+            if (header.type != ::tinyrpc::http2::internal::FrameType::GoAway) {
                 continue;
             }
-            const auto parsed = parse_goaway(BufferView(payload));
+            const auto parsed = ::tinyrpc::http2::internal::parse_goaway(BufferView(payload));
             if (!parsed.has_value()) {
                 return std::nullopt;
             }
@@ -327,33 +344,36 @@ private:
     CallResult drain(std::uint32_t stream) {
         CallResult result;
         for (;;) {
-            FrameHeader header;
+            ::tinyrpc::http2::internal::FrameHeader header;
             std::string payload;
             if (!read_frame(header, payload)) {
                 return result;
             }
             result.readable = true;
             switch (header.type) {
-                case FrameType::Settings:
-                    if (!has_flag(header, FLAG_ACK)) {
-                        (void)write_raw(make_settings_ack());
+                case ::tinyrpc::http2::internal::FrameType::Settings:
+                    if (!::tinyrpc::http2::internal::has_flag(
+                            header, ::tinyrpc::http2::internal::FLAG_ACK)) {
+                        (void)write_raw(::tinyrpc::http2::internal::make_settings_ack());
                     }
                     continue;
-                case FrameType::WindowUpdate:
+                case ::tinyrpc::http2::internal::FrameType::WindowUpdate:
                     continue;
-                case FrameType::GoAway:
+                case ::tinyrpc::http2::internal::FrameType::GoAway:
                     result.goaway = true;
                     return result;
-                case FrameType::RstStream: {
+                case ::tinyrpc::http2::internal::FrameType::RstStream: {
                     result.reset = true;
-                    const auto code = parse_rst_stream(BufferView(payload));
+                    const auto code =
+                        ::tinyrpc::http2::internal::parse_rst_stream(BufferView(payload));
                     if (code.has_value()) {
                         result.reset_code = static_cast<int>(code.value());
                     }
                     return result;
                 }
-                case FrameType::Headers: {
-                    const auto fragment = header_fragment(header, BufferView(payload));
+                case ::tinyrpc::http2::internal::FrameType::Headers: {
+                    const auto fragment =
+                        ::tinyrpc::http2::internal::header_fragment(header, BufferView(payload));
                     if (!fragment.has_value()) {
                         return result;
                     }
@@ -370,12 +390,13 @@ private:
                     } else {
                         result.trailers = std::move(fields);
                     }
-                    if (has_flag(header, FLAG_END_STREAM)) {
+                    if (::tinyrpc::http2::internal::has_flag(
+                            header, ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
                         return result;
                     }
                     continue;
                 }
-                case FrameType::Data: {
+                case ::tinyrpc::http2::internal::FrameType::Data: {
                     if (header.stream_id != stream) {
                         continue;
                     }
@@ -384,11 +405,12 @@ private:
                     result.largest_data_frame = std::max(result.largest_data_frame, payload.size());
                     // Return the credit we just spent, so a reply larger than the initial
                     // 64 KiB window can finish.
-                    if (!has_flag(header, FLAG_END_STREAM)) {
-                        (void)write_raw(
-                            make_window_update(stream, static_cast<std::uint32_t>(payload.size())));
-                        (void)write_raw(
-                            make_window_update(0, static_cast<std::uint32_t>(payload.size())));
+                    if (!::tinyrpc::http2::internal::has_flag(
+                            header, ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
+                        (void)write_raw(::tinyrpc::http2::internal::make_window_update(
+                            stream, static_cast<std::uint32_t>(payload.size())));
+                        (void)write_raw(::tinyrpc::http2::internal::make_window_update(
+                            0, static_cast<std::uint32_t>(payload.size())));
                         continue;
                     }
                     return result;
@@ -428,8 +450,8 @@ private:
     }
 
     Expected<tinyrpc::FdGuard> socket_;
-    HpackDecoder decoder_;
-    HpackEncoder encoder_;
+    ::tinyrpc::http2::internal::HpackDecoder decoder_;
+    ::tinyrpc::http2::internal::HpackEncoder encoder_;
     std::string buffer_;
     std::uint32_t next_stream_ = 1;
 };
@@ -438,18 +460,18 @@ private:
 // than an optional keeps every assertion below it on plain data: asserting `has_value()` and
 // then dereferencing is the pattern the optional-access check cannot follow, and the missing
 // frame is the finding in every case that uses this.
-GoAway require_goaway(H2Client& client) {
+::tinyrpc::http2::internal::GoAway require_goaway(H2Client& client) {
     const auto goaway = client.wait_for_goaway();
     if (!goaway.has_value()) {
         ADD_FAILURE() << "the server closed the connection without a GOAWAY";
-        return GoAway{};
+        return ::tinyrpc::http2::internal::GoAway{};
     }
     return goaway.value();
 }
 
 // The reason the server gave before hanging up: the error code is what the peer is supposed
 // to learn, so a bare EOF fails the calling test right here.
-FrameError goaway_error(H2Client& client) {
+::tinyrpc::http2::internal::FrameError goaway_error(H2Client& client) {
     return require_goaway(client).error;
 }
 
@@ -587,7 +609,7 @@ TEST_F(Http2ServerTest, SendsGoAwayWhenThePrefaceIsWrong) {
     H2Client client(port());
     ASSERT_TRUE(client.connected());
     ASSERT_TRUE(client.write_raw("GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol)
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol)
         << "the peer must be told why, not left with a bare EOF";
     EXPECT_TRUE(client.saw_eof());
 }
@@ -596,7 +618,7 @@ TEST_F(Http2ServerTest, WritesALargeReplyWithinTheWindowAndTheFrameSize) {
     H2Client client(port());
     // The client asks for 32 KiB frames, so anything above that is the server ignoring the
     // peer's SETTINGS.
-    ASSERT_TRUE(client.handshake({{SETTING_MAX_FRAME_SIZE, 32768}}));
+    ASSERT_TRUE(client.handshake({{::tinyrpc::http2::internal::SETTING_MAX_FRAME_SIZE, 32768}}));
     const CallResult result = client.call("/echo/Large", grpc_body("go"));
     ASSERT_GE(result.data.size(), GRPC_PREFIX_SIZE);
     EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), std::string(100U * 1024U, 'z'));
@@ -610,9 +632,10 @@ TEST_F(Http2ServerTest, AnswersAMethodThatIsNotPostWithUnimplemented) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
-    ASSERT_TRUE(client.write_raw(
-        frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, stream,
-                    client.header_block("/echo/Echo", "application/grpc", "GET"))));
+    ASSERT_TRUE(client.write_raw(frame_bytes(
+        ::tinyrpc::http2::internal::FrameType::Headers,
+        ::tinyrpc::http2::internal::FLAG_END_HEADERS | ::tinyrpc::http2::internal::FLAG_END_STREAM,
+        stream, client.header_block("/echo/Echo", "application/grpc", "GET"))));
 
     const CallResult result = client.await_reply(stream);
     EXPECT_EQ(field_or(result.headers, ":status", ""), "200");
@@ -650,68 +673,79 @@ TEST_F(Http2ServerTest, PassesHandlerMetadataIntoTheReplyHeaders) {
 TEST_F(Http2ServerTest, RefusesDataOnStreamZero) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Data, 0, 0, "abc")));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+    ASSERT_TRUE(
+        client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Data, 0, 0, "abc")));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
     EXPECT_TRUE(client.saw_eof());
 }
 
 TEST_F(Http2ServerTest, RefusesSettingsOnAStream) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Settings, 0, 3, std::string(6, '\0'))));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Settings, 0, 3, std::string(6, '\0'))));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
 }
 
 TEST_F(Http2ServerTest, RefusesASettingsAckThatCarriesAPayload) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(
-        client.write_raw(frame_bytes(FrameType::Settings, FLAG_ACK, 0, std::string(6, '\0'))));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Settings,
+                                             ::tinyrpc::http2::internal::FLAG_ACK, 0,
+                                             std::string(6, '\0'))));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
 }
 
 TEST_F(Http2ServerTest, RefusesASettingsPayloadThatIsNotAFixedMultiple) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Settings, 0, 0, "abc")));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Settings, 0, 0, "abc")));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
 }
 
 TEST_F(Http2ServerTest, RefusesAPingThatIsNotEightBytes) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Ping, 0, 0, "abcd")));
-    EXPECT_EQ(goaway_error(client), FrameError::FrameSize) << "a PING is eight bytes by definition";
+    ASSERT_TRUE(
+        client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Ping, 0, 0, "abcd")));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::FrameSize)
+        << "a PING is eight bytes by definition";
 }
 
 TEST_F(Http2ServerTest, IgnoresAPingAckItDidNotAskFor) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(make_ping(true, {9, 9, 9, 9, 9, 9, 9, 9})));
+    ASSERT_TRUE(
+        client.write_raw(::tinyrpc::http2::internal::make_ping(true, {9, 9, 9, 9, 9, 9, 9, 9})));
     EXPECT_TRUE(client.ping_round_trip()) << "an unsolicited ack must not be echoed back";
 }
 
 TEST_F(Http2ServerTest, RefusesAWindowUpdateWithoutItsIncrement) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::WindowUpdate, 0, 0, "")));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(::tinyrpc::http2::internal::FrameType::WindowUpdate, 0, 0, "")));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
 }
 
 TEST_F(Http2ServerTest, RefusesARstStreamWithoutItsCode) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::RstStream, 0, 3, "ab")));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(::tinyrpc::http2::internal::FrameType::RstStream, 0, 3, "ab")));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
 }
 
 TEST_F(Http2ServerTest, DropsAStreamThePeerResets) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, stream,
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
                                              client.header_block("/echo/Echo"))));
-    ASSERT_TRUE(client.write_raw(make_rst_stream(stream, FrameError::Cancel)));
+    ASSERT_TRUE(client.write_raw(::tinyrpc::http2::internal::make_rst_stream(
+        stream, ::tinyrpc::http2::internal::FrameError::Cancel)));
 
     const CallResult after = client.call("/echo/Echo", grpc_body("still here"));
     EXPECT_EQ(after.data.substr(GRPC_PREFIX_SIZE), "echo:still here")
@@ -722,9 +756,10 @@ TEST_F(Http2ServerTest, DropsAStreamThePeerResets) {
 TEST_F(Http2ServerTest, RefusesHeadersOnStreamZero) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(
-        frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 0, client.header_block("/echo/Echo"))));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, 0,
+                                             client.header_block("/echo/Echo"))));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
 }
 
 TEST_F(Http2ServerTest, RefusesAHeadersFrameWhileAHeaderBlockIsOpen) {
@@ -732,30 +767,36 @@ TEST_F(Http2ServerTest, RefusesAHeadersFrameWhileAHeaderBlockIsOpen) {
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
     const std::string block = client.header_block("/echo/Echo");
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, 0, stream, block.substr(0, 2))));
-    ASSERT_TRUE(client.write_raw(
-        frame_bytes(FrameType::Headers, FLAG_END_HEADERS, stream, block.substr(2))));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol) << "only CONTINUATION may follow HEADERS";
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers, 0,
+                                             stream, block.substr(0, 2))));
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             block.substr(2))));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol)
+        << "only CONTINUATION may follow HEADERS";
 }
 
 TEST_F(Http2ServerTest, RefusesAStrayContinuation) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Continuation, FLAG_END_HEADERS, 1, "")));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Continuation,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, 1, "")));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
 }
 
 TEST_F(Http2ServerTest, RefusesAHeaderBlockSplitIntoTooManyFragments) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, 0, stream, "")));
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Headers, 0, stream, "")));
     std::string fragments;
     for (std::size_t index = 0; index < 17; ++index) {
-        fragments += frame_bytes(FrameType::Continuation, 0, stream, "");
+        fragments +=
+            frame_bytes(::tinyrpc::http2::internal::FrameType::Continuation, 0, stream, "");
     }
     ASSERT_TRUE(client.write_raw(fragments));
-    EXPECT_EQ(goaway_error(client), FrameError::EnhanceYourCalm)
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::EnhanceYourCalm)
         << "a block dribbled in one byte per frame is a memory attack, not a header";
 }
 
@@ -763,14 +804,16 @@ TEST_F(Http2ServerTest, RefusesAHeaderBlockLargerThanTheLimit) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, 0, stream, "")));
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Headers, 0, stream, "")));
     const std::string fragment(16384, 'a');
     std::string fragments;
     for (std::size_t index = 0; index < 5; ++index) {
-        fragments += frame_bytes(FrameType::Continuation, 0, stream, fragment);
+        fragments +=
+            frame_bytes(::tinyrpc::http2::internal::FrameType::Continuation, 0, stream, fragment);
     }
     ASSERT_TRUE(client.write_raw(fragments));
-    EXPECT_EQ(goaway_error(client), FrameError::EnhanceYourCalm)
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::EnhanceYourCalm)
         << "80 KiB is past what we assemble";
 }
 
@@ -779,9 +822,10 @@ TEST_F(Http2ServerTest, RefusesAHeaderBlockThatCannotBeDecoded) {
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
     // 0x80 is an indexed header field with index zero, and there is no entry zero.
-    ASSERT_TRUE(client.write_raw(
-        frame_bytes(FrameType::Headers, FLAG_END_HEADERS, stream, std::string("\x80", 1))));
-    EXPECT_EQ(goaway_error(client), FrameError::Compression);
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             std::string("\x80", 1))));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Compression);
 }
 
 TEST_F(Http2ServerTest, RefusesHeadersWhosePaddingEatsTheBlock) {
@@ -789,24 +833,29 @@ TEST_F(Http2ServerTest, RefusesHeadersWhosePaddingEatsTheBlock) {
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
     // The padding length byte says nine, and only one more byte follows it.
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_PADDED,
-                                             stream, std::string("\x09x", 2))));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+    ASSERT_TRUE(client.write_raw(frame_bytes(
+        ::tinyrpc::http2::internal::FrameType::Headers,
+        ::tinyrpc::http2::internal::FLAG_END_HEADERS | ::tinyrpc::http2::internal::FLAG_PADDED,
+        stream, std::string("\x09x", 2))));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
 }
 
 TEST_F(Http2ServerTest, RefusesPushPromiseFromAClient) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::PushPromise, 0, 3, std::string(4, '\0'))));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol)
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::PushPromise, 0,
+                                             3, std::string(4, '\0'))));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol)
         << "pushing is the server's half of the wire";
 }
 
 TEST_F(Http2ServerTest, SkipsFramesItDoesNotImplement) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Priority, 0, 1, std::string(5, '\0'))));
-    ASSERT_TRUE(client.write_raw(frame_bytes(static_cast<FrameType>(0x63), 0, 1, "abc")));
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Priority, 0, 1, std::string(5, '\0'))));
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(static_cast<::tinyrpc::http2::internal::FrameType>(0x63), 0, 1, "abc")));
     const CallResult result = client.call("/echo/Echo", grpc_body("after"));
     EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:after")
         << "a frame this endpoint does not care about is skipped, not fatal";
@@ -815,7 +864,8 @@ TEST_F(Http2ServerTest, SkipsFramesItDoesNotImplement) {
 TEST_F(Http2ServerTest, ClosesTheConnectionWhenThePeerSaysGoAway) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(make_goaway(1, FrameError::NoError, "done")));
+    ASSERT_TRUE(client.write_raw(::tinyrpc::http2::internal::make_goaway(
+        1, ::tinyrpc::http2::internal::FrameError::NoError, "done")));
     EXPECT_TRUE(client.saw_eof()) << "a peer that is leaving is not kept on the books";
 }
 
@@ -826,21 +876,25 @@ TEST_F(Http2ServerTest, RefusesABodyLargerThanAStreamMayCarry) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, stream,
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
                                              client.header_block("/echo/Echo"))));
 
     std::string body;
-    append_frame(body, FrameType::Data, 0, stream, grpc_body("go"));
+    ::tinyrpc::http2::internal::append_frame(body, ::tinyrpc::http2::internal::FrameType::Data, 0,
+                                             stream, grpc_body("go"));
     const std::string chunk(16384, 'x');
     for (std::size_t sent = GRPC_PREFIX_SIZE + 2; sent <= tinyrpc::HTTP2_MAX_STREAM_BODY_SIZE;
          sent += chunk.size()) {
-        append_frame(body, FrameType::Data, 0, stream, chunk);
+        ::tinyrpc::http2::internal::append_frame(body, ::tinyrpc::http2::internal::FrameType::Data,
+                                                 0, stream, chunk);
     }
     ASSERT_TRUE(client.write_raw(body));
 
     const CallResult result = client.await_reply(stream);
     EXPECT_TRUE(result.reset) << "the stream is dropped rather than buffered without a ceiling";
-    EXPECT_EQ(result.reset_code, static_cast<int>(FrameError::EnhanceYourCalm));
+    EXPECT_EQ(result.reset_code,
+              static_cast<int>(::tinyrpc::http2::internal::FrameError::EnhanceYourCalm));
 }
 
 // A SETTINGS frame that raises the initial window applies to every stream already open.
@@ -848,12 +902,16 @@ TEST_F(Http2ServerTest, AppliesAnInitialWindowSizeChangeToOpenStreams) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, stream,
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
                                              client.header_block("/echo/Echo"))));
-    ASSERT_TRUE(client.write_raw(make_settings_frame({{SETTING_INITIAL_WINDOW_SIZE, 131072}}, 0)));
+    ASSERT_TRUE(client.write_raw(::tinyrpc::http2::internal::make_settings_frame(
+        {{::tinyrpc::http2::internal::SETTING_INITIAL_WINDOW_SIZE, 131072}}, 0)));
 
     std::string request;
-    append_frame(request, FrameType::Data, FLAG_END_STREAM, stream, grpc_body("wider"));
+    ::tinyrpc::http2::internal::append_frame(request, ::tinyrpc::http2::internal::FrameType::Data,
+                                             ::tinyrpc::http2::internal::FLAG_END_STREAM, stream,
+                                             grpc_body("wider"));
     ASSERT_TRUE(client.write_raw(request));
 
     const CallResult result = client.await_reply(stream);
@@ -866,19 +924,24 @@ TEST_F(Http2ServerTest, RefusesAContinuationWhosePaddingEatsTheBlock) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, 0, stream, "")));
-    // The padding length byte says nine, with no block bytes left behind it.
     ASSERT_TRUE(client.write_raw(
-        frame_bytes(FrameType::Continuation, FLAG_END_HEADERS | FLAG_PADDED, stream, "\x09")));
-    EXPECT_EQ(goaway_error(client), FrameError::Protocol);
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Headers, 0, stream, "")));
+    // The padding length byte says nine, with no block bytes left behind it.
+    ASSERT_TRUE(client.write_raw(frame_bytes(
+        ::tinyrpc::http2::internal::FrameType::Continuation,
+        ::tinyrpc::http2::internal::FLAG_END_HEADERS | ::tinyrpc::http2::internal::FLAG_PADDED,
+        stream, "\x09")));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
 }
 
 TEST_F(Http2ServerTest, AnswersARequestThatNeverSendsABody) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM,
-                                             stream, client.header_block("/echo/Echo"))));
+    ASSERT_TRUE(client.write_raw(frame_bytes(
+        ::tinyrpc::http2::internal::FrameType::Headers,
+        ::tinyrpc::http2::internal::FLAG_END_HEADERS | ::tinyrpc::http2::internal::FLAG_END_STREAM,
+        stream, client.header_block("/echo/Echo"))));
 
     const CallResult result = client.await_reply(stream);
     EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "3")
@@ -889,8 +952,9 @@ TEST_F(Http2ServerTest, AnswersARequestThatNeverSendsABody) {
 TEST_F(Http2ServerTest, RefusesAFrameLargerThanTheAdvertisedSize) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Data, 0, 1, std::string(16385, 'x'))));
-    EXPECT_EQ(goaway_error(client), FrameError::FrameSize)
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Data, 0, 1, std::string(16385, 'x'))));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::FrameSize)
         << "one byte over the 16 KiB this endpoint advertises";
 }
 
@@ -947,15 +1011,18 @@ TEST(Http2ServerStreamLimitTest, RefusesAStreamBeyondTheConcurrencyLimit) {
     H2Client client(server.port());
     ASSERT_TRUE(client.handshake());
     const std::uint32_t first = client.next_stream();
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, first,
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, first,
                                              client.header_block("/echo/Echo"))));
     const std::uint32_t second = client.next_stream();
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, second,
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, second,
                                              client.header_block("/echo/Echo"))));
 
     const CallResult refused = client.await_reply(second);
     EXPECT_TRUE(refused.reset) << "the second stream is refused, not queued behind the first";
-    EXPECT_EQ(refused.reset_code, static_cast<int>(FrameError::RefusedStream));
+    EXPECT_EQ(refused.reset_code,
+              static_cast<int>(::tinyrpc::http2::internal::FrameError::RefusedStream));
     EXPECT_EQ(server.error_count(), 1U);
     EXPECT_EQ(server.connection_count(), 1U) << "refusing a stream is not a reason to hang up";
 
@@ -979,8 +1046,9 @@ TEST_F(Http2ServerTest, DrainSendsGoAwayNamingTheLastStreamAnswered) {
 
     EXPECT_TRUE(server_->draining());
     EXPECT_EQ(server_->open_stream_count(), 0U) << "the call that was in flight is finished";
-    const GoAway goaway = require_goaway(client);
-    EXPECT_EQ(goaway.error, FrameError::NoError) << "leaving is not an error";
+    const ::tinyrpc::http2::internal::GoAway goaway = require_goaway(client);
+    EXPECT_EQ(goaway.error, ::tinyrpc::http2::internal::FrameError::NoError)
+        << "leaving is not an error";
     EXPECT_EQ(goaway.last_stream_id, 1U) << "the answered call is the last one promised";
     EXPECT_EQ(server_->connection_count(), 1U) << "the socket is stop()'s to close";
 }
@@ -993,7 +1061,7 @@ TEST_F(Http2ServerTest, DrainSendsGoAwayToAnIdleConnection) {
 
     server_->drain(std::chrono::milliseconds(2000));
 
-    const GoAway goaway = require_goaway(client);
+    const ::tinyrpc::http2::internal::GoAway goaway = require_goaway(client);
     EXPECT_EQ(goaway.last_stream_id, 0U);
     EXPECT_EQ(server_->open_stream_count(), 0U);
 }
@@ -1030,17 +1098,20 @@ TEST_F(Http2ServerTest, RefusesAStreamOpenedAfterTheGoAway) {
     const CallResult answered = client.call("/echo/Echo", grpc_body("one"));
     ASSERT_TRUE(answered.readable);
     server_->drain(std::chrono::milliseconds(2000));
-    const GoAway goaway = require_goaway(client);
+    const ::tinyrpc::http2::internal::GoAway goaway = require_goaway(client);
 
     const std::uint32_t stream = client.next_stream();
-    ASSERT_TRUE(client.write_raw(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, stream,
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
                                              client.header_block("/echo/Echo"))));
-    ASSERT_TRUE(
-        client.write_raw(frame_bytes(FrameType::Data, FLAG_END_STREAM, stream, grpc_body("two"))));
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Data,
+                                             ::tinyrpc::http2::internal::FLAG_END_STREAM, stream,
+                                             grpc_body("two"))));
 
     const CallResult refused = client.await_reply(stream);
     EXPECT_TRUE(refused.reset) << "a stream past the GOAWAY is refused, not served";
-    EXPECT_EQ(refused.reset_code, static_cast<int>(FrameError::RefusedStream));
+    EXPECT_EQ(refused.reset_code,
+              static_cast<int>(::tinyrpc::http2::internal::FrameError::RefusedStream));
 }
 
 }  // namespace

@@ -1,7 +1,7 @@
 // Configuration adoption: the applier that turns a posted snapshot into changes in the
 // components that are already running, and the two components that had to grow a live knob
 // before anything could adopt one.
-#include "tinyrpc/governance/config_apply.hpp"
+#include "tinyrpc/governance/internal/config_apply.hpp"
 
 #include <gtest/gtest.h>
 
@@ -16,11 +16,11 @@
 
 namespace {
 
-using tinyrpc::governance::attach_circuit_breaker;
-using tinyrpc::governance::attach_rate_limiter;
 using tinyrpc::governance::CircuitBreaker;
 using tinyrpc::governance::ConfigApplier;
 using tinyrpc::governance::TokenBucketRateLimiter;
+using ::tinyrpc::governance::internal::attach_circuit_breaker;
+using ::tinyrpc::governance::internal::attach_rate_limiter;
 
 TEST(ConfigApplierTest, AppliesTheKeysItKnowsAndNamesTheRest) {
     ConfigApplier applier;
@@ -45,7 +45,7 @@ TEST(ConfigApplierTest, AppliesTheKeysItKnowsAndNamesTheRest) {
 TEST(ConfigApplierTest, ABreakerBuiltBeforeTheChangeAnswersWithTheNewThreshold) {
     auto breaker = std::make_shared<CircuitBreaker>();
     ConfigApplier applier;
-    attach_circuit_breaker(applier, breaker);
+    ::tinyrpc::governance::internal::attach_circuit_breaker(applier, breaker);
 
     for (int index = 0; index < 4; ++index) {
         breaker->on_failure(1000);
@@ -74,7 +74,7 @@ TEST(ConfigApplierTest, ABreakerBuiltBeforeTheChangeAnswersWithTheNewThreshold) 
 TEST(ConfigApplierTest, ABucketAdoptsANewRateWithoutHandingEverybodyAFreshBurst) {
     auto limiter = std::make_shared<TokenBucketRateLimiter>(0.0, 1.0);
     ConfigApplier applier;
-    attach_rate_limiter(applier, limiter);
+    ::tinyrpc::governance::internal::attach_rate_limiter(applier, limiter);
 
     EXPECT_TRUE(limiter->try_acquire(0));
     EXPECT_FALSE(limiter->try_acquire(1000));
@@ -89,7 +89,7 @@ TEST(ConfigApplierTest, ABucketAdoptsANewRateWithoutHandingEverybodyAFreshBurst)
 TEST(ConfigApplierTest, IgnoresAValueItCannotParse) {
     auto breaker = std::make_shared<CircuitBreaker>();
     ConfigApplier applier;
-    attach_circuit_breaker(applier, breaker);
+    ::tinyrpc::governance::internal::attach_circuit_breaker(applier, breaker);
     const std::uint32_t window_before = breaker->open_duration_ms();
 
     applier.apply(1, {{"circuit_breaker.failure_threshold", "many"}});
@@ -115,7 +115,7 @@ TEST(ConfigApplierTest, ReportsKeysWithNoAdopterAtAll) {
 TEST(ConfigApplierTest, AnOpenWindowKeepsTheDurationItWasDecidedWith) {
     auto breaker = std::make_shared<CircuitBreaker>();
     ConfigApplier applier;
-    attach_circuit_breaker(applier, breaker);
+    ::tinyrpc::governance::internal::attach_circuit_breaker(applier, breaker);
 
     breaker->set_failure_threshold(1);
     breaker->on_failure(1000);

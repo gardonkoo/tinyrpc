@@ -8,9 +8,9 @@
 #include <string>
 #include <string_view>
 
-#include "tinyrpc/codec/endian.hpp"
-#include "tinyrpc/codec/varint.hpp"
-#include "tinyrpc/codec/zigzag.hpp"
+#include "tinyrpc/codec/internal/endian.hpp"
+#include "tinyrpc/codec/internal/varint.hpp"
+#include "tinyrpc/codec/internal/zigzag.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -38,18 +38,18 @@ namespace detail {
 inline void append_tag(std::uint32_t number, WireType wire, Buffer& output) {
     const std::uint64_t tag =
         (static_cast<std::uint64_t>(number) << 3U) | static_cast<std::uint64_t>(wire);
-    codec::append_varint(tag, output);
+    ::tinyrpc::codec::internal::append_varint(tag, output);
 }
 
 inline void append_fixed32(std::uint32_t value, Buffer& output) {
     std::uint8_t bytes[4] = {};
-    codec::store_u32_le(bytes, value);
+    ::tinyrpc::codec::internal::store_u32_le(bytes, value);
     output.append(bytes, sizeof(bytes));
 }
 
 inline void append_fixed64(std::uint64_t value, Buffer& output) {
     std::uint8_t bytes[8] = {};
-    codec::store_u64_le(bytes, value);
+    ::tinyrpc::codec::internal::store_u64_le(bytes, value);
     output.append(bytes, sizeof(bytes));
 }
 
@@ -234,7 +234,7 @@ inline Expected<void> append_nested(const FieldDescriptor& field, const DynamicM
         return result.error();
     }
     append_tag(field.number, WireType::LENGTH_DELIMITED, output);
-    codec::append_length_prefixed(encoded.view(), output);
+    ::tinyrpc::codec::internal::append_length_prefixed(encoded.view(), output);
     return make_ok();
 }
 
@@ -243,7 +243,7 @@ inline Expected<void> append_scalar(const FieldDescriptor& field, const FieldVal
                                     Buffer& output, std::size_t depth) {
     switch (field.type) {
         case FieldType::BOOL:
-            codec::append_varint(value.as_bool() ? 1U : 0U, output);
+            ::tinyrpc::codec::internal::append_varint(value.as_bool() ? 1U : 0U, output);
             return make_ok();
 
         case FieldType::INT32:
@@ -253,13 +253,14 @@ inline Expected<void> append_scalar(const FieldDescriptor& field, const FieldVal
                 return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
             }
             const std::int32_t narrowed = static_cast<std::int32_t>(raw);
-            codec::append_varint(static_cast<std::uint64_t>(static_cast<std::int64_t>(narrowed)),
-                                 output);
+            ::tinyrpc::codec::internal::append_varint(
+                static_cast<std::uint64_t>(static_cast<std::int64_t>(narrowed)), output);
             return make_ok();
         }
 
         case FieldType::INT64:
-            codec::append_varint(static_cast<std::uint64_t>(value.as_int64()), output);
+            ::tinyrpc::codec::internal::append_varint(static_cast<std::uint64_t>(value.as_int64()),
+                                                      output);
             return make_ok();
 
         case FieldType::UINT32: {
@@ -267,12 +268,12 @@ inline Expected<void> append_scalar(const FieldDescriptor& field, const FieldVal
             if (raw > UINT32_MAX) {
                 return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
             }
-            codec::append_varint(raw, output);
+            ::tinyrpc::codec::internal::append_varint(raw, output);
             return make_ok();
         }
 
         case FieldType::UINT64:
-            codec::append_varint(value.as_uint64(), output);
+            ::tinyrpc::codec::internal::append_varint(value.as_uint64(), output);
             return make_ok();
 
         case FieldType::SINT32: {
@@ -280,12 +281,14 @@ inline Expected<void> append_scalar(const FieldDescriptor& field, const FieldVal
             if (raw < INT32_MIN || raw > INT32_MAX) {
                 return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
             }
-            codec::append_varint(codec::zigzag_encode(static_cast<std::int32_t>(raw)), output);
+            ::tinyrpc::codec::internal::append_varint(
+                ::tinyrpc::codec::internal::zigzag_encode(static_cast<std::int32_t>(raw)), output);
             return make_ok();
         }
 
         case FieldType::SINT64:
-            codec::append_varint(codec::zigzag_encode(value.as_int64()), output);
+            ::tinyrpc::codec::internal::append_varint(
+                ::tinyrpc::codec::internal::zigzag_encode(value.as_int64()), output);
             return make_ok();
 
         case FieldType::FIXED32: {
@@ -328,7 +331,8 @@ inline Expected<void> append_scalar(const FieldDescriptor& field, const FieldVal
             if (text.size() > MESSAGE_MAX_STRING_BYTES) {
                 return ErrorCode::LIMIT_EXCEEDED;
             }
-            codec::append_length_prefixed(BufferView{std::string_view(text)}, output);
+            ::tinyrpc::codec::internal::append_length_prefixed(BufferView{std::string_view(text)},
+                                                               output);
             return make_ok();
         }
 
@@ -343,7 +347,7 @@ inline Expected<void> append_scalar(const FieldDescriptor& field, const FieldVal
             if (!result) {
                 return result.error();
             }
-            codec::append_length_prefixed(encoded.view(), output);
+            ::tinyrpc::codec::internal::append_length_prefixed(encoded.view(), output);
             return make_ok();
         }
     }
@@ -387,7 +391,7 @@ inline Expected<void> encode_message_internal(const DynamicMessage& message, Buf
                     return encoded_entry_result.error();
                 }
                 append_tag(field.number, WireType::LENGTH_DELIMITED, output);
-                codec::append_length_prefixed(encoded_entry.view(), output);
+                ::tinyrpc::codec::internal::append_length_prefixed(encoded_entry.view(), output);
             }
             continue;
         }
@@ -411,7 +415,7 @@ inline Expected<void> encode_message_internal(const DynamicMessage& message, Buf
                     }
                 }
                 append_tag(field.number, WireType::LENGTH_DELIMITED, output);
-                codec::append_length_prefixed(packed.view(), output);
+                ::tinyrpc::codec::internal::append_length_prefixed(packed.view(), output);
                 continue;
             }
 
@@ -530,7 +534,7 @@ inline Expected<void> validate_required_internal(const DynamicMessage& message, 
 }
 
 inline Expected<void> read_varint_value(BufferView& input, std::uint64_t& value) {
-    const Expected<std::size_t> consumed = codec::decode_varint(input, value);
+    const Expected<std::size_t> consumed = ::tinyrpc::codec::internal::decode_varint(input, value);
     if (!consumed) {
         return consumed.error();
     }
@@ -542,7 +546,7 @@ inline Expected<void> read_fixed32_value(BufferView& input, std::uint32_t& value
     if (input.size() < 4) {
         return ErrorCode::TRUNCATED;
     }
-    value = codec::load_u32_le(input.data());
+    value = ::tinyrpc::codec::internal::load_u32_le(input.data());
     input = input.drop(4);
     return make_ok();
 }
@@ -551,7 +555,7 @@ inline Expected<void> read_fixed64_value(BufferView& input, std::uint64_t& value
     if (input.size() < 8) {
         return ErrorCode::TRUNCATED;
     }
-    value = codec::load_u64_le(input.data());
+    value = ::tinyrpc::codec::internal::load_u64_le(input.data());
     input = input.drop(8);
     return make_ok();
 }
@@ -607,7 +611,8 @@ inline Expected<void> skip_field(WireType wire, BufferView& input, std::size_t d
         case WireType::LENGTH_DELIMITED: {
             BufferView ignored;
             const Expected<std::size_t> consumed =
-                codec::decode_length_prefixed(input, RPC_FRAME_MAX_PAYLOAD_SIZE, ignored);
+                ::tinyrpc::codec::internal::decode_length_prefixed(
+                    input, RPC_FRAME_MAX_PAYLOAD_SIZE, ignored);
             if (!consumed) {
                 return consumed.error();
             }
@@ -623,7 +628,8 @@ inline Expected<void> skip_field(WireType wire, BufferView& input, std::size_t d
                     return ErrorCode::TRUNCATED;
                 }
                 std::uint64_t tag = 0;
-                const Expected<std::size_t> consumed = codec::decode_varint(input, tag);
+                const Expected<std::size_t> consumed =
+                    ::tinyrpc::codec::internal::decode_varint(input, tag);
                 if (!consumed) {
                     return consumed.error();
                 }
@@ -727,7 +733,8 @@ inline Expected<void> read_value(const FieldDescriptor& field, BufferView& input
             if (raw > UINT32_MAX) {
                 return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
             }
-            out.set_int64(codec::zigzag_decode(static_cast<std::uint32_t>(raw)));
+            out.set_int64(
+                ::tinyrpc::codec::internal::zigzag_decode(static_cast<std::uint32_t>(raw)));
             return make_ok();
         }
 
@@ -737,7 +744,7 @@ inline Expected<void> read_value(const FieldDescriptor& field, BufferView& input
             if (!read) {
                 return read.error();
             }
-            out.set_int64(codec::zigzag_decode(raw));
+            out.set_int64(::tinyrpc::codec::internal::zigzag_decode(raw));
             return make_ok();
         }
 
@@ -805,7 +812,8 @@ inline Expected<void> read_value(const FieldDescriptor& field, BufferView& input
         case FieldType::BYTES: {
             BufferView text;
             const Expected<std::size_t> consumed =
-                codec::decode_length_prefixed(input, MESSAGE_MAX_STRING_BYTES, text);
+                ::tinyrpc::codec::internal::decode_length_prefixed(input, MESSAGE_MAX_STRING_BYTES,
+                                                                   text);
             if (!consumed) {
                 return consumed.error();
             }
@@ -824,7 +832,8 @@ inline Expected<void> read_value(const FieldDescriptor& field, BufferView& input
             }
             BufferView encoded;
             const Expected<std::size_t> consumed =
-                codec::decode_length_prefixed(input, RPC_FRAME_MAX_PAYLOAD_SIZE, encoded);
+                ::tinyrpc::codec::internal::decode_length_prefixed(
+                    input, RPC_FRAME_MAX_PAYLOAD_SIZE, encoded);
             if (!consumed) {
                 return consumed.error();
             }
@@ -855,7 +864,8 @@ inline Expected<void> decode_fields_internal(BufferView& remaining, DynamicMessa
     while (!remaining.empty()) {
         const BufferView occurrence = remaining;
         std::uint64_t tag = 0;
-        const Expected<std::size_t> consumed = codec::decode_varint(remaining, tag);
+        const Expected<std::size_t> consumed =
+            ::tinyrpc::codec::internal::decode_varint(remaining, tag);
         if (!consumed) {
             return consumed.error();
         }
@@ -913,7 +923,8 @@ inline Expected<void> decode_fields_internal(BufferView& remaining, DynamicMessa
             }
             BufferView encoded;
             const Expected<std::size_t> consumed_length =
-                codec::decode_length_prefixed(remaining, RPC_FRAME_MAX_PAYLOAD_SIZE, encoded);
+                ::tinyrpc::codec::internal::decode_length_prefixed(
+                    remaining, RPC_FRAME_MAX_PAYLOAD_SIZE, encoded);
             if (!consumed_length) {
                 return consumed_length.error();
             }
@@ -935,7 +946,8 @@ inline Expected<void> decode_fields_internal(BufferView& remaining, DynamicMessa
             wire == WireType::LENGTH_DELIMITED) {
             BufferView packed;
             const Expected<std::size_t> packed_size =
-                codec::decode_length_prefixed(remaining, RPC_FRAME_MAX_PAYLOAD_SIZE, packed);
+                ::tinyrpc::codec::internal::decode_length_prefixed(
+                    remaining, RPC_FRAME_MAX_PAYLOAD_SIZE, packed);
             if (!packed_size) {
                 return packed_size.error();
             }

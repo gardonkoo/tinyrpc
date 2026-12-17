@@ -14,9 +14,9 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
-#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -510,7 +510,7 @@ private:
         return driver_holder_.get().modify(transport_->fd(), events);
     }
 
-    IoDriverHolder driver_holder_;
+    ::tinyrpc::net::internal::IoDriverHolder driver_holder_;
     std::unique_ptr<Transport> transport_;
     std::uint64_t id_ = 0;
     FrameHandler handler_;

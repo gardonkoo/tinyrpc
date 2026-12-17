@@ -6,7 +6,7 @@
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
-#include "tinyrpc/idl/generator.hpp"
+#include "tinyrpc/idl/internal/generator.hpp"
 #include "tinyrpc/idl/loader.hpp"
 #include "tinyrpc/idl/schema.hpp"
 
@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE_STATE;
     }
 
-    tinyrpc::idl::GeneratorOptions options;
+    ::tinyrpc::idl::internal::GeneratorOptions options;
     options.namespace_name = namespace_name;
     options.source_name = file_name_of(input_path);
     options.include_name = include_name;
@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
     if (!output_path.empty()) {
         options.header_guard = guard.empty() ? header_guard_for(output_path) : guard;
         const tinyrpc::Expected<std::string> generated =
-            tinyrpc::idl::generate_header(schema, options);
+            ::tinyrpc::idl::internal::generate_header(schema, options);
         if (!generated) {
             std::cerr << "idlc: " << input_path
                       << ": code generation failed: " << tinyrpc::to_string(generated.error())
@@ -160,8 +160,9 @@ int main(int argc, char** argv) {
 
     if (!client_output_path.empty()) {
         options.header_guard = header_guard_for(client_output_path);
-        const tinyrpc::Expected<std::string> generated = tinyrpc::idl::generate_service_header(
-            schema, options, tinyrpc::idl::ServiceRole::Client);
+        const tinyrpc::Expected<std::string> generated =
+            ::tinyrpc::idl::internal::generate_service_header(
+                schema, options, ::tinyrpc::idl::internal::ServiceRole::Client);
         if (!generated) {
             std::cerr << "idlc: " << input_path
                       << ": client generation failed: " << tinyrpc::to_string(generated.error())
@@ -176,8 +177,9 @@ int main(int argc, char** argv) {
 
     if (!server_output_path.empty()) {
         options.header_guard = header_guard_for(server_output_path);
-        const tinyrpc::Expected<std::string> generated = tinyrpc::idl::generate_service_header(
-            schema, options, tinyrpc::idl::ServiceRole::Server);
+        const tinyrpc::Expected<std::string> generated =
+            ::tinyrpc::idl::internal::generate_service_header(
+                schema, options, ::tinyrpc::idl::internal::ServiceRole::Server);
         if (!generated) {
             std::cerr << "idlc: " << input_path
                       << ": server generation failed: " << tinyrpc::to_string(generated.error())

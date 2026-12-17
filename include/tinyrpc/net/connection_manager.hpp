@@ -18,10 +18,10 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/connection.hpp"
+#include "tinyrpc/net/internal/periodic_timer.hpp"
+#include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
-#include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
-#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/timer/timer_wheel.hpp"
@@ -62,7 +62,7 @@ public:
     IoDriver& io_driver() noexcept { return driver_; }
 
 private:
-    IoDriverHolder driver_holder_;
+    ::tinyrpc::net::internal::IoDriverHolder driver_holder_;
     IoDriver& driver_;
     FdGuard listener_;
     std::function<bool()> on_accept_;
@@ -331,8 +331,8 @@ private:
     }
 
     Expected<void> start_clock() {
-        auto timer = std::make_unique<PeriodicTimer>(driver_, options_.tick_ms,
-                                                     [this] { wheel_.advance(now_ms()); });
+        auto timer = std::make_unique<::tinyrpc::net::internal::PeriodicTimer>(
+            driver_, options_.tick_ms, [this] { wheel_.advance(now_ms()); });
         if (!timer->valid()) {
             TINYRPC_LOG_ERROR("failed to create the timer wheel clock");
             return ErrorCode::SOCKET_IO_ERROR;
@@ -440,13 +440,13 @@ private:
         }
     }
 
-    IoDriverHolder driver_holder_;
+    ::tinyrpc::net::internal::IoDriverHolder driver_holder_;
     IoDriver& driver_;
     Connection::FrameHandler handler_;
     std::function<void(std::uint64_t)> close_hook_;
     Options options_;
     std::unique_ptr<detail::AcceptHandler> acceptor_;
-    std::unique_ptr<PeriodicTimer> clock_;
+    std::unique_ptr<::tinyrpc::net::internal::PeriodicTimer> clock_;
     TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};
     std::unordered_map<std::uint64_t, std::unique_ptr<Connection>> connections_;
     std::uint64_t next_id_ = 1;

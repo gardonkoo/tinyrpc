@@ -22,14 +22,14 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
-#include "tinyrpc/governance/config_apply.hpp"
+#include "tinyrpc/governance/internal/config_apply.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
-#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/version.hpp"
@@ -1113,7 +1113,7 @@ private:
         return response;
     }
 
-    IoDriverHolder driver_holder_;
+    ::tinyrpc::net::internal::IoDriverHolder driver_holder_;
     HttpServer http_;
     metrics::Registry& registry_;
     AdminServerOptions options_;

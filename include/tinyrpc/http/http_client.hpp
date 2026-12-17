@@ -259,7 +259,7 @@ private:
         if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) == 0) {
             return adopt(std::move(guard));
         }
-        const int connect_error = last_socket_error();
+        const int connect_error = ::tinyrpc::net::internal::last_socket_error();
         if (!socket_error_would_block(connect_error)) {
             return detail::classify_connect_errno(connect_error);
         }
@@ -331,7 +331,7 @@ private:
             if (ready == 0) {
                 return false;
             }
-            if (socket_error_interrupted(last_socket_error())) {
+            if (socket_error_interrupted(::tinyrpc::net::internal::last_socket_error())) {
                 continue;
             }
             return false;
@@ -347,7 +347,7 @@ private:
                 offset += static_cast<std::size_t>(sent);
                 continue;
             }
-            const int send_error = sent < 0 ? last_socket_error() : 0;
+            const int send_error = sent < 0 ? ::tinyrpc::net::internal::last_socket_error() : 0;
             if (sent < 0 && socket_error_interrupted(send_error)) {
                 continue;
             }
@@ -380,7 +380,7 @@ private:
                 peer_closed = true;
                 return make_ok();
             }
-            const int read_error = last_socket_error();
+            const int read_error = ::tinyrpc::net::internal::last_socket_error();
             if (socket_error_interrupted(read_error)) {
                 continue;
             }

@@ -16,7 +16,7 @@ namespace tinyrpc::codec {
 // The core library is header only and links nothing, so the compressor lives
 // behind this interface: the codec decides *when* a payload travels compressed
 // (the flag on the frame, the threshold below), and an implementation decides
-// *how*. `tinyrpc/compress/zstd_compressor.hpp` is the one shipped today; it is a
+// *how*. `tinyrpc/compress/internal/zstd_compressor.hpp` is the one shipped today; it is a
 // small compiled library that links zstd statically, and a build that does not
 // want it simply never installs a compressor.
 //

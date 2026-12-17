@@ -7,7 +7,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/idl/binary_codec.hpp"
 #include "tinyrpc/idl/dynamic_message.hpp"
-#include "tinyrpc/idl/generator.hpp"
+#include "tinyrpc/idl/internal/generator.hpp"
 #include "tinyrpc/idl/loader.hpp"
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
@@ -20,7 +20,7 @@ std::string bytes_of(const std::vector<std::uint8_t>& bytes) {
 }
 
 void put_tag(Buffer& output, std::uint32_t number, WireType wire) {
-    codec::append_varint(
+    ::tinyrpc::codec::internal::append_varint(
         (static_cast<std::uint64_t>(number) << 3U) | static_cast<std::uint64_t>(wire), output);
 }
 
@@ -333,12 +333,12 @@ TEST(IdlProtoGapTest, UnknownFieldsAndUnknownEnumValuesRoundTrip) {
     // field 1 varint 5, field 2 varint 99, unknown field 3 length "xy".
     Buffer input;
     put_tag(input, 1, WireType::VARINT);
-    codec::append_varint(5, input);
+    ::tinyrpc::codec::internal::append_varint(5, input);
     put_tag(input, 2, WireType::VARINT);
-    codec::append_varint(99, input);
+    ::tinyrpc::codec::internal::append_varint(99, input);
     put_tag(input, 3, WireType::LENGTH_DELIMITED);
     const std::uint8_t xy[] = {'x', 'y'};
-    codec::append_length_prefixed(BufferView(xy, sizeof(xy)), input);
+    ::tinyrpc::codec::internal::append_length_prefixed(BufferView(xy, sizeof(xy)), input);
     DynamicMessage decoded(message);
     ASSERT_TRUE(decode_message(input.view(), decoded).has_value());
     ASSERT_NE(decoded.find_field(2), nullptr);
@@ -368,10 +368,10 @@ TEST(IdlProtoGapTest, GeneratorEmitsNestedProto3AndDefaultShapes) {
     )";
     Schema schema;
     ASSERT_TRUE(parse_idl(proto3, schema).has_value());
-    GeneratorOptions options;
+    ::tinyrpc::idl::internal::GeneratorOptions options;
     options.namespace_name = "demo";
     options.header_guard = "DEMO_HPP";
-    const Expected<std::string> header = generate_header(schema, options);
+    const Expected<std::string> header = ::tinyrpc::idl::internal::generate_header(schema, options);
     ASSERT_TRUE(header.has_value());
     EXPECT_NE(header.value().find("struct Outer_Inner"), std::string::npos);
     EXPECT_NE(header.value().find("std::int32_t count = 0;"), std::string::npos);
@@ -388,7 +388,8 @@ TEST(IdlProtoGapTest, GeneratorEmitsNestedProto3AndDefaultShapes) {
     )";
     Schema proto2_schema;
     ASSERT_TRUE(parse_idl(proto2, proto2_schema).has_value());
-    const Expected<std::string> proto2_header = generate_header(proto2_schema, options);
+    const Expected<std::string> proto2_header =
+        ::tinyrpc::idl::internal::generate_header(proto2_schema, options);
     ASSERT_TRUE(proto2_header.has_value());
     EXPECT_NE(proto2_header.value().find("count_or_default() const"), std::string::npos);
     EXPECT_NE(proto2_header.value().find("std::optional<M_Result> result;"), std::string::npos);
@@ -417,10 +418,10 @@ TEST(IdlProtoGapTest, GeneratorCoversScalarDefaultsAndMapShapes) {
     )";
     Schema schema;
     ASSERT_TRUE(parse_idl(proto3, schema).has_value());
-    GeneratorOptions options;
+    ::tinyrpc::idl::internal::GeneratorOptions options;
     options.namespace_name = "demo";
     options.header_guard = "DEMO_HPP";
-    const Expected<std::string> header = generate_header(schema, options);
+    const Expected<std::string> header = ::tinyrpc::idl::internal::generate_header(schema, options);
     ASSERT_TRUE(header.has_value());
     EXPECT_NE(header.value().find("bool b = false;"), std::string::npos);
     EXPECT_NE(header.value().find("std::int64_t l = 0;"), std::string::npos);
@@ -451,7 +452,8 @@ TEST(IdlProtoGapTest, GeneratorCoversScalarDefaultsAndMapShapes) {
     )";
     Schema proto2_schema;
     ASSERT_TRUE(parse_idl(proto2, proto2_schema).has_value());
-    const Expected<std::string> proto2_header = generate_header(proto2_schema, options);
+    const Expected<std::string> proto2_header =
+        ::tinyrpc::idl::internal::generate_header(proto2_schema, options);
     ASSERT_TRUE(proto2_header.has_value());
     EXPECT_NE(proto2_header.value().find("Sub req_sub;"), std::string::npos);
     EXPECT_NE(proto2_header.value().find("b.value_or(true)"), std::string::npos);

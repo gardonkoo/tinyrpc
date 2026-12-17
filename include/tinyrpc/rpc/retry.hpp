@@ -17,8 +17,8 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
-#include "tinyrpc/util/blocking.hpp"
 #include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/internal/blocking.hpp"
 
 namespace tinyrpc::rpc {
 
@@ -284,7 +284,7 @@ inline Interceptor make_retry_interceptor(RetryPolicy policy, RetryHooks hooks =
                 if (policy.honour_deadline && !wait_fits_deadline(context.metadata, pause)) {
                     return outcome;
                 }
-                if (blocking_forbidden()) {
+                if (::tinyrpc::util::internal::blocking_forbidden()) {
                     TINYRPC_LOG_DEBUG("repeating without a wait: this thread must not block");
                 } else {
                     hooks.sleep(pause);
