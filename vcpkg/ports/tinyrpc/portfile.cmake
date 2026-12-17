@@ -5,7 +5,7 @@
 # cut, and a portfile pinned to an unpublished tag cannot be installed at all. When the first
 # tag lands, swapping this block for vcpkg_from_github() plus the archive's SHA512 is the
 # whole change.
-set(SOURCE_PATH "${CURRENT_PORT_DIR}/../..")
+set(SOURCE_PATH "${CURRENT_PORT_DIR}/../../..")
 
 # No VCPKG_BUILD_TYPE trimming and no dynamic/static split: the components are static
 # archives by design (each hides its library behind an internal C entry point), so the
@@ -49,4 +49,9 @@ file(REMOVE_RECURSE
     "${CURRENT_PACKAGES_DIR}/debug/share"
 )
 
-vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/LICENSE")
+# Keep the project license and the complete third-party notices together in vcpkg's
+# readable copyright file.
+vcpkg_install_copyright(FILE_LIST
+    "${SOURCE_PATH}/LICENSE"
+    "${SOURCE_PATH}/THIRD_PARTY_NOTICES.md"
+)

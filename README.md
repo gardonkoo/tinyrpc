@@ -1,4 +1,4 @@
-#tinyrpc
+# tinyrpc
 
 Lightweight C++17 RPC framework. The core library has no external runtime
 dependency: INI / restricted JSON / IDL parsing, the frame codec, the reactor and
@@ -7,6 +7,84 @@ compiles once into `libtinyrpc.a`. `-DTINYRPC_HEADER_ONLY=ON` inlines it back in
 the headers if you want the include-only build; both modes come from the same
 source, and [docs/compiled_core.md](docs/compiled_core.md) says why the default
 moved.
+
+## Quick start
+
+Build and install the library. Payload compression is enabled by default and
+TLS is off by default; pass `-DTINYRPC_ENABLE_COMPRESSION=OFF` for a core-only
+build or `-DTINYRPC_ENABLE_TLS=ON` to build the TLS backends:
+
+```bash
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_TESTS=OFF
+cmake --build build/release -j
+cmake --install build/release --prefix "$HOME/.local"
+```
+
+`cmake --install` writes `share/doc/tinyrpc/LICENSE` and
+`share/doc/tinyrpc/THIRD_PARTY_NOTICES.md` alongside the headers, archive and
+CMake package files.
+
+Point a separate project at that prefix. `CMakeLists.txt`:
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(quickstart LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(tinyrpc 0.9 REQUIRED)
+add_executable(quickstart main.cpp)
+target_link_libraries(quickstart PRIVATE tinyrpc::tinyrpc)
+```
+
+`main.cpp` starts an `RpcServer` with two reactor threads, registers an `Echo`
+service, and calls it through `RpcChannel`:
+
+```cpp
+#include "tinyrpc/rpc/rpc_channel.hpp"
+#include "tinyrpc/rpc/rpc_server.hpp"
+#include "tinyrpc/util/buffer.hpp"
+
+#include <cstdio>
+#include <string_view>
+
+int main() {
+    tinyrpc::rpc::RpcServer server(2);
+    if (!server.register_service(
+            "Echo", [](std::string_view method, tinyrpc::BufferView request)
+                        -> tinyrpc::Expected<tinyrpc::Buffer> {
+                if (method != "Echo") {
+                    return tinyrpc::ErrorCode::METHOD_NOT_FOUND;
+                }
+                tinyrpc::Buffer reply;
+                reply.append(request);
+                return reply;
+            })) {
+        return 1;
+    }
+    if (!server.start("127.0.0.1", 0)) {
+        return 1;
+    }
+    server.start_background();
+
+    tinyrpc::rpc::RpcChannel channel("127.0.0.1", server.port(), 2000);
+    tinyrpc::Buffer request;
+    request.append(std::string_view("hello tinyrpc"));
+    auto reply = channel.call("Echo", "Echo", request.view());
+    if (!reply) {
+        server.stop();
+        return 1;
+    }
+    std::printf("%s\n", reply.value().to_string().c_str());
+    server.stop();
+    return 0;
+}
+```
+
+```bash
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$HOME/.local"
+cmake --build build -j
+./build/quickstart   # prints: hello tinyrpc
+```
 
 ## Layout
 
@@ -39,6 +117,7 @@ fuzz/                   fuzz entry points, driven by honggfuzz
 cmake/Dependencies.cmake pinned third-party downloads
 scripts/build.sh        build helper
 scripts/check_conan.sh  build the Conan package and consume it
+scripts/check_vcpkg.sh  install the vcpkg overlay port and consume its components
 scripts/check_package.sh        install and consume the core library
 scripts/compile_cost.sh         what each public header costs to parse
 scripts/check_components.sh     install and consume the compression and TLS components
@@ -63,50 +142,40 @@ vcpkg/                  overlay port with compression and tls features
 
 ## Third-party dependencies
 
-Nothing below is linked into the core library. Test, benchmark and fuzz
-dependencies are fetched only when their feature is enabled, and those downloads
-pin an upstream tag and a SHA256 checksum;
-the two tools that only inspect code(clang - format and
-                                     include - what - you - use) come from the platform instead.
+Nothing below is linked into the core library. Dependencies for optional features are
+fetched or resolved only when the matching option is enabled, and every download pins
+an upstream tag and SHA256 checksum. Licences and upstream links are inventoried in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-    | Dependency | Version | Used by | Option | Source | | -- - | -- - | -- - | -- - | -- - |
-    | googletest | v1 .14.0 | unit tests | `TINYRPC_BUILD_TESTS` | github.com / google / googletest
-    | | google - benchmark | v1 .9.0 | benchmarks
-    | `TINYRPC_BUILD_BENCHMARK` | github.com / google / benchmark | | honggfuzz |
-    2.6 | fuzz entry points
-    | `TINYRPC_BUILD_FUZZ` | github.com / google / honggfuzz(installed, never linked) |
-    | include - what - you - use | 0.21(clang 17) | unused - include gate
-    | `TINYRPC_ENABLE_IWYU` | platform package manager(apt, dnf, pacman, brew) |
+| Dependency | Version | Used by | Option | Source |
+| --- | --- | --- | --- | --- |
+| googletest | 1.14.0 | unit tests | `TINYRPC_BUILD_TESTS` | CMake `FetchContent` (github.com/google/googletest) |
+| Google Benchmark | 1.9.0 | benchmarks | `TINYRPC_BUILD_BENCHMARK` | CMake `FetchContent` (github.com/google/benchmark) |
+| honggfuzz | 2.6 | fuzz entry points | `TINYRPC_BUILD_FUZZ` | built from the pinned tag by CI (github.com/google/honggfuzz) |
+| zstd | 1.5.6 | payload compression | `TINYRPC_ENABLE_COMPRESSION` | `FetchContent` or system package (facebook/zstd) |
+| zlib | 1.3.1 | gzip payload compression | `TINYRPC_ENABLE_COMPRESSION` | `FetchContent` or system package (madler/zlib) |
+| lz4 | 1.9.4 | lz4 payload compression | `TINYRPC_ENABLE_COMPRESSION` | `FetchContent` or system package (lz4/lz4) |
+| OpenSSL | 3.5.4 | TLS backend | `TINYRPC_ENABLE_TLS` | source build or system package (openssl/openssl) |
+| mbedTLS | 3.5.2 | TLS backend (3.x required) | `TINYRPC_ENABLE_TLS` | `FetchContent` or system package (Mbed-TLS/mbedtls) |
+| include-what-you-use | 0.21 (clang 17) | unused-include gate | `TINYRPC_ENABLE_IWYU` | platform package manager |
+| clang-format | 18 | formatting gate | CI `format` job | platform package manager |
 
-    Notes :
+Notes:
 
-    -Licenses of the components below are listed in[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-        .-
-        googletest and google
-        - benchmark are downloaded through CMake `FetchContent`.If `github.com` is blocked,
-    configure with `-
-        DTINYRPC_DEPS_USE_MIRROR = ON` to take googletest from the gitcode mirror instead.- include
-                                   - what - you - use is not required to build the library,
-        and it is the one dependency this repository does* * not **download
-    : it comes from the platform,
-        the way clang - format does.That keeps the version the gate judges with a property of the
-                        machine rather than of a pinned artifact of one distribution,
-        so the same checkout is checkable on any Linux or macOS.The gate expects the
-  `0.21` line built against clang 17 and fails loudly when the installed tool ships a different
-                                                              mapping set,
-        instead of silently judging by another rule book.A missing tool is a configure error,
-        so an enabled gate can never quietly turn into a no - op;
-point `- DTINYRPC_IWYU_EXE =` at a private prefix if it is not on `PATH`.-
-                            honggfuzz is the fuzz engine,
-         and it is the one tool no build depends on :
-  `TINYRPC_BUILD_FUZZ` compiles ordinary executables, so neither the library,
-         the tests nor a consumer links a fuzzing runtime. `scripts /
-             fuzz.sh` installs nothing and expects honggfuzz with its `hfuzz_cc` wrappers on `PATH`; the CI job builds
-  tag `2.6` from source, which is the version a finding is judged by. Build it once
-  with `make -j && sudo make install` (needs `libunwind-dev` and `binutils-dev`),
-  then `scripts/fuzz.sh --toolchain gcc` configures the targets through `hfuzz-g++`
-  and runs them. Without a wrapper the same binaries still replay files, they just
-  get no coverage feedback.
+- googletest, Google Benchmark, zstd, zlib, lz4 and mbedTLS are downloaded through CMake
+  `FetchContent`. If `github.com` is blocked, configure with
+  `-DTINYRPC_DEPS_USE_MIRROR=ON` to fetch through the gitcode mirrors instead.
+- `TINYRPC_DEPS_USE_SYSTEM=ON` resolves zlib, zstd, lz4, OpenSSL and mbedTLS from the
+  environment instead of fetching pinned sources; this is the shape used by distro
+  packages, the Conan recipe and the vcpkg overlay port.
+- honggfuzz is the fuzz engine and is never linked by the library, tests or a consumer:
+  `scripts/fuzz.sh` expects honggfuzz with its `hfuzz_cc` wrappers on `PATH`. CI builds
+  tag `2.6` from source (it needs `libunwind-dev` and `binutils-dev`).
+- include-what-you-use and clang-format come from the platform; the gates pin the versions
+  they expect and fail loudly when the installed tool ships a different mapping set.
+- Packaging tools are third-party software too: Conan 2 (`conan>=2.4,<3`) drives the recipe
+  gate and vcpkg `2026.10.16` builds and consumes the overlay port; see
+  [vcpkg/README.md](vcpkg/README.md) for the port details.
 
 ## Build
 
@@ -244,63 +313,68 @@ that ceiling: with `depth` requests in flight per connection the reactor keeps
 decoding while other answers are still on the wire, so aggregate QPS grows with
 depth until the server cores saturate.
 
-The numbers below come from the `benchmark` job in CI (ubuntu-24.04, 4 vCPU at
-2600 MHz, CPU scaling enabled, 0.1 s per case) and are refreshed by the pipeline
-on every run rather than copied by hand; the job publishes the full log as the
-`benchmark-log` artifact.
+The `benchmark` job in CI (ubuntu-24.04, 4 vCPU at 2600 MHz, CPU scaling
+enabled, 0.2 s per case, median of three repetitions) runs
+`scripts/bench_gate.py run --summary "$GITHUB_STEP_SUMMARY"`. The summary is a
+Markdown table with the columns `Benchmark | CPU time | Real time | QPS`; the
+same table is printed in the job log, and the machine-readable report is
+published as the `benchmark-report` artifact. Rows without a request rate (the
+codec primitives) show `-` in the QPS column.
+
+The numbers below are a snapshot of that job.
 
 Codec primitives, no socket involved:
 
-```
-bm_varint_encode   2.17 ns    bytes_per_second=2.15Gi/s
-bm_varint_decode   1.80 ns    bytes_per_second=2.58Gi/s
-bm_frame_encode    6.92 ns    bytes_per_second=40.1Gi/s
-bm_frame_decode    21.9 ns    bytes_per_second=12.7Gi/s
-```
+| Benchmark | Time | bytes_per_second |
+| --- | --- | --- |
+| `bm_varint_encode` | 2.17 ns | 2.15Gi/s |
+| `bm_varint_decode` | 1.80 ns | 2.58Gi/s |
+| `bm_frame_encode` | 6.92 ns | 40.1Gi/s |
+| `bm_frame_decode` | 21.9 ns | 12.7Gi/s |
 
 Synchronous unary echo, one call in flight per connection:
 
-```
-bm_unary_echo/16 B           qps=41.5k   us_per_call=24.1
-bm_unary_echo/256 B          qps=27.2k   us_per_call=36.7
-bm_unary_echo/4 KiB          qps=37.9k   us_per_call=26.4
-bm_unary_echo/64 KiB         qps=16.8k   us_per_call=59.6
-bm_unary_echo/512 KiB        qps=3.39k   us_per_call=295
-bm_unary_echo/1 MiB          qps=1.26k   us_per_call=794
-bm_unary_echo_pooled/256 B   qps=32.4k   us_per_call=30.9
-bm_unary_echo_pooled/4 KiB   qps=38.1k   us_per_call=26.2
-bm_unary_echo_pooled/64 KiB  qps=17.1k   us_per_call=58.6
-```
+| Benchmark | QPS | us_per_call |
+| --- | --- | --- |
+| `bm_unary_echo/16 B` | 41.5k | 24.1 |
+| `bm_unary_echo/256 B` | 27.2k | 36.7 |
+| `bm_unary_echo/4 KiB` | 37.9k | 26.4 |
+| `bm_unary_echo/64 KiB` | 16.8k | 59.6 |
+| `bm_unary_echo/512 KiB` | 3.39k | 295 |
+| `bm_unary_echo/1 MiB` | 1.26k | 794 |
+| `bm_unary_echo_pooled/256 B` | 32.4k | 30.9 |
+| `bm_unary_echo_pooled/4 KiB` | 38.1k | 26.2 |
+| `bm_unary_echo_pooled/64 KiB` | 17.1k | 58.6 |
 
 More client threads and more reactor threads, still one request in flight per
 connection — this is the ceiling for a request/response caller:
 
-```
-bm_unary_echo_concurrent/1 thread      qps=32.3k
-bm_unary_echo_concurrent/2 threads     qps=66.3k
-bm_unary_echo_concurrent/4 threads     qps=120.0k
-bm_unary_echo_concurrent/8 threads     qps=120.1k
-bm_unary_echo_reactor_pool/1 reactor   qps=121k     (4 clients)
-bm_unary_echo_reactor_pool/2 reactors  qps=132k
-bm_unary_echo_reactor_pool/4 reactors  qps=211k
-bm_unary_echo_reactor_pool/8 reactors  qps=345k
-```
+| Benchmark | QPS | Notes |
+| --- | --- | --- |
+| `bm_unary_echo_concurrent/1 thread` | 32.3k | |
+| `bm_unary_echo_concurrent/2 threads` | 66.3k | |
+| `bm_unary_echo_concurrent/4 threads` | 120.0k | |
+| `bm_unary_echo_concurrent/8 threads` | 120.1k | |
+| `bm_unary_echo_reactor_pool/1 reactor` | 121k | 4 clients |
+| `bm_unary_echo_reactor_pool/2 reactors` | 132k | 4 clients |
+| `bm_unary_echo_reactor_pool/4 reactors` | 211k | 4 clients |
+| `bm_unary_echo_reactor_pool/8 reactors` | 345k | 4 clients |
 
 Pipelined echo — the number worth quoting. Depth is per connection, QPS is the
 sum over all clients, payload is 256 B unless noted:
 
-```
-depth 1,    1 client                  qps=33.2k
-depth 8,    1 client                  qps=269k
-depth 32,   1 client                  qps=847k
-depth 128,  1 client                  qps=2.00M
-depth 512,  1 client                  qps=3.64M
-depth 1024, 1 client                  qps=4.56M
-depth 512,  4 reactors, 4 clients     qps=8.93M    (1 KiB)
-depth 128,  8 reactors, 4 clients     qps=11.6M    (1 KiB)
-depth 512,  8 reactors, 8 clients     qps=11.0M    (1 KiB)
-depth 1024, 8 reactors, 16 clients    qps=10.8M    (4 KiB)
-```
+| Depth | Reactors | Clients | QPS | Payload |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 1 | 33.2k | 256 B |
+| 8 | 1 | 1 | 269k | 256 B |
+| 32 | 1 | 1 | 847k | 256 B |
+| 128 | 1 | 1 | 2.00M | 256 B |
+| 512 | 1 | 1 | 3.64M | 256 B |
+| 1024 | 1 | 1 | 4.56M | 256 B |
+| 512 | 4 | 4 | 8.93M | 1 KiB |
+| 128 | 8 | 4 | 11.6M | 1 KiB |
+| 512 | 8 | 8 | 11.0M | 1 KiB |
+| 1024 | 8 | 16 | 10.8M | 4 KiB |
 
 The peak of 11.6M requests/s comes from eight reactor threads and four client
 threads on four vCPUs: 512 requests in flight per client keeps the server busy
@@ -2382,6 +2456,12 @@ libraries sit behind the components' own API, so a consumer's `#include <zstd.h>
 silently pick up the copy that happens to be inside this package and shadow the one it
 chose.
 
+Every install carries `share/doc/tinyrpc/LICENSE` and
+`share/doc/tinyrpc/THIRD_PARTY_NOTICES.md`. The notices file contains the complete
+copyright statements and verbatim license texts for every third-party component; Conan
+places the same two files under `licenses/`, and the vcpkg port combines them into
+`share/tinyrpc/copyright`.
+
 **Packagers.** `-DTINYRPC_DEPS_USE_SYSTEM=ON` resolves zlib, zstd, lz4, OpenSSL and mbedTLS
 with `find_package` instead of fetching pinned sources: no network at configure time, and the
 versions the packaging system already chose. Nothing is vendored in that configuration; the
@@ -2404,7 +2484,8 @@ The gates for all of this install into a throwaway prefix and build a separate p
 against it, because a build inside the tree proves nothing about what leaves it:
 `scripts/check_package.sh` (core), `scripts/check_components.sh <build-dir>` (installed
 components, consumed by another project), `scripts/check_system_deps.sh` (the packager
-shape) and `scripts/check_conan.sh`.
+shape), `scripts/check_conan.sh` (Conan recipe) and `scripts/check_vcpkg.sh <vcpkg-root>`
+(the overlay port with both features).
 
 ## Versioning
 
@@ -2423,10 +2504,12 @@ the changelog and the release tag disagree, and it runs as its own CI job.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Third-party components used by the optional test,
-benchmark and fuzz targets, together with the trademark note for wire format
-compatibility, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-Nothing outside `include/` and `tools/` is required to build or use the library.
+MIT, see [LICENSE](LICENSE). The complete copyright notices and license texts for the
+third-party components used by the optional targets, build-time tools and packaging
+tools, together with the trademark note for wire format compatibility, are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Both files are installed by
+`cmake --install` and included in the Conan and vcpkg packages. Nothing outside
+`include/` and `tools/` is required to build or use the library.
 
 Every source file in this repository is original work. Copying or adapting
 third-party source is prohibited: reference material is limited to public

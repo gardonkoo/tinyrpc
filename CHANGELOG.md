@@ -222,6 +222,16 @@ numbers themselves are written down once, in
   same components as Conan components, so a Conan consumer of `tinyrpc::compress` needs no
   separate `zlib`/`zstd`/`lz4` requirement; `vcpkg/` carries an overlay port with the same
   two features built against vcpkg's own copies.
+- A `vcpkg package` CI job bootstraps a pinned vcpkg release and runs
+  `scripts/check_vcpkg.sh`: the overlay port is installed with `compression` and `tls`, its
+  headers/config/version are checked, and a separate CMake consumer links every exported
+  component. The README dependency table now lists all optional components and packaging
+  tools, not only the test and benchmark downloads.
+- Complete third-party copyright notices and verbatim license texts: `THIRD_PARTY_NOTICES.md`
+  now embeds every component's notice and full license text instead of only an inventory.
+  `cmake --install` installs both `LICENSE` and `THIRD_PARTY_NOTICES.md` under
+  `share/doc/tinyrpc/`; Conan packages both under `licenses/`; vcpkg combines both through
+  `vcpkg_install_copyright`. README gained a build/install/consumer quick start example.
 - `scripts/check_components.sh` and `scripts/check_system_deps.sh`: install a component
   build into a throwaway prefix, assert the layout (archives, vendored statics, no
   third-party headers in `include/`), then build and run a separate project against it.

@@ -36,6 +36,11 @@ speaks TLS should not pay for either.
 
 `TINYRPC_DEPS_USE_SYSTEM=ON` is what makes this a vcpkg package rather than a source build:
 with it, the project resolves zlib, zstd, lz4, OpenSSL and mbedTLS through `find_package`
-instead of fetching pinned sources, so the vcpkg graph decides the versions. The same switch
-is what `scripts/check_system_deps.sh` gates in CI, which is why this port does not carry its
-own (untested) build recipe.
+instead of fetching pinned sources, so the vcpkg graph decides the versions. Both
+`scripts/check_system_deps.sh` (the host-packager shape) and `scripts/check_vcpkg.sh` (this
+overlay port with `compression` and `tls` enabled) exercise the switch in CI, so the port is
+tested rather than an uncoupled recipe.
+
+The port installs `LICENSE` and `THIRD_PARTY_NOTICES.md` together as
+`share/tinyrpc/copyright` through `vcpkg_install_copyright`, in addition to the copies
+under `share/doc/tinyrpc/` produced by the project's CMake install rules.

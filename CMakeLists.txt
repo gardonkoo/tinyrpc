@@ -554,6 +554,13 @@ include(CMakePackageConfigHelpers)
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
+# The license and the complete third-party notices travel with every install shape:
+# a package that ships headers and archives without them is not redistributable.
+install(FILES
+    "${PROJECT_SOURCE_DIR}/LICENSE"
+    "${PROJECT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+    DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+
 # Every archive this build produced is exported, not just the header core: an installed
 # package that answers `find_package` with a target set smaller than the build's is the
 # packaging bug this whole section exists to avoid. The list is built from what was

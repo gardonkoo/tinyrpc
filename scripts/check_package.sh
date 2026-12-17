@@ -26,6 +26,16 @@ cmake -S . -B build/gcc/package \
     -DCMAKE_INSTALL_PREFIX="${prefix}" >/dev/null
 cmake --build build/gcc/package --target install >/dev/null
 
+# The notices are part of the installed package, not just of the repository. Check them
+# before consuming the package so a missing install rule fails here by name.
+for file in share/doc/tinyrpc/LICENSE share/doc/tinyrpc/THIRD_PARTY_NOTICES.md; do
+    [ -s "${prefix}/${file}" ] || { echo "package: missing ${file}" >&2; exit 1; }
+done
+grep -q "MIT License" "${prefix}/share/doc/tinyrpc/LICENSE" ||
+    { echo "package: installed LICENSE does not contain the MIT license" >&2; exit 1; }
+grep -q "Apache License" "${prefix}/share/doc/tinyrpc/THIRD_PARTY_NOTICES.md" ||
+    { echo "package: installed THIRD_PARTY_NOTICES.md has no complete license texts" >&2; exit 1; }
+
 cat > "${consumer}/CMakeLists.txt" <<'CMAKE'
 cmake_minimum_required(VERSION 3.20)
 project(consumer LANGUAGES CXX)

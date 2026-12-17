@@ -45,8 +45,10 @@ for file in \
     lib/cmake/tinyrpc/tinyrpcConfig.cmake \
     lib/cmake/tinyrpc/tinyrpcConfigVersion.cmake \
     lib/cmake/tinyrpc/tinyrpcTargets.cmake \
-    lib/cmake/tinyrpc/tinyrpcVendored.cmake; do
-    [ -f "${prefix}/${file}" ] || fail "the installed package is missing ${file}"
+    lib/cmake/tinyrpc/tinyrpcVendored.cmake \
+    share/doc/tinyrpc/LICENSE \
+    share/doc/tinyrpc/THIRD_PARTY_NOTICES.md; do
+    [ -s "${prefix}/${file}" ] || fail "the installed package is missing ${file}"
 done
 
 # One backend archive named explicitly: the second half of the two-backend promise.

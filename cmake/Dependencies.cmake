@@ -8,6 +8,8 @@
 #   zstd              payload compression      (TINYRPC_ENABLE_COMPRESSION)
 #   zlib              gzip payload compression (TINYRPC_ENABLE_COMPRESSION)
 #   lz4               lz4 payload compression  (TINYRPC_ENABLE_COMPRESSION)
+#   openssl           TLS backend              (TINYRPC_ENABLE_TLS)
+#   mbedtls           TLS backend              (TINYRPC_ENABLE_TLS)
 #
 # The fuzz targets (TINYRPC_BUILD_FUZZ) fetch nothing either: honggfuzz is the
 # engine, it drives the compiled executables from the outside, and the targets
