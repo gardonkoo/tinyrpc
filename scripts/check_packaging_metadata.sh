@@ -68,28 +68,9 @@ grep -q '"Windows".*"core": true.*"compression": false.*"tls": false' "${matrix}
 grep -q '"Linux".*"core": true.*"compression": true.*"tls": true' "${matrix}" ||
     fail "support_matrix.json must declare Linux with compression and TLS"
 
-grep -q '^public tinyrpc/tinyrpc.hpp$' "${manifest}" ||
-    fail "cmake/headers.txt must advertise tinyrpc/tinyrpc.hpp as public"
-
-umbrella="${root}/include/tinyrpc/tinyrpc.hpp"
-[ -f "${umbrella}" ] || fail "missing ${umbrella}"
-while read -r visibility header; do
-    [ -n "${visibility:-}" ] || continue
-    case "${visibility}" in
-        \#*) continue ;;
-        public)
-            if [ "${header}" != "tinyrpc/tinyrpc.hpp" ]; then
-                grep -q "^#include \"${header}\"$" "${umbrella}" ||
-                    fail "tinyrpc.hpp misses public header ${header}"
-            fi
-            ;;
-        internal)
-            grep -q "^#include \"${header}\"$" "${umbrella}" &&
-                fail "tinyrpc.hpp includes internal header ${header}"
-            ;;
-        *) fail "malformed manifest line: ${visibility} ${header}" ;;
-    esac
-done < "${manifest}"
+[ -f "${root}/scripts/check_headers_manifest.sh" ] ||
+    fail "missing scripts/check_headers_manifest.sh"
+bash "${root}/scripts/check_headers_manifest.sh"
 
 # The notices must name the same pinned dependency versions that Dependencies.cmake
 # fetches, and the mandatory OpenSSL/mbedTLS downloads must keep non-empty checksums.
