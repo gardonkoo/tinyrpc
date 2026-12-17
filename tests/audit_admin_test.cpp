@@ -16,7 +16,7 @@
 
 #include "tinyrpc/audit/audit_log.hpp"
 #include "tinyrpc/governance/circuit_breaker.hpp"
-#include "tinyrpc/governance/config_apply.hpp"
+#include "tinyrpc/governance/internal/config_apply.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
@@ -26,9 +26,9 @@ namespace {
 using tinyrpc::DefaultReactor;
 using tinyrpc::audit::Record;
 using tinyrpc::audit::RingLog;
-using tinyrpc::governance::attach_circuit_breaker;
 using tinyrpc::governance::CircuitBreaker;
 using tinyrpc::governance::ConfigApplier;
+using ::tinyrpc::governance::internal::attach_circuit_breaker;
 using tinyrpc::http::AdminServer;
 using tinyrpc::http::AdminServerOptions;
 using tinyrpc::metrics::Registry;
@@ -167,7 +167,7 @@ TEST_F(AuditAdminTest, APostedChangeIsAuditedWithBeforeAndAfter) {
 TEST_F(AuditAdminTest, NamesTheKeysNothingAdopts) {
     auto applier = std::make_shared<ConfigApplier>();
     auto breaker = std::make_shared<CircuitBreaker>();
-    attach_circuit_breaker(*applier, breaker);
+    ::tinyrpc::governance::internal::attach_circuit_breaker(*applier, breaker);
     admin_->set_config_applier(applier);
 
     const std::string response =
@@ -181,7 +181,7 @@ TEST_F(AuditAdminTest, NamesTheKeysNothingAdopts) {
 TEST_F(AuditAdminTest, ARunningBreakerAdoptsAThresholdPostedToThePlane) {
     auto applier = std::make_shared<ConfigApplier>();
     auto breaker = std::make_shared<CircuitBreaker>();
-    attach_circuit_breaker(*applier, breaker);
+    ::tinyrpc::governance::internal::attach_circuit_breaker(*applier, breaker);
     admin_->set_config_applier(applier);
     ASSERT_EQ(breaker->failure_threshold(), 5U);
 

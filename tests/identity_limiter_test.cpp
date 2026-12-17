@@ -12,7 +12,7 @@
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
-#include "tinyrpc/governance/config_apply.hpp"
+#include "tinyrpc/governance/internal/config_apply.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/rpc/identity_limit.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
@@ -24,10 +24,10 @@ namespace {
 using tinyrpc::Buffer;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
-using tinyrpc::governance::attach_identity_limiter;
 using tinyrpc::governance::ConfigApplier;
 using tinyrpc::governance::IdentityLimitOptions;
 using tinyrpc::governance::IdentityRateLimiter;
+using ::tinyrpc::governance::internal::attach_identity_limiter;
 using tinyrpc::rpc::CallContext;
 using tinyrpc::rpc::make_identity_limit_interceptor;
 
@@ -181,7 +181,7 @@ TEST(IdentityRateLimiterTest, TheInterceptorChargesAPeerWhenNoIdentityWasResolve
 TEST(IdentityRateLimiterTest, AdoptsTheAdminValuesForEveryBucket) {
     auto limiter = std::make_shared<IdentityRateLimiter>(options_of(1.0, 1.0, 8));
     ConfigApplier applier;
-    attach_identity_limiter(applier, limiter);
+    ::tinyrpc::governance::internal::attach_identity_limiter(applier, limiter);
 
     const ConfigApplier::Result result =
         applier.apply(4, {{"rate_limiter.identity_rate_per_second", "10"},
@@ -202,7 +202,7 @@ TEST(IdentityRateLimiterTest, AdoptsTheAdminValuesForEveryBucket) {
 TEST(IdentityRateLimiterTest, IgnoresAnAdminValueItCannotParse) {
     auto limiter = std::make_shared<IdentityRateLimiter>(options_of(1.0, 1.0, 8));
     ConfigApplier applier;
-    attach_identity_limiter(applier, limiter);
+    ::tinyrpc::governance::internal::attach_identity_limiter(applier, limiter);
 
     const ConfigApplier::Result result =
         applier.apply(5, {{"rate_limiter.identity_rate_per_second", "fast"},

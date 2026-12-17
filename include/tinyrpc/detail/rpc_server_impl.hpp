@@ -24,7 +24,7 @@
 
 #include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/codec/frame.hpp"
-#include "tinyrpc/compress/estimator.hpp"
+#include "tinyrpc/compress/internal/estimator.hpp"
 #include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/detail/core_inline.hpp"
@@ -34,10 +34,10 @@
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/exemplar.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/net/accept_dispatcher.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/internal/accept_dispatcher.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
@@ -249,7 +249,7 @@ TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::send(BufferView payl
     // flag's whole point is fewer bytes on the wire.
     Buffer squeezed;
     BufferView wire = payload;
-    if (compressor != nullptr && compress::worth_compressing(payload) &&
+    if (compressor != nullptr && ::tinyrpc::compress::internal::worth_compressing(payload) &&
         (peer_features & compressor->feature()) != 0U && compressor->compress(payload, squeezed) &&
         squeezed.size() < payload.size()) {
         wire = squeezed.view();
@@ -595,7 +595,7 @@ public:
             ++started_endpoints;
         }
 
-        accept_dispatcher_ = net::AcceptDispatcher(endpoints_.size());
+        accept_dispatcher_ = ::tinyrpc::net::internal::AcceptDispatcher(endpoints_.size());
         acceptor_ = std::make_unique<tinyrpc::detail::AcceptHandler>(
             *endpoints_[0].reactor, std::move(*listener), [this] { return accept_round_robin(); });
         const Expected<void> added = endpoints_[0].reactor->add(
@@ -1443,7 +1443,7 @@ private:
         for (std::size_t index = 0; index < endpoints_.size(); ++index) {
             costs[index] = endpoint_score(index);
         }
-        return net::weighted_pick(costs.data(), cursor, endpoints_.size());
+        return net::internal::weighted_pick(costs.data(), cursor, endpoints_.size());
     }
 
     std::uint64_t endpoint_score(std::size_t index) const {
@@ -2014,7 +2014,8 @@ private:
     // enough for the block to pay for itself. Returns true when `scratch` holds the bytes
     // to send instead, so the caller only has to set the flag.
     bool compress_reply(const Connection& connection, BufferView payload, Buffer& scratch) const {
-        if (options_.compressor == nullptr || !compress::worth_compressing(payload)) {
+        if (options_.compressor == nullptr ||
+            !::tinyrpc::compress::internal::worth_compressing(payload)) {
             return false;
         }
         if ((connection.peer_features() & options_.compressor->feature()) == 0U) {
@@ -2436,7 +2437,8 @@ private:
         // with the completion.
         Buffer squeezed;
         BufferView payload = response.view();
-        if (options_.compressor != nullptr && compress::worth_compressing(response.view()) &&
+        if (options_.compressor != nullptr &&
+            ::tinyrpc::compress::internal::worth_compressing(response.view()) &&
             (peer_features & options_.compressor->feature()) != 0U &&
             options_.compressor->compress(response.view(), squeezed) &&
             squeezed.size() < response.size()) {
@@ -2600,7 +2602,7 @@ private:
     std::uint16_t port_ = 0;
     // Shared listener of the reactor pool, registered on the first reactor.
     std::unique_ptr<tinyrpc::detail::AcceptHandler> acceptor_;
-    net::AcceptDispatcher accept_dispatcher_{1};
+    ::tinyrpc::net::internal::AcceptDispatcher accept_dispatcher_{1};
     std::vector<Endpoint> endpoints_;
     std::vector<std::thread> threads_;
     // Created in start() and stopped before the reactors: a completion that is

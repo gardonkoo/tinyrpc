@@ -19,10 +19,10 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/internal/periodic_timer.hpp"
+#include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
-#include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
-#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/timer/timer_wheel.hpp"
@@ -125,8 +125,8 @@ public:
         if (clock_ != nullptr) {
             return make_ok();
         }
-        auto clock = std::make_unique<PeriodicTimer>(driver_, TIMER_WHEEL_TICK_MS,
-                                                     [this] { wheel_.advance(now_ms()); });
+        auto clock = std::make_unique<::tinyrpc::net::internal::PeriodicTimer>(
+            driver_, TIMER_WHEEL_TICK_MS, [this] { wheel_.advance(now_ms()); });
         if (!clock->valid()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
@@ -620,10 +620,10 @@ private:
 
     std::uint64_t now_ms() const noexcept { return steady_now_ms() - wheel_ms_base_; }
 
-    IoDriverHolder driver_holder_;
+    ::tinyrpc::net::internal::IoDriverHolder driver_holder_;
     IoDriver& driver_;
     std::unique_ptr<Acceptor> acceptor_;
-    std::unique_ptr<PeriodicTimer> clock_;
+    std::unique_ptr<::tinyrpc::net::internal::PeriodicTimer> clock_;
     TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};
     std::uint64_t wheel_ms_base_ = 0;
     std::uint16_t port_ = 0;

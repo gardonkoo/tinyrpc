@@ -695,7 +695,7 @@ select kqueue, and other POSIX systems use `poll()`.
 ```cpp
 #include <tinyrpc/tinyrpc.hpp>
 
-tinyrpc::EpollReactor reactor;
+tinyrpc::DefaultReactor reactor;
 reactor.open();
 tinyrpc::ConnectionManager manager(reactor, [](tinyrpc::Connection& connection,
                                                const tinyrpc::codec::Frame& frame) {
@@ -731,7 +731,7 @@ the async logger.
 ```cpp
 #include <tinyrpc/tinyrpc.hpp>
 
-tinyrpc::EpollReactor reactor;
+tinyrpc::DefaultReactor reactor;
 reactor.open();
 tinyrpc::rpc::RpcServer server(reactor);
 server.register_service("Echo", [](std::string_view method, tinyrpc::BufferView request) {
@@ -1477,7 +1477,7 @@ The second rule also applies without being asked when the thread has promised no
 park. `EpollReactor` marks its thread with `BlockingForbiddenScope` while it dispatches
 events and posted tasks, and a retry link that finds itself there repeats immediately
 rather than sleeping: a handler that makes an outbound call has no business stopping the
-loop that is serving everyone else. `tinyrpc/util/blocking.hpp` exposes the same mark for
+loop that is serving everyone else. `tinyrpc/util/internal/blocking.hpp` exposes the same mark for
 a caller that wants to make that promise on its own threads.
 
 ### A retry budget
@@ -1970,7 +1970,7 @@ not cover.
 ```cpp
 #include <tinyrpc/tinyrpc.hpp>
 
-tinyrpc::EpollReactor reactor;
+tinyrpc::DefaultReactor reactor;
 tinyrpc::http2::Http2Server grpc(reactor);
 grpc.route("/tinyrpc.Echo/Once", [](const tinyrpc::http2::GrpcRequest& request) {
     tinyrpc::http2::GrpcReply reply;
@@ -2223,7 +2223,7 @@ Two caveats worth knowing:
   rotation or stderr, blocking back pressure when the queue is full, `flush()`
   barrier, and a synchronous fallback outside the running window.
   `TINYRPC_LOG_DISABLE` compiles every macro to a no-op.
-- Reusable bounded MPSC queue (`include/tinyrpc/util/mpsc_queue.hpp`): per-slot
+- Reusable bounded MPSC queue (`include/tinyrpc/util/internal/mpsc_queue.hpp`): per-slot
   sequence numbers, CAS producers, single consumer, capacity rounded up to a
   power of two, shared by the logger and the thread pool.
 - Thread pool (`include/tinyrpc/concurrency/thread_pool.hpp`): fixed worker
@@ -2236,8 +2236,8 @@ Two caveats worth knowing:
   that rejects double releases with `MEMORY_POOL_INVALID_BLOCK`, preallocation
   plus on-demand growth up to a global block cap, and `MemoryBlock` RAII handles
   that return the block on scope exit.
-- Reactor (`include/tinyrpc/net/epoll_reactor.hpp`,
-  `include/tinyrpc/net/kqueue_reactor.hpp`): edge triggered `epoll_wait()` /
+- Reactor (`include/tinyrpc/net/internal/epoll_reactor.hpp`,
+  `include/tinyrpc/net/internal/kqueue_reactor.hpp`): edge triggered `epoll_wait()` /
   `kevent()` loops, `eventfd` or self-pipe wakeup for `stop()`, native periodic
   timers (`timerfd` / `EVFILT_TIMER`), handler registration, callbacks that return
   `false` to unregister, and error and hangup routing. Socket helpers cover listener
@@ -2283,7 +2283,7 @@ Two caveats worth knowing:
 - Rate limiting (`include/tinyrpc/governance/rate_limiter.hpp`): token bucket
   that starts full, refills from an explicit millisecond clock, clamps at the
   burst capacity, supports fractional costs and counts rejections.
-- `idlc` code generator (`include/tinyrpc/idl/generator.hpp`, `tools/idlc`):
+- `idlc` code generator (`include/tinyrpc/idl/internal/generator.hpp`, `tools/idlc`):
   emits typed structs and `enum class` declarations, including `std::map`
   containers for map fields and `std::optional` members for oneof groups;
   resolves message nesting in dependency order, generates `to_message` /

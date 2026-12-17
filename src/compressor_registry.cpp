@@ -5,9 +5,9 @@
 #include <vector>
 
 #include "tinyrpc/compress/compression_options.hpp"
-#include "tinyrpc/compress/gzip_compressor.hpp"
-#include "tinyrpc/compress/lz4_compressor.hpp"
-#include "tinyrpc/compress/zstd_compressor.hpp"
+#include "tinyrpc/compress/internal/gzip_compressor.hpp"
+#include "tinyrpc/compress/internal/lz4_compressor.hpp"
+#include "tinyrpc/compress/internal/zstd_compressor.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -21,11 +21,11 @@ namespace {
 const std::vector<Provider>& provider_table() {
     static const std::vector<Provider> table{
         Provider{"zstd", RPC_FEATURE_ZSTD_COMPRESSION, RPC_ZSTD_LEVEL_MIN, RPC_ZSTD_LEVEL_MAX,
-                 &make_zstd_compressor},
+                 &::tinyrpc::compress::internal::make_zstd_compressor},
         Provider{"gzip", RPC_FEATURE_GZIP_COMPRESSION, RPC_GZIP_LEVEL_MIN, RPC_GZIP_LEVEL_MAX,
-                 &make_gzip_compressor},
+                 &::tinyrpc::compress::internal::make_gzip_compressor},
         Provider{"lz4", RPC_FEATURE_LZ4_COMPRESSION, RPC_LZ4_LEVEL_MIN, RPC_LZ4_LEVEL_MAX,
-                 &make_lz4_compressor},
+                 &::tinyrpc::compress::internal::make_lz4_compressor},
     };
     return table;
 }

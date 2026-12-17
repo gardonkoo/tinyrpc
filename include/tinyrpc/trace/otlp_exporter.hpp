@@ -15,7 +15,7 @@
 #include "tinyrpc/http/http_client.hpp"
 #include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/span.hpp"
-#include "tinyrpc/util/json_text.hpp"
+#include "tinyrpc/util/internal/json_text.hpp"
 
 namespace tinyrpc::trace {
 
@@ -33,7 +33,7 @@ inline void append_attribute(std::string& out, std::string_view key, std::string
     out += R"({"key":")";
     out += key;
     out += R"(","value":{"stringValue":")";
-    json_text::append_escaped(out, value);
+    ::tinyrpc::util::internal::json_text::append_escaped(out, value);
     out += R"("}})";
 }
 
@@ -85,15 +85,16 @@ inline std::string encode_otlp_json(const std::vector<SpanRecord>& spans,
         detail::append_lower_hex(out, span_bytes, sizeof(span_bytes));
         out += R"(","name":")";
         // service.method is the name a collector groups by, the way it does for gRPC.
-        json_text::append_escaped(out, span.service);
+        ::tinyrpc::util::internal::json_text::append_escaped(out, span.service);
         out += '/';
-        json_text::append_escaped(out, span.method);
+        ::tinyrpc::util::internal::json_text::append_escaped(out, span.method);
         out += R"(","kind":)";
         out += detail::otlp_kind(span.kind);
         out += R"(,"startTimeUnixNano":)";
-        json_text::append_uint64_as_string(out, span.start_unix_ns);
+        ::tinyrpc::util::internal::json_text::append_uint64_as_string(out, span.start_unix_ns);
         out += R"(,"endTimeUnixNano":)";
-        json_text::append_uint64_as_string(out, span.start_unix_ns + span.duration_ns);
+        ::tinyrpc::util::internal::json_text::append_uint64_as_string(
+            out, span.start_unix_ns + span.duration_ns);
         out += R"(,"status":{"code":)";
         out += detail::otlp_status(span.status);
         out += R"(},"attributes":[)";

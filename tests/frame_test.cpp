@@ -1,5 +1,5 @@
 #include "tinyrpc/codec/frame.hpp"
-#include "tinyrpc/codec/endian.hpp"
+#include "tinyrpc/codec/internal/endian.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -165,15 +165,15 @@ TEST(FrameTest, RejectsCorruptedHeader) {
               ErrorCode::UNSUPPORTED_VERSION);
 
     corrupted[2] = tinyrpc::RPC_FRAME_VERSION;
-    tinyrpc::codec::store_u16_le(corrupted + 6, 1);
+    ::tinyrpc::codec::internal::store_u16_le(corrupted + 6, 1);
     EXPECT_EQ(header_error(BufferView(corrupted, sizeof(corrupted))), ErrorCode::MALFORMED_FRAME);
 
-    tinyrpc::codec::store_u16_le(corrupted + 6, 0);
-    tinyrpc::codec::store_u32_le(corrupted + 16, 10);
+    ::tinyrpc::codec::internal::store_u16_le(corrupted + 6, 0);
+    ::tinyrpc::codec::internal::store_u32_le(corrupted + 16, 10);
     EXPECT_EQ(header_error(BufferView(corrupted, sizeof(corrupted))), ErrorCode::MALFORMED_FRAME);
 
-    tinyrpc::codec::store_u32_le(corrupted + 16,
-                                 static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_MAX_TOTAL_SIZE + 1));
+    ::tinyrpc::codec::internal::store_u32_le(
+        corrupted + 16, static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_MAX_TOTAL_SIZE + 1));
     EXPECT_EQ(header_error(BufferView(corrupted, sizeof(corrupted))), ErrorCode::LIMIT_EXCEEDED);
 }
 
@@ -703,13 +703,15 @@ TEST(FrameErrorTest, RejectsEveryHeaderFieldTheVersionDoesNotDefine) {
     EXPECT_EQ(decode_frame_header(BufferView(reserved_field)).error(), ErrorCode::MALFORMED_FRAME);
 
     std::string short_frame = valid.to_string();
-    tinyrpc::codec::store_u32_le(reinterpret_cast<std::uint8_t*>(short_frame.data()) + 16,
-                                 static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_HEADER_SIZE - 1));
+    ::tinyrpc::codec::internal::store_u32_le(
+        reinterpret_cast<std::uint8_t*>(short_frame.data()) + 16,
+        static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_HEADER_SIZE - 1));
     EXPECT_EQ(decode_frame_header(BufferView(short_frame)).error(), ErrorCode::MALFORMED_FRAME);
 
     std::string huge_frame = valid.to_string();
-    tinyrpc::codec::store_u32_le(reinterpret_cast<std::uint8_t*>(huge_frame.data()) + 16,
-                                 static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_MAX_TOTAL_SIZE) + 1);
+    ::tinyrpc::codec::internal::store_u32_le(
+        reinterpret_cast<std::uint8_t*>(huge_frame.data()) + 16,
+        static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_MAX_TOTAL_SIZE) + 1);
     EXPECT_EQ(decode_frame_header(BufferView(huge_frame)).error(), ErrorCode::LIMIT_EXCEEDED);
 }
 

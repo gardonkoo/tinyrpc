@@ -1,11 +1,11 @@
 #ifndef TINYRPC_NET_RESOLVER_HPP
 #define TINYRPC_NET_RESOLVER_HPP
 
-#include "tinyrpc/net/io_backend.hpp"
-#include "tinyrpc/net/winsock.hpp"
+#include "tinyrpc/net/internal/io_backend.hpp"
+#include "tinyrpc/net/internal/winsock.hpp"
 
 #if defined(TINYRPC_IO_IOCP)
-#include "tinyrpc/net/winsock_headers.hpp"
+#include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <netdb.h>
 #include <netinet/in.h>
@@ -29,7 +29,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
-#include "tinyrpc/util/blocking.hpp"
+#include "tinyrpc/util/internal/blocking.hpp"
 
 namespace tinyrpc {
 
@@ -106,7 +106,7 @@ public:
     // One lookup with no cache in front of it. Public because a caller that needs a
     // fresh answer should say so instead of clearing someone else's cache.
     static Expected<EndpointSet> resolve_once(std::string_view host, std::uint16_t port) {
-        if (blocking_forbidden()) {
+        if (::tinyrpc::util::internal::blocking_forbidden()) {
             // getaddrinfo parks the thread for as long as the resolver takes, and this one
             // promised not to be parked. Refusing is the only answer it can act on: the
             // alternative is an event loop that stops dispatching until a name server
@@ -115,7 +115,7 @@ public:
                              std::string(host).c_str(), port);
             return ErrorCode::WOULD_BLOCK;
         }
-        const Expected<void> winsock = ensure_winsock();
+        const Expected<void> winsock = ::tinyrpc::net::internal::ensure_winsock();
         if (!winsock) {
             return winsock.error();
         }

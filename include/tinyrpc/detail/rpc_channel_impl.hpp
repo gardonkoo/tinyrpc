@@ -20,7 +20,7 @@
 
 #include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/codec/frame.hpp"
-#include "tinyrpc/compress/estimator.hpp"
+#include "tinyrpc/compress/internal/estimator.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/detail/core_inline.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -390,7 +390,7 @@ private:
             // for it.
             Buffer squeezed;
             BufferView payload = request;
-            if (compression_agreed() && compress::worth_compressing(request)) {
+            if (compression_agreed() && ::tinyrpc::compress::internal::worth_compressing(request)) {
                 const Expected<void> compressed = compressor_->compress(request, squeezed);
                 if (!compressed) {
                     return compressed.error();
@@ -505,7 +505,7 @@ private:
             if (received == 0) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
-            const int read_error = last_socket_error();
+            const int read_error = ::tinyrpc::net::internal::last_socket_error();
             if (socket_error_interrupted(read_error)) {
                 continue;
             }
@@ -549,7 +549,7 @@ private:
     // the plain message, so the caller only has to set the flag. A compressor that fails
     // leaves the message plain: the call still has to reach the peer.
     bool squeeze_stream_payload(BufferView payload, Buffer& scratch) const {
-        if (!compression_agreed() || !compress::worth_compressing(payload)) {
+        if (!compression_agreed() || !::tinyrpc::compress::internal::worth_compressing(payload)) {
             return false;
         }
         if (!compressor_->compress(payload, scratch)) {
@@ -1084,7 +1084,8 @@ private:
             if (ready > 0) {
                 return true;
             }
-            if (ready == 0 || !socket_error_interrupted(last_socket_error())) {
+            if (ready == 0 ||
+                !socket_error_interrupted(::tinyrpc::net::internal::last_socket_error())) {
                 return false;
             }
         }
@@ -1144,7 +1145,7 @@ private:
                 return ErrorCode::IO_ERROR;  // send() returning 0 on a socket means the peer is
                                              // gone
             }
-            const int send_error = sent < 0 ? last_socket_error() : 0;
+            const int send_error = sent < 0 ? ::tinyrpc::net::internal::last_socket_error() : 0;
             if (sent < 0 && socket_error_interrupted(send_error)) {
                 continue;
             }
@@ -1180,7 +1181,7 @@ private:
             if (flushed > 0) {
                 continue;
             }
-            const int flush_error = flushed < 0 ? last_socket_error() : 0;
+            const int flush_error = flushed < 0 ? ::tinyrpc::net::internal::last_socket_error() : 0;
             if (flushed < 0 && socket_error_interrupted(flush_error)) {
                 continue;
             }
@@ -1300,7 +1301,7 @@ private:
             if (received == 0) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
-            const int read_error = last_socket_error();
+            const int read_error = ::tinyrpc::net::internal::last_socket_error();
             if (socket_error_interrupted(read_error)) {
                 continue;
             }

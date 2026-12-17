@@ -3,12 +3,12 @@
 #include <gtest/gtest.h>
 
 #include "tinyrpc/error_code.hpp"
-#include "tinyrpc/net/socket_error.hpp"
+#include "tinyrpc/net/internal/socket_error.hpp"
+#include "tinyrpc/net/internal/winsock.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
-#include "tinyrpc/net/winsock.hpp"
 
 #if defined(TINYRPC_IO_IOCP)
-#include "tinyrpc/net/winsock_headers.hpp"
+#include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -21,7 +21,7 @@ using tinyrpc::SocketHandle;
 
 TEST(SocketHandleTest, ClosesOwnedHandleOnDestructionAndSupportsMoveAndRelease) {
 #if defined(TINYRPC_IO_IOCP)
-    ASSERT_TRUE(tinyrpc::ensure_winsock().has_value());
+    ASSERT_TRUE(::tinyrpc::net::internal::ensure_winsock().has_value());
     const tinyrpc::NativeSocket raw = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     ASSERT_NE(raw, INVALID_SOCKET);
 #else
@@ -53,7 +53,7 @@ TEST(SocketHandleTest, ClosesOwnedHandleOnDestructionAndSupportsMoveAndRelease) 
     int type = 0;
     int length = static_cast<int>(sizeof(type));
     EXPECT_EQ(::getsockopt(raw, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length),
-              tinyrpc::NATIVE_SOCKET_ERROR);
+              ::tinyrpc::net::internal::NATIVE_SOCKET_ERROR);
     EXPECT_EQ(::WSAGetLastError(), WSAENOTSOCK);
 #else
     EXPECT_EQ(::fcntl(raw, F_GETFD), -1);
@@ -63,42 +63,46 @@ TEST(SocketHandleTest, ClosesOwnedHandleOnDestructionAndSupportsMoveAndRelease) 
 }
 
 TEST(SocketErrorTest, MapsPlatformErrorsToFrameworkCodes) {
-    EXPECT_EQ(tinyrpc::map_socket_error(0), ErrorCode::OK);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(0), ErrorCode::OK);
 
 #if defined(TINYRPC_IO_IOCP)
-    EXPECT_EQ(tinyrpc::map_socket_error(WSAEWOULDBLOCK), ErrorCode::WOULD_BLOCK);
-    EXPECT_EQ(tinyrpc::map_socket_error(WSAEINPROGRESS), ErrorCode::WOULD_BLOCK);
-    EXPECT_EQ(tinyrpc::map_socket_error(WSAEINTR), ErrorCode::IO_ERROR);
-    EXPECT_EQ(tinyrpc::map_socket_error(WSAECONNRESET), ErrorCode::CONNECTION_CLOSED);
-    EXPECT_EQ(tinyrpc::map_socket_error(WSAENOTCONN), ErrorCode::CONNECTION_CLOSED);
-    EXPECT_EQ(tinyrpc::map_socket_error(WSAETIMEDOUT), ErrorCode::CONNECTION_TIMEOUT);
-    EXPECT_EQ(tinyrpc::map_socket_error(WSAEADDRINUSE), ErrorCode::ADDRESS_IN_USE);
-    EXPECT_EQ(tinyrpc::map_socket_error(WSAEINVAL), ErrorCode::ADDRESS_INVALID);
-    EXPECT_EQ(tinyrpc::map_socket_error(WSAENOBUFS), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAEWOULDBLOCK), ErrorCode::WOULD_BLOCK);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAEINPROGRESS), ErrorCode::WOULD_BLOCK);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAEINTR), ErrorCode::IO_ERROR);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAECONNRESET),
+              ErrorCode::CONNECTION_CLOSED);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAENOTCONN),
+              ErrorCode::CONNECTION_CLOSED);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAETIMEDOUT),
+              ErrorCode::CONNECTION_TIMEOUT);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAEADDRINUSE), ErrorCode::ADDRESS_IN_USE);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAEINVAL), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAENOBUFS),
+              ErrorCode::RESOURCE_EXHAUSTED);
     ::WSASetLastError(WSAECONNABORTED);
-    EXPECT_EQ(tinyrpc::last_socket_error(), WSAECONNABORTED);
-    EXPECT_EQ(tinyrpc::last_socket_error_code(), ErrorCode::CONNECTION_CLOSED);
+    EXPECT_EQ(::tinyrpc::net::internal::last_socket_error(), WSAECONNABORTED);
+    EXPECT_EQ(::tinyrpc::net::internal::last_socket_error_code(), ErrorCode::CONNECTION_CLOSED);
 #else
-    EXPECT_EQ(tinyrpc::map_socket_error(EAGAIN), ErrorCode::WOULD_BLOCK);
-    EXPECT_EQ(tinyrpc::map_socket_error(EINTR), ErrorCode::IO_ERROR);
-    EXPECT_EQ(tinyrpc::map_socket_error(ECONNRESET), ErrorCode::CONNECTION_CLOSED);
-    EXPECT_EQ(tinyrpc::map_socket_error(ENOTCONN), ErrorCode::CONNECTION_CLOSED);
-    EXPECT_EQ(tinyrpc::map_socket_error(ETIMEDOUT), ErrorCode::CONNECTION_TIMEOUT);
-    EXPECT_EQ(tinyrpc::map_socket_error(EADDRINUSE), ErrorCode::ADDRESS_IN_USE);
-    EXPECT_EQ(tinyrpc::map_socket_error(EINVAL), ErrorCode::ADDRESS_INVALID);
-    EXPECT_EQ(tinyrpc::map_socket_error(ENOBUFS), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(EAGAIN), ErrorCode::WOULD_BLOCK);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(EINTR), ErrorCode::IO_ERROR);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(ECONNRESET), ErrorCode::CONNECTION_CLOSED);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(ENOTCONN), ErrorCode::CONNECTION_CLOSED);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(ETIMEDOUT), ErrorCode::CONNECTION_TIMEOUT);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(EADDRINUSE), ErrorCode::ADDRESS_IN_USE);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(EINVAL), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(ENOBUFS), ErrorCode::RESOURCE_EXHAUSTED);
     errno = ECONNABORTED;
-    EXPECT_EQ(tinyrpc::last_socket_error(), ECONNABORTED);
-    EXPECT_EQ(tinyrpc::last_socket_error_code(), ErrorCode::CONNECTION_CLOSED);
+    EXPECT_EQ(::tinyrpc::net::internal::last_socket_error(), ECONNABORTED);
+    EXPECT_EQ(::tinyrpc::net::internal::last_socket_error_code(), ErrorCode::CONNECTION_CLOSED);
 #endif
-    EXPECT_EQ(tinyrpc::map_socket_error(999999), ErrorCode::SOCKET_IO_ERROR);
+    EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(999999), ErrorCode::SOCKET_IO_ERROR);
 }
 
 TEST(WinsockTest, EnsureWinsockIsIdempotentAndScopeOwnsStartup) {
-    EXPECT_TRUE(tinyrpc::ensure_winsock().has_value());
-    EXPECT_TRUE(tinyrpc::ensure_winsock().has_value());
+    EXPECT_TRUE(::tinyrpc::net::internal::ensure_winsock().has_value());
+    EXPECT_TRUE(::tinyrpc::net::internal::ensure_winsock().has_value());
 
-    tinyrpc::WinsockScope scope;
+    ::tinyrpc::net::internal::WinsockScope scope;
     ASSERT_TRUE(scope.open().has_value());
     ASSERT_TRUE(scope.open().has_value());
 #if defined(TINYRPC_IO_IOCP)

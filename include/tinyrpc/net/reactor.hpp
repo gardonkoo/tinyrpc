@@ -106,7 +106,7 @@ public:
 
     // Returns the IoDriver that carries the actual byte movement when the
     // reactor itself is a completion backend. Readiness reactors return null,
-    // so callers keep wrapping them in ReactorIoDriver.
+    // so callers keep wrapping them in ::tinyrpc::net::internal::ReactorIoDriver.
     virtual IoDriver* io_driver() noexcept { return nullptr; }
 
 protected:

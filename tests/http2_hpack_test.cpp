@@ -1,7 +1,7 @@
 // HPACK: the decoder against the request sequences in RFC 7541 Appendix C, and the encoder
 // against the decoder. The Huffman vectors are the interesting part -- gRPC clients huffman
 // code their headers, so a table with one wrong entry would only show up against grpcurl.
-#include "tinyrpc/http2/hpack.hpp"
+#include "tinyrpc/http2/internal/hpack.hpp"
 
 #include <cstdint>
 #include <string>
@@ -16,11 +16,11 @@ namespace {
 using tinyrpc::BufferView;
 using tinyrpc::ErrorCode;
 using tinyrpc::http2::HeaderField;
-using tinyrpc::http2::HpackDecoder;
-using tinyrpc::http2::HpackEncoder;
-using tinyrpc::http2::STATIC_TABLE;
-using tinyrpc::http2::detail::static_index_for;
-using tinyrpc::http2::detail::static_index_for_name;
+using ::tinyrpc::http2::internal::HpackDecoder;
+using ::tinyrpc::http2::internal::HpackEncoder;
+using ::tinyrpc::http2::internal::STATIC_TABLE;
+using tinyrpc::http2::internal::detail::static_index_for;
+using tinyrpc::http2::internal::detail::static_index_for_name;
 
 using Fields = std::vector<std::pair<std::string, std::string>>;
 
@@ -58,7 +58,7 @@ Fields as_pairs(const std::vector<HeaderField>& fields) {
     return pairs;
 }
 
-Fields decode_ok(HpackDecoder& decoder, std::string_view block) {
+Fields decode_ok(::tinyrpc::http2::internal::HpackDecoder& decoder, std::string_view block) {
     const auto decoded = decoder.decode(BufferView(block));
     EXPECT_TRUE(decoded.has_value()) << "block did not decode";
     if (!decoded.has_value()) {
@@ -69,7 +69,7 @@ Fields decode_ok(HpackDecoder& decoder, std::string_view block) {
 
 TEST(Http2HpackTest, DecodesALiteralFieldWithANewName) {
     // C.2.1: one field, sent as literal with incremental indexing.
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     const Fields fields =
         decode_ok(decoder, hex("400a637573746f6d2d6b65790d637573746f6d2d686561646572"));
     ASSERT_EQ(fields.size(), 1U);
@@ -81,7 +81,7 @@ TEST(Http2HpackTest, DecodesALiteralFieldWithANewName) {
 
 TEST(Http2HpackTest, ReachesTheDynamicTableByIndex) {
     // C.2.1 then C.2.2, where the second request names index 62 only.
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     (void)decode_ok(decoder, hex("400a637573746f6d2d6b65790d637573746f6d2d686561646572"));
     const Fields fields = decode_ok(decoder, hex("be"));
     ASSERT_EQ(fields.size(), 1U);
@@ -95,7 +95,7 @@ TEST(Http2HpackTest, ReachesTheDynamicTableByIndex) {
 
 TEST(Http2HpackTest, DecodesARequestLineFromTheStaticTable) {
     // C.3.1: three indexed fields and one literal with an indexed name.
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     const Fields fields = decode_ok(decoder, hex("828684410f7777772e6578616d706c652e636f6d"));
     const Fields expected{
         {":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {":authority", "www.example.com"}};
@@ -106,7 +106,7 @@ TEST(Http2HpackTest, DecodesARequestLineFromTheStaticTable) {
 TEST(Http2HpackTest, ReusesTheAuthorityThroughADynamicIndex) {
     // C.3.2 and C.3.3 in sequence: `be` and `bf` are dynamic entries inserted by the
     // requests before them, so the indices only line up if the table order is right.
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     (void)decode_ok(decoder, hex("828684410f7777772e6578616d706c652e636f6d"));
 
     const Fields second = decode_ok(decoder, hex("828684be58086e6f2d6361636865"));
@@ -129,7 +129,7 @@ TEST(Http2HpackTest, ReusesTheAuthorityThroughADynamicIndex) {
 
 TEST(Http2HpackTest, DecodesHuffmanCodedValues) {
     // C.4.1: the same request line, with the authority huffman coded.
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     const Fields fields = decode_ok(decoder, hex("828684418cf1e3c2e5f23a6ba0ab90f4ff"));
     ASSERT_EQ(fields.size(), 4U);
     EXPECT_EQ(fields[3].first, ":authority");
@@ -137,7 +137,7 @@ TEST(Http2HpackTest, DecodesHuffmanCodedValues) {
 }
 
 TEST(Http2HpackTest, RefusesHuffmanPaddingThatIsNotAllOnes) {
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     // The C.4.1 value with its last byte disturbed: the padding bits stop being ones.
     const auto decoded = decoder.decode(BufferView(hex("418cf1e3c2e5f23a6ba0ab90f4fe")));
     ASSERT_FALSE(decoded.has_value());
@@ -145,7 +145,7 @@ TEST(Http2HpackTest, RefusesHuffmanPaddingThatIsNotAllOnes) {
 }
 
 TEST(Http2HpackTest, RefusesAHuffmanRunThatEndsInsideACode) {
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     // One byte of ones is a prefix of no symbol and leaves more than seven bits pending,
     // which is more padding than the format allows.
     const auto decoded = decoder.decode(BufferView(hex("4181ff")));
@@ -154,7 +154,7 @@ TEST(Http2HpackTest, RefusesAHuffmanRunThatEndsInsideACode) {
 }
 
 TEST(Http2HpackTest, RefusesAnIndexTheTableDoesNotHold) {
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     const auto decoded = decoder.decode(BufferView(hex("be")));
     ASSERT_FALSE(decoded.has_value());
     EXPECT_EQ(decoded.error(), ErrorCode::HTTP2_COMPRESSION_ERROR);
@@ -164,7 +164,7 @@ TEST(Http2HpackTest, RefusesAnIndexTheTableDoesNotHold) {
 }
 
 TEST(Http2HpackTest, ATableSizeUpdateOfZeroEmptiesTheTable) {
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     (void)decode_ok(decoder, hex("400a637573746f6d2d6b65790d637573746f6d2d686561646572"));
     ASSERT_EQ(decoder.table_entry_count(), 1U);
     const auto emptied = decoder.decode(BufferView(hex("20")));
@@ -176,20 +176,20 @@ TEST(Http2HpackTest, ATableSizeUpdateOfZeroEmptiesTheTable) {
 }
 
 TEST(Http2HpackTest, RefusesATableSizeUpdateAboveWhatThePeerAllows) {
-    HpackDecoder decoder(4096);
+    ::tinyrpc::http2::internal::HpackDecoder decoder(4096);
     const auto decoded = decoder.decode(BufferView(hex("3fe13f")));
     ASSERT_FALSE(decoded.has_value()) << "8192 is above the 4096 this decoder honours";
     EXPECT_EQ(decoded.error(), ErrorCode::HTTP2_COMPRESSION_ERROR);
 }
 
 TEST(Http2HpackTest, RefusesAFieldListLongerThanTheBudget) {
-    HpackEncoder encoder;
+    ::tinyrpc::http2::internal::HpackEncoder encoder;
     Fields many;
     for (int index = 0; index < 70; ++index) {
         many.emplace_back("x-pad", std::to_string(index));
     }
     const std::string block = encoder.encode(many);
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     const auto decoded = decoder.decode(BufferView(block));
     ASSERT_FALSE(decoded.has_value());
     EXPECT_EQ(decoded.error(), ErrorCode::LIMIT_EXCEEDED);
@@ -200,13 +200,14 @@ TEST(Http2HpackTest, RefusesAFieldListLongerThanTheBudget) {
 }
 
 TEST(Http2HpackTest, KeepsTheDynamicTableUnderItsBudget) {
-    HpackDecoder decoder(256);
+    ::tinyrpc::http2::internal::HpackDecoder decoder(256);
     for (int index = 0; index < 40; ++index) {
         // A literal with incremental indexing of a field the table will have to hold, so it
         // fills up and starts evicting.
         std::string block("\x40", 1);
-        tinyrpc::http2::detail::encode_string(block, "x-table");
-        tinyrpc::http2::detail::encode_string(block, std::string(20, 'v') + std::to_string(index));
+        tinyrpc::http2::internal::detail::encode_string(block, "x-table");
+        tinyrpc::http2::internal::detail::encode_string(
+            block, std::string(20, 'v') + std::to_string(index));
         const auto decoded = decoder.decode(BufferView(block));
         ASSERT_TRUE(decoded.has_value());
         EXPECT_LE(decoder.table_size(), decoder.max_table_size());
@@ -216,12 +217,12 @@ TEST(Http2HpackTest, KeepsTheDynamicTableUnderItsBudget) {
 }
 
 TEST(Http2HpackTest, EncoderIndexesAPairTheStaticTableHolds) {
-    HpackEncoder encoder;
+    ::tinyrpc::http2::internal::HpackEncoder encoder;
     const std::string block = encoder.encode(Fields{{":status", "200"}});
     ASSERT_EQ(block.size(), 1U);
     EXPECT_EQ(static_cast<std::uint8_t>(block[0]), 0x88U);
 
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     const Fields fields = decode_ok(decoder, block);
     ASSERT_EQ(fields.size(), 1U);
     EXPECT_EQ(fields[0].first, ":status");
@@ -236,9 +237,9 @@ TEST(Http2HpackTest, EncoderRoundTripsFieldsTheStaticTableDoesNotHold) {
         {"grpc-message", "everything is fine"},
         {"x-tinyrpc-trace", "0123456789abcdef"},
     };
-    HpackEncoder encoder;
+    ::tinyrpc::http2::internal::HpackEncoder encoder;
     const std::string block = encoder.encode(original);
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     EXPECT_EQ(decode_ok(decoder, block), original);
 }
 
@@ -247,7 +248,7 @@ TEST(Http2HpackTest, StaticTableLookups) {
     EXPECT_EQ(static_index_for(":status", "200").value(), 8U);
     EXPECT_EQ(static_index_for_name("x-not-in-the-table").error(), ErrorCode::NOT_FOUND);
     EXPECT_EQ(static_index_for(":status", "299").error(), ErrorCode::NOT_FOUND);
-    EXPECT_EQ(STATIC_TABLE.size(), 61U);
+    EXPECT_EQ(::tinyrpc::http2::internal::STATIC_TABLE.size(), 61U);
 }
 
 TEST(Http2HpackTest, EncoderSpillsTheLengthIntoContinuationBytes) {
@@ -255,14 +256,14 @@ TEST(Http2HpackTest, EncoderSpillsTheLengthIntoContinuationBytes) {
     // be written as an integer with continuation bytes. A decoder that only reads the first
     // byte would cut the value short, which is why the round trip is the check.
     const Fields original{{"x-long", std::string(200, 'y')}};
-    const HpackEncoder encoder;
+    const ::tinyrpc::http2::internal::HpackEncoder encoder;
     const std::string block = encoder.encode(original);
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     EXPECT_EQ(decode_ok(decoder, block), original);
 }
 
 TEST(Http2HpackTest, RefusesALiteralThatStopsInsideItsString) {
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     // Literal with incremental indexing, name length five, then two bytes of name.
     const auto decoded = decoder.decode(BufferView(hex("40056162")));
     ASSERT_FALSE(decoded.has_value());
@@ -270,7 +271,7 @@ TEST(Http2HpackTest, RefusesALiteralThatStopsInsideItsString) {
 }
 
 TEST(Http2HpackTest, RefusesAnIntegerTooLongToBeAValue) {
-    HpackDecoder decoder;
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
     // A table size update of thirty one with six continuation bytes: the format allows it in
     // theory, but the value would not fit the field that holds it, so it is refused rather
     // than wrapped into something small and plausible.

@@ -36,7 +36,7 @@
 #include "tinyrpc/trace/span.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
-#include "tinyrpc/util/mpsc_queue.hpp"
+#include "tinyrpc/util/internal/mpsc_queue.hpp"
 
 // The body is compiled once by the archive unit and inlined in header-only mode;
 // the macro is what makes the same text legal in both modes.
@@ -145,7 +145,9 @@ public:
             }
             registry_ = std::move(discovery);
         }
-        auto queue = std::make_shared<MpscQueue<registry::RegistryDelta>>(REGISTRY_DELTA_QUEUE_MAX);
+        auto queue =
+            std::make_shared<::tinyrpc::util::internal::MpscQueue<registry::RegistryDelta>>(
+                REGISTRY_DELTA_QUEUE_MAX);
         Expected<registry::Subscription> watched =
             registry_->watch([queue](const registry::RegistryDelta& delta) {
                 registry::RegistryDelta copy = delta;
@@ -797,7 +799,7 @@ private:
     // writes into. Both are control-plane only: the call path touches the queue and never
     // the registry.
     std::unique_ptr<registry::Registry> registry_;
-    std::shared_ptr<MpscQueue<registry::RegistryDelta>> deltas_;
+    std::shared_ptr<::tinyrpc::util::internal::MpscQueue<registry::RegistryDelta>> deltas_;
     registry::Subscription subscription_;
 
     std::vector<std::unique_ptr<TracePipeline>> retired_pipelines_;

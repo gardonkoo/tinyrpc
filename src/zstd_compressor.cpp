@@ -1,4 +1,4 @@
-#include "tinyrpc/compress/zstd_compressor.hpp"
+#include "tinyrpc/compress/internal/zstd_compressor.hpp"
 
 #include <zstd.h>
 
@@ -12,7 +12,7 @@
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
-namespace tinyrpc::compress {
+namespace tinyrpc::compress::internal {
 namespace {
 
 // The only translation unit that sees <zstd.h>. Everything above it talks to
@@ -103,4 +103,4 @@ std::shared_ptr<const codec::Compressor> make_zstd_compressor(int level) {
     return std::make_shared<const ZstdCompressor>(level);
 }
 
-}  // namespace tinyrpc::compress
+}  // namespace tinyrpc::compress::internal

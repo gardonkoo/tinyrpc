@@ -1,4 +1,4 @@
-#include "tinyrpc/compress/gzip_compressor.hpp"
+#include "tinyrpc/compress/internal/gzip_compressor.hpp"
 
 #include <zlib.h>
 
@@ -12,7 +12,7 @@
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
-namespace tinyrpc::compress {
+namespace tinyrpc::compress::internal {
 namespace {
 
 // Closes the z_stream on every exit, including the early returns below: a deflateInit2 or
@@ -150,4 +150,4 @@ std::shared_ptr<const codec::Compressor> make_gzip_compressor(int level) {
     return std::make_shared<const GzipCompressor>(level);
 }
 
-}  // namespace tinyrpc::compress
+}  // namespace tinyrpc::compress::internal

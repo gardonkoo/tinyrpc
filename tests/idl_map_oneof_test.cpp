@@ -1,11 +1,11 @@
-#include "tinyrpc/codec/varint.hpp"
+#include "tinyrpc/codec/internal/varint.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/idl/binary_codec.hpp"
 #include "tinyrpc/idl/descriptor.hpp"
 #include "tinyrpc/idl/dynamic_message.hpp"
 #include "tinyrpc/idl/field_type.hpp"
-#include "tinyrpc/idl/generator.hpp"
+#include "tinyrpc/idl/internal/generator.hpp"
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -38,12 +38,12 @@ using tinyrpc::idl::FieldDescriptor;
 using tinyrpc::idl::FieldLabel;
 using tinyrpc::idl::FieldType;
 using tinyrpc::idl::FieldValue;
-using tinyrpc::idl::generate_header;
-using tinyrpc::idl::GeneratorOptions;
 using tinyrpc::idl::MessageDescriptor;
 using tinyrpc::idl::OneofDescriptor;
 using tinyrpc::idl::parse_idl;
 using tinyrpc::idl::Schema;
+using ::tinyrpc::idl::internal::generate_header;
+using ::tinyrpc::idl::internal::GeneratorOptions;
 
 // ---------------------------------------------------------------------------
 // Hand built descriptors mirroring what the parser produces for map / oneof.
@@ -297,7 +297,7 @@ TEST(IdlMapOneofTest, OneofEncodesOnlyActiveMember) {
     bool saw_name = false;
     while (!rest.empty()) {
         std::uint64_t tag = 0;
-        const auto consumed = tinyrpc::codec::decode_varint(rest, tag);
+        const auto consumed = ::tinyrpc::codec::internal::decode_varint(rest, tag);
         ASSERT_TRUE(consumed.has_value());
         rest = rest.drop(consumed.value());
         const std::uint32_t number = static_cast<std::uint32_t>(tag >> 3U);
@@ -329,8 +329,8 @@ TEST(IdlMapOneofTest, SkipsUnknownFieldsNextToMap) {
 
     Buffer extended;
     extended.append(encoded.view());
-    tinyrpc::codec::append_varint((500ULL << 3U) | 0U, extended);
-    tinyrpc::codec::append_varint(1234, extended);
+    ::tinyrpc::codec::internal::append_varint((500ULL << 3U) | 0U, extended);
+    ::tinyrpc::codec::internal::append_varint(1234, extended);
 
     DynamicMessage decoded(&string_int_map_descriptor());
     ASSERT_TRUE(decode_message(extended.view(), decoded).has_value());
@@ -421,11 +421,11 @@ message Record {
     Schema schema;
     ASSERT_TRUE(parse_idl(source, schema).has_value());
 
-    GeneratorOptions options;
+    ::tinyrpc::idl::internal::GeneratorOptions options;
     options.namespace_name = "demo::features";
     options.header_guard = "TINYRPC_GENERATED_FEATURES_HPP_";
     options.source_name = "map_oneof.idl";
-    const auto generated = generate_header(schema, options);
+    const auto generated = ::tinyrpc::idl::internal::generate_header(schema, options);
     ASSERT_TRUE(generated.has_value()) << std::string(tinyrpc::to_string(generated.error()));
 
     EXPECT_NE(generated.value().find("std::map<std::string, std::int32_t> counts;"),

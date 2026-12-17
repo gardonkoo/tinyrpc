@@ -1,10 +1,10 @@
 #ifndef TINYRPC_NET_SOCKET_HANDLE_HPP
 #define TINYRPC_NET_SOCKET_HANDLE_HPP
 
-#include "tinyrpc/net/io_backend.hpp"
+#include "tinyrpc/net/internal/io_backend.hpp"
 
 #if defined(TINYRPC_IO_IOCP)
-#include "tinyrpc/net/winsock_headers.hpp"
+#include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <unistd.h>
 #endif

@@ -127,7 +127,7 @@ an ExternalProject (`perl Configure no-shared`) and linked **statically** as
 `TINYRPC_TLS_USE_SYSTEM` is the way to reuse archives a distribution already ships.
 
 Nothing in the public include tree includes an OpenSSL header: the backend is reached
-through the C ABI in `include/tinyrpc/net/tls/provider_abi.h`, and the library is a private
+through the C ABI in `include/tinyrpc/net/tls/internal/provider_abi.h`, and the library is a private
 link dependency of `tinyrpc_tls_openssl`. Apache-2.0 section 4(d) asks that a `NOTICE` file
 be retained when upstream provides one; OpenSSL ships none, so the obligation here is the
 license text itself, which must accompany any redistribution of a binary that links these

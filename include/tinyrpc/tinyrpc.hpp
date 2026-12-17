@@ -9,6 +9,7 @@
 // part of the stable surface.
 
 #include "tinyrpc/audit/audit_log.hpp"
+#include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/compress/compression_options.hpp"
 #include "tinyrpc/compress/registry.hpp"
@@ -33,6 +34,7 @@
 #include "tinyrpc/idl/binary_codec.hpp"
 #include "tinyrpc/idl/descriptor.hpp"
 #include "tinyrpc/idl/dynamic_message.hpp"
+#include "tinyrpc/idl/field_type.hpp"
 #include "tinyrpc/idl/loader.hpp"
 #include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/idl/parser.hpp"
@@ -78,6 +80,7 @@
 #include "tinyrpc/trace/span.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
 #include "tinyrpc/version.hpp"
 
 // POSIX readiness/multiplexing helpers are not available in a native Windows build.

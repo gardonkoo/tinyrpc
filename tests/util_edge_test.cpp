@@ -9,7 +9,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
-#include "tinyrpc/util/no_init_allocator.hpp"
+#include "tinyrpc/util/detail/no_init_allocator.hpp"
 
 namespace {
 
@@ -18,7 +18,7 @@ using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::make_error;
 using tinyrpc::make_ok;
-using tinyrpc::detail::NoInitAllocator;
+using ::tinyrpc::util::detail::NoInitAllocator;
 
 TEST(ExpectedEdgeTest, AssignsBetweenStates) {
     Expected<int, ErrorCode> left(1);
@@ -112,7 +112,7 @@ TEST(BufferEdgeTest, KeepsTheTailWhenTheChunkFits) {
 }
 
 TEST(NoInitAllocatorTest, RefusesMoreThanItCanAddress) {
-    NoInitAllocator<std::uint64_t> allocator;
+    ::tinyrpc::util::detail::NoInitAllocator<std::uint64_t> allocator;
     EXPECT_THROW((void)allocator.allocate(allocator.max_size() + 1), std::bad_alloc);
 }
 

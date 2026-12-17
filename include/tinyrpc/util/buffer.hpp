@@ -13,7 +13,7 @@
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
-#include "tinyrpc/util/no_init_allocator.hpp"
+#include "tinyrpc/util/detail/no_init_allocator.hpp"
 
 namespace tinyrpc {
 
@@ -281,7 +281,7 @@ public:
 
 private:
     struct Storage {
-        std::vector<std::uint8_t, detail::NoInitAllocator<std::uint8_t>> bytes;
+        std::vector<std::uint8_t, util::detail::NoInitAllocator<std::uint8_t>> bytes;
     };
 
     Storage& storage() {

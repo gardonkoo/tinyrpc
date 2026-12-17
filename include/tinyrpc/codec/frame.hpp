@@ -11,8 +11,8 @@
 #include <optional>
 #include <string>
 
-#include "tinyrpc/codec/endian.hpp"
-#include "tinyrpc/codec/varint.hpp"
+#include "tinyrpc/codec/internal/endian.hpp"
+#include "tinyrpc/codec/internal/varint.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -175,7 +175,7 @@ inline void encode_metadata(const FrameMetadata& metadata, std::uint8_t* output)
     if (metadata.deadline_unix_ms.has_value()) {
         *cursor++ = static_cast<std::uint8_t>(MetadataTag::DEADLINE_UNIX_MS);
         *cursor++ = static_cast<std::uint8_t>(RPC_METADATA_DEADLINE_SIZE);
-        store_u64_le(cursor, *metadata.deadline_unix_ms);
+        ::tinyrpc::codec::internal::store_u64_le(cursor, *metadata.deadline_unix_ms);
         cursor += RPC_METADATA_DEADLINE_SIZE;
     }
     if (metadata.trace_id.has_value()) {
@@ -187,7 +187,7 @@ inline void encode_metadata(const FrameMetadata& metadata, std::uint8_t* output)
     if (metadata.span_id.has_value()) {
         *cursor++ = static_cast<std::uint8_t>(MetadataTag::SPAN_ID);
         *cursor++ = static_cast<std::uint8_t>(RPC_METADATA_SPAN_SIZE);
-        store_u64_le(cursor, *metadata.span_id);
+        ::tinyrpc::codec::internal::store_u64_le(cursor, *metadata.span_id);
         cursor += RPC_METADATA_SPAN_SIZE;
     }
     if (metadata.auth_token.has_value()) {
@@ -242,7 +242,7 @@ inline Expected<FrameMetadata> decode_metadata(
                 if (length != RPC_METADATA_DEADLINE_SIZE || metadata.deadline_unix_ms.has_value()) {
                     return ErrorCode::MALFORMED_FRAME;
                 }
-                metadata.deadline_unix_ms = load_u64_le(value.data());
+                metadata.deadline_unix_ms = ::tinyrpc::codec::internal::load_u64_le(value.data());
                 break;
             case MetadataTag::TRACE_ID: {
                 if (length != RPC_TRACE_ID_SIZE || metadata.trace_id.has_value()) {
@@ -257,7 +257,7 @@ inline Expected<FrameMetadata> decode_metadata(
                 if (length != RPC_METADATA_SPAN_SIZE || metadata.span_id.has_value()) {
                     return ErrorCode::MALFORMED_FRAME;
                 }
-                metadata.span_id = load_u64_le(value.data());
+                metadata.span_id = ::tinyrpc::codec::internal::load_u64_le(value.data());
                 break;
             case MetadataTag::AUTH_TOKEN:
                 // An empty credential is not a credential, and a repeat would leave two
@@ -448,8 +448,8 @@ inline constexpr std::uint16_t negotiated_version(const ProtocolVersionRange& a,
 }
 
 inline void encode_version_range(const ProtocolVersionRange& range, std::uint8_t* output) noexcept {
-    store_u16_le(output, range.min);
-    store_u16_le(output + 2, range.max);
+    ::tinyrpc::codec::internal::store_u16_le(output, range.min);
+    ::tinyrpc::codec::internal::store_u16_le(output + 2, range.max);
 }
 
 // Requires exactly one PING payload and a well formed range, so a peer cannot
@@ -459,8 +459,8 @@ inline Expected<ProtocolVersionRange> decode_version_range(BufferView payload) n
         return ErrorCode::MALFORMED_FRAME;
     }
     ProtocolVersionRange range;
-    range.min = load_u16_le(payload.data());
-    range.max = load_u16_le(payload.data() + 2);
+    range.min = ::tinyrpc::codec::internal::load_u16_le(payload.data());
+    range.max = ::tinyrpc::codec::internal::load_u16_le(payload.data() + 2);
     if (range.min == 0 || range.max < range.min) {
         return ErrorCode::MALFORMED_FRAME;
     }
@@ -470,11 +470,11 @@ inline Expected<ProtocolVersionRange> decode_version_range(BufferView payload) n
 // Credit for one stream, encoded where both sides read it: four bytes, little endian,
 // like every other number on this wire.
 inline void encode_window_update(std::uint32_t credit, std::uint8_t* output) noexcept {
-    store_u32_le(output, credit);
+    ::tinyrpc::codec::internal::store_u32_le(output, credit);
 }
 
 inline std::uint32_t decode_window_update(BufferView payload) noexcept {
-    return load_u32_le(payload.data());
+    return ::tinyrpc::codec::internal::load_u32_le(payload.data());
 }
 
 // What a PING carries: the version range above, plus the optional features the sender
@@ -490,7 +490,8 @@ inline constexpr std::size_t RPC_NEGOTIATION_FEATURE_OFFSET = 4;
 
 inline void encode_negotiation(const Negotiation& negotiation, std::uint8_t* output) noexcept {
     encode_version_range(negotiation.range, output);
-    store_u32_le(output + RPC_NEGOTIATION_FEATURE_OFFSET, negotiation.features);
+    ::tinyrpc::codec::internal::store_u32_le(output + RPC_NEGOTIATION_FEATURE_OFFSET,
+                                             negotiation.features);
 }
 
 // Accepts both shapes the payload has had: the four byte range and the eight byte one
@@ -515,7 +516,8 @@ inline Expected<Negotiation> decode_negotiation(BufferView payload) noexcept {
         return range.error();
     }
     negotiation.range = range.value();
-    negotiation.features = load_u32_le(payload.data() + RPC_NEGOTIATION_FEATURE_OFFSET);
+    negotiation.features =
+        ::tinyrpc::codec::internal::load_u32_le(payload.data() + RPC_NEGOTIATION_FEATURE_OFFSET);
     return negotiation;
 }
 
@@ -527,9 +529,12 @@ inline constexpr std::size_t frame_total_size(std::size_t metadata_size,
                                               std::size_t method_name_size,
                                               std::size_t payload_size) noexcept {
     const std::size_t metadata_total =
-        metadata_size == 0 ? 0 : varint_encoded_size(metadata_size) + metadata_size;
-    return RPC_FRAME_HEADER_SIZE + metadata_total + varint_encoded_size(service_name_size) +
-           service_name_size + varint_encoded_size(method_name_size) + method_name_size +
+        metadata_size == 0
+            ? 0
+            : ::tinyrpc::codec::internal::varint_encoded_size(metadata_size) + metadata_size;
+    return RPC_FRAME_HEADER_SIZE + metadata_total +
+           ::tinyrpc::codec::internal::varint_encoded_size(service_name_size) + service_name_size +
+           ::tinyrpc::codec::internal::varint_encoded_size(method_name_size) + method_name_size +
            payload_size;
 }
 
@@ -542,14 +547,14 @@ inline constexpr std::size_t frame_total_size(std::size_t service_name_size,
 // Serializes header into output; the caller must provide
 // RPC_FRAME_HEADER_SIZE writable bytes.
 inline void encode_frame_header(const FrameHeader& header, std::uint8_t* output) noexcept {
-    store_u16_le(output, RPC_FRAME_MAGIC);
+    ::tinyrpc::codec::internal::store_u16_le(output, RPC_FRAME_MAGIC);
     output[2] = RPC_FRAME_VERSION;
     output[3] = static_cast<std::uint8_t>(header.type);
     output[4] = header.flags;
     output[5] = static_cast<std::uint8_t>(header.status);
-    store_u16_le(output + 6, 0);
-    store_u64_le(output + 8, header.request_id);
-    store_u32_le(output + 16, header.frame_size);
+    ::tinyrpc::codec::internal::store_u16_le(output + 6, 0);
+    ::tinyrpc::codec::internal::store_u64_le(output + 8, header.request_id);
+    ::tinyrpc::codec::internal::store_u32_le(output + 16, header.frame_size);
 }
 
 // Parses and validates a frame header. The full frame does not need to be
@@ -559,7 +564,7 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
         return ErrorCode::TRUNCATED;
     }
     const std::uint8_t* data = input.data();
-    if (load_u16_le(data) != RPC_FRAME_MAGIC) {
+    if (::tinyrpc::codec::internal::load_u16_le(data) != RPC_FRAME_MAGIC) {
         return ErrorCode::MALFORMED_FRAME;
     }
     if (data[2] != RPC_FRAME_VERSION) {
@@ -574,10 +579,10 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
     if (!is_known_rpc_status(data[5])) {
         return ErrorCode::MALFORMED_FRAME;
     }
-    if (load_u16_le(data + 6) != 0U) {
+    if (::tinyrpc::codec::internal::load_u16_le(data + 6) != 0U) {
         return ErrorCode::MALFORMED_FRAME;
     }
-    const std::uint32_t frame_size = load_u32_le(data + 16);
+    const std::uint32_t frame_size = ::tinyrpc::codec::internal::load_u32_le(data + 16);
     if (frame_size < RPC_FRAME_HEADER_SIZE) {
         return ErrorCode::MALFORMED_FRAME;
     }
@@ -589,7 +594,7 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
     header.type = static_cast<MessageType>(data[3]);
     header.flags = data[4];
     header.status = static_cast<RpcStatus>(data[5]);
-    header.request_id = load_u64_le(data + 8);
+    header.request_id = ::tinyrpc::codec::internal::load_u64_le(data + 8);
     header.frame_size = frame_size;
     return header;
 }
@@ -626,7 +631,7 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
     if (has_metadata_flag(header)) {
         BufferView block;
         const Expected<std::size_t> block_consumed =
-            decode_length_prefixed(body, metadata_bound, block);
+            ::tinyrpc::codec::internal::decode_length_prefixed(body, metadata_bound, block);
         if (!block_consumed) {
             return block_consumed.error();
         }
@@ -640,7 +645,8 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
 
     BufferView service_name;
     const Expected<std::size_t> service_consumed =
-        decode_length_prefixed(body, RPC_MAX_SERVICE_NAME_LENGTH, service_name);
+        ::tinyrpc::codec::internal::decode_length_prefixed(body, RPC_MAX_SERVICE_NAME_LENGTH,
+                                                           service_name);
     if (!service_consumed) {
         return service_consumed.error();
     }
@@ -648,7 +654,8 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
 
     BufferView method_name;
     const Expected<std::size_t> method_consumed =
-        decode_length_prefixed(body, RPC_MAX_METHOD_NAME_LENGTH, method_name);
+        ::tinyrpc::codec::internal::decode_length_prefixed(body, RPC_MAX_METHOD_NAME_LENGTH,
+                                                           method_name);
     if (!method_consumed) {
         return method_consumed.error();
     }
@@ -841,21 +848,25 @@ inline Expected<void> encode_frame_prefix(const FrameHeader& header, const Frame
     cursor += RPC_FRAME_HEADER_SIZE;
 
     if (metadata_size != 0) {
-        const std::size_t metadata_prefix = varint_encoded_size(metadata_size);
-        cursor += encode_varint(metadata_size, cursor, metadata_prefix);
+        const std::size_t metadata_prefix =
+            ::tinyrpc::codec::internal::varint_encoded_size(metadata_size);
+        cursor += ::tinyrpc::codec::internal::encode_varint(metadata_size, cursor, metadata_prefix);
         encode_metadata(metadata, cursor);
         cursor += metadata_size;
     }
 
-    const std::size_t service_prefix = varint_encoded_size(service_name.size());
-    cursor += encode_varint(service_name.size(), cursor, service_prefix);
+    const std::size_t service_prefix =
+        ::tinyrpc::codec::internal::varint_encoded_size(service_name.size());
+    cursor +=
+        ::tinyrpc::codec::internal::encode_varint(service_name.size(), cursor, service_prefix);
     if (!service_name.empty()) {
         std::memcpy(cursor, service_name.data(), service_name.size());
         cursor += service_name.size();
     }
 
-    const std::size_t method_prefix = varint_encoded_size(method_name.size());
-    cursor += encode_varint(method_name.size(), cursor, method_prefix);
+    const std::size_t method_prefix =
+        ::tinyrpc::codec::internal::varint_encoded_size(method_name.size());
+    cursor += ::tinyrpc::codec::internal::encode_varint(method_name.size(), cursor, method_prefix);
     if (!method_name.empty()) {
         std::memcpy(cursor, method_name.data(), method_name.size());
         cursor += method_name.size();

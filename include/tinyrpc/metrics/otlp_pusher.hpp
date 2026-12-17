@@ -21,7 +21,7 @@
 #include "tinyrpc/http/http_client.hpp"
 #include "tinyrpc/metrics/exemplar.hpp"
 #include "tinyrpc/metrics/registry.hpp"
-#include "tinyrpc/util/json_text.hpp"
+#include "tinyrpc/util/internal/json_text.hpp"
 
 namespace tinyrpc::metrics {
 
@@ -30,9 +30,9 @@ namespace detail {
 // OTLP wants a metric's labels as `attributes`, the same KeyValue shape a span uses.
 inline void append_attribute(std::string& out, std::string_view key, std::string_view value) {
     out += R"({"key":)";
-    json_text::append_quoted(out, key);
+    ::tinyrpc::util::internal::json_text::append_quoted(out, key);
     out += R"(,"value":{"stringValue":)";
-    json_text::append_quoted(out, value);
+    ::tinyrpc::util::internal::json_text::append_quoted(out, value);
     out += "}}";
 }
 
@@ -93,10 +93,10 @@ inline void append_exemplars(std::string& out, const Registry::Sample& sample) {
         }
         out += '{';
         out += R"("timeUnixNano":)";
-        json_text::append_uint64_as_string(out, exemplar.time_unix_ns);
+        ::tinyrpc::util::internal::json_text::append_uint64_as_string(out, exemplar.time_unix_ns);
         if (sample.type == Registry::Type::Counter) {
             out += R"(,"asInt":)";
-            json_text::append_uint64_as_string(out, exemplar.delta);
+            ::tinyrpc::util::internal::json_text::append_uint64_as_string(out, exemplar.delta);
         } else {
             out += R"(,"asDouble":)";
             append_double(out, exemplar.value);
@@ -120,9 +120,9 @@ inline void append_exemplars(std::string& out, const Registry::Sample& sample) {
 inline void append_timestamps(std::string& out, std::uint64_t start_unix_nano,
                               std::uint64_t now_unix_nano) {
     out += R"(,"startTimeUnixNano":)";
-    json_text::append_uint64_as_string(out, start_unix_nano);
+    ::tinyrpc::util::internal::json_text::append_uint64_as_string(out, start_unix_nano);
     out += R"(,"timeUnixNano":)";
-    json_text::append_uint64_as_string(out, now_unix_nano);
+    ::tinyrpc::util::internal::json_text::append_uint64_as_string(out, now_unix_nano);
 }
 
 // A Gauge or a Sum data point. A counter goes out as `asInt`, which is exact; a gauge goes out
@@ -135,7 +135,7 @@ inline void append_number_point(std::string& out, const Registry::Sample& sample
     append_timestamps(out, start_unix_nano, now_unix_nano);
     if (sample.type == Registry::Type::Counter) {
         out += R"(,"asInt":)";
-        json_text::append_uint64_as_string(out, sample.counter);
+        ::tinyrpc::util::internal::json_text::append_uint64_as_string(out, sample.counter);
     } else {
         out += R"(,"asDouble":)";
         append_double(out, sample.gauge);
@@ -154,7 +154,7 @@ inline void append_histogram_point(std::string& out, const Registry::Sample& sam
     append_attributes(out, sample);
     append_timestamps(out, start_unix_nano, now_unix_nano);
     out += R"(,"count":)";
-    json_text::append_uint64_as_string(out, sample.count);
+    ::tinyrpc::util::internal::json_text::append_uint64_as_string(out, sample.count);
     out += R"(,"sum":)";
     append_double(out, static_cast<double>(sample.sum_nanoseconds) / 1.0e9);
     out += R"(,"bucketCounts":[)";
@@ -162,7 +162,7 @@ inline void append_histogram_point(std::string& out, const Registry::Sample& sam
         if (index != 0) {
             out += ',';
         }
-        json_text::append_uint64_as_string(out, sample.buckets[index]);
+        ::tinyrpc::util::internal::json_text::append_uint64_as_string(out, sample.buckets[index]);
     }
     out += R"(],"explicitBounds":[)";
     for (std::size_t index = 0; index < kDefaultHistogramBounds.size(); ++index) {
@@ -210,10 +210,10 @@ inline std::string encode_otlp_metrics_json(const std::vector<Registry::Sample>&
             out += ',';
         }
         out += R"({"name":)";
-        json_text::append_quoted(out, sample.name);
+        ::tinyrpc::util::internal::json_text::append_quoted(out, sample.name);
         if (!sample.help.empty()) {
             out += R"(,"description":)";
-            json_text::append_quoted(out, sample.help);
+            ::tinyrpc::util::internal::json_text::append_quoted(out, sample.help);
         }
         switch (sample.type) {
             case Registry::Type::Counter:

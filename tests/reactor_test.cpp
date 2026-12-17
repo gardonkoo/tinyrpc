@@ -14,12 +14,12 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
-#include "tinyrpc/net/periodic_timer.hpp"
-#include "tinyrpc/net/reactor_io_driver.hpp"
+#include "tinyrpc/net/internal/periodic_timer.hpp"
+#include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #if !defined(TINYRPC_IO_IOCP)
-#include "tinyrpc/net/wakeup.hpp"
+#include "tinyrpc/net/internal/wakeup.hpp"
 #endif
 #include "tinyrpc/util/fd_guard.hpp"
 
@@ -30,7 +30,7 @@ using tinyrpc::EventHandler;
 using tinyrpc::EventMask;
 using tinyrpc::FdGuard;
 #if !defined(TINYRPC_IO_IOCP)
-using tinyrpc::Wakeup;
+using ::tinyrpc::net::internal::Wakeup;
 #endif
 
 bool wait_readable(int fd, int timeout_ms) {
@@ -134,7 +134,7 @@ public:
 private:
     DefaultReactor& reactor_;
     FdGuard socket_;
-    tinyrpc::IoDriverHolder driver_;
+    ::tinyrpc::net::internal::IoDriverHolder driver_;
     SocketTransport transport_;
 };
 
@@ -176,13 +176,13 @@ public:
 private:
     DefaultReactor& reactor_;
     FdGuard listener_;
-    tinyrpc::IoDriverHolder driver_;
+    ::tinyrpc::net::internal::IoDriverHolder driver_;
     std::vector<std::unique_ptr<EchoConnection>> connections_;
 };
 
 #if !defined(TINYRPC_IO_IOCP)
 TEST(WakeupTest, NotifyDrainsOnce) {
-    Wakeup wakeup;
+    ::tinyrpc::net::internal::Wakeup wakeup;
     EXPECT_FALSE(wakeup.valid());
     EXPECT_FALSE(wakeup.drain());
     wakeup.notify();  // no descriptor yet: a no-op
@@ -391,8 +391,8 @@ TEST(ReactorTest, PeriodicTimerFiresOnTheLoop) {
     DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     std::atomic<int> ticks{0};
-    tinyrpc::PeriodicTimer timer(reactor, 10,
-                                 [&ticks] { ticks.fetch_add(1, std::memory_order_relaxed); });
+    ::tinyrpc::net::internal::PeriodicTimer timer(
+        reactor, 10, [&ticks] { ticks.fetch_add(1, std::memory_order_relaxed); });
     ASSERT_TRUE(timer.valid());
     std::atomic<bool> finished{false};
     std::thread loop([&reactor, &finished] {

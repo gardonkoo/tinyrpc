@@ -12,8 +12,8 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
-#include "tinyrpc/util/blocking.hpp"
 #include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/internal/blocking.hpp"
 
 namespace {
 
@@ -198,7 +198,7 @@ TEST(RetryTest, DoesNotParkAThreadThatPromisedNotToBlock) {
     ScriptedRetry scripted;
     InterceptorChain chain;
     chain.add(make_retry_interceptor(three_attempts(), scripted.hooks()));
-    const tinyrpc::BlockingForbiddenScope no_blocking;
+    const ::tinyrpc::util::internal::BlockingForbiddenScope no_blocking;
 
     Scope scope;
     scope.metadata.idempotency_key = key_of(16, 'k');

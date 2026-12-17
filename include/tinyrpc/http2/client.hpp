@@ -17,10 +17,10 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
-#include "tinyrpc/http2/frame.hpp"
 #include "tinyrpc/http2/grpc.hpp"
-#include "tinyrpc/http2/headers.hpp"
-#include "tinyrpc/http2/hpack.hpp"
+#include "tinyrpc/http2/internal/frame.hpp"
+#include "tinyrpc/http2/internal/headers.hpp"
+#include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
@@ -96,7 +96,7 @@ public:
         FdGuard guard = std::move(*socket);
         const NativeSocket fd = guard.get();
         if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) != 0) {
-            if (!socket_error_would_block(last_socket_error())) {
+            if (!socket_error_would_block(::tinyrpc::net::internal::last_socket_error())) {
                 return ErrorCode::HTTP_CONNECTION_REFUSED;
             }
             const Clock::time_point deadline =
@@ -139,8 +139,8 @@ public:
 
         const Clock::time_point deadline =
             Clock::now() + std::chrono::milliseconds(options_.request_timeout_ms);
-        std::string greeting(CLIENT_PREFACE);
-        greeting += make_settings_frame(client_settings(), 0);
+        std::string greeting(::tinyrpc::http2::internal::CLIENT_PREFACE);
+        greeting += ::tinyrpc::http2::internal::make_settings_frame(client_settings(), 0);
         const Expected<void> sent = send_all(BufferView(greeting), deadline);
         if (!sent) {
             close();
@@ -188,8 +188,9 @@ public:
             {"content-type", std::string(GRPC_CONTENT_TYPE)},
             {"te", "trailers"},
         };
-        append_frame(wire, FrameType::Headers, FLAG_END_HEADERS, stream_id,
-                     encoder_.encode(headers));
+        ::tinyrpc::http2::internal::append_frame(
+            wire, ::tinyrpc::http2::internal::FrameType::Headers,
+            ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, encoder_.encode(headers));
         const Expected<void> head = send_all(BufferView(wire), deadline);
         if (!head) {
             close();
@@ -234,9 +235,11 @@ public:
         incoming_.clear();
         peer_ready_ = false;
         protocol_.clear();
-        peer_ = PeerSettings{};
-        conn_send_window_ = static_cast<std::int64_t>(DEFAULT_INITIAL_WINDOW_SIZE);
-        stream_send_window_ = static_cast<std::int64_t>(DEFAULT_INITIAL_WINDOW_SIZE);
+        peer_ = ::tinyrpc::http2::internal::PeerSettings{};
+        conn_send_window_ =
+            static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
+        stream_send_window_ =
+            static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
         next_stream_id_ = 1;
     }
 
@@ -252,9 +255,10 @@ private:
         // INITIAL_WINDOW_SIZE at the protocol default so a server's first DATA frame is never
         // larger than a window this side actually keeps.
         return {
-            {SETTING_ENABLE_PUSH, 0},
-            {SETTING_INITIAL_WINDOW_SIZE, DEFAULT_INITIAL_WINDOW_SIZE},
-            {SETTING_MAX_FRAME_SIZE, HTTP2_MAX_FRAME_SIZE},
+            {::tinyrpc::http2::internal::SETTING_ENABLE_PUSH, 0},
+            {::tinyrpc::http2::internal::SETTING_INITIAL_WINDOW_SIZE,
+             ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE},
+            {::tinyrpc::http2::internal::SETTING_MAX_FRAME_SIZE, HTTP2_MAX_FRAME_SIZE},
         };
     }
 
@@ -275,7 +279,7 @@ private:
             if (ready == 0) {
                 continue;  // the budget, not the wait, is what ends this
             }
-            if (socket_error_interrupted(last_socket_error())) {
+            if (socket_error_interrupted(::tinyrpc::net::internal::last_socket_error())) {
                 continue;
             }
             return false;
@@ -291,7 +295,7 @@ private:
                 offset += static_cast<std::size_t>(sent);
                 continue;
             }
-            const int send_error = sent < 0 ? last_socket_error() : 0;
+            const int send_error = sent < 0 ? ::tinyrpc::net::internal::last_socket_error() : 0;
             if (sent < 0 && socket_error_interrupted(send_error)) {
                 continue;
             }
@@ -334,8 +338,10 @@ private:
             const bool last = length >= pending.size();
             const BufferView part = pending.subview(0, length);
             std::string frame;
-            append_frame(frame, FrameType::Data, last ? FLAG_END_STREAM : 0, stream_id,
-                         part.as_string_view());
+            ::tinyrpc::http2::internal::append_frame(
+                frame, ::tinyrpc::http2::internal::FrameType::Data,
+                last ? ::tinyrpc::http2::internal::FLAG_END_STREAM : 0, stream_id,
+                part.as_string_view());
             const Expected<void> sent = send_all(BufferView(frame), deadline);
             if (!sent) {
                 return sent.error();
@@ -361,7 +367,7 @@ private:
             if (received == 0) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
-            const int read_error = last_socket_error();
+            const int read_error = ::tinyrpc::net::internal::last_socket_error();
             if (socket_error_interrupted(read_error)) {
                 continue;
             }
@@ -372,23 +378,24 @@ private:
         }
         for (;;) {
             const BufferView pending = incoming_.view();
-            if (pending.size() < FRAME_HEADER_SIZE) {
+            if (pending.size() < ::tinyrpc::http2::internal::FRAME_HEADER_SIZE) {
                 return make_ok();
             }
-            const auto parsed = parse_frame_header(pending);
+            const auto parsed = ::tinyrpc::http2::internal::parse_frame_header(pending);
             if (!parsed.has_value()) {
                 return ErrorCode::HTTP2_MALFORMED_FRAME;
             }
-            const FrameHeader frame = parsed.value();
+            const ::tinyrpc::http2::internal::FrameHeader frame = parsed.value();
             if (frame.length > peer_.max_frame_size) {
                 return ErrorCode::HTTP2_MALFORMED_FRAME;
             }
-            if (pending.size() < FRAME_HEADER_SIZE + frame.length) {
+            if (pending.size() < ::tinyrpc::http2::internal::FRAME_HEADER_SIZE + frame.length) {
                 return make_ok();
             }
-            const BufferView payload = pending.subview(FRAME_HEADER_SIZE, frame.length);
+            const BufferView payload =
+                pending.subview(::tinyrpc::http2::internal::FRAME_HEADER_SIZE, frame.length);
             const Expected<void> handled = handle_frame(frame, payload, deadline);
-            incoming_.consume(FRAME_HEADER_SIZE + frame.length);
+            incoming_.consume(::tinyrpc::http2::internal::FRAME_HEADER_SIZE + frame.length);
             if (!handled) {
                 return handled.error();
             }
@@ -408,24 +415,24 @@ private:
         return make_ok();
     }
 
-    Expected<void> handle_frame(const FrameHeader& frame, BufferView payload,
-                                Clock::time_point deadline) {
+    Expected<void> handle_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
+                                BufferView payload, Clock::time_point deadline) {
         switch (frame.type) {
-            case FrameType::Settings:
+            case ::tinyrpc::http2::internal::FrameType::Settings:
                 return handle_settings(frame, payload);
-            case FrameType::Ping:
+            case ::tinyrpc::http2::internal::FrameType::Ping:
                 return handle_ping(frame, payload, deadline);
-            case FrameType::Headers:
+            case ::tinyrpc::http2::internal::FrameType::Headers:
                 return handle_headers_frame(frame, payload);
-            case FrameType::Continuation:
+            case ::tinyrpc::http2::internal::FrameType::Continuation:
                 // This client never asks for a fragmented response header block: it sends no
                 // SETTINGS_MAX_FRAME_SIZE large enough to need one, and a server that splits
                 // anyway is answered by refusing the frame rather than by reassembling it.
                 return ErrorCode::HTTP2_PROTOCOL_ERROR;
-            case FrameType::Data:
+            case ::tinyrpc::http2::internal::FrameType::Data:
                 return handle_data(frame, payload);
-            case FrameType::WindowUpdate: {
-                const auto increment = parse_window_update(payload);
+            case ::tinyrpc::http2::internal::FrameType::WindowUpdate: {
+                const auto increment = ::tinyrpc::http2::internal::parse_window_update(payload);
                 if (!increment.has_value()) {
                     return ErrorCode::HTTP2_PROTOCOL_ERROR;
                 }
@@ -437,22 +444,22 @@ private:
                 }
                 return make_ok();
             }
-            case FrameType::RstStream: {
-                const auto error = parse_rst_stream(payload);
+            case ::tinyrpc::http2::internal::FrameType::RstStream: {
+                const auto error = ::tinyrpc::http2::internal::parse_rst_stream(payload);
                 if (!error.has_value()) {
                     return ErrorCode::HTTP2_MALFORMED_FRAME;
                 }
                 reply_finished_ = true;
                 reply_.status = GrpcStatus::Unavailable;
                 reply_.status_message = "stream reset by the peer";
-                if (error.value() == FrameError::Cancel) {
+                if (error.value() == ::tinyrpc::http2::internal::FrameError::Cancel) {
                     reply_.status = GrpcStatus::Cancelled;
                 }
                 return make_ok();
             }
-            case FrameType::GoAway:
+            case ::tinyrpc::http2::internal::FrameType::GoAway:
                 return ErrorCode::CONNECTION_CLOSED;
-            case FrameType::PushPromise:
+            case ::tinyrpc::http2::internal::FrameType::PushPromise:
                 // A promise to a client that advertised ENABLE_PUSH=0 is a protocol error, and
                 // this client has nowhere to receive one anyway.
                 return ErrorCode::HTTP2_PROTOCOL_ERROR;
@@ -462,38 +469,40 @@ private:
         }
     }
 
-    Expected<void> handle_settings(const FrameHeader& frame, BufferView payload) {
+    Expected<void> handle_settings(const ::tinyrpc::http2::internal::FrameHeader& frame,
+                                   BufferView payload) {
         if (frame.stream_id != 0) {
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
         }
-        if (has_flag(frame, FLAG_ACK)) {
+        if (::tinyrpc::http2::internal::has_flag(frame, ::tinyrpc::http2::internal::FLAG_ACK)) {
             return payload.empty() ? make_ok() : ErrorCode::HTTP2_MALFORMED_FRAME;
         }
-        const Expected<void> applied = apply_settings(payload, peer_);
+        const Expected<void> applied = ::tinyrpc::http2::internal::apply_settings(payload, peer_);
         if (!applied) {
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
         }
         peer_ready_ = true;
-        const std::string ack = make_settings_ack();
+        const std::string ack = ::tinyrpc::http2::internal::make_settings_ack();
         return send_all(BufferView(ack), Clock::now() + std::chrono::milliseconds(1000));
     }
 
-    Expected<void> handle_ping(const FrameHeader& frame, BufferView payload,
-                               Clock::time_point deadline) {
+    Expected<void> handle_ping(const ::tinyrpc::http2::internal::FrameHeader& frame,
+                               BufferView payload, Clock::time_point deadline) {
         if (payload.size() != 8) {
             return ErrorCode::HTTP2_MALFORMED_FRAME;
         }
-        if (has_flag(frame, FLAG_ACK)) {
+        if (::tinyrpc::http2::internal::has_flag(frame, ::tinyrpc::http2::internal::FLAG_ACK)) {
             return make_ok();
         }
         std::array<std::uint8_t, 8> echoed{};
         std::memcpy(echoed.data(), payload.data(), echoed.size());
-        const std::string ack = make_ping(true, echoed);
+        const std::string ack = ::tinyrpc::http2::internal::make_ping(true, echoed);
         return send_all(BufferView(ack), deadline);
     }
 
-    Expected<void> handle_headers_frame(const FrameHeader& frame, BufferView payload) {
-        const auto fragment = header_fragment(frame, payload);
+    Expected<void> handle_headers_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
+                                        BufferView payload) {
+        const auto fragment = ::tinyrpc::http2::internal::header_fragment(frame, payload);
         if (!fragment.has_value()) {
             return ErrorCode::HTTP2_MALFORMED_FRAME;
         }
@@ -503,7 +512,8 @@ private:
         }
         // One HEADERS frame per block, because that is what a server that respects our
         // SETTINGS_MAX_FRAME_SIZE sends: END_HEADERS is always set here.
-        if (!has_flag(frame, FLAG_END_HEADERS)) {
+        if (!::tinyrpc::http2::internal::has_flag(frame,
+                                                  ::tinyrpc::http2::internal::FLAG_END_HEADERS)) {
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
         }
         // The first block on a stream is the response head and has to carry `:status`; a block
@@ -533,7 +543,7 @@ private:
                 reply_.status_message = field.value;
                 continue;
             }
-            if (is_pseudo_header(field.name)) {
+            if (::tinyrpc::http2::internal::is_pseudo_header(field.name)) {
                 return ErrorCode::HTTP2_PROTOCOL_ERROR;
             }
             if (head_block) {
@@ -544,15 +554,18 @@ private:
         if (head_block && !saw_status) {
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
         }
-        if (has_flag(frame, FLAG_END_STREAM)) {
+        if (::tinyrpc::http2::internal::has_flag(frame,
+                                                 ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
             reply_finished_ = true;
         }
         return make_ok();
     }
 
-    Expected<void> handle_data(const FrameHeader& frame, BufferView payload) {
+    Expected<void> handle_data(const ::tinyrpc::http2::internal::FrameHeader& frame,
+                               BufferView payload) {
         if (payload.empty()) {
-            if (has_flag(frame, FLAG_END_STREAM)) {
+            if (::tinyrpc::http2::internal::has_flag(frame,
+                                                     ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
                 reply_finished_ = true;
             }
             return make_ok();
@@ -568,14 +581,17 @@ private:
         // Return the window at once: this client hands every byte to the caller's message, so
         // there is nothing it could hold back.
         std::string credit;
-        credit += make_window_update(frame.stream_id, static_cast<std::uint32_t>(payload.size()));
-        credit += make_window_update(0, static_cast<std::uint32_t>(payload.size()));
+        credit += ::tinyrpc::http2::internal::make_window_update(
+            frame.stream_id, static_cast<std::uint32_t>(payload.size()));
+        credit += ::tinyrpc::http2::internal::make_window_update(
+            0, static_cast<std::uint32_t>(payload.size()));
         const Expected<void> sent =
             send_all(BufferView(credit), Clock::now() + std::chrono::milliseconds(1000));
         if (!sent) {
             send_error_ = sent.error();
         }
-        if (has_flag(frame, FLAG_END_STREAM)) {
+        if (::tinyrpc::http2::internal::has_flag(frame,
+                                                 ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
             reply_finished_ = true;
         }
         return make_ok();
@@ -602,15 +618,17 @@ private:
     std::shared_ptr<tls::Context> tls_context_;
     std::unique_ptr<Transport> transport_;
     Buffer incoming_;
-    HpackEncoder encoder_;
-    HpackDecoder decoder_;
-    PeerSettings peer_;
+    ::tinyrpc::http2::internal::HpackEncoder encoder_;
+    ::tinyrpc::http2::internal::HpackDecoder decoder_;
+    ::tinyrpc::http2::internal::PeerSettings peer_;
     CallResult reply_;
     std::string reply_body_;
     std::string authority_;
     std::string protocol_;
-    std::int64_t conn_send_window_ = static_cast<std::int64_t>(DEFAULT_INITIAL_WINDOW_SIZE);
-    std::int64_t stream_send_window_ = static_cast<std::int64_t>(DEFAULT_INITIAL_WINDOW_SIZE);
+    std::int64_t conn_send_window_ =
+        static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
+    std::int64_t stream_send_window_ =
+        static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
     std::uint32_t next_stream_id_ = 1;
     ErrorCode send_error_ = ErrorCode::OK;
     bool peer_ready_ = false;

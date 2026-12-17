@@ -1,4 +1,4 @@
-#include "tinyrpc/codec/varint.hpp"
+#include "tinyrpc/codec/internal/varint.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/idl/binary_codec.hpp"
@@ -254,8 +254,8 @@ TEST(IdlCodecTest, SkipsUnknownFields) {
 
     Buffer extended;
     extended.append(encoded.view());
-    tinyrpc::codec::append_varint((500ULL << 3U) | 0U, extended);
-    tinyrpc::codec::append_varint(1234, extended);
+    ::tinyrpc::codec::internal::append_varint((500ULL << 3U) | 0U, extended);
+    ::tinyrpc::codec::internal::append_varint(1234, extended);
 
     DynamicMessage decoded(&all_types_descriptor());
     const auto result = decode_message(extended.view(), decoded);

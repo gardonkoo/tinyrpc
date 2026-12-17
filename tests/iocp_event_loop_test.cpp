@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "tinyrpc/net/io_backend.hpp"
+#include "tinyrpc/net/internal/io_backend.hpp"
 
 #if defined(TINYRPC_IO_IOCP)
 
@@ -11,25 +11,25 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#include "tinyrpc/net/winsock_headers.hpp"
+#include "tinyrpc/net/internal/winsock_headers.hpp"
 
 #include "tinyrpc/error_code.hpp"
-#include "tinyrpc/net/iocp_driver.hpp"
-#include "tinyrpc/net/iocp_event_loop.hpp"
+#include "tinyrpc/net/internal/iocp_driver.hpp"
+#include "tinyrpc/net/internal/iocp_event_loop.hpp"
+#include "tinyrpc/net/internal/winsock.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
-#include "tinyrpc/net/winsock.hpp"
 
 namespace {
 
 using tinyrpc::ErrorCode;
-using tinyrpc::IocpCompletionDriver;
-using tinyrpc::IocpEventLoop;
-using tinyrpc::IoRequest;
 using tinyrpc::SocketHandle;
+using ::tinyrpc::net::internal::IocpCompletionDriver;
+using ::tinyrpc::net::internal::IocpEventLoop;
+using ::tinyrpc::net::internal::IoRequest;
 
 class RunningLoop {
 public:
-    explicit RunningLoop(tinyrpc::EventLoop& loop)
+    explicit RunningLoop(::tinyrpc::net::internal::EventLoop& loop)
         : loop_(loop), thread_([&loop] { (void)loop.run(); }) {}
 
     ~RunningLoop() { stop_and_join(); }
@@ -45,26 +45,29 @@ public:
     }
 
 private:
-    tinyrpc::EventLoop& loop_;
+    ::tinyrpc::net::internal::EventLoop& loop_;
     std::thread thread_;
 };
 
 TEST(IocpEventLoopTest, OpensIdempotentlyAndRejectsInvalidRequests) {
-    EXPECT_EQ(tinyrpc::default_io_backend(), tinyrpc::IoBackend::Iocp);
+    EXPECT_EQ(::tinyrpc::net::internal::default_io_backend(),
+              ::tinyrpc::net::internal::IoBackend::Iocp);
 
-    IocpEventLoop loop;
+    ::tinyrpc::net::internal::IocpEventLoop loop;
     EXPECT_EQ(loop.run().error(), ErrorCode::INVALID_ARGUMENT);
     ASSERT_TRUE(loop.open().has_value());
     ASSERT_NE(loop.native_handle(), nullptr);
     EXPECT_TRUE(loop.open().has_value());
-    EXPECT_EQ(loop.schedule_after(std::chrono::milliseconds(0), [] {}), tinyrpc::INVALID_TIMER_ID);
-    EXPECT_EQ(loop.schedule_after(std::chrono::milliseconds(1), {}), tinyrpc::INVALID_TIMER_ID);
-    loop.cancel_timer(tinyrpc::INVALID_TIMER_ID);
+    EXPECT_EQ(loop.schedule_after(std::chrono::milliseconds(0), [] {}),
+              ::tinyrpc::net::internal::INVALID_TIMER_ID);
+    EXPECT_EQ(loop.schedule_after(std::chrono::milliseconds(1), {}),
+              ::tinyrpc::net::internal::INVALID_TIMER_ID);
+    loop.cancel_timer(::tinyrpc::net::internal::INVALID_TIMER_ID);
     loop.cancel_timer(12345);
 }
 
 TEST(IocpEventLoopTest, PostRunsOnLoopThreadAndStopWakes) {
-    IocpEventLoop loop;
+    ::tinyrpc::net::internal::IocpEventLoop loop;
     ASSERT_TRUE(loop.open().has_value());
 
     std::promise<bool> done;
@@ -81,7 +84,7 @@ TEST(IocpEventLoopTest, PostRunsOnLoopThreadAndStopWakes) {
 }
 
 TEST(IocpEventLoopTest, TimersFireInOrderAndCanBeCancelled) {
-    IocpEventLoop loop;
+    ::tinyrpc::net::internal::IocpEventLoop loop;
     ASSERT_TRUE(loop.open().has_value());
 
     std::vector<int> fired;
@@ -97,14 +100,14 @@ TEST(IocpEventLoopTest, TimersFireInOrderAndCanBeCancelled) {
         });
     const auto cancelled =
         loop.schedule_after(std::chrono::milliseconds(120), [&fired] { fired.push_back(99); });
-    ASSERT_NE(first, tinyrpc::INVALID_TIMER_ID);
-    ASSERT_NE(second, tinyrpc::INVALID_TIMER_ID);
-    ASSERT_NE(cancelled, tinyrpc::INVALID_TIMER_ID);
+    ASSERT_NE(first, ::tinyrpc::net::internal::INVALID_TIMER_ID);
+    ASSERT_NE(second, ::tinyrpc::net::internal::INVALID_TIMER_ID);
+    ASSERT_NE(cancelled, ::tinyrpc::net::internal::INVALID_TIMER_ID);
     loop.cancel_timer(cancelled);
 
     const auto stopper =
         loop.schedule_after(std::chrono::milliseconds(400), [&loop] { loop.stop(); });
-    ASSERT_NE(stopper, tinyrpc::INVALID_TIMER_ID);
+    ASSERT_NE(stopper, ::tinyrpc::net::internal::INVALID_TIMER_ID);
 
     ASSERT_TRUE(loop.run().has_value());
     EXPECT_FALSE(loop.running());
@@ -113,12 +116,12 @@ TEST(IocpEventLoopTest, TimersFireInOrderAndCanBeCancelled) {
 }
 
 TEST(IocpDriverTest, RejectsInvalidStarts) {
-    IocpEventLoop loop;
+    ::tinyrpc::net::internal::IocpEventLoop loop;
     ASSERT_TRUE(loop.open().has_value());
-    IocpCompletionDriver driver(loop);
+    ::tinyrpc::net::internal::IocpCompletionDriver driver(loop);
 
     SocketHandle invalid;
-    IoRequest request;
+    ::tinyrpc::net::internal::IoRequest request;
     EXPECT_EQ(driver.attach(invalid).error(), ErrorCode::INVALID_ARGUMENT);
     EXPECT_EQ(driver.start_read(invalid, nullptr, 0, request).error(), ErrorCode::INVALID_ARGUMENT);
     EXPECT_EQ(driver.start_write(invalid, nullptr, 0, request).error(),
@@ -131,11 +134,11 @@ TEST(IocpDriverTest, RejectsInvalidStarts) {
 }
 
 TEST(IocpDriverTest, ReadsAndWritesLoopbackSocketsThroughCompletionPort) {
-    ASSERT_TRUE(tinyrpc::ensure_winsock().has_value());
+    ASSERT_TRUE(::tinyrpc::net::internal::ensure_winsock().has_value());
 
-    IocpEventLoop loop;
+    ::tinyrpc::net::internal::IocpEventLoop loop;
     ASSERT_TRUE(loop.open().has_value());
-    IocpCompletionDriver driver(loop);
+    ::tinyrpc::net::internal::IocpCompletionDriver driver(loop);
 
     const SOCKET listener_raw =
         ::WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED);
@@ -175,12 +178,14 @@ TEST(IocpDriverTest, ReadsAndWritesLoopbackSocketsThroughCompletionPort) {
 
     std::promise<std::pair<std::uint32_t, ErrorCode>> write_done;
     std::promise<std::pair<std::uint32_t, ErrorCode>> read_done;
-    IoRequest write_request([&write_done](std::uint32_t bytes, ErrorCode error) {
-        write_done.set_value({bytes, error});
-    });
-    IoRequest read_request([&read_done](std::uint32_t bytes, ErrorCode error) {
-        read_done.set_value({bytes, error});
-    });
+    ::tinyrpc::net::internal::IoRequest write_request(
+        [&write_done](std::uint32_t bytes, ErrorCode error) {
+            write_done.set_value({bytes, error});
+        });
+    ::tinyrpc::net::internal::IoRequest read_request(
+        [&read_done](std::uint32_t bytes, ErrorCode error) {
+            read_done.set_value({bytes, error});
+        });
 
     ASSERT_TRUE(
         driver.start_read(accepted, &received[0], received.size(), read_request).has_value());
@@ -217,7 +222,8 @@ TEST(IocpDriverTest, ReadsAndWritesLoopbackSocketsThroughCompletionPort) {
 namespace {
 
 TEST(IocpEventLoopTest, BackendIsNotSelectedOnPosix) {
-    EXPECT_NE(tinyrpc::default_io_backend(), tinyrpc::IoBackend::Iocp);
+    EXPECT_NE(::tinyrpc::net::internal::default_io_backend(),
+              ::tinyrpc::net::internal::IoBackend::Iocp);
 }
 
 }  // namespace

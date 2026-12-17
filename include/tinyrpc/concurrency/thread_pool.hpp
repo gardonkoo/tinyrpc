@@ -15,7 +15,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
-#include "tinyrpc/util/mpsc_queue.hpp"
+#include "tinyrpc/util/internal/mpsc_queue.hpp"
 
 namespace tinyrpc {
 
@@ -211,7 +211,7 @@ private:
     }
 
     Options options_;
-    MpscQueue<std::function<void()>> queue_;
+    ::tinyrpc::util::internal::MpscQueue<std::function<void()>> queue_;
     std::atomic<bool> running_{false};
     bool stopping_ = false;    // guarded by mutex_
     std::size_t workers_ = 0;  // guarded by mutex_
