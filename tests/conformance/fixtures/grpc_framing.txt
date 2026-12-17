@@ -1,0 +1,32 @@
+# gRPC framing, status mapping and trailer conformance vectors.
+# Format and operations are defined in README.md in this directory.
+# These vectors cover only the implemented unary/message-prefix baseline.
+encode_message_hello | grpc_encode_message | text:hello | hex:000000000568656c6c6f
+encode_message_empty | grpc_encode_message | hex: | hex:0000000000
+prefix_decode_uncompressed | grpc_prefix_decode | hex:00000000036869 | ok;compressed=0;length=3
+prefix_decode_compressed_refused | grpc_prefix_decode | hex:01000000056869 | GRPC_INVALID_MESSAGE
+prefix_decode_truncated | grpc_prefix_decode | hex:00000000 | TRUNCATED
+prefix_decode_over_limit | grpc_prefix_decode | hex:0000400001 | LIMIT_EXCEEDED
+prefix_decode_at_limit | grpc_prefix_decode | hex:0000400000 | ok;compressed=0;length=4194304
+prefix_peek_ignores_compressed_flag | grpc_prefix_peek | hex:0100000005 | 5
+prefix_peek_truncated | grpc_prefix_peek | hex:000000 | TRUNCATED
+status_name_ok | grpc_status_name | 0 | OK
+status_name_resource_exhausted | grpc_status_name | 8 | RESOURCE_EXHAUSTED
+status_name_unimplemented | grpc_status_name | 12 | UNIMPLEMENTED
+status_name_unknown_number | grpc_status_name | 99 | UNKNOWN
+status_from_error_ok | grpc_status_from_error | OK | OK
+status_from_error_invalid_argument | grpc_status_from_error | INVALID_ARGUMENT | INVALID_ARGUMENT
+status_from_error_truncated | grpc_status_from_error | TRUNCATED | INVALID_ARGUMENT
+status_from_error_service_not_found | grpc_status_from_error | SERVICE_NOT_FOUND | NOT_FOUND
+status_from_error_already_exists | grpc_status_from_error | ALREADY_EXISTS | ALREADY_EXISTS
+status_from_error_unauthenticated | grpc_status_from_error | UNAUTHENTICATED | UNAUTHENTICATED
+status_from_error_permission_denied | grpc_status_from_error | PERMISSION_DENIED | PERMISSION_DENIED
+status_from_error_limit_exceeded | grpc_status_from_error | LIMIT_EXCEEDED | RESOURCE_EXHAUSTED
+status_from_error_deadline_exceeded | grpc_status_from_error | DEADLINE_EXCEEDED | DEADLINE_EXCEEDED
+status_from_error_rpc_cancelled | grpc_status_from_error | RPC_CANCELLED | CANCELLED
+status_from_error_no_available_backend | grpc_status_from_error | NO_AVAILABLE_BACKEND | UNAVAILABLE
+status_from_error_not_supported | grpc_status_from_error | NOT_SUPPORTED | UNIMPLEMENTED
+status_from_error_internal_default | grpc_status_from_error | INTERNAL_ERROR | INTERNAL
+trailers_status_and_message | grpc_trailers | status=7;message=denied | grpc-status=7;grpc-message=denied
+trailers_status_only | grpc_trailers | status=14;message=text: | grpc-status=14
+trailers_sanitizes_control_bytes | grpc_trailers | status=3;message=text:bad\nline\x01 | grpc-status=3;grpc-message=bad?line?

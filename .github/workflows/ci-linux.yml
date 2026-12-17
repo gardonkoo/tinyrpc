@@ -124,7 +124,7 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release \
               -DTINYRPC_BUILD_TESTS=ON \
               -DTINYRPC_BUILD_IDLC=OFF
-            cmake --build build/solaris --target tinyrpc_tests tinyrpc_conformance
+            cmake --build build/solaris --target tinyrpc_tests tinyrpc_conformance tinyrpc_umbrella_consumer
             ctest --test-dir build/solaris --output-on-failure --parallel "$(psrinfo | wc -l)"
 
   ubuntu-22-04:
@@ -192,13 +192,14 @@ jobs:
             -DTINYRPC_HEADER_ONLY=ON \
             -DTINYRPC_BUILD_TESTS=ON \
             -DTINYRPC_BUILD_IDLC=OFF
-      - name: Build the two targets that prove the mode
+      - name: Build the targets that prove the mode
         run: |
           cmake --build build/header-only -j "$(nproc)" \
-            --target tinyrpc_header_only_link tinyrpc_conformance
+            --target tinyrpc_header_only_link tinyrpc_conformance tinyrpc_umbrella_consumer
       - name: Test
         run: |
           ctest --test-dir build/header-only --output-on-failure -R 'HeaderOnlyLinkTest'
           ./build/header-only/tests/tinyrpc_conformance
+          ./build/header-only/tests/tinyrpc_umbrella_consumer
       - name: Report what each header costs to include
         run: bash scripts/compile_cost.sh

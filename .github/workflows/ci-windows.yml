@@ -39,7 +39,7 @@ jobs:
             -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
       - name: Build core and tests
         shell: pwsh
-        run: cmake --build build/msvc --config Release --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel
+        run: cmake --build build/msvc --config Release --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke tinyrpc_umbrella_consumer --parallel
       - name: Test full gtest suite, platform layer and Windows smoke
         shell: pwsh
         run: |
@@ -78,7 +78,7 @@ jobs:
             -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF \
             -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
       - name: Build core and tests
-        run: cmake --build build/mingw --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel
+        run: cmake --build build/mingw --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke tinyrpc_umbrella_consumer --parallel
       - name: Test full gtest suite, platform layer and Windows smoke
         run: ctest --test-dir build/mingw --output-on-failure --parallel "$(nproc 2>/dev/null || echo 2)" -E "_NOT_BUILT$"
 

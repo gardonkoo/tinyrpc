@@ -264,10 +264,15 @@ than adding a parallel server stack:
 - Internal headers/types and their layout are not a cross-language ABI; non-C++
   interoperability is through the IDL/wire contract and fixtures, not by linking or
   mirroring C++ internal structures.
-- The shared conformance fixture work (Commit 6 of issue #108) records byte-level and
-  behavioral vectors for both directions: valid and invalid frames, PING/version/feature
-  negotiation, request correlation/cancel/stream limits, metadata/compression boundaries,
-  status/error mappings, HTTP/1.x methods/framing/chunked/trailers/redirects/interim
-  responses/Upgrade, HTTP/2 stream/header/flow-control/GOAWAY behavior, gRPC unary and
-  trailer-only cases, and reserved-profile negative cases for Thrift. Fixtures are shared
-  across languages/tests and must not depend on tinyrpc internal namespaces.
+- Shared, language-independent fixtures live in `tests/conformance/fixtures/`.
+  `README.md` there defines the line format and operations; `native_v1.txt` records
+  implemented v1 frame, PING, negotiation, window-credit and negative vectors;
+  `grpc_framing.txt` records prefix/status/trailer vectors; `http1_baseline.txt` records
+  the currently implemented HTTP/1 parser baseline. `tests/conformance_fixture_test.cpp`
+  drives them through public headers only, and `tests/umbrella_consumer_test.cpp` checks
+  that `<tinyrpc/tinyrpc.hpp>` alone reaches and links the public modules.
+- Fixtures describe implemented behavior. Vectors for future methods, chunked framing,
+  redirects, interim responses, Upgrade, HTTP/2 stream behaviors, gRPC streaming and the
+  reserved Thrift profile are added in the issue that implements each capability; a
+  fixture for unimplemented wire behavior is not committed in advance. Fixtures are
+  shared across languages/tests and must not depend on tinyrpc internal namespaces.

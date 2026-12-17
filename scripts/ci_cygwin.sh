@@ -75,7 +75,7 @@ cmake -S . -B "${build_dir}" \
     -DTINYRPC_ENABLE_TLS=OFF \
     "${launcher_args[@]}"
 
-targets=(tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke)
+targets=(tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke tinyrpc_umbrella_consumer)
 if [ "${header_only}" = "OFF" ]; then
     targets=(tinyrpc "${targets[@]}")
 fi
