@@ -3,7 +3,8 @@
 What a version number promises, which parts of the tree that promise covers, and how a
 release is cut. The numbers live in
 [`include/tinyrpc/version.hpp`](../include/tinyrpc/version.hpp); this document is the
-rule those numbers follow.
+rule those numbers follow. The stability tiers, directory/namespace boundary and API
+conventions are defined in [`public_api.md`](public_api.md).
 
 ## Where the version is written down
 
@@ -53,10 +54,14 @@ or `MINOR` release is expected to talk to an older peer without any change.
 Public, and covered by the versioning rules:
 
 - The public entry point `<tinyrpc/tinyrpc.hpp>` and the headers marked `public` in
-  [`cmake/headers.txt`](../cmake/headers.txt), except `tinyrpc::detail` and headers listed
-  as `internal` or marked internal in their own comment. The manifest drives installation,
-  standalone-header checks and packaging tests; internal headers are shipped only because
-  public templates and header-only mode need them and are not stable API.
+  [`cmake/headers.txt`](../cmake/headers.txt), with the stability tiers and directory
+  rules defined in [`public_api.md`](public_api.md). The manifest drives installation,
+  standalone-header checks and packaging tests; headers marked `internal` and anything
+  under `internal/` or `detail/` are shipped only because public templates and
+  header-only mode need them and are not stable API.
+- Extension SPI interfaces only when they are explicitly designated as SPI and documented
+  with their lifecycle, threading and capability rules; an abstract class or virtual
+  method is not an SPI commitment by itself.
 - The `idlc` command line flags, and the shape of what it generates (header path
   arguments, the names `<Service>Client`, `<Service>`, `<Service>Dispatcher`).
 - Configuration keys documented in [`config_spec.md`](config_spec.md), including their
@@ -72,8 +77,18 @@ Public, and covered by the versioning rules:
 Not covered:
 
 - Anything under `tests/`, `bench/`, `fuzz/`, `examples/`, `scripts/`.
-- The layout of internal headers, and every symbol in `tinyrpc::detail`.
+- The layout, paths, namespaces and symbols of internal headers under `internal/` or
+  `detail/`, every symbol in `tinyrpc::internal` or `tinyrpc::detail`, and the internal
+  C ABI in `include/tinyrpc/net/tls/internal/provider_abi.h`.
+- Third-party TLS backend extensions; TLS support is limited to the OpenSSL and mbedTLS
+  adapters selected by `TINYRPC_TLS_BACKENDS`.
 - Numbers in logs and in metric label values (label *keys* are covered).
+
+Compatibility is source-level, not a C++ binary ABI promise: rebuilding against matching
+headers and archives is required when the compiler, standard library, build flags,
+feature macros or delivery mode change. The two delivery modes (`TINYRPC_HEADER_ONLY`
+and the compiled core) are mutually exclusive and must not be mixed in one process; see
+[`public_api.md`](public_api.md#build-modes-feature-macros-and-packages).
 
 ## Deprecation
 
