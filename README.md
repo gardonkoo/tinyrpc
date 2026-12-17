@@ -138,6 +138,8 @@ vcpkg/                  overlay port with compression and tls features
 | [docs/public_api.md](docs/public_api.md) | Public entry point, header/namespace boundary, stability tiers, API conventions and compatibility rules |
 | [docs/extensibility.md](docs/extensibility.md) | Public extension SPI contracts, gRPC/Thrift protocol-adapter boundary and integration checklist |
 | [docs/codec_spec.md](docs/codec_spec.md) | Frame header layout, varint and ZigZag encoding, message limits, validation checkpoints and illegal-input handling |
+| [docs/wire_protocol.md](docs/wire_protocol.md) | Native wire semantics, protocol-neutral session model, gRPC/Thrift mapping and fixture contract |
+| [docs/http_protocol.md](docs/http_protocol.md) | HTTP/1.x methods, framing, chunked/trailers, redirects, HTTP/2/gRPC profile and current gap matrix |
 | [docs/config_spec.md](docs/config_spec.md) | Static INI keys and HTTP dynamic config keys, defaults, ranges and read-only parameters |
 | [docs/security.md](docs/security.md) | Boundary checkpoints, enforced upper bounds, DoS surface and mitigations, known gaps |
 | [docs/http_admin_api.md](docs/http_admin_api.md) | Admin HTTP routes, metrics and status codes |

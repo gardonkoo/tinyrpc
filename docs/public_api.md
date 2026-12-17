@@ -202,7 +202,8 @@ mechanics. The public-API-specific consequences are:
 - **Wire protocol is versioned separately:** framework version numbers do not imply a
   wire-format change. `RPC_PROTOCOL_VERSION` and `RPC_FRAME_VERSION` in `constants.hpp`
   are the protocol versions; peers negotiate a version range and feature bits on
-  connect. See [`codec_spec.md`](codec_spec.md) and
+  connect. See [`codec_spec.md`](codec_spec.md), [`wire_protocol.md`](wire_protocol.md),
+  [`http_protocol.md`](http_protocol.md) and
   [`multiplexing_and_interceptors.md`](multiplexing_and_interceptors.md).
 - **Covered non-header contracts:** `idlc` flags and generated shapes, documented
   configuration keys and ranges, admin HTTP routes/payloads, metric and span names, and

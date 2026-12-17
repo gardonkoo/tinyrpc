@@ -47,7 +47,9 @@ and `RPC_FRAME_VERSION` in `constants.hpp` describe what goes over the socket an
 only bumped when the bytes change; a framework `MAJOR` bump does not imply a protocol
 change, and a protocol change that both sides can negotiate stays within the same frame
 version. Peers negotiate a version range and a feature bit set on connect, so a `PATCH`
-or `MINOR` release is expected to talk to an older peer without any change.
+or `MINOR` release is expected to talk to an older peer without any change. The native
+session contract, HTTP/gRPC profiles and adapter boundaries are defined in
+[`wire_protocol.md`](wire_protocol.md) and [`http_protocol.md`](http_protocol.md).
 
 ## What the promise covers
 

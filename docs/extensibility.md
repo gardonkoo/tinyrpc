@@ -49,7 +49,7 @@ All SPIs in this document share these rules:
 | Interceptors and retry | `Interceptor`, `InterceptorChain`, `CallContext`, `Next`; `RetryPolicy`, `RetryHooks`, `RetryBudget` (`rpc/interceptor.hpp`, `rpc/retry.hpp`) | `RpcChannel::set_interceptors`, `RpcServer::Options::interceptors`, client retry interceptor | Shipped |
 | Observability sinks | `trace::Exporter`, `trace::Sampler` (`trace/exporter.hpp`, `trace/sampler.hpp`); `audit::Sink` (`audit/audit_log.hpp`) | `set_trace_pipeline`, server options, `make_audit_interceptor`, `audit::fan_out` | Shipped; admin audit implementation is #118 |
 | IDL and streaming | `idl::Schema`, `idl::Descriptor` types, `idl::DynamicMessage`, `idl::MessageStream` (`idl/*.hpp`), `idlc` generated shape | Consumer code and generators generated from IDL/schema | Shipped |
-| Protocol adapters | Protocol-neutral session contract; gRPC and Thrift adapter contracts | Adapter above `Transport`/session; exact wire/HTTP contract is defined in `docs/http_protocol.md` and `docs/wire_protocol.md` | gRPC base shipped (`http2/grpc.hpp`, `rpc/grpc_bridge.hpp`); Thrift contract reserved, not shipped |
+| Protocol adapters | Protocol-neutral session contract; gRPC and Thrift adapter contracts | Adapter above `Transport`/session; exact wire/HTTP contract is defined in [http_protocol.md](http_protocol.md) and [wire_protocol.md](wire_protocol.md) | gRPC base shipped (`http2/grpc.hpp`, `rpc/grpc_bridge.hpp`); Thrift contract reserved, not shipped |
 | TLS providers | `tls::Context`, `tls::Session` are public consumer/transport API | `TINYRPC_ENABLE_TLS` and `TINYRPC_TLS_BACKENDS=both\|openssl\|mbedtls` | **Not an extension SPI**; OpenSSL and mbedTLS only |
 
 ## 3. Transport SPI
@@ -328,8 +328,8 @@ Existing coverage: `tests/metrics_registry_test.cpp`, `tests/otlp_metrics_test.c
 - `idlc` output shape (`<Service>Client`, `<Service>`, `<Service>Dispatcher`) and IDL
   wire encoding are compatibility-covered by `release_policy.md` and `codec_spec.md`.
   Multi-language IDL mapping and shared conformance fixtures are specified with the wire
-  protocol contract; see `docs/wire_protocol.md` (added in the protocol-contract commit)
-  and the fixture work that follows.
+  protocol contract; see [wire_protocol.md](wire_protocol.md) and the fixture work that
+  follows.
 
 Existing coverage: `tests/idl_parser_test.cpp`, `tests/idl_codec_test.cpp`,
 `tests/idl_generator_test.cpp`, `tests/idl_generated_compile_test.cpp`,
@@ -338,8 +338,8 @@ Existing coverage: `tests/idl_parser_test.cpp`, `tests/idl_codec_test.cpp`,
 ## 12. Protocol adapters and interoperability (gRPC / Thrift)
 
 Protocol adapters are a planned public extension area. The neutral HTTP/session contract
-and exact wire details are specified in `docs/http_protocol.md` and
-`docs/wire_protocol.md`; this section fixes the boundary an adapter must honor so gRPC,
+and exact wire details are specified in [http_protocol.md](http_protocol.md) and
+[wire_protocol.md](wire_protocol.md); this section fixes the boundary an adapter must honor so gRPC,
 Thrift and future protocols share one framework pipeline.
 
 ### Adapter contract
@@ -376,7 +376,7 @@ A complete gRPC adapter must cover HTTP/2 (`h2` over TLS via ALPN, and h2c where
 configured), unary and streaming calls, request/response metadata, `grpc-timeout`,
 cancellation, `grpc-status`/`grpc-message` trailing headers, compression and flow control.
 It must be interoperable with standard peers such as grpc-go and `grpcurl`; the exact
-HTTP/2/header/status rules belong to `docs/http_protocol.md`, and shared conformance
+HTTP/2/header/status rules belong to [http_protocol.md](http_protocol.md), and shared conformance
 fixtures will exercise both directions. Existing coverage:
 `tests/http2_grpc_test.cpp`, `tests/http2_conformance_test.cpp`,
 `tests/http2_client_test.cpp`, `tests/http2_server_test.cpp`.
@@ -400,8 +400,9 @@ creating a separate server stack:
   fixtures, never through tinyrpc C++ ABI. Unsupported Thrift profiles must fail
   predictably.
 
-The wire details for both gRPC and Thrift, plus fixture vectors, are completed in the
-protocol-contract and conformance-fixture commits rather than in this SPI document.
+The wire details for both gRPC and Thrift are in
+[http_protocol.md](http_protocol.md) and [wire_protocol.md](wire_protocol.md); shared
+fixtures are added in the conformance-fixture commit.
 
 ## 13. Integration recipes
 
@@ -425,7 +426,8 @@ protocol-contract and conformance-fixture commits rather than in this SPI docume
    blocking/batched `export_batch`) or an `audit::Sink` (`void(const Record&)`), attach via
    the documented pipeline, and keep blocking I/O off reactor threads.
 7. **Protocol adapter:** implement the neutral session contract from
-   `docs/http_protocol.md`/`docs/wire_protocol.md`, translate into the existing service
+   [http_protocol.md](http_protocol.md) and [wire_protocol.md](wire_protocol.md),
+   translate into the existing service
    registry/interceptor/limits/metrics path, and add shared conformance fixtures. Start
    with gRPC profile completeness; add Thrift profiles only when the supported
    wire/transport subset is explicitly documented and tested.
