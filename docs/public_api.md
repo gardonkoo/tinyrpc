@@ -39,7 +39,7 @@ No new non-public header may be added directly under a module root.
 | --- | --- | --- |
 | Facade API | The entry points and value types documented in section 2, plus `tinyrpc/tinyrpc.hpp` | Stable consumer surface covered by `release_policy.md` |
 | Module public API | Other headers marked `public` in `cmake/headers.txt` | Stable module-level API covered by the same policy; intended for advanced/component use |
-| Extension SPI | Public interfaces explicitly designated as SPI in their header and listed in the extension SPI specification | Stable contract with explicit lifecycle, threading and capability rules; not every abstract class is an SPI |
+| Extension SPI | Public interfaces explicitly designated as SPI in their header and listed in [docs/extensibility.md](extensibility.md) | Stable contract with explicit lifecycle, threading and capability rules; not every abstract class is an SPI |
 | Internal / detail | Headers marked `internal` in `cmake/headers.txt`, under `internal/` or `detail/` | No API or ABI stability; installed only because public templates and header-only mode need them |
 
 An internal header being installed is not an invitation to include it directly. Internal
@@ -192,8 +192,8 @@ mechanics. The public-API-specific consequences are:
 - **Extension SPI:** an interface is covered as an extension SPI only when it is
   explicitly designated as SPI and its lifecycle, threading, capability and failure
   contract is documented. Being public, abstract or virtual does not by itself create an
-  SPI commitment. The SPI specification is the extension-contract document added with
-  this work (`docs/extensibility.md`).
+  SPI commitment. The SPI specification is [docs/extensibility.md](extensibility.md); it
+  lists the supported SPIs and the gRPC/Thrift protocol-adapter boundary.
 - **No C++ binary ABI promise:** public source compatibility does not imply a stable
   C++ ABI across compilers, standard libraries, compiler flags, feature macros,
   compiled-core/header-only modes or releases. Rebuild consumers against the matching
@@ -215,8 +215,8 @@ mechanics. The public-API-specific consequences are:
 When changing the public surface:
 
 1. Add or update the header in `cmake/headers.txt`, include it from `tinyrpc.hpp` and
-   document it in the module map above (or in the extension SPI specification for a new
-   SPI).
+   document it in the module map above (or in [docs/extensibility.md](extensibility.md)
+   for a new SPI).
 2. Keep non-public headers under `internal/` or `detail/` and in the corresponding
    namespace; never put a public header there.
 3. Preserve public declarations exposed by existing signatures; if a public signature
