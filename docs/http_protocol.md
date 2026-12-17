@@ -561,28 +561,26 @@ document; it is not a compatibility promise for future behavior.
 | Thrift adapter (TCP/HTTP/THeader) | Not implemented | Reserved profile contract (5 and wire_protocol.md §7) |
 | HTTP/session unified adapter + limits | Separate HTTP/1 and gRPC paths | Normalized model and common pipeline reuse (4) |
 
-### 6.3 Fixture coverage for Commit 6
+### 6.3 Conformance fixture coverage
 
-The shared conformance fixtures will provide byte-level and behavioral vectors for at
-least:
+Shared fixtures live in `tests/conformance/fixtures/` with the format and operations
+specified in `README.md` there. They cover the implemented baseline only:
 
-- HTTP/1.x methods: every standard method, extension token, `get` vs `GET`, invalid/overlong
-  tokens, `OPTIONS`/`Allow`, `405`/`501`/`400`, HEAD body suppression, disabled TRACE/CONNECT;
-- HTTP/1.x framing: valid multi-chunk bodies, empty body `0\r\n\r\n`, chunk extensions,
-  uppercase/lowercase hex and leading zeros, trailers (allowed + forbidden), input split
-  at every byte boundary, duplicate/conflicting `Content-Length`, `TE`+`CL`, duplicate or
-  non-final `chunked`, unknown coding, chunk-size overflow/truncation/oversize, header and
-  body limit errors, slow/incomplete chunk timeouts, `100-continue`, 1xx interim responses
-  and `101`/Upgrade handoff;
-- HTTP/1.x client redirect cases for 301/302/303/307/308 with method/body preservation or
-  rewrite, relative/downgrade/cross-origin credential stripping, hop limit and looping;
-- HTTP/2: pseudo-header/method/header validation, forbidden connection headers, DATA/
-  trailers/END_STREAM state errors, flow control/SETTINGS/GOAWAY/RST_STREAM limits,
-  ALPN/h2c preface selection, and generic method semantics;
-- gRPC: unary request/response, Trailers-Only, prefix/compression/timeout/status and
-  metadata mapping, malformed frames, and streaming negative cases until implemented;
-- Thrift reserved cases must assert explicit unsupported-profile failure rather than
-  inventing wire fixtures for an unimplemented adapter.
+- `http1_baseline.txt`: the current HTTP/1 parser contract for GET/POST with
+  `Content-Length`, HTTP/1.0 and HTTP/1.1 keep-alive rules, header trimming, pipelined
+  trailing bytes, truncated requests, malformed request lines/headers, unsupported
+  methods, `Transfer-Encoding` and duplicate/non-numeric `Content-Length` rejection, and
+  header-count/header-size/body-size limits;
+- `grpc_framing.txt`: five-byte message prefix encode/decode/peek, compressed-flag,
+  truncation and limit errors, status names/mappings and trailer serialization;
+- `native_v1.txt`: frame header and frame round-trips, PING legacy/extended negotiation,
+  window credit and negative frame shapes.
+
+Vectors for the gap-matrix items above (full method vocabulary, chunked framing/trailers,
+redirects, interim responses, Upgrade, HTTP/2 stream behaviors, gRPC streaming and Thrift
+profiles) are added with the issue that implements each capability; fixtures are not
+written ahead of the implementation. Thrift reserved cases, when added, must assert an
+explicit unsupported-profile failure rather than inventing wire fixtures.
 
 ## 7. Compatibility and versioning
 

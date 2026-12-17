@@ -148,10 +148,18 @@ add_dependencies(tinyrpc_tests tinyrpc_fuzz_corpus)
 # Its translation unit includes only the public headers, so it sees exactly what a
 # consumer that installed the package sees, and it is built as its own binary so the
 # contract is checked under every test mode without widening the unit test binary.
-add_executable(tinyrpc_conformance conformance_test.cpp)
+add_executable(tinyrpc_conformance conformance_test.cpp conformance_fixture_test.cpp)
 tinyrpc_apply_build_options(tinyrpc_conformance)
+target_compile_definitions(tinyrpc_conformance PRIVATE
+    TINYRPC_CONFORMANCE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/conformance/fixtures")
 target_link_libraries(tinyrpc_conformance PRIVATE GTest::gmock_main Threads::Threads)
 gtest_discover_tests(tinyrpc_conformance DISCOVERY_TIMEOUT 30)
+
+# A consumer that includes only the installed umbrella header. Building and running it
+# catches missing includes and unlinked core definitions in both delivery modes.
+add_executable(tinyrpc_umbrella_consumer umbrella_consumer_test.cpp)
+tinyrpc_apply_build_options(tinyrpc_umbrella_consumer)
+add_test(NAME tinyrpc_umbrella_consumer COMMAND tinyrpc_umbrella_consumer)
 
 # The other delivery mode, and the reason it is two translation units rather than one.
 #

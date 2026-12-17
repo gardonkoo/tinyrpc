@@ -1,0 +1,32 @@
+# Native tinyrpc wire v1 byte-level conformance vectors.
+# Format and operations are defined in README.md in this directory.
+# These vectors cover only the implemented v1 frame and PING contract.
+header_layout_matches_wire | header_encode | type=8;flags=2;status=4;request_id=72623859790382856;frame_size=287454020 | hex:5254010802040000080706050403020144332211
+window_update_encode_credit | window_update_encode | 16909060 | hex:04030201
+window_update_decode_credit | window_update_decode | hex:04030201 | 16909060
+negotiation_encode_features | negotiation_encode | min=1;max=2;features=8 | hex:0100020008000000
+negotiation_decode_features | negotiation_decode | hex:0100020008000000 | min=1;max=2;features=8
+negotiation_decode_legacy_range | negotiation_decode | hex:01000200 | min=1;max=2;features=0
+negotiation_rejects_zero_minimum | negotiation_decode | hex:00000200 | MALFORMED_FRAME
+negotiation_rejects_partial_payload | negotiation_decode | hex:010002000800 | MALFORMED_FRAME
+unary_request_roundtrip | frame_roundtrip | hex:5254010100000000010000000000000020000000044563686f0463616c6c6869 | ok
+unary_response_roundtrip | frame_roundtrip | hex:52540102000200000b00000000000000160000000000 | ok
+stream_start_roundtrip | frame_roundtrip | hex:52540103000000000c000000000000001e00000004436861740443686174 | ok
+stream_message_roundtrip | frame_roundtrip | hex:52540104000000000c000000000000001800000000006869 | ok
+stream_end_roundtrip | frame_roundtrip | hex:52540105000800000c00000000000000160000000000 | ok
+stream_cancel_roundtrip | frame_roundtrip | hex:52540106000000000d00000000000000160000000000 | ok
+ping_legacy_roundtrip | frame_roundtrip | hex:52540107000000000e000000000000001a000000000001000100 | ok
+ping_extended_roundtrip | frame_roundtrip | hex:52540107000000000e000000000000001e00000000000100020008000000 | ok
+stream_window_update_roundtrip | frame_roundtrip | hex:52540108000000000c000000000000001a000000000000040000 | ok
+rejects_unknown_message_type | frame_roundtrip | hex:5254010900000000150000000000000017000000000078 | MALFORMED_FRAME
+rejects_reserved_flag | frame_roundtrip | hex:5254010408000000160000000000000017000000000078 | MALFORMED_FRAME
+rejects_end_stream_flag | frame_roundtrip | hex:5254010401000000170000000000000017000000000078 | UNSUPPORTED_FRAME_TYPE
+rejects_ping_with_service_name | frame_roundtrip | hex:525401070000000018000000000000001e000000044563686f0001000100 | MALFORMED_FRAME
+rejects_ping_with_metadata_flag | frame_roundtrip | hex:525401070200000019000000000000001b00000000000001000100 | MALFORMED_FRAME
+rejects_window_update_wrong_length | frame_roundtrip | hex:52540108000000001a000000000000001b00000000000100000000 | MALFORMED_FRAME
+rejects_stream_end_with_payload | frame_roundtrip | hex:52540105000000001a000000000000001a00000000006c617465 | MALFORMED_FRAME
+rejects_truncated_header | frame_roundtrip | hex:52540101000000001b00 | TRUNCATED
+rejects_frame_shorter_than_declared | frame_roundtrip | hex:52540104000000001d00000000000000400000000000 | TRUNCATED
+rejects_wrong_magic | frame_roundtrip | hex:00000104000000001e00000000000000160000000000 | MALFORMED_FRAME
+rejects_unsupported_version | frame_roundtrip | hex:52540204000000001f00000000000000160000000000 | UNSUPPORTED_VERSION
+rejects_frame_size_below_header | frame_roundtrip | hex:52540104000000002000000000000000130000000000 | MALFORMED_FRAME
