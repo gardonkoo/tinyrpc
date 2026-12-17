@@ -27,7 +27,9 @@
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/version.hpp"
@@ -138,9 +140,23 @@ public:
 
     AdminServer(Reactor& reactor, metrics::Registry& registry,
                 AdminServerOptions options = AdminServerOptions{})
-        : http_(reactor, http_options_for(options)),
+        : driver_holder_(reactor),
+          http_(driver_holder_.get(), http_options_for(options)),
           registry_(registry),
           options_(std::move(options)) {
+        initialize();
+    }
+
+    AdminServer(IoDriver& driver, metrics::Registry& registry,
+                AdminServerOptions options = AdminServerOptions{})
+        : driver_holder_(driver),
+          http_(driver_holder_.get(), http_options_for(options)),
+          registry_(registry),
+          options_(std::move(options)) {
+        initialize();
+    }
+
+    void initialize() {
         readiness_ = options_.readiness;
         identities_ =
             std::make_shared<const std::vector<AdminIdentity>>(initial_identities(options_));
@@ -1097,6 +1113,7 @@ private:
         return response;
     }
 
+    IoDriverHolder driver_holder_;
     HttpServer http_;
     metrics::Registry& registry_;
     AdminServerOptions options_;

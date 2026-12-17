@@ -40,7 +40,7 @@ TINYRPC_CORE_INLINE std::string resolve_import_path(std::string_view importer,
     if (request_absolute) {
         combined.assign(request);
     } else {
-        const std::size_t separator = importer.find_last_of('/');
+        const std::size_t separator = importer.find_last_of("/\\");
         if (separator != std::string_view::npos) {
             combined.assign(importer.substr(0, separator + 1));
         }
@@ -50,7 +50,7 @@ TINYRPC_CORE_INLINE std::string resolve_import_path(std::string_view importer,
     std::string normalized;
     std::size_t offset = 0;
     while (offset < combined.size()) {
-        const std::size_t next = combined.find('/', offset);
+        const std::size_t next = combined.find_first_of("/\\", offset);
         const std::size_t end = next == std::string::npos ? combined.size() : next;
         const std::string_view segment(combined.data() + offset, end - offset);
         if (segment.empty() || segment == ".") {

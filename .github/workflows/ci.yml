@@ -318,11 +318,11 @@ jobs:
 
   # macOS runs the kqueue reactor, EVFILT_TIMER and the self-pipe wakeup through the
   # same CMake build helper as Linux. It has no arm/x86 matrix of its own because
-  # macos-latest is the platform GitHub hosts and Apple clang is the only compiler
+  # macos-15 is pinned (not macos-latest) and Apple clang is the only compiler
   # that ships with Xcode there.
   macos:
     name: macos / clang
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 40
     needs: [changes]
     steps:
@@ -337,6 +337,106 @@ jobs:
   # Like FreeBSD it runs the distribution's own image in a VM, which is the
   # libc, headers and compiler a Solaris user has rather than an Ubuntu
   # cross-build or a forced compile-time override.
+  windows-msvc:
+    name: windows / msvc (${{ matrix.config }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [Release]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build/msvc -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_BUILD_TYPE=${{ matrix.config }} `
+            -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF `
+            -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF `
+            -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
+      - name: Build core and tests
+        shell: pwsh
+        run: cmake --build build/msvc --config ${{ matrix.config }} --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel
+      - name: Test full gtest suite, platform layer and Windows smoke
+        shell: pwsh
+        run: ctest --test-dir build/msvc -C ${{ matrix.config }} --output-on-failure -E "_NOT_BUILT$"
+
+  windows-mingw:
+    name: windows / mingw (ucrt64)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Configure
+        run: |
+          cmake -S . -B build/mingw -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF \
+            -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF \
+            -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
+      - name: Build core and tests
+        run: cmake --build build/mingw --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel
+      - name: Test full gtest suite, platform layer and Windows smoke
+        run: ctest --test-dir build/mingw --output-on-failure -E "_NOT_BUILT$"
+
+  windows-cygwin:
+    name: windows / cygwin (poll reactor)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
+        with:
+          packages: cmake make gcc-g++ git python3
+          site: https://cygwin.mirror.constant.com/
+      # Cygwin exercises the poll backend; the compiled core archive is already
+      # covered by the native Windows jobs, so this leg uses the header-only form.
+      - name: Configure, build and test (default poll backend)
+        shell: pwsh
+        run: |
+          $ws = & cygpath.exe -u $env:GITHUB_WORKSPACE
+          $cmd = "set -e; cd '$ws'; cmake -S . -B build/cygwin -G 'Unix Makefiles' -DCMAKE_MAKE_PROGRAM=/usr/bin/make -DCMAKE_BUILD_TYPE=Release -DTINYRPC_HEADER_ONLY=ON -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF; cmake --build build/cygwin --target tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel; ctest --test-dir build/cygwin --output-on-failure -E '_NOT_BUILT'"
+          & bash.exe -lc $cmd
+
+  windows-cygwin-iocp:
+    name: windows / cygwin (iocp backend)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
+        with:
+          packages: cmake make gcc-g++ git python3
+          site: https://cygwin.mirror.constant.com/
+      # Cygwin IOCP is an explicit opt-in that switches sockets to the native
+      # Winsock layer and runs the server data path on completion ports.
+      - name: Configure, build and test (iocp backend)
+        shell: pwsh
+        run: |
+          $ws = & cygpath.exe -u $env:GITHUB_WORKSPACE
+          $cmd = "set -e; cd '$ws'; cmake -S . -B build/cygwin-iocp -G 'Unix Makefiles' -DCMAKE_MAKE_PROGRAM=/usr/bin/make -DCMAKE_BUILD_TYPE=Release -DTINYRPC_HEADER_ONLY=ON -DTINYRPC_IO_BACKEND=iocp -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF; cmake --build build/cygwin-iocp --target tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel; ctest --test-dir build/cygwin-iocp --output-on-failure -E '_NOT_BUILT'"
+          & bash.exe -lc $cmd
+
   solaris:
     name: solaris / gcc
     runs-on: ubuntu-24.04

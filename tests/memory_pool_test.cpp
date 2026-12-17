@@ -143,8 +143,8 @@ TEST(MemoryPoolTest, GrowsOnDemandUntilCap) {
 
 TEST(MemoryPoolTest, ConcurrentAcquireReleaseKeepsAccounting) {
     MemoryPool pool({256, 4096});
-    constexpr int THREAD_COUNT = 4;
-    constexpr int ROUNDS = 2000;
+    static constexpr int THREAD_COUNT = 4;
+    static constexpr int ROUNDS = 2000;
     std::atomic<int> failures{0};
 
     std::vector<std::thread> workers;

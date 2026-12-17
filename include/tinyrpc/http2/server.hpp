@@ -1,8 +1,6 @@
 #ifndef TINYRPC_HTTP2_SERVER_HPP
 #define TINYRPC_HTTP2_SERVER_HPP
 
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -28,8 +26,10 @@
 #include "tinyrpc/http2/headers.hpp"
 #include "tinyrpc/http2/hpack.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -76,7 +76,12 @@ public:
     explicit Http2Server(Reactor& reactor) : Http2Server(reactor, Options{}) {}
 
     Http2Server(Reactor& reactor, Options options)
-        : reactor_(reactor), options_(std::move(options)) {}
+        : driver_holder_(reactor), driver_(driver_holder_.get()), options_(std::move(options)) {}
+
+    explicit Http2Server(IoDriver& driver) : Http2Server(driver, Options{}) {}
+
+    Http2Server(IoDriver& driver, Options options)
+        : driver_holder_(driver), driver_(driver_holder_.get()), options_(std::move(options)) {}
 
     ~Http2Server() { stop(); }
 
@@ -118,7 +123,7 @@ public:
         acceptor_ =
             std::make_unique<Acceptor>(std::move(*listener), [this] { return accept_pending(); });
         const auto added =
-            reactor_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
+            driver_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             acceptor_.reset();
             return added.error();
@@ -136,9 +141,9 @@ public:
             return make_ok();
         }
         auto clock =
-            std::make_unique<PeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
+            std::make_unique<PeriodicTimer>(driver_, TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
         if (!clock->valid()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         clock_ = std::move(clock);
         return make_ok();
@@ -161,7 +166,7 @@ public:
         const std::uint64_t id = next_id_++;
         auto connection = std::make_unique<H2Connection>(*this, id, std::move(transport));
         H2Connection* raw = connection.get();
-        const auto added = reactor_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
+        const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             TINYRPC_LOG_DEBUG("http2 reactor add failed fd=%d", raw->fd());
             return false;
@@ -183,14 +188,14 @@ public:
     // Reactor thread only, or after the loop has stopped: it unregisters descriptors.
     void stop() {
         if (acceptor_ != nullptr) {
-            (void)reactor_.remove(acceptor_->fd());
+            (void)driver_.remove(acceptor_->fd());
             acceptor_.reset();
         }
         if (clock_ != nullptr) {
             clock_.reset();
         }
         for (auto& entry : connections_) {
-            (void)reactor_.remove(entry.second->fd());
+            (void)driver_.remove(entry.second->fd());
             entry.second->close();
         }
         connections_.clear();
@@ -219,7 +224,7 @@ public:
         draining_.store(true, std::memory_order_release);
         // The announcement belongs to the reactor: it owns the listener's registration and the
         // write buffers, and this thread owns neither.
-        reactor_.post([this] { begin_draining(); });
+        driver_.post([this] { begin_draining(); });
         const auto deadline = std::chrono::steady_clock::now() + grace;
         while (open_stream_count() > 0 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -308,7 +313,7 @@ private:
     // to close it; the descriptor itself goes with stop().
     void begin_draining() {
         if (acceptor_ != nullptr) {
-            (void)reactor_.remove(acceptor_->fd());
+            (void)driver_.remove(acceptor_->fd());
             acceptor_.reset();
         }
         for (auto& entry : connections_) {
@@ -333,7 +338,7 @@ private:
         auto owned = std::move(iterator->second);
         connections_.erase(iterator);
         live_connections_.fetch_sub(1, std::memory_order_relaxed);
-        (void)reactor_.remove(owned->fd());
+        (void)driver_.remove(owned->fd());
         owned->close();
     }
 
@@ -345,7 +350,7 @@ private:
         bool handle_read() override { return on_accept_(); }
         bool handle_write() override { return true; }
         void handle_error() override {}
-        int fd() const override { return fd_.get(); }
+        NativeSocket fd() const override { return fd_.get(); }
 
     private:
         FdGuard fd_;
@@ -388,7 +393,9 @@ private:
         // to answer, and the line above which a later stream is refused.
         std::uint32_t last_peer_stream() const noexcept { return last_peer_stream_; }
 
-        int fd() const override { return transport_ != nullptr ? transport_->fd() : -1; }
+        NativeSocket fd() const override {
+            return transport_ != nullptr ? transport_->fd() : INVALID_NATIVE_SOCKET;
+        }
 
         void close() noexcept {
             if (closed_) {
@@ -399,6 +406,9 @@ private:
             if (!streams_.empty()) {
                 server_.open_streams_.fetch_sub(streams_.size(), std::memory_order_acq_rel);
                 streams_.clear();
+            }
+            if (transport_ != nullptr && is_valid_native_socket(transport_->fd())) {
+                (void)server_.driver_.remove(transport_->fd());
             }
             transport_.reset();
             closed_ = true;
@@ -412,21 +422,21 @@ private:
             }
             std::uint8_t chunk[4096];
             for (;;) {
-                const std::ptrdiff_t received =
-                    transport_->read(MutableBufferView(chunk, sizeof(chunk)));
-                if (received > 0) {
+                const IoResult received =
+                    server_.driver_.read(*transport_, MutableBufferView(chunk, sizeof(chunk)));
+                if (received.ok() && received.bytes > 0) {
                     last_activity_ms_ = steady_now_ms();
-                    incoming_.append(chunk, static_cast<std::size_t>(received));
+                    incoming_.append(chunk, static_cast<std::size_t>(received.bytes));
                     continue;
                 }
-                if (received == 0) {
+                if (received.peer_closed()) {
                     close();
                     return false;
                 }
-                if (errno == EINTR) {
+                if (received.interrupted()) {
                     continue;
                 }
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (received.would_block()) {
                     break;
                 }
                 close();
@@ -515,17 +525,18 @@ private:
                 return false;
             }
             while (out_offset_ < outgoing_.size()) {
-                const std::ptrdiff_t sent = transport_->write(
+                const IoResult sent = server_.driver_.write(
+                    *transport_,
                     BufferView(outgoing_.data() + out_offset_, outgoing_.size() - out_offset_));
-                if (sent > 0) {
+                if (sent.ok() && sent.bytes > 0) {
                     last_activity_ms_ = steady_now_ms();
-                    out_offset_ += static_cast<std::size_t>(sent);
+                    out_offset_ += static_cast<std::size_t>(sent.bytes);
                     continue;
                 }
-                if (sent < 0 && errno == EINTR) {
+                if (sent.interrupted()) {
                     continue;
                 }
-                if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+                if ((sent.ok() && sent.bytes == 0) || sent.would_block()) {
                     break;
                 }
                 return false;
@@ -542,13 +553,13 @@ private:
         }
 
         void reactor_modify_write() {
-            if (!server_.reactor_.modify(fd(), EventMask::WRITABLE).has_value()) {
+            if (!server_.driver_.modify(fd(), EventMask::WRITABLE).has_value()) {
                 close();
             }
         }
 
         void reactor_modify_read() {
-            if (!server_.reactor_.modify(fd(), EventMask::READABLE | EventMask::EDGE).has_value()) {
+            if (!server_.driver_.modify(fd(), EventMask::READABLE | EventMask::EDGE).has_value()) {
                 close();
             }
         }
@@ -1078,13 +1089,14 @@ private:
 
     bool accept_pending() {
         for (;;) {
-            auto accepted = accept_connection(acceptor_->fd());
-            if (!accepted.has_value()) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            FdGuard accepted;
+            const IoResult result = driver_.accept(acceptor_->fd(), accepted);
+            if (!result.ok() || !accepted.valid()) {
+                if (result.would_block()) {
                     reap_closed();
                     return true;
                 }
-                if (errno == EINTR) {
+                if (result.interrupted()) {
                     continue;
                 }
                 return true;
@@ -1096,16 +1108,16 @@ private:
             const std::uint64_t id = next_id_++;
             std::unique_ptr<Transport> transport;
             if (options_.transport_factory) {
-                transport = options_.transport_factory(std::move(*accepted));
+                transport = options_.transport_factory(std::move(accepted));
             } else {
-                transport = std::make_unique<PlainTransport>(std::move(*accepted));
+                transport = std::make_unique<PlainTransport>(std::move(accepted));
             }
             if (transport == nullptr) {
                 continue;
             }
             auto connection = std::make_unique<H2Connection>(*this, id, std::move(transport));
             H2Connection* raw = connection.get();
-            const auto added = reactor_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
+            const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
             if (!added.has_value()) {
                 TINYRPC_LOG_DEBUG("http2 reactor add failed fd=%d", raw->fd());
                 continue;
@@ -1129,7 +1141,8 @@ private:
         }
     }
 
-    Reactor& reactor_;
+    IoDriverHolder driver_holder_;
+    IoDriver& driver_;
     std::unique_ptr<Acceptor> acceptor_;
     std::unique_ptr<PeriodicTimer> clock_;
     std::uint16_t port_ = 0;

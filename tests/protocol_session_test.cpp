@@ -1,3 +1,4 @@
+#include "test_socket_compat.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -9,8 +10,6 @@
 #include "tinyrpc/util/buffer_view.hpp"
 
 #include <gtest/gtest.h>
-#include <sys/poll.h>
-#include <sys/socket.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -108,11 +107,11 @@ protected:
             pollfd pending{};
             pending.fd = fd;
             pending.events = POLLIN;
-            if (::poll(&pending, 1, 50) <= 0) {
+            if (tinyrpc::test::poll(&pending, 1, 50) <= 0) {
                 continue;
             }
             std::uint8_t chunk[512];
-            const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+            const ssize_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
             if (received <= 0) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
@@ -126,7 +125,8 @@ protected:
         Buffer encoded;
         ASSERT_TRUE(
             tinyrpc::codec::encode_frame(header, service, method, payload, encoded).has_value());
-        ASSERT_EQ(::send(fd, encoded.data(), encoded.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+        ASSERT_EQ(tinyrpc::test::send_bytes(fd, encoded.data(), encoded.size(),
+                                            tinyrpc::SEND_NO_SIGNAL_FLAGS),
                   static_cast<ssize_t>(encoded.size()));
     }
 
@@ -152,7 +152,8 @@ protected:
         offset += method.size();
         std::copy(payload.data(), payload.data() + payload.size(),
                   bytes.begin() + static_cast<std::ptrdiff_t>(offset));
-        ASSERT_EQ(::send(fd, bytes.data(), bytes.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+        ASSERT_EQ(tinyrpc::test::send_bytes(fd, bytes.data(), bytes.size(),
+                                            tinyrpc::SEND_NO_SIGNAL_FLAGS),
                   static_cast<ssize_t>(bytes.size()));
     }
 

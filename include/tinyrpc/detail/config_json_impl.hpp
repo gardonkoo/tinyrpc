@@ -5,10 +5,12 @@
 // core is compiled, and by the public header itself when TINYRPC_HEADER_ONLY is set:
 // see tinyrpc/detail/core_inline.hpp for why the macro exists.
 
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -23,6 +25,40 @@
 #include "tinyrpc/log/logger.hpp"
 
 namespace tinyrpc::config {
+
+#if defined(__APPLE__) && (!defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || \
+                           __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 260000)
+namespace {
+
+// libc++ before the macOS 26 SDK deletes the floating-point from_chars
+// overload; keep the strtod fallback tied to that deployment target only.
+inline Expected<double> parse_json_double_fallback(std::string_view raw) {
+    if (raw.empty()) {
+        return ErrorCode::CONFIG_PARSE_ERROR;
+    }
+    const char first = raw.front();
+    if (first == ' ' || first == '\t' || first == '\n' || first == '\r' || first == '\f' ||
+        first == '\v' || first == '+') {
+        return ErrorCode::CONFIG_PARSE_ERROR;
+    }
+    if (raw.size() >= 2 && first == '0' && (raw[1] == 'x' || raw[1] == 'X')) {
+        return ErrorCode::CONFIG_PARSE_ERROR;
+    }
+    const std::string text(raw);
+    errno = 0;
+    char* end = nullptr;
+    const double value = std::strtod(text.c_str(), &end);
+    if (end == text.c_str() || end != text.c_str() + text.size()) {
+        return ErrorCode::CONFIG_PARSE_ERROR;
+    }
+    if (errno == ERANGE) {
+        return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+    }
+    return value;
+}
+
+}  // namespace
+#endif
 
 // This file is a body, not a header with a body: in the header-only build the macro
 // makes every definition inline, and in the compiled build exactly one translation
@@ -484,12 +520,22 @@ TINYRPC_CORE_INLINE Expected<JsonValue> JsonParser::parse_number() {
     const char* last = text_.data() + position_;
     JsonValue result;
     if (is_double) {
+#if defined(__APPLE__) && (!defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || \
+                           __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 260000)
+        const Expected<double> parsed = parse_json_double_fallback(
+            std::string_view(first, static_cast<std::size_t>(last - first)));
+        if (!parsed.has_value()) {
+            return ErrorCode::CONFIG_PARSE_ERROR;
+        }
+        result.set_double(parsed.value());
+#else
         double value = 0.0;
         const auto parsed = std::from_chars(first, last, value);
         if (parsed.ec != std::errc() || parsed.ptr != last) {
             return ErrorCode::CONFIG_PARSE_ERROR;
         }
         result.set_double(value);
+#endif
         return result;
     }
     std::int64_t value = 0;
@@ -497,12 +543,22 @@ TINYRPC_CORE_INLINE Expected<JsonValue> JsonParser::parse_number() {
     if (parsed.ec == std::errc::result_out_of_range) {
         // Integer syntax beyond int64 is still a valid JSON number; keep it
         // as a double so as_int() can report the range error at access time.
+#if defined(__APPLE__) && (!defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || \
+                           __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 260000)
+        const Expected<double> widened = parse_json_double_fallback(
+            std::string_view(first, static_cast<std::size_t>(last - first)));
+        if (!widened.has_value()) {
+            return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+        }
+        result.set_double(widened.value());
+#else
         double wide = 0.0;
         const auto widened = std::from_chars(first, last, wide);
         if (widened.ec != std::errc() || widened.ptr != last) {
             return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
         }
         result.set_double(wide);
+#endif
         return result;
     }
     if (parsed.ec != std::errc() || parsed.ptr != last) {

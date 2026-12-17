@@ -49,13 +49,13 @@ public:
         }
         const int epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
         if (epoll_fd < 0) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         epoll_.reset(epoll_fd);
 
         if (!wake_.open()) {
             epoll_.reset();
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
 
         epoll_event wake_event{};
@@ -64,7 +64,7 @@ public:
         if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, wake_.fd(), &wake_event) < 0) {
             wake_.reset();
             epoll_.reset();
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         TINYRPC_LOG_DEBUG("reactor opened: epoll_fd=%d wake_fd=%d", epoll_.get(), wake_.fd());
         // The running flag is armed here rather than in run(): a stop() that
@@ -86,7 +86,7 @@ public:
         event.events = to_epoll_events(events);
         event.data.ptr = handler;
         if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, fd, &event) < 0) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         return make_ok();
     }
@@ -99,7 +99,7 @@ public:
         event.events = to_epoll_events(events);
         event.data.ptr = nullptr;  // ignored by EPOLL_CTL_MOD
         if (::epoll_ctl(epoll_.get(), EPOLL_CTL_MOD, fd, &event) < 0) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         return make_ok();
     }
@@ -109,7 +109,7 @@ public:
             return ErrorCode::INVALID_ARGUMENT;
         }
         if (::epoll_ctl(epoll_.get(), EPOLL_CTL_DEL, fd, nullptr) < 0) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         return make_ok();
     }
@@ -124,7 +124,7 @@ public:
         }
         const int fd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
         if (fd < 0) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         FdGuard timer(fd);
         itimerspec spec{};
@@ -132,13 +132,13 @@ public:
         spec.it_interval.tv_nsec = static_cast<long>(interval_ms % 1000U) * 1000000L;
         spec.it_value = spec.it_interval;
         if (::timerfd_settime(fd, 0, &spec, nullptr) < 0) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         epoll_event event{};
         event.events = EPOLLIN | EPOLLET;
         event.data.ptr = handler;
         if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, fd, &event) < 0) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         timers_.emplace(handler, std::move(timer));
         return make_ok();
@@ -153,7 +153,7 @@ public:
         timers_.erase(found);
     }
 
-    // Blocks and dispatches until stop() is called; returns SOCKET_ERROR when
+    // Blocks and dispatches until stop() is called; returns SOCKET_IO_ERROR when
     // epoll_wait() fails for a reason other than EINTR.
     Expected<void> run() override {
         if (!is_open()) {
@@ -170,7 +170,7 @@ public:
                 }
                 TINYRPC_LOG_ERROR("epoll_wait failed: errno=%d", errno);
                 running_.store(false, std::memory_order_release);
-                return ErrorCode::SOCKET_ERROR;
+                return ErrorCode::SOCKET_IO_ERROR;
             }
             dispatch(events, ready);
             dispatched_.fetch_add(static_cast<std::uint64_t>(ready), std::memory_order_relaxed);

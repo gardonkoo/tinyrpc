@@ -1,5 +1,3 @@
-#include <sys/socket.h>
-#include <sys/types.h>
 
 #include <atomic>
 #include <cstddef>
@@ -12,12 +10,17 @@
 
 #include <gtest/gtest.h>
 
+#include "test_socket_compat.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/periodic_timer.hpp"
+#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/transport.hpp"
+#if !defined(TINYRPC_IO_IOCP)
 #include "tinyrpc/net/wakeup.hpp"
+#endif
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace {
@@ -26,14 +29,16 @@ using tinyrpc::DefaultReactor;
 using tinyrpc::EventHandler;
 using tinyrpc::EventMask;
 using tinyrpc::FdGuard;
+#if !defined(TINYRPC_IO_IOCP)
 using tinyrpc::Wakeup;
+#endif
 
 bool wait_readable(int fd, int timeout_ms) {
     pollfd item{};
     item.fd = fd;
     item.events = POLLIN;
     for (;;) {
-        const int ready = ::poll(&item, 1, timeout_ms);
+        const int ready = tinyrpc::test::poll(&item, 1, timeout_ms);
         if (ready < 0 && errno == EINTR) {
             continue;
         }
@@ -41,67 +46,114 @@ bool wait_readable(int fd, int timeout_ms) {
     }
 }
 
-// Echoes everything it reads back to the peer; used to exercise epoll ET.
+// View of the accepted socket handed to IoDriver: the readiness backend really
+// calls read/write here, while the completion backend keys off fd().
+class SocketTransport final : public tinyrpc::Transport {
+public:
+    explicit SocketTransport(tinyrpc::NativeSocket fd) noexcept : fd_(fd) {}
+
+    tinyrpc::NativeSocket fd() const noexcept override { return fd_; }
+
+    std::ptrdiff_t read(tinyrpc::MutableBufferView destination) override {
+#if defined(TINYRPC_IO_IOCP)
+        const int received = ::recv(fd_, reinterpret_cast<char*>(destination.data()),
+                                    static_cast<int>(destination.size()), 0);
+        return static_cast<std::ptrdiff_t>(received);
+#else
+        return ::recv(fd_, destination.data(), destination.size(), 0);
+#endif
+    }
+
+    std::ptrdiff_t write(tinyrpc::BufferView source) override {
+#if defined(TINYRPC_IO_IOCP)
+        const int sent = ::send(fd_, reinterpret_cast<const char*>(source.data()),
+                                static_cast<int>(source.size()), tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        return static_cast<std::ptrdiff_t>(sent);
+#else
+        return ::send(fd_, source.data(), source.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS);
+#endif
+    }
+
+private:
+    tinyrpc::NativeSocket fd_;
+};
+
+// Echoes everything it reads back to the peer; used to exercise the reactor's
+// edge-triggered delivery and the IoDriver seam on both readiness and completion
+// backends.
 class EchoConnection : public EventHandler {
 public:
     EchoConnection(DefaultReactor& reactor, FdGuard socket)
-        : reactor_(reactor), socket_(std::move(socket)) {}
+        : reactor_(reactor),
+          socket_(std::move(socket)),
+          driver_(reactor),
+          transport_(socket_.get()) {}
 
     ~EchoConnection() override { (void)reactor_.remove(socket_.get()); }
 
     bool handle_read() override {
         std::uint8_t buffer[tinyrpc::CONNECTION_READ_BUFFER_SIZE];
-        bool peer_closed = false;
-        const auto received =
-            tinyrpc::read_available(socket_.get(), buffer, sizeof(buffer), peer_closed);
-        if (!received.has_value()) {
-            return false;
-        }
-        std::size_t offset = 0;
-        while (offset < received.value()) {
-            const ssize_t sent = ::send(socket_.get(), buffer + offset, received.value() - offset,
-                                        tinyrpc::SEND_NO_SIGNAL_FLAGS);
-            if (sent > 0) {
-                offset += static_cast<std::size_t>(sent);
+        for (;;) {
+            const tinyrpc::IoResult received =
+                driver_.get().read(transport_, tinyrpc::MutableBufferView(buffer, sizeof(buffer)));
+            if (received.interrupted()) {
                 continue;
             }
-            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                break;
+            if (received.would_block()) {
+                return true;
             }
-            if (sent < 0 && errno == EINTR) {
-                continue;
+            if (!received.ok() || received.bytes <= 0) {
+                return false;
             }
-            return false;
+            std::size_t offset = 0;
+            const std::size_t count = static_cast<std::size_t>(received.bytes);
+            while (offset < count) {
+                const tinyrpc::IoResult sent = driver_.get().write(
+                    transport_, tinyrpc::BufferView(buffer + offset, count - offset));
+                if (sent.interrupted()) {
+                    continue;
+                }
+                if (sent.would_block()) {
+                    return true;
+                }
+                if (!sent.ok() || sent.bytes <= 0) {
+                    return false;
+                }
+                offset += static_cast<std::size_t>(sent.bytes);
+            }
+            return true;
         }
-        return !peer_closed;
     }
 
     bool handle_write() override { return true; }
 
     void handle_error() override {}
 
-    int fd() const override { return socket_.get(); }
+    tinyrpc::NativeSocket fd() const override { return socket_.get(); }
 
 private:
     DefaultReactor& reactor_;
     FdGuard socket_;
+    tinyrpc::IoDriverHolder driver_;
+    SocketTransport transport_;
 };
 
 class EchoServer : public EventHandler {
 public:
     EchoServer(DefaultReactor& reactor, FdGuard listener)
-        : reactor_(reactor), listener_(std::move(listener)) {}
+        : reactor_(reactor), listener_(std::move(listener)), driver_(reactor) {}
 
     bool handle_read() override {
         for (;;) {
-            auto connection = tinyrpc::accept_connection(listener_.get());
-            if (!connection.has_value()) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            FdGuard connection;
+            const tinyrpc::IoResult accepted = driver_.get().accept(listener_.get(), connection);
+            if (!accepted.ok() || !connection.valid()) {
+                if (accepted.would_block()) {
                     return true;
                 }
-                return errno == EINTR;
+                return accepted.interrupted();
             }
-            auto handler = std::make_unique<EchoConnection>(reactor_, std::move(*connection));
+            auto handler = std::make_unique<EchoConnection>(reactor_, std::move(connection));
             if (!reactor_
                      .add(handler->fd(), handler.get(),
                           EventMask::READABLE | EventMask::WRITABLE | EventMask::EDGE)
@@ -117,16 +169,18 @@ public:
 
     void handle_error() override {}
 
-    int fd() const override { return listener_.get(); }
+    tinyrpc::NativeSocket fd() const override { return listener_.get(); }
 
     std::size_t connection_count() const { return connections_.size(); }
 
 private:
     DefaultReactor& reactor_;
     FdGuard listener_;
+    tinyrpc::IoDriverHolder driver_;
     std::vector<std::unique_ptr<EchoConnection>> connections_;
 };
 
+#if !defined(TINYRPC_IO_IOCP)
 TEST(WakeupTest, NotifyDrainsOnce) {
     Wakeup wakeup;
     EXPECT_FALSE(wakeup.valid());
@@ -144,6 +198,7 @@ TEST(WakeupTest, NotifyDrainsOnce) {
     wakeup.reset();
     EXPECT_FALSE(wakeup.valid());
 }
+#endif
 
 TEST(ReactorTest, OpensDescriptors) {
     DefaultReactor reactor;
@@ -198,13 +253,14 @@ TEST(ReactorTest, EchoRoundTripOverLoopback) {
     ASSERT_TRUE(client.has_value());
 
     const char* first = "hello";
-    ASSERT_EQ(::send(client->get(), first, 5, tinyrpc::SEND_NO_SIGNAL_FLAGS), 5);
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), first, 5, tinyrpc::SEND_NO_SIGNAL_FLAGS), 5);
 
     std::uint8_t reply[64] = {};
     std::size_t received = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (received < 5 && std::chrono::steady_clock::now() < deadline) {
-        const ssize_t count = ::recv(client->get(), reply + received, 5 - received, 0);
+        const ssize_t count =
+            tinyrpc::test::recv_bytes(client->get(), reply + received, 5 - received, 0);
         if (count > 0) {
             received += static_cast<std::size_t>(count);
             continue;
@@ -219,10 +275,12 @@ TEST(ReactorTest, EchoRoundTripOverLoopback) {
     EXPECT_EQ(std::string(reinterpret_cast<char*>(reply), received), "hello");
 
     const char* second = "world";
-    ASSERT_EQ(::send(client->get(), second, 5, tinyrpc::SEND_NO_SIGNAL_FLAGS), 5);
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), second, 5, tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              5);
     received = 0;
     while (received < 5 && std::chrono::steady_clock::now() < deadline) {
-        const ssize_t count = ::recv(client->get(), reply + received, 5 - received, 0);
+        const ssize_t count =
+            tinyrpc::test::recv_bytes(client->get(), reply + received, 5 - received, 0);
         if (count > 0) {
             received += static_cast<std::size_t>(count);
             continue;
@@ -240,7 +298,9 @@ TEST(ReactorTest, EchoRoundTripOverLoopback) {
     reactor.stop();
     loop.join();
 
+#if !defined(TINYRPC_IO_IOCP)
     EXPECT_GE(reactor.dispatched_event_count(), 2U);
+#endif
     EXPECT_EQ(server.connection_count(), 1U);
 }
 
@@ -257,7 +317,7 @@ TEST(ReactorTest, RejectsInvalidModify) {
 // away must still wake the handler even without READABLE.
 class CloseWatcher : public EventHandler {
 public:
-    explicit CloseWatcher(int fd) : fd_(fd) {}
+    explicit CloseWatcher(tinyrpc::NativeSocket fd) : fd_(fd) {}
 
     bool handle_read() override {
         reads.fetch_add(1, std::memory_order_relaxed);
@@ -268,13 +328,13 @@ public:
 
     void handle_error() override { errors.fetch_add(1, std::memory_order_relaxed); }
 
-    int fd() const override { return fd_; }
+    tinyrpc::NativeSocket fd() const override { return fd_; }
 
     std::atomic<int> reads{0};
     std::atomic<int> errors{0};
 
 private:
-    int fd_;
+    tinyrpc::NativeSocket fd_;
 };
 
 TEST(ReactorTest, HangupBitReportsPeerClose) {
@@ -316,7 +376,7 @@ TEST(ReactorTest, HangupBitReportsPeerClose) {
 
 TEST(ReactorTest, RejectsInvalidTimers) {
     DefaultReactor reactor;
-    CloseWatcher watcher(-1);
+    CloseWatcher watcher(tinyrpc::INVALID_NATIVE_SOCKET);
     EXPECT_EQ(reactor.add_timer(nullptr, 10).error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
     ASSERT_TRUE(reactor.open().has_value());
     EXPECT_EQ(reactor.add_timer(nullptr, 10).error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);

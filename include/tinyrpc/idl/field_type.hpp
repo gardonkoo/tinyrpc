@@ -3,6 +3,15 @@
 
 #include <cstdint>
 
+// Windows headers define OPTIONAL / REQUIRED as sal annotations, which would
+// expand the FieldLabel enumerators below into invalid syntax.
+#if defined(OPTIONAL)
+#undef OPTIONAL
+#endif
+#if defined(REQUIRED)
+#undef REQUIRED
+#endif
+
 namespace tinyrpc::idl {
 
 // Field types supported by the message codec. The set mirrors the scalar types

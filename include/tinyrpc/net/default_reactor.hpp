@@ -7,7 +7,10 @@
 // uses epoll/timerfd, Apple and the BSD families use kqueue, and every other
 // POSIX system falls back to poll().
 #if defined(TINYRPC_IO_IOCP)
-#error "TINYRPC_IO_IOCP selected but the IOCP backend is not available in this build"
+#include "tinyrpc/net/iocp_reactor.hpp"
+namespace tinyrpc {
+using DefaultReactor = IocpReactor;
+}  // namespace tinyrpc
 #elif defined(TINYRPC_REACTOR_KQUEUE)
 #include "tinyrpc/net/kqueue_reactor.hpp"
 namespace tinyrpc {

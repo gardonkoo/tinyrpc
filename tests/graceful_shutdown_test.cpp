@@ -1,10 +1,8 @@
+#include "test_socket_compat.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
-
-#include <sys/socket.h>
-#include <sys/types.h>
 
 #include <atomic>
 #include <cstddef>
@@ -51,8 +49,9 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
-                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        const ssize_t sent =
+            tinyrpc::test::send_bytes(socket->get(), request.data() + offset,
+                                      request.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return std::string();
         }
@@ -61,7 +60,7 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     std::string response;
     char chunk[512];
     for (;;) {
-        const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(socket->get(), chunk, sizeof(chunk), 0);
         if (received > 0) {
             response.append(chunk, static_cast<std::size_t>(received));
             continue;
@@ -76,7 +75,7 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
             pollfd pending{};
             pending.fd = socket->get();
             pending.events = POLLIN;
-            if (::poll(&pending, 1, 2000) <= 0) {
+            if (tinyrpc::test::poll(&pending, 1, 2000) <= 0) {
                 break;
             }
             continue;

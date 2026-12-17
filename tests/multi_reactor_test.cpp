@@ -82,7 +82,7 @@ TEST(MultiReactorServerTest, RejectsAnEmptyPool) {
     EXPECT_EQ(server.reactor_count(), 0U);
     const auto started = server.start("127.0.0.1", 0);
     ASSERT_FALSE(started.has_value());
-    EXPECT_EQ(started.error(), ErrorCode::SOCKET_ERROR);
+    EXPECT_EQ(started.error(), ErrorCode::SOCKET_IO_ERROR);
 }
 
 TEST(MultiReactorServerTest, SpreadsConnectionsAcrossReactors) {

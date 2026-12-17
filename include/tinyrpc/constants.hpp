@@ -230,6 +230,13 @@ inline constexpr std::uint32_t RPC_ACCEPT_STREAM_WEIGHT = 2;
 // ---------------------------------------------------------------------------
 inline constexpr std::size_t REACTOR_MAX_EVENT_COUNT = 256;
 inline constexpr std::uint32_t REACTOR_POLL_TIMEOUT_MS = 100;
+// AcceptEx needs room for two socket addresses plus the padding Windows asks
+// for; the padding is shared by the buffer size check and the accept call.
+inline constexpr std::size_t IOCP_ACCEPT_ADDRESS_PADDING = 16;
+// Completion key reserved by IocpEventLoop for internal wakeups. Socket
+// associations use their own keys and never collide with zero plus a null
+// overlapped pointer.
+inline constexpr std::uintptr_t IOCP_INTERNAL_COMPLETION_KEY = 0;
 // Largest single read a connection asks for. The buffer grows towards this
 // size instead of allocating it up front, so a peer that sends one small
 // request does not cost a full 64 KiB allocation.

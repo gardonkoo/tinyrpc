@@ -578,7 +578,7 @@ private:
     // being bad. Only these isolate a node or move the breaker.
     static bool is_backend_failure(ErrorCode error) noexcept {
         switch (error) {
-            case ErrorCode::SOCKET_ERROR:
+            case ErrorCode::SOCKET_IO_ERROR:
             case ErrorCode::CONNECTION_CLOSED:
             case ErrorCode::CONNECTION_TIMEOUT:
             case ErrorCode::IO_ERROR:

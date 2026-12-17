@@ -189,7 +189,7 @@ public:
         }
     }
 
-    bool connected() const noexcept { return connection().fd >= 0; }
+    bool connected() const noexcept { return is_valid_native_socket(connection().fd); }
 
     // Version agreed on the current connection; empty before the first
     // successful negotiation and after close().
@@ -505,15 +505,17 @@ private:
             if (received == 0) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
-            if (errno == EINTR) {
+            const int read_error = last_socket_error();
+            if (socket_error_interrupted(read_error)) {
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (socket_error_would_block(read_error)) {
                 if (!wait_for(POLLIN, wakeup_deadline())) {
                     return ErrorCode::OK;
                 }
                 continue;
             }
+            TINYRPC_LOG_DEBUG("channel read failed: socket_error=%d", read_error);
             return ErrorCode::IO_ERROR;
         }
     }
@@ -1022,7 +1024,7 @@ private:
     // which is the whole reason it is not a unique_ptr.
     struct Connection {
         std::shared_ptr<Transport> transport;
-        int fd = -1;
+        NativeSocket fd = INVALID_NATIVE_SOCKET;
     };
 
     Connection connection() const noexcept {
@@ -1034,7 +1036,7 @@ private:
     }
 
     // The descriptor the stream reads from: the socket itself until a transport owns it.
-    int channel_fd() const noexcept { return connection().fd; }
+    NativeSocket channel_fd() const noexcept { return connection().fd; }
 
     std::uint32_t peer_features() const noexcept {
         std::lock_guard<std::mutex> guard(state_mutex_);
@@ -1046,7 +1048,7 @@ private:
         if (io.transport != nullptr) {
             return io.transport->read(MutableBufferView(destination, capacity));
         }
-        return ::recv(io.fd, destination, capacity, 0);
+        return recv_socket(io.fd, destination, capacity);
     }
 
     std::ptrdiff_t write_some(BufferView data) {
@@ -1054,7 +1056,7 @@ private:
         if (io.transport != nullptr) {
             return io.transport->write(data);
         }
-        return ::send(io.fd, data.data(), data.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        return send_socket(io.fd, data.data(), data.size());
     }
 
     // Waits briefly for anything that could move a record layer: readable (a handshake
@@ -1064,11 +1066,8 @@ private:
         if (remaining_ms(deadline) == 0) {
             return false;
         }
-        pollfd pending{};
-        pending.fd = channel_fd();
-        pending.events = POLLIN | POLLOUT;
-        const int ready = ::poll(&pending, 1, 5);
-        if (ready < 0 && errno != EINTR) {
+        const int ready = wait_socket_ready(channel_fd(), true, true, 5);
+        if (ready < 0) {
             return false;
         }
         return remaining_ms(deadline) != 0;
@@ -1080,17 +1079,12 @@ private:
             if (timeout == 0) {
                 return false;
             }
-            pollfd pending{};
-            pending.fd = channel_fd();
-            pending.events = events;
-            const int ready = ::poll(&pending, 1, timeout);
+            const int ready =
+                wait_socket_ready(channel_fd(), events == POLLIN, events == POLLOUT, timeout);
             if (ready > 0) {
                 return true;
             }
-            if (ready == 0) {
-                return false;
-            }
-            if (errno != EINTR) {
+            if (ready == 0 || !socket_error_interrupted(last_socket_error())) {
                 return false;
             }
         }
@@ -1121,7 +1115,7 @@ private:
             // a teardown on another thread must not wait behind it to release a stream it is
             // about to replace anyway.
             std::shared_ptr<Transport> built = transport_factory_(std::move(socket_));
-            if (built == nullptr || built->fd() < 0) {
+            if (built == nullptr || !is_valid_native_socket(built->fd())) {
                 TINYRPC_LOG_WARN("the transport factory returned no stream for %s:%u",
                                  host_.c_str(), port_);
                 return ErrorCode::CONNECTION_CLOSED;
@@ -1150,10 +1144,11 @@ private:
                 return ErrorCode::IO_ERROR;  // send() returning 0 on a socket means the peer is
                                              // gone
             }
-            if (sent < 0 && errno == EINTR) {
+            const int send_error = sent < 0 ? last_socket_error() : 0;
+            if (sent < 0 && socket_error_interrupted(send_error)) {
                 continue;
             }
-            if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            if (sent == 0 || (sent < 0 && socket_error_would_block(send_error))) {
                 if (io.transport != nullptr) {
                     // A record layer accepts nothing until its handshake finished, and what
                     // it needs then is the peer's flight, not writability. Waiting on
@@ -1170,6 +1165,8 @@ private:
                 }
                 continue;
             }
+            TINYRPC_LOG_DEBUG("channel write failed: socket_error=%d pending=%zu", send_error,
+                              data.size() - offset);
             return ErrorCode::IO_ERROR;
         }
         // The backlog is empty, but a record layer may still hold ciphertext. write(empty)
@@ -1183,10 +1180,11 @@ private:
             if (flushed > 0) {
                 continue;
             }
-            if (flushed < 0 && errno == EINTR) {
+            const int flush_error = flushed < 0 ? last_socket_error() : 0;
+            if (flushed < 0 && socket_error_interrupted(flush_error)) {
                 continue;
             }
-            if (flushed < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            if (flushed < 0 && !socket_error_would_block(flush_error)) {
                 return ErrorCode::IO_ERROR;
             }
             if (!wait_for(POLLOUT, deadline)) {
@@ -1302,15 +1300,17 @@ private:
             if (received == 0) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
-            if (errno == EINTR) {
+            const int read_error = last_socket_error();
+            if (socket_error_interrupted(read_error)) {
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (socket_error_would_block(read_error)) {
                 if (!wait_for(POLLIN, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
                 continue;
             }
+            TINYRPC_LOG_DEBUG("channel frame read failed: socket_error=%d", read_error);
             return ErrorCode::IO_ERROR;
         }
     }

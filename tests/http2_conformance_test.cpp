@@ -4,10 +4,8 @@
 // The header-list cases are pure functions and run without a socket, because each one is a
 // single rule from RFC 9113 section 8. The stream cases need a real connection: the verdict is
 // a GOAWAY or a RST_STREAM, and only a socket can show that the peer learns it.
+#include "test_socket_compat.hpp"
 #include "tinyrpc/http2/headers.hpp"
-
-#include <sys/poll.h>
-#include <sys/socket.h>
 
 #include <cerrno>  // IWYU pragma: keep
 #include <cstdint>
@@ -120,7 +118,9 @@ public:
 
     bool connected() const { return socket_.has_value(); }
 
-    int fd() const { return socket_.has_value() ? socket_->get() : -1; }
+    tinyrpc::NativeSocket fd() const {
+        return socket_.has_value() ? socket_->get() : tinyrpc::INVALID_NATIVE_SOCKET;
+    }
 
     bool handshake() {
         std::string bytes(CLIENT_PREFACE);
@@ -142,8 +142,8 @@ public:
     bool write_raw(std::string_view bytes) {
         std::size_t offset = 0;
         while (offset < bytes.size()) {
-            const ssize_t sent = ::send(fd(), bytes.data() + offset, bytes.size() - offset,
-                                        tinyrpc::SEND_NO_SIGNAL_FLAGS);
+            const ssize_t sent = tinyrpc::test::send_bytes(
+                fd(), bytes.data() + offset, bytes.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent > 0) {
                 offset += static_cast<std::size_t>(sent);
                 continue;
@@ -253,13 +253,13 @@ private:
         pollfd pending{};
         pending.fd = fd();
         pending.events = events;
-        return ::poll(&pending, 1, 2000) > 0;
+        return tinyrpc::test::poll(&pending, 1, 2000) > 0;
     }
 
     bool fill(std::size_t want) {
         while (buffer_.size() < want) {
             char chunk[4096];
-            const ssize_t received = ::recv(fd(), chunk, sizeof(chunk), 0);
+            const ssize_t received = tinyrpc::test::recv_bytes(fd(), chunk, sizeof(chunk), 0);
             if (received > 0) {
                 buffer_.append(chunk, static_cast<std::size_t>(received));
                 continue;

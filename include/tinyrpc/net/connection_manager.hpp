@@ -18,8 +18,10 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/connection.hpp"
+#include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/timer/timer_wheel.hpp"
@@ -32,10 +34,19 @@ namespace detail {
 // Accepts pending peers; the callback returns false to stop listening.
 class AcceptHandler : public EventHandler {
 public:
-    AcceptHandler(Reactor& reactor, FdGuard listener, std::function<bool()> on_accept)
-        : reactor_(reactor), listener_(std::move(listener)), on_accept_(std::move(on_accept)) {}
+    AcceptHandler(IoDriver& driver, FdGuard listener, std::function<bool()> on_accept)
+        : driver_holder_(driver),
+          driver_(driver_holder_.get()),
+          listener_(std::move(listener)),
+          on_accept_(std::move(on_accept)) {}
 
-    ~AcceptHandler() override { (void)reactor_.remove(listener_.get()); }
+    AcceptHandler(Reactor& reactor, FdGuard listener, std::function<bool()> on_accept)
+        : driver_holder_(reactor),
+          driver_(driver_holder_.get()),
+          listener_(std::move(listener)),
+          on_accept_(std::move(on_accept)) {}
+
+    ~AcceptHandler() override { (void)driver_.remove(listener_.get()); }
 
     bool handle_read() override { return on_accept_ ? on_accept_() : false; }
 
@@ -43,13 +54,16 @@ public:
 
     void handle_error() override {
         TINYRPC_LOG_ERROR("listener reported a reactor error");
-        (void)reactor_.remove(listener_.get());
+        (void)driver_.remove(listener_.get());
     }
 
-    int fd() const override { return listener_.get(); }
+    NativeSocket fd() const override { return listener_.get(); }
+
+    IoDriver& io_driver() noexcept { return driver_; }
 
 private:
-    Reactor& reactor_;
+    IoDriverHolder driver_holder_;
+    IoDriver& driver_;
     FdGuard listener_;
     std::function<bool()> on_accept_;
 };
@@ -78,15 +92,25 @@ public:
         // buffer, the write backlog and the reactor stay exactly as they are. The
         // factory owns the descriptor it is handed.
         std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory{};
-        // Lets several managers bind the same port, one per reactor thread.
-        bool reuse_port = false;
     };
 
     ConnectionManager(Reactor& reactor, Connection::FrameHandler handler)
         : ConnectionManager(reactor, std::move(handler), Options{}) {}
 
     ConnectionManager(Reactor& reactor, Connection::FrameHandler handler, Options options)
-        : reactor_(reactor), handler_(std::move(handler)), options_(normalize(options)) {}
+        : driver_holder_(reactor),
+          driver_(driver_holder_.get()),
+          handler_(std::move(handler)),
+          options_(normalize(options)) {}
+
+    ConnectionManager(IoDriver& driver, Connection::FrameHandler handler)
+        : ConnectionManager(driver, std::move(handler), Options{}) {}
+
+    ConnectionManager(IoDriver& driver, Connection::FrameHandler handler, Options options)
+        : driver_holder_(driver),
+          driver_(driver_holder_.get()),
+          handler_(std::move(handler)),
+          options_(normalize(options)) {}
 
     ~ConnectionManager() { stop(); }
 
@@ -99,7 +123,7 @@ public:
         if (acceptor_) {
             return make_ok();
         }
-        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG, options_.reuse_port);
+        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG);
         if (!listener.has_value()) {
             TINYRPC_LOG_ERROR("failed to create listener on %s:%u", std::string(ip).c_str(), port);
             return listener.error();
@@ -110,9 +134,9 @@ public:
         }
 
         auto acceptor = std::make_unique<detail::AcceptHandler>(
-            reactor_, std::move(*listener), [this] { return accept_pending(); });
+            driver_, std::move(*listener), [this] { return accept_pending(); });
         const auto accepted =
-            reactor_.add(acceptor->fd(), acceptor.get(), EventMask::READABLE | EventMask::EDGE);
+            driver_.add(acceptor->fd(), acceptor.get(), EventMask::READABLE | EventMask::EDGE);
         if (!accepted.has_value()) {
             TINYRPC_LOG_ERROR("failed to register listener with the reactor: %s",
                               std::string(tinyrpc::to_string(accepted.error())).c_str());
@@ -175,15 +199,15 @@ public:
         // then on, and the address belongs to the connection rather than to one call.
         std::string peer = peer_text(socket.get());
         std::unique_ptr<Transport> transport = make_transport(std::move(socket));
-        if (transport == nullptr || transport->fd() < 0) {
+        if (transport == nullptr || !is_valid_native_socket(transport->fd())) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
             TINYRPC_LOG_ERROR("rejecting connection: the transport factory returned no stream");
             return ErrorCode::INVALID_ARGUMENT;
         }
-        auto connection = std::make_unique<Connection>(reactor_, std::move(transport), id, handler_,
+        auto connection = std::make_unique<Connection>(driver_, std::move(transport), id, handler_,
                                                        std::move(peer));
         const auto added =
-            reactor_.add(connection->fd(), connection.get(), EventMask::READABLE | EventMask::EDGE);
+            driver_.add(connection->fd(), connection.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
             TINYRPC_LOG_ERROR("failed to register connection id=%llu: %s", id,
@@ -307,11 +331,11 @@ private:
     }
 
     Expected<void> start_clock() {
-        auto timer = std::make_unique<PeriodicTimer>(reactor_, options_.tick_ms,
+        auto timer = std::make_unique<PeriodicTimer>(driver_, options_.tick_ms,
                                                      [this] { wheel_.advance(now_ms()); });
         if (!timer->valid()) {
             TINYRPC_LOG_ERROR("failed to create the timer wheel clock");
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         clock_ = std::move(timer);
         started_ = true;
@@ -403,22 +427,21 @@ private:
 
     bool accept_pending() {
         for (;;) {
-            auto accepted = accept_connection(acceptor_->fd());
-            if (!accepted.has_value()) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            FdGuard accepted;
+            const IoResult result = driver_.accept(acceptor_->fd(), accepted);
+            if (!result.ok() || !accepted.valid()) {
+                if (result.would_block() || result.interrupted()) {
                     return true;
                 }
-                if (errno == EINTR) {
-                    continue;
-                }
-                TINYRPC_LOG_WARN("accept failed: errno=%d", errno);
+                TINYRPC_LOG_WARN("accept failed: status=%u", static_cast<unsigned>(result.status));
                 return true;
             }
-            (void)adopt(std::move(*accepted));
+            (void)adopt(std::move(accepted));
         }
     }
 
-    Reactor& reactor_;
+    IoDriverHolder driver_holder_;
+    IoDriver& driver_;
     Connection::FrameHandler handler_;
     std::function<void(std::uint64_t)> close_hook_;
     Options options_;

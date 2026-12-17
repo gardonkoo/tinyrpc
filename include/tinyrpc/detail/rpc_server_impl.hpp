@@ -518,7 +518,7 @@ public:
     Expected<Buffer> invoke_unary(std::string_view service, std::string_view method,
                                   BufferView request, codec::FrameMetadata metadata = {}) {
         if (failed_ || endpoints_.empty()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         const ServiceEntry* entry = find_entry(service);
         if (entry == nullptr) {
@@ -545,7 +545,7 @@ public:
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
         if (failed_ || endpoints_.empty()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         if (endpoints_.size() == 1) {
             const Expected<void> started = endpoints_[0].manager->start(ip, port);
@@ -568,9 +568,8 @@ public:
         }
 
         // One listener owned by the server, dispatched round-robin to the
-        // reactors. A single listener avoids the SO_REUSEPORT hash, which on
-        // loopback can pile several connections onto one reactor.
-        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG, false);
+        // reactors.
+        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG);
         if (!listener.has_value()) {
             TINYRPC_LOG_ERROR("failed to create the shared listener on %s:%u",
                               std::string(ip).c_str(), port);
@@ -1457,24 +1456,21 @@ private:
     }
 
     // Runs on the first reactor: accepts every pending peer and hands it to the
-    // next reactor in turn, so connection load is even regardless of the
-    // kernel's SO_REUSEPORT hash.
+    // next reactor in turn.
     bool accept_round_robin() {
         for (;;) {
-            auto accepted = accept_connection(acceptor_->fd());
-            if (!accepted.has_value()) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            FdGuard accepted;
+            const IoResult result = acceptor_->io_driver().accept(acceptor_->fd(), accepted);
+            if (!result.ok() || !accepted.valid()) {
+                if (result.would_block() || result.interrupted()) {
                     return true;
                 }
-                if (errno == EINTR) {
-                    continue;
-                }
-                TINYRPC_LOG_WARN("accept failed: errno=%d", errno);
+                TINYRPC_LOG_WARN("accept failed: status=%u", static_cast<unsigned>(result.status));
                 return true;
             }
             const std::size_t target = next_endpoint();
             if (target == 0) {
-                const Expected<void> adopted = endpoints_[0].manager->adopt(std::move(*accepted));
+                const Expected<void> adopted = endpoints_[0].manager->adopt(std::move(accepted));
                 if (!adopted.has_value()) {
                     TINYRPC_LOG_WARN("round robin dispatch rejected a connection on reactor 0: %s",
                                      std::string(tinyrpc::to_string(adopted.error())).c_str());
@@ -1485,7 +1481,7 @@ private:
             // runs on another thread, so both the fd and the manager are held
             // through shared ownership rather than a bare pointer.
             std::shared_ptr<ConnectionManager> manager = endpoints_[target].manager;
-            auto socket = std::make_shared<FdGuard>(accepted->release());
+            auto socket = std::make_shared<FdGuard>(accepted.release());
             endpoints_[target].reactor->post([manager, socket] {
                 const Expected<void> adopted = manager->adopt(std::move(*socket));
                 if (!adopted.has_value()) {

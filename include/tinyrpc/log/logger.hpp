@@ -29,7 +29,7 @@ enum class Level : std::uint8_t {
     DEBUG,
     INFO,
     WARN,
-    ERROR,
+    ERR,
     FATAL,
     OFF,
 };
@@ -44,7 +44,7 @@ inline const char* level_name(Level level) noexcept {
             return "INFO";
         case Level::WARN:
             return "WARN";
-        case Level::ERROR:
+        case Level::ERR:
             return "ERROR";
         case Level::FATAL:
             return "FATAL";
@@ -150,8 +150,14 @@ public:
     // Redirects output to path (append). Returns an error when the file cannot
     // be opened; the previous sink stays active in that case.
     Expected<void> set_file(const std::string& path) {
-        std::FILE* file = std::fopen(path.c_str(), "a");
+        std::FILE* file = std::fopen(path.c_str(), "ab");
         if (file == nullptr) {
+            return ErrorCode::LOG_SINK_OPEN_FAILED;
+        }
+        // In append mode ftell() can report 0 before the first write on some
+        // runtimes (UCRT); seek to the end so an existing file keeps its size.
+        if (std::fseek(file, 0, SEEK_END) != 0) {
+            std::fclose(file);
             return ErrorCode::LOG_SINK_OPEN_FAILED;
         }
         const long size = std::ftell(file);
@@ -362,7 +368,7 @@ private:
         std::remove(backup.c_str());
         std::rename(file_path_.c_str(), backup.c_str());
 
-        std::FILE* file = std::fopen(file_path_.c_str(), "a");
+        std::FILE* file = std::fopen(file_path_.c_str(), "ab");
         if (file == nullptr) {
             sink_ = stderr;
             bytes_written_ = 0;
@@ -439,7 +445,7 @@ inline AsyncLogger& logger() {
 #define TINYRPC_LOG_DEBUG(...) TINYRPC_LOG_AT(::tinyrpc::log::Level::DEBUG, __VA_ARGS__)
 #define TINYRPC_LOG_INFO(...) TINYRPC_LOG_AT(::tinyrpc::log::Level::INFO, __VA_ARGS__)
 #define TINYRPC_LOG_WARN(...) TINYRPC_LOG_AT(::tinyrpc::log::Level::WARN, __VA_ARGS__)
-#define TINYRPC_LOG_ERROR(...) TINYRPC_LOG_AT(::tinyrpc::log::Level::ERROR, __VA_ARGS__)
+#define TINYRPC_LOG_ERROR(...) TINYRPC_LOG_AT(::tinyrpc::log::Level::ERR, __VA_ARGS__)
 #define TINYRPC_LOG_FATAL(...) TINYRPC_LOG_AT(::tinyrpc::log::Level::FATAL, __VA_ARGS__)
 #else
 #define TINYRPC_LOG_TRACE(...) ((void)0)

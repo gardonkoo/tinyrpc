@@ -177,7 +177,7 @@ TEST_F(RpcClientTest, OpensTheBreakerAfterBackendFailures) {
     for (int attempt = 0; attempt < 2; ++attempt) {
         const auto failed = client.call("Echo", "Echo", request.view());
         ASSERT_FALSE(failed.has_value());
-        EXPECT_EQ(failed.error(), ErrorCode::SOCKET_ERROR);
+        EXPECT_EQ(failed.error(), ErrorCode::SOCKET_IO_ERROR);
     }
 
     // The third call never reaches the backend: the breaker fails it fast.

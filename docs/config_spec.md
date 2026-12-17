@@ -71,7 +71,6 @@ consume.
 | `idle_timeout_ms` | integer | 120000 (`SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS * 1000`) | 0 disables the idle deadline; otherwise positive | `ConnectionManager::Options.idle_timeout_ms` |
 | `idle_sweep_interval_ms` | integer | 1000 (`CONNECTION_IDLE_SWEEP_INTERVAL_MS`) | Positive; 0 normalized to default | `ConnectionManager::Options.idle_sweep_interval_ms` |
 | `tick_ms` | integer | 100 (`TIMER_WHEEL_TICK_MS`) | Positive; 0 normalized to default | `ConnectionManager::Options.tick_ms` |
-| `reuse_port` | bool | `false`; forced `true` when the server pool runs more than one reactor | `true` / `false` | `ConnectionManager::Options.reuse_port` |
 
 ### 2.2 Thread pool section `[thread_pool]`
 

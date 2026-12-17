@@ -46,7 +46,7 @@ TEST(JsonTest, ParsesStringsAndEscapes) {
 }
 
 TEST(JsonTest, ParsesUnicodeEscapes) {
-    const auto document = JsonParser::parse(R"({"text": "\u4f60\u597d \uD83D\uDE00"})");
+    const auto document = JsonParser::parse("{\"text\": \"\\u4f60\\u597d \\uD83D\\uDE00\"}");
     ASSERT_TRUE(document.has_value());
     // "ni hao" in UTF-8 followed by a surrogate pair for U+1F600.
     EXPECT_EQ(document->find("text")->as_string().value(),
@@ -54,10 +54,10 @@ TEST(JsonTest, ParsesUnicodeEscapes) {
 }
 
 TEST(JsonTest, RejectsBrokenUnicodeEscapes) {
-    EXPECT_EQ(JsonParser::parse(R"({"t": "\u12"})").error(), ErrorCode::CONFIG_PARSE_ERROR);
-    EXPECT_EQ(JsonParser::parse(R"({"t": "\uZZZZ"})").error(), ErrorCode::CONFIG_PARSE_ERROR);
-    EXPECT_EQ(JsonParser::parse(R"({"t": "\uD83D"})").error(), ErrorCode::CONFIG_PARSE_ERROR);
-    EXPECT_EQ(JsonParser::parse(R"({"t": "\uDE00"})").error(), ErrorCode::CONFIG_PARSE_ERROR);
+    EXPECT_EQ(JsonParser::parse("{\"t\": \"\\u12\"}").error(), ErrorCode::CONFIG_PARSE_ERROR);
+    EXPECT_EQ(JsonParser::parse("{\"t\": \"\\uZZZZ\"}").error(), ErrorCode::CONFIG_PARSE_ERROR);
+    EXPECT_EQ(JsonParser::parse("{\"t\": \"\\uD83D\"}").error(), ErrorCode::CONFIG_PARSE_ERROR);
+    EXPECT_EQ(JsonParser::parse("{\"t\": \"\\uDE00\"}").error(), ErrorCode::CONFIG_PARSE_ERROR);
 }
 
 TEST(JsonTest, ParsesNestedArraysAndObjects) {

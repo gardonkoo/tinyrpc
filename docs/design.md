@@ -112,8 +112,7 @@ event loops:
 - Constructing with a reactor count of `N` (1..`SERVER_MAX_ENDPOINT_COUNT =
   64`) creates `N` reactors, each driving its own thread. When `N > 1`, one
   listener is registered on the first reactor and every accepted connection is
-  posted to the next reactor in round-robin order, so the spread does not
-  depend on the kernel's `SO_REUSEPORT` hash. The order comes from
+  posted to the next reactor in round-robin order. The order comes from
   `tinyrpc::net::AcceptDispatcher`, which is deliberately separate from the
   client side `LoadBalancer`: one picks a reactor for an inbound connection,
   the other picks a `BackendNode` for an outbound call.

@@ -1,20 +1,22 @@
 #ifndef TINYRPC_UTIL_FD_GUARD_HPP
 #define TINYRPC_UTIL_FD_GUARD_HPP
 
-#include <unistd.h>
+#include "tinyrpc/net/io_backend.hpp"
+#include "tinyrpc/net/socket_handle.hpp"
 
 namespace tinyrpc {
 
-// RAII owner for a POSIX file descriptor.
+// RAII owner for one native descriptor or socket.
 //
-// The destructor closes the descriptor, so early returns and error paths can
-// never leak a socket or file descriptor. Ownership can be transferred out with
-// release() and taken back with reset().
+// The handle is an int file descriptor on POSIX and a SOCKET on IOCP builds.
+// The destructor releases it through the platform's close primitive, so early
+// returns and error paths can never leak a socket or file descriptor.
+// Ownership can be transferred out with release() and taken back with reset().
 class FdGuard {
 public:
     FdGuard() noexcept = default;
 
-    explicit FdGuard(int fd) noexcept : fd_(fd) {}
+    explicit FdGuard(NativeSocket fd) noexcept : fd_(fd) {}
 
     ~FdGuard() { reset(); }
 
@@ -30,29 +32,30 @@ public:
         return *this;
     }
 
-    int get() const noexcept { return fd_; }
+    NativeSocket get() const noexcept { return fd_; }
 
-    bool valid() const noexcept { return fd_ >= 0; }
+    bool valid() const noexcept { return is_valid_native_socket(fd_); }
 
     explicit operator bool() const noexcept { return valid(); }
 
-    // Gives up ownership and returns the raw descriptor, or -1 when empty.
-    int release() noexcept {
-        const int fd = fd_;
-        fd_ = -1;
+    // Gives up ownership and returns the raw handle, or INVALID_NATIVE_SOCKET
+    // when empty.
+    NativeSocket release() noexcept {
+        const NativeSocket fd = fd_;
+        fd_ = INVALID_NATIVE_SOCKET;
         return fd;
     }
 
-    // Closes the current descriptor, then owns fd (default: nothing).
-    void reset(int fd = -1) noexcept {
-        if (fd_ >= 0) {
-            ::close(fd_);
+    // Closes the current handle, then owns fd (default: nothing).
+    void reset(NativeSocket fd = INVALID_NATIVE_SOCKET) noexcept {
+        if (is_valid_native_socket(fd_) && fd_ != fd) {
+            close_native_socket(fd_);
         }
         fd_ = fd;
     }
 
 private:
-    int fd_ = -1;
+    NativeSocket fd_ = INVALID_NATIVE_SOCKET;
 };
 
 using UniqueFd = FdGuard;

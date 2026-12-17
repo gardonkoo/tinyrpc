@@ -25,6 +25,9 @@ namespace {
 //     archive still resolves the other to null instead of failing to link.
 //
 // Either way the choice between the providers that are present is made at run time by name.
+// MSVC has no weak symbol attribute: an absent provider is redirected to a local stub that
+// returns null, which is equivalent to an unresolved weak reference on the GNU toolchain.
+#if defined(TINYRPC_TLS_HAS_WEAK_SYMBOLS) && TINYRPC_TLS_HAS_WEAK_SYMBOLS
 #if defined(TINYRPC_TLS_CARRIES_OPENSSL)
 extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_openssl_v1(void);
 #else
@@ -37,6 +40,28 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_mbedtls_v1(void);
 #else
 extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_mbedtls_v1(void)
     __attribute__((weak));
+#endif
+#elif defined(_MSC_VER)
+extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_openssl_v1(void);
+extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_mbedtls_v1(void);
+
+#if !defined(TINYRPC_TLS_CARRIES_OPENSSL)
+extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_openssl_v1_stub(void) {
+    return nullptr;
+}
+#pragma comment( \
+    linker, "/alternatename:tinyrpc_tls_provider_openssl_v1=tinyrpc_tls_provider_openssl_v1_stub")
+#endif
+
+#if !defined(TINYRPC_TLS_CARRIES_MBEDTLS)
+extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_mbedtls_v1_stub(void) {
+    return nullptr;
+}
+#pragma comment( \
+    linker, "/alternatename:tinyrpc_tls_provider_mbedtls_v1=tinyrpc_tls_provider_mbedtls_v1_stub")
+#endif
+#else
+#error "TLS provider discovery requires GNU weak symbols or MSVC alternatename support"
 #endif
 
 using Entry = const tinyrpc_tls_provider_v1* (*)(void);

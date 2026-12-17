@@ -10,7 +10,7 @@
 namespace tinyrpc {
 
 using TimerId = std::uint64_t;
-inline constexpr TimerId kInvalidTimerId = 0;
+inline constexpr TimerId INVALID_TIMER_ID = 0;
 
 // Common event-loop lifecycle shared by every I/O backend.
 //
@@ -38,7 +38,7 @@ public:
     // Thread-safe: queues a task to run on the loop thread.
     virtual void post(std::function<void()> task) = 0;
 
-    // Arms a one-shot timer; returns kInvalidTimerId when it cannot be armed.
+    // Arms a one-shot timer; returns INVALID_TIMER_ID when it cannot be armed.
     virtual TimerId schedule_after(std::chrono::milliseconds delay,
                                    std::function<void()> callback) = 0;
 

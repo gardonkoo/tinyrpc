@@ -1,11 +1,18 @@
 #ifndef TINYRPC_NET_RESOLVER_HPP
 #define TINYRPC_NET_RESOLVER_HPP
 
+#include "tinyrpc/net/io_backend.hpp"
+#include "tinyrpc/net/winsock.hpp"
+
+#if defined(TINYRPC_IO_IOCP)
+#include "tinyrpc/net/winsock_headers.hpp"
+#else
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 
 #include <arpa/inet.h>
+#endif
 
 #include <chrono>
 #include <cstddef>
@@ -108,6 +115,10 @@ public:
                              std::string(host).c_str(), port);
             return ErrorCode::WOULD_BLOCK;
         }
+        const Expected<void> winsock = ensure_winsock();
+        if (!winsock) {
+            return winsock.error();
+        }
         addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
@@ -124,22 +135,27 @@ public:
                 case EAI_MEMORY:
                     return ErrorCode::RESOURCE_EXHAUSTED;
                 default:
+#if defined(TINYRPC_IO_IOCP)
+                    TINYRPC_LOG_WARN("resolver failed for %s:%u: %s", name.c_str(), port,
+                                     ::gai_strerrorA(status));
+#else
                     TINYRPC_LOG_WARN("resolver failed for %s:%u: %s", name.c_str(), port,
                                      ::gai_strerror(status));
+#endif
                     return ErrorCode::IO_ERROR;
             }
         }
         EndpointSet endpoints;
-        for (const addrinfo* entry = head; entry != nullptr; entry = entry->ai_next) {
+        for (addrinfo* entry = head; entry != nullptr; entry = entry->ai_next) {
             if (entry->ai_family != AF_INET && entry->ai_family != AF_INET6) {
                 continue;
             }
             char text[INET6_ADDRSTRLEN] = {};
-            const void* address = nullptr;
+            void* address = nullptr;
             if (entry->ai_family == AF_INET) {
-                address = &reinterpret_cast<const sockaddr_in*>(entry->ai_addr)->sin_addr;
+                address = &reinterpret_cast<sockaddr_in*>(entry->ai_addr)->sin_addr;
             } else {
-                address = &reinterpret_cast<const sockaddr_in6*>(entry->ai_addr)->sin6_addr;
+                address = &reinterpret_cast<sockaddr_in6*>(entry->ai_addr)->sin6_addr;
             }
             if (::inet_ntop(entry->ai_family, address, text, sizeof(text)) == nullptr) {
                 continue;

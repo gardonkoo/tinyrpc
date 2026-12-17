@@ -203,13 +203,13 @@ TEST(RpcDiscoveryTest, ApplyingAWeightChangeUpdatesTheNodeInPlace) {
 
 TEST(RpcDiscoveryTest, TheTableDecidesTheZoneAndTheCallStaysInIt) {
     EchoServer local;
-    EchoServer far;
+    EchoServer remote;
 
     RpcClient::Options options;
     options.zone.local_zone = "eu-west";
     RpcClient client(options);
     auto table = std::make_unique<ScriptedRegistry>(std::vector<BackendNodeSpec>{
-        spec_of("local", local.port(), "eu-west"), spec_of("far", far.port(), "us-east")});
+        spec_of("local", local.port(), "eu-west"), spec_of("far", remote.port(), "us-east")});
     ASSERT_TRUE(client.set_registry(std::move(table)).has_value());
 
     // The zone a row declares is the zone the balancer holds, not a string the client kept

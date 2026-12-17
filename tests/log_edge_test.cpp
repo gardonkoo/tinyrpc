@@ -55,7 +55,7 @@ TEST_F(LoggerEdgeTest, NamesEveryLevel) {
     EXPECT_STREQ(tinyrpc::log::level_name(Level::DEBUG), "DEBUG");
     EXPECT_STREQ(tinyrpc::log::level_name(Level::INFO), "INFO");
     EXPECT_STREQ(tinyrpc::log::level_name(Level::WARN), "WARN");
-    EXPECT_STREQ(tinyrpc::log::level_name(Level::ERROR), "ERROR");
+    EXPECT_STREQ(tinyrpc::log::level_name(Level::ERR), "ERROR");
     EXPECT_STREQ(tinyrpc::log::level_name(Level::FATAL), "FATAL");
     EXPECT_STREQ(tinyrpc::log::level_name(Level::OFF), "OFF");
 }

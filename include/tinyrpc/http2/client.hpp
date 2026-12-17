@@ -1,12 +1,8 @@
 #ifndef TINYRPC_HTTP2_CLIENT_HPP
 #define TINYRPC_HTTP2_CLIENT_HPP
 
-#include <poll.h>
-#include <sys/socket.h>
-
 #include <algorithm>
 #include <array>
-#include <cerrno>  // IWYU pragma: keep
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -95,27 +91,37 @@ public:
         }
         auto socket = create_tcp_socket();
         if (!socket.has_value()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         FdGuard guard = std::move(*socket);
-        const int fd = guard.get();
+        const NativeSocket fd = guard.get();
         if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) != 0) {
-            if (errno != EINPROGRESS) {
+            if (!socket_error_would_block(last_socket_error())) {
                 return ErrorCode::HTTP_CONNECTION_REFUSED;
             }
             const Clock::time_point deadline =
                 Clock::now() + std::chrono::milliseconds(options_.connect_timeout_ms);
-            if (!wait_ready(fd, POLLOUT, deadline)) {
+            if (!wait_ready(fd, false, true, deadline)) {
                 return ErrorCode::CONNECTION_TIMEOUT;
             }
             int error = 0;
+#if defined(TINYRPC_IO_IOCP)
+            int length = static_cast<int>(sizeof(error));
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) !=
+                    0 ||
+                error != 0) {
+                return ErrorCode::HTTP_CONNECTION_REFUSED;
+            }
+#else
             socklen_t length = sizeof(error);
             if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error != 0) {
                 return ErrorCode::HTTP_CONNECTION_REFUSED;
             }
+#endif
         }
         int nodelay = 1;
-        (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
+                           sizeof(nodelay));
 
         if (tls_context_ != nullptr) {
             transport_ =
@@ -123,9 +129,9 @@ public:
         } else {
             transport_ = std::make_unique<PlainTransport>(std::move(guard));
         }
-        if (transport_ == nullptr || transport_->fd() < 0) {
+        if (transport_ == nullptr || !is_valid_native_socket(transport_->fd())) {
             transport_.reset();
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         authority_ = std::string(ip);
         authority_ += ':';
@@ -252,7 +258,8 @@ private:
         };
     }
 
-    static bool wait_ready(int fd, short events, Clock::time_point deadline) {
+    static bool wait_ready(NativeSocket fd, bool readable, bool writable,
+                           Clock::time_point deadline) {
         for (;;) {
             const auto remaining =
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
@@ -260,18 +267,15 @@ private:
             if (remaining <= 0) {
                 return false;
             }
-            pollfd pending{};
-            pending.fd = fd;
-            pending.events = events;
-            const int ready =
-                ::poll(&pending, 1, remaining > 1000 ? 1000 : static_cast<int>(remaining));
+            const int ready = wait_socket_ready(
+                fd, readable, writable, remaining > 1000 ? 1000 : static_cast<int>(remaining));
             if (ready > 0) {
                 return true;
             }
             if (ready == 0) {
                 continue;  // the budget, not the wait, is what ends this
             }
-            if (errno == EINTR) {
+            if (socket_error_interrupted(last_socket_error())) {
                 continue;
             }
             return false;
@@ -287,11 +291,12 @@ private:
                 offset += static_cast<std::size_t>(sent);
                 continue;
             }
-            if (sent < 0 && errno == EINTR) {
+            const int send_error = sent < 0 ? last_socket_error() : 0;
+            if (sent < 0 && socket_error_interrupted(send_error)) {
                 continue;
             }
-            if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
-                if (!wait_ready(transport_->fd(), POLLOUT, deadline)) {
+            if (sent == 0 || (sent < 0 && socket_error_would_block(send_error))) {
+                if (!wait_ready(transport_->fd(), false, true, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
                 continue;
@@ -315,7 +320,7 @@ private:
             if (allowed <= 0) {
                 // Nothing may go out until the peer grants window. Reading is the only way that
                 // grant arrives, so the frames that come meanwhile are processed here.
-                if (!wait_ready(transport_->fd(), POLLIN, deadline)) {
+                if (!wait_ready(transport_->fd(), true, false, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
                 const Expected<void> pumped = pump_frames(deadline);
@@ -356,10 +361,11 @@ private:
             if (received == 0) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
-            if (errno == EINTR) {
+            const int read_error = last_socket_error();
+            if (socket_error_interrupted(read_error)) {
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (socket_error_would_block(read_error)) {
                 break;
             }
             return ErrorCode::IO_ERROR;
@@ -391,7 +397,7 @@ private:
 
     Expected<void> read_until(const std::function<bool()>& done, Clock::time_point deadline) {
         while (!done()) {
-            if (!wait_ready(transport_->fd(), POLLIN, deadline)) {
+            if (!wait_ready(transport_->fd(), true, false, deadline)) {
                 return ErrorCode::CONNECTION_TIMEOUT;
             }
             const Expected<void> pumped = pump_frames(deadline);

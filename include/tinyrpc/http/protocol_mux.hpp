@@ -24,8 +24,10 @@
 #include "tinyrpc/http2/frame.hpp"
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -73,7 +75,12 @@ public:
     explicit ProtocolMux(Reactor& reactor) : ProtocolMux(reactor, Options{}) {}
 
     ProtocolMux(Reactor& reactor, Options options)
-        : reactor_(reactor), options_(std::move(options)) {}
+        : driver_holder_(reactor), driver_(driver_holder_.get()), options_(std::move(options)) {}
+
+    explicit ProtocolMux(IoDriver& driver) : ProtocolMux(driver, Options{}) {}
+
+    ProtocolMux(IoDriver& driver, Options options)
+        : driver_holder_(driver), driver_(driver_holder_.get()), options_(std::move(options)) {}
 
     ~ProtocolMux() { stop(); }
 
@@ -116,18 +123,18 @@ public:
         acceptor_ =
             std::make_unique<Acceptor>(std::move(*listener), [this] { return accept_pending(); });
         const auto added =
-            reactor_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
+            driver_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             acceptor_.reset();
             return added.error();
         }
         clock_ =
-            std::make_unique<PeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
+            std::make_unique<PeriodicTimer>(driver_, TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
         if (!clock_->valid()) {
-            (void)reactor_.remove(acceptor_->fd());
+            (void)driver_.remove(acceptor_->fd());
             acceptor_.reset();
             clock_.reset();
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         port_ = bound.value();
         TINYRPC_LOG_INFO("http listener on %s:%u answers %s", std::string(ip).c_str(), port_,
@@ -139,14 +146,14 @@ public:
     // already handed over belong to their server and are not touched here.
     void stop() {
         if (acceptor_ != nullptr) {
-            (void)reactor_.remove(acceptor_->fd());
+            (void)driver_.remove(acceptor_->fd());
             acceptor_.reset();
         }
         if (clock_ != nullptr) {
             clock_.reset();
         }
         for (auto& entry : pending_) {
-            (void)reactor_.remove(entry.second->fd());
+            (void)driver_.remove(entry.second->fd());
             entry.second->close();
         }
         pending_.clear();
@@ -188,7 +195,7 @@ private:
         bool handle_read() override { return on_accept_(); }
         bool handle_write() override { return true; }
         void handle_error() override {}
-        int fd() const override { return fd_.get(); }
+        NativeSocket fd() const override { return fd_.get(); }
 
     private:
         FdGuard fd_;
@@ -208,7 +215,9 @@ private:
                 std::uint64_t deadline_ms)
             : mux_(mux), id_(id), transport_(std::move(transport)), deadline_ms_(deadline_ms) {}
 
-        int fd() const override { return transport_ != nullptr ? transport_->fd() : -1; }
+        NativeSocket fd() const override {
+            return transport_ != nullptr ? transport_->fd() : INVALID_NATIVE_SOCKET;
+        }
 
         bool handle_read() override { return pump(); }
         bool handle_write() override { return pump(); }
@@ -247,20 +256,20 @@ private:
                         break;
                 }
                 std::uint8_t chunk[512];
-                const std::ptrdiff_t received =
-                    transport_->read(MutableBufferView(chunk, sizeof(chunk)));
-                if (received > 0) {
-                    buffer_.append(chunk, static_cast<std::size_t>(received));
+                const IoResult received =
+                    mux_.driver_.read(*transport_, MutableBufferView(chunk, sizeof(chunk)));
+                if (received.ok() && received.bytes > 0) {
+                    buffer_.append(chunk, static_cast<std::size_t>(received.bytes));
                     continue;
                 }
-                if (received == 0) {
+                if (received.peer_closed()) {
                     close();
                     return false;
                 }
-                if (errno == EINTR) {
+                if (received.interrupted()) {
                     continue;
                 }
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (received.would_block()) {
                     return true;
                 }
                 close();
@@ -304,7 +313,7 @@ private:
                               decision == Decision::Http2 ? "HTTP/2" : "HTTP/1");
             // Off the reactor before the target server puts the same descriptor on it: one
             // descriptor has one handler, and the reactor refuses a second registration.
-            (void)mux_.reactor_.remove(fd());
+            (void)mux_.driver_.remove(fd());
             const std::string preloaded(buffer_.view().as_string_view());
             std::unique_ptr<Transport> transport = std::move(transport_);
             if (decision == Decision::Http2) {
@@ -342,13 +351,11 @@ private:
 
     bool accept_pending() {
         for (;;) {
-            auto accepted = accept_connection(acceptor_->fd());
-            if (!accepted.has_value()) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            FdGuard accepted;
+            const IoResult result = driver_.accept(acceptor_->fd(), accepted);
+            if (!result.ok() || !accepted.valid()) {
+                if (result.would_block() || result.interrupted()) {
                     return true;
-                }
-                if (errno == EINTR) {
-                    continue;
                 }
                 return true;
             }
@@ -358,9 +365,9 @@ private:
             }
             std::unique_ptr<Transport> transport;
             if (options_.transport_factory) {
-                transport = options_.transport_factory(std::move(*accepted));
+                transport = options_.transport_factory(std::move(accepted));
             } else {
-                transport = std::make_unique<PlainTransport>(std::move(*accepted));
+                transport = std::make_unique<PlainTransport>(std::move(accepted));
             }
             if (transport == nullptr) {
                 refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
@@ -371,7 +378,7 @@ private:
                 *this, id, std::move(transport),
                 steady_now_ms() + static_cast<std::uint64_t>(options_.decision_timeout_ms));
             Pending* raw = connection.get();
-            const auto added = reactor_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
+            const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
             if (!added.has_value()) {
                 TINYRPC_LOG_DEBUG("http mux reactor add failed fd=%d", raw->fd());
                 continue;
@@ -395,7 +402,7 @@ private:
                 TINYRPC_LOG_INFO("http mux connection id=%llu undecided after %u ms",
                                  static_cast<unsigned long long>(iterator->first),
                                  options_.decision_timeout_ms);
-                (void)reactor_.remove(iterator->second->fd());
+                (void)driver_.remove(iterator->second->fd());
                 iterator->second->close();
                 refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
             }
@@ -419,7 +426,8 @@ private:
         return text;
     }
 
-    Reactor& reactor_;
+    IoDriverHolder driver_holder_;
+    IoDriver& driver_;
     std::unique_ptr<Acceptor> acceptor_;
     std::unique_ptr<PeriodicTimer> clock_;
     std::unordered_map<std::uint64_t, std::unique_ptr<Pending>> pending_;

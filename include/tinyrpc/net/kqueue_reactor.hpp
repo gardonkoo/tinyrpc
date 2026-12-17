@@ -51,17 +51,17 @@ public:
         }
         const int queue_fd = ::kqueue();
         if (queue_fd < 0) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         kqueue_.reset(queue_fd);
         if (::fcntl(queue_fd, F_SETFD, FD_CLOEXEC) < 0) {
             kqueue_.reset();
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
 
         if (!wake_.open()) {
             kqueue_.reset();
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
 
         struct kevent wake_event {};
@@ -70,7 +70,7 @@ public:
         if (::kevent(kqueue_.get(), &wake_event, 1, nullptr, 0, nullptr) < 0) {
             wake_.reset();
             kqueue_.reset();
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         TINYRPC_LOG_DEBUG("reactor opened: kqueue_fd=%d wake_fd=%d", kqueue_.get(), wake_.fd());
         running_.store(true, std::memory_order_release);
@@ -86,12 +86,12 @@ public:
             return ErrorCode::INVALID_ARGUMENT;
         }
         if (handlers_.find(fd) != handlers_.end()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         if (!apply_filters(fd, handler, events)) {
             (void)delete_filter(fd, EVFILT_READ);
             (void)delete_filter(fd, EVFILT_WRITE);
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         handlers_.emplace(fd, handler);
         return make_ok();
@@ -103,10 +103,10 @@ public:
         }
         const auto found = handlers_.find(fd);
         if (found == handlers_.end()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         if (!apply_filters(fd, found->second, events)) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         return make_ok();
     }
@@ -117,15 +117,15 @@ public:
         }
         const auto found = handlers_.find(fd);
         if (found == handlers_.end()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         const bool read_removed = delete_filter(fd, EVFILT_READ);
         const bool write_removed = delete_filter(fd, EVFILT_WRITE);
         handlers_.erase(found);
-        return read_removed && write_removed ? make_ok() : ErrorCode::SOCKET_ERROR;
+        return read_removed && write_removed ? make_ok() : ErrorCode::SOCKET_IO_ERROR;
     }
 
-    // Blocks and dispatches until stop() is called; returns SOCKET_ERROR when
+    // Blocks and dispatches until stop() is called; returns SOCKET_IO_ERROR when
     // kevent() fails for a reason other than EINTR.
     Expected<void> run() override {
         if (!is_open()) {
@@ -144,7 +144,7 @@ public:
                 }
                 TINYRPC_LOG_ERROR("kevent failed: errno=%d", errno);
                 running_.store(false, std::memory_order_release);
-                return ErrorCode::SOCKET_ERROR;
+                return ErrorCode::SOCKET_IO_ERROR;
             }
             dispatch(events, ready);
             dispatched_.fetch_add(static_cast<std::uint64_t>(ready), std::memory_order_relaxed);
@@ -184,7 +184,7 @@ public:
         EV_SET(&change, ident, EVFILT_TIMER, EV_ADD, 0, static_cast<intptr_t>(interval_ms),
                handler);
         if (::kevent(kqueue_.get(), &change, 1, nullptr, 0, nullptr) < 0) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         timers_.emplace(handler, ident);
         return make_ok();

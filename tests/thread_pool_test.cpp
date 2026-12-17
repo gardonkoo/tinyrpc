@@ -72,8 +72,8 @@ TEST(ThreadPoolTest, ConcurrentSubmittersLoseNothing) {
     ThreadPool pool({2, 8, 1024, 50});
     ASSERT_TRUE(pool.start().has_value());
 
-    constexpr int THREAD_COUNT = 4;
-    constexpr int TASKS_PER_THREAD = 500;
+    static constexpr int THREAD_COUNT = 4;
+    static constexpr int TASKS_PER_THREAD = 500;
     std::atomic<int> counter{0};
     std::atomic<bool> go{false};
     std::vector<std::thread> submitters;

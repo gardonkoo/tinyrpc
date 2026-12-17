@@ -1,10 +1,8 @@
 // The admin plane's own lifecycle: the answers GET /admin/status gives about the process, and
 // what POST /admin/drain does to readiness without closing the socket it answers on.
+#include "test_socket_compat.hpp"
 #include "tinyrpc/http/admin_server.hpp"
 
-#include <sys/poll.h>
-#include <sys/socket.h>
-#include <sys/types.h>
 #include <cerrno>  // IWYU pragma: keep
 
 #include <atomic>
@@ -36,8 +34,9 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
-                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        const ssize_t sent =
+            tinyrpc::test::send_bytes(socket->get(), request.data() + offset,
+                                      request.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return std::string();
         }
@@ -46,7 +45,7 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     std::string response;
     char chunk[1024];
     for (;;) {
-        const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(socket->get(), chunk, sizeof(chunk), 0);
         if (received > 0) {
             response.append(chunk, static_cast<std::size_t>(received));
             continue;
@@ -61,7 +60,7 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
             pollfd pending{};
             pending.fd = socket->get();
             pending.events = POLLIN;
-            if (::poll(&pending, 1, 1000) <= 0) {
+            if (tinyrpc::test::poll(&pending, 1, 1000) <= 0) {
                 break;
             }
             continue;

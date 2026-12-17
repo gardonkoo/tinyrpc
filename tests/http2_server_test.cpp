@@ -1,11 +1,8 @@
 // The HTTP/2 gRPC endpoint, exercised over a real socket by a client that speaks h2c by
 // hand: preface, SETTINGS, HEADERS with an HPACK block, one DATA frame. That is the shape
 // grpcurl and Envoy arrive in, so the tests drive the same path a foreign client would.
+#include "test_socket_compat.hpp"
 #include "tinyrpc/http2/server.hpp"
-
-#include <sys/poll.h>
-#include <sys/socket.h>
-#include <sys/types.h>
 
 #include <cerrno>  // IWYU pragma: keep
 
@@ -115,13 +112,15 @@ public:
 
     bool connected() const { return socket_.has_value(); }
 
-    int fd() const { return socket_.has_value() ? socket_->get() : -1; }
+    tinyrpc::NativeSocket fd() const {
+        return socket_.has_value() ? socket_->get() : tinyrpc::INVALID_NATIVE_SOCKET;
+    }
 
     bool write_raw(std::string_view bytes) {
         std::size_t offset = 0;
         while (offset < bytes.size()) {
-            const ssize_t sent = ::send(fd(), bytes.data() + offset, bytes.size() - offset,
-                                        tinyrpc::SEND_NO_SIGNAL_FLAGS);
+            const ssize_t sent = tinyrpc::test::send_bytes(
+                fd(), bytes.data() + offset, bytes.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent > 0) {
                 offset += static_cast<std::size_t>(sent);
                 continue;
@@ -135,7 +134,7 @@ public:
                 pollfd writable{};
                 writable.fd = fd();
                 writable.events = POLLOUT;
-                if (::poll(&writable, 1, 2000) <= 0) {
+                if (tinyrpc::test::poll(&writable, 1, 2000) <= 0) {
                     return false;
                 }
                 continue;
@@ -291,7 +290,7 @@ public:
     bool saw_eof() {
         for (;;) {
             char chunk[64];
-            const ssize_t received = ::recv(fd(), chunk, sizeof(chunk), 0);
+            const ssize_t received = tinyrpc::test::recv_bytes(fd(), chunk, sizeof(chunk), 0);
             if (received == 0) {
                 return true;
             }
@@ -305,7 +304,7 @@ public:
                 pollfd pending{};
                 pending.fd = fd();
                 pending.events = POLLIN;
-                if (::poll(&pending, 1, 2000) <= 0) {
+                if (tinyrpc::test::poll(&pending, 1, 2000) <= 0) {
                     return false;
                 }
                 continue;
@@ -403,7 +402,7 @@ private:
     bool fill(std::size_t want) {
         while (buffer_.size() < want) {
             char chunk[4096];
-            const ssize_t received = ::recv(fd(), chunk, sizeof(chunk), 0);
+            const ssize_t received = tinyrpc::test::recv_bytes(fd(), chunk, sizeof(chunk), 0);
             if (received > 0) {
                 buffer_.append(chunk, static_cast<std::size_t>(received));
                 continue;
@@ -418,7 +417,7 @@ private:
                 pollfd pending{};
                 pending.fd = fd();
                 pending.events = POLLIN;
-                if (::poll(&pending, 1, 2000) <= 0) {
+                if (tinyrpc::test::poll(&pending, 1, 2000) <= 0) {
                     return false;
                 }
                 continue;

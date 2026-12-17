@@ -81,7 +81,7 @@ public:
 
     void handle_error() override { owner_->retire_timer(id_); }
 
-    int fd() const override { return -1; }
+    NativeSocket fd() const override { return INVALID_NATIVE_SOCKET; }
 
 private:
     ReactorEventLoop* owner_;
@@ -133,7 +133,7 @@ inline void ReactorEventLoop::post(std::function<void()> task) {
 inline TimerId ReactorEventLoop::schedule_after(std::chrono::milliseconds delay,
                                                 std::function<void()> callback) {
     if (!reactor_ || !reactor_->is_open() || !callback || delay.count() <= 0) {
-        return kInvalidTimerId;
+        return INVALID_TIMER_ID;
     }
 
     const std::int64_t requested = delay.count();
@@ -143,20 +143,20 @@ inline TimerId ReactorEventLoop::schedule_after(std::chrono::milliseconds delay,
                                                  : static_cast<std::uint32_t>(requested);
 
     TimerId id = next_timer_id_++;
-    if (id == kInvalidTimerId) {
+    if (id == INVALID_TIMER_ID) {
         id = next_timer_id_++;
     }
 
     auto entry = std::make_shared<TimerEntry>(this, id, std::move(callback));
     if (!reactor_->add_timer(entry.get(), interval_ms).has_value()) {
-        return kInvalidTimerId;
+        return INVALID_TIMER_ID;
     }
     timers_.emplace(id, std::move(entry));
     return id;
 }
 
 inline void ReactorEventLoop::cancel_timer(TimerId id) {
-    if (id == kInvalidTimerId || !reactor_) {
+    if (id == INVALID_TIMER_ID || !reactor_) {
         return;
     }
     const auto found = timers_.find(id);
