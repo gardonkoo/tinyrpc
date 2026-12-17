@@ -4,7 +4,8 @@ This document specifies the RPC frame format, varint / ZigZag encoding, the
 per-message upper bounds and the validation checkpoints implemented in
 `include/tinyrpc/codec/` and `include/tinyrpc/constants.hpp`. Numbers are
 taken from those headers; unmatched values are rejected with the listed
-`ErrorCode`.
+`ErrorCode`. Protocol session semantics, adapter boundaries and HTTP/gRPC profiles are in
+[`wire_protocol.md`](wire_protocol.md) and [`http_protocol.md`](http_protocol.md).
 
 ## 1. Frame header
 

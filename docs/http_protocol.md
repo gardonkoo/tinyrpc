@@ -1,0 +1,596 @@
+# HTTP protocol and HTTP/session adapter contract
+
+This document defines the HTTP/1.x, HTTP/2 and gRPC/Thrift adapter contract on top of the
+session model in [`wire_protocol.md`](wire_protocol.md). It specifies the behavior that
+HTTP servers, HTTP clients and protocol adapters must implement, and records the current
+implementation snapshot separately in section 6. Section 6 is descriptive; sections 1-5
+are the target contract.
+
+Normative references are the HTTP semantics/syntax/messaging specifications (RFC 9110,
+RFC 9112), HTTP/2 (RFC 9113), HPACK (RFC 7541) and the gRPC HTTP/2 protocol; `codec_spec.md`
+continues to define the native tinyrpc frame format.
+
+## 1. Scope and layering
+
+- An HTTP endpoint is an adapter above `Transport` ([`extensibility.md`](extensibility.md#3-transport-spi)).
+  Parsing, header/body limits, method/target validation and stream lifecycle belong to the
+  HTTP layer; service dispatch, auth, interceptors, rate/peer limits, metrics, tracing and
+  audit are the common pipeline and must not be reimplemented by the adapter.
+- HTTP/1.x and HTTP/2 are different wire profiles of the same normalized session model.
+  HTTP/1.x uses message framing and connection-oriented keep-alive; HTTP/2 uses streams and
+  frames on a multiplexed connection. Both map into `wire_protocol.md` request/response/
+  stream semantics.
+- `ProtocolMux`/ALPN/HTTP Upgrade choose one profile per connection. A connection must not
+  be silently parsed as a different profile after a failed negotiation.
+
+## 2. HTTP/1.x message and connection contract
+
+### 2.1 Versions and request line
+
+- Support HTTP/1.1 and the HTTP/1.0 compatibility subset; an unsupported major/minor
+  version or malformed `HTTP/x.y` token is a 400/505 protocol error, never silently
+  treated as HTTP/1.1.
+- Request line grammar is `method SP request-target SP HTTP-version CRLF`. Multiple
+  leading/interior/trailing spaces not allowed by the grammar are rejected; `CRLF` is
+  required and a bare `LF` is rejected.
+- Supported request-target forms:
+  - **origin-form** `/path[?query]` for normal requests;
+  - **absolute-form** `scheme://authority/path[?query]` where a proxy/configured
+    forward request is accepted (otherwise authority must not be trusted over `Host`);
+  - **authority-form** `authority:port` only for `CONNECT`;
+  - **asterisk-form** `*` only for `OPTIONS`.
+  Other forms are 400. Path and query are preserved without normalizing `..` or decoding
+  percent escapes at the parser layer; routing/security policy must handle traversal and
+  encoded separators explicitly.
+- `Host` is required exactly once in HTTP/1.1 (absent/duplicate -> 400); request-target
+  authority and `Host` are checked consistently where absolute-form is allowed.
+- Request-line and block limits are bounded and fail fast (currently
+  `HTTP_MAX_REQUEST_LINE_LENGTH` and `HTTP_MAX_HEADER_SIZE` in `constants.hpp`); exceeding
+  them returns 414/431 or 400 rather than buffering unbounded input.
+
+### 2.2 HTTP method contract
+
+**Token grammar.** A method is a case-sensitive HTTP `token = 1*tchar` as defined by
+RFC 9110: ASCII letters/digits and ``!#$%&'*+-.^_`|~``. Empty methods, whitespace, control
+characters, separators, non-ASCII bytes and CR/LF are rejected at parse time (400). The
+method length is bounded by the request-line/header limit and an explicit method cap; an
+overlong method is rejected, not truncated. Method comparison is exact and
+case-sensitive: `get` is an extension token, not `GET`.
+
+Standard method semantics and default framework behavior:
+
+| Method | Safe | Idempotent | Request body | Default/route semantics |
+| --- | --- | --- | --- | --- |
+| `GET` | yes | yes | Framed if sent; no defined semantics by default | Retrieve representation; handlers may reject a body by policy |
+| `HEAD` | yes | yes | Framed if sent | Same metadata as `GET`; response body must never be sent |
+| `POST` | no | no | Yes | Create/process resource |
+| `PUT` | no | yes | Yes | Replace resource |
+| `DELETE` | no | yes | Allowed | Remove resource |
+| `PATCH` | no | no | Yes | Partial update |
+| `OPTIONS` | yes | yes | Typically none | Advertise `Allow`/capabilities; `OPTIONS *` applies to the server |
+| `TRACE` | yes | yes | No | Disabled by default; never echo sensitive headers/credentials |
+| `CONNECT` | no | no | No normal HTTP body | Tunnel mode only when explicitly configured; authority-form target |
+| Extension token | no (unless declared) | no (unless declared) | According to route policy | Routed by exact token; app may declare safe/idempotent policy |
+
+Routing and status rules:
+
+- Route matching is on `(path, exact method)`. A known path with no handler for the
+  requested method returns **405 Method Not Allowed** and a deterministic, deduplicated
+  `Allow` header listing the methods enabled for that resource.
+- A syntactically valid method that is globally unknown/unimplemented (not recognized by
+  the server at all) returns **501 Not Implemented** when no route can handle it; a
+  malformed method token returns **400 Bad Request**.
+- `OPTIONS *` and resource `OPTIONS` return the allowed methods/capabilities when
+  permitted by configuration. `Allow` is stable in ordering (canonical order) and only
+  includes methods actually enabled for the resource.
+- `HEAD` may be served by a `GET` route with the body suppressed; status and
+  representation metadata remain those of the corresponding `GET` response, and neither
+  `Content-Length` nor `Transfer-Encoding` may announce a body that is actually sent.
+  If no `GET` route exists, normal 405/404 rules apply.
+- `TRACE` and `CONNECT` are disabled unless explicitly enabled. Policy-disabled methods
+  return 405 (or 501 where the method is not implemented at all); they never fall through
+  to a generic handler. `CONNECT` takes authority-form targets, does not enter normal
+  path routing, and requires an explicit tunnel handler and timeout/limit policy.
+- Request body framing is independent of method (see 2.4): the parser frames a body when
+  the message framing says one is present, except that responses to `HEAD`, 1xx, 204
+  and 304 never carry a body. A route may reject an unexpected body with 400/413/415,
+  but must not let leftover body bytes desynchronize the connection.
+- Extension methods are retained by exact token and routed if registered; an unregistered
+  extension method gets 405 on an existing path (the path exists) or 501/404 according
+  to the routing table, never an implicit standard-method equivalence.
+
+### 2.3 Header fields
+
+- Field names are HTTP tokens and case-insensitive for comparison; values are trimmed of
+  OWS according to RFC 9110 and validated against control-character/CRLF injection. A
+  field line without a colon, an empty field name, or obsolete line folding (`obs-fold`)
+  is rejected (400).
+- `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`, `Upgrade`, `Expect` and
+  `Trailer` are protocol control fields with dedicated validation; duplicate
+  `Content-Length` values must be identical decimal values or rejected, and conflicting
+  framing headers are rejected.
+- Header count, total header block size, each field-line size and trailer size are bounded
+  (`HTTP_MAX_HEADER_COUNT`/`HTTP_MAX_HEADER_SIZE` are the current defaults; limits are
+  enforced before allocation). Exceeding header limits returns 431 when the request is
+  otherwise valid, or 400 for malformed input.
+- Hop-by-hop fields (`Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`,
+  `Transfer-Encoding`, `Upgrade`) are not blindly forwarded through a proxy/upgrade
+  boundary; `Connection` always lists hop-by-hop names it controls.
+
+### 2.4 Message body framing and chunked transfer coding
+
+#### 2.4.1 Content-Length
+
+- `Content-Length = 1*DIGIT` with no sign, decimal point, whitespace or other characters;
+  value must fit the configured body limit. Leading zeros are permitted by the grammar but
+  the numeric value must still be bounded.
+- If multiple `Content-Length` fields are present, all values must be identical; otherwise
+  the request/response is malformed (400).
+- Body length is exactly the declared number of octets. A connection closing before that
+  many octets is a truncated message (client: incomplete response; server: close after
+  optional error only if no response has been sent), never a shorter successful body.
+- `Content-Length` must not be combined with `Transfer-Encoding`; both present is a 400
+  framing error, regardless of order.
+
+#### 2.4.2 Transfer-Encoding and chunked grammar
+
+- HTTP/1.1 request and response bodies support `Transfer-Encoding: chunked`; HTTP/1.0
+  does not (reject `Transfer-Encoding` in an HTTP/1.0 message). HTTP/2 forbids
+  `Transfer-Encoding` entirely and uses DATA frame lengths instead (section 3).
+- `Transfer-Encoding` is a comma-separated list of case-insensitive transfer-coding
+  names. The final coding must be `chunked`; `chunked` must appear exactly once; a
+  request with `chunked` followed by another coding, duplicated `chunked`, an empty
+  token, or any unknown/unsupported coding is rejected with 400 (or 501 only if the
+  server explicitly implements a distinct unsupported-coding policy). Do not silently
+  treat an unsupported coding as identity or chunked.
+- `Transfer-Encoding` plus `Content-Length` is rejected (400).
+- The chunked body grammar is:
+
+```
+chunked-body = *chunk last-chunk trailer-section CRLF
+chunk        = chunk-size [ chunk-ext ] CRLF chunk-data CRLF
+chunk-size   = 1*HEXDIG
+chunk-ext    = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+last-chunk   = 1*"0" [ chunk-ext ] CRLF
+chunk-data   = *OCTET     ; exactly chunk-size octets
+trailer-section = *( field-line CRLF )
+```
+
+- `chunk-size` is hexadecimal (upper/lowercase accepted); empty, non-hex, or values that
+  overflow the implementation's size type are malformed. Leading zeros are accepted but
+  the numeric value is still checked against the single-chunk and total body limits before
+  reading or allocating data.
+- `chunk-ext` is syntactically validated and length-bounded, then ignored semantically;
+  malformed extensions, control bytes or unterminated lines are rejected (400). Extensions
+  must not be used as an alternate metadata channel and must not bypass header limits.
+- `chunk-data` is exactly `chunk-size` octets followed by `CRLF`. A bare `LF`, missing
+  trailing `CRLF`, extra bytes before `CRLF`, or premature connection close is malformed.
+- The terminating `last-chunk` is `1*"0"` (zero, zero with leading zeros, or `0` with
+  valid extension) followed by `CRLF`; the trailer section is zero or more field lines
+  ending with a final empty `CRLF`. An empty chunked body is exactly `0\r\n\r\n`.
+- `Content-Encoding` (for example gzip) is independent of transfer coding: chunked applies
+  to the transfer of encoded octets. An unsupported content-coding is an explicit
+  content/protocol error, not a reason to return still-compressed bytes as plain body.
+
+#### 2.4.3 Chunk parsing state machine and limits
+
+- Parse incrementally from `SIZE_LINE -> CHUNK_DATA -> DATA_CRLF -> ... -> LAST_CHUNK ->
+  TRAILERS -> DONE`; every state must work when input arrives one byte at a time and must
+  not require the whole body in memory before dispatch.
+- Never preallocate `chunk-size` or total length before validating limits. Enforce
+  per-chunk limit, cumulative decoded body limit (current default `HTTP_MAX_BODY_SIZE` or
+  a route-specific override), chunk-size line/extension limit, and trailer line count/blob
+  limit. Violations fail with 413 (body too large), 431 (header/trailer too large) or 400
+  as appropriate before reading further bytes; after sending an error the connection
+  must close rather than attempt to resynchronize leftover chunks.
+- Slow or incomplete chunk lines/data are bounded by the request/read deadline or idle
+  timer (slowloris protection). A timeout returns the framework timeout error and closes
+  the stream/connection.
+- Streaming handlers receive chunks with backpressure; if the consumer cannot keep up,
+  stop reading from the transport instead of growing an unbounded queue. The parser must
+  not hold more than the configured chunk/in-flight budget.
+- If a malformed chunk is found before any response bytes were sent, the server may send
+  400 (413/431 for limits) with `Connection: close`; if response headers were already
+  sent, it must abort/close the connection. A client receiving malformed/truncated chunked
+  framing returns a protocol/partial-response error and closes/rejects that connection.
+
+#### 2.4.4 Trailers
+
+- Trailers are parsed only after the last chunk and before the final `CRLF`; they use the
+  same field grammar as headers (token name, OWS, no obs-fold, CRLF).
+- Trailer field count, line length, total size and name/value validation share the
+  configured header limits. A trailer section larger than the limit is 431/400.
+- Forbidden trailer fields include message-framing, routing, connection-control and
+  security-sensitive headers such as `Content-Length`, `Transfer-Encoding`, `Host`,
+  `Connection`, `Trailer`, `TE`, `Upgrade`, `Keep-Alive`, `Proxy-Connection`,
+  `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, and payload-processing
+  fields such as `Content-Encoding`/`Content-Type`/`Content-Range`. Receiving a forbidden
+  trailer field is a 400 protocol error; it must not be merged into trusted headers.
+- Trailers are exposed to the adapter as a separate trailing collection (the normalized
+  session model), not merged over initial headers. If a handler exposes a merged view, a
+  trailer must never overwrite a header with the same name. A `Trailer` header in the
+  initial headers is advisory only and does not authorize forbidden fields.
+- For HEAD/1xx/204/304 and chunked responses with no body, trailer rules follow the same
+  framing rules; gRPC trailers are defined separately in section 3.5.
+
+#### 2.4.5 Framing error mapping
+
+| Condition | Server response / error | Client result |
+| --- | --- | --- |
+| Malformed request line/headers/chunk syntax | 400 `HTTP_MALFORMED_REQUEST`, close | `HTTP_MALFORMED_RESPONSE` |
+| Header line/count/block too large | 431 `HTTP_HEADER_TOO_LARGE` | `HTTP_HEADER_TOO_LARGE` |
+| Duplicate conflicting `Content-Length`, `TE` + `CL` | 400, close | `HTTP_MALFORMED_RESPONSE` |
+| Unsupported/duplicate/non-final `Transfer-Encoding` | 400 (or explicit 501 policy), close | `HTTP_PROTOCOL_UNSUPPORTED`/`HTTP_MALFORMED_RESPONSE` |
+| Chunk size overflow or invalid hex | 400, close | `HTTP_MALFORMED_RESPONSE` |
+| Body/chunk/trailer exceeds limit | 413 / 431, close | `HTTP_BODY_TOO_LARGE`/`LIMIT_EXCEEDED` |
+| EOF/timeout before terminating chunk | close (400 only if no response started) | `HTTP_PARTIAL_RESPONSE`/`CONNECTION_TIMEOUT` |
+| Forbidden trailer field | 400, close | `HTTP_MALFORMED_RESPONSE` |
+
+### 2.5 Interim responses and 100-continue
+
+- A server that supports `Expect: 100-continue` must inspect routing/auth/size limits from
+  the request headers first. If it will accept the body it sends `HTTP/1.1 100 Continue`
+  followed by `CRLF CRLF` before reading body bytes; if it rejects the request it may send
+  the final 4xx/5xx immediately without reading an unsent body, and must close if the
+  client may still send one. A client must not send the body until 100 or a configured
+  continue-wait timeout expires (then send or cancel per policy), and must handle a final
+  error received instead of 100.
+- A client treats 100 and other 1xx responses as interim: it skips them until a final
+  response (except 101, which changes the protocol). A server must not treat a 1xx as a
+  final response or count it toward keep-alive request limits.
+- 1xx responses carry no body and must not carry chunked framing; malformed interim
+  responses are protocol errors. `103 Early Hints` may be ignored as interim if not
+  supported; an unknown 1xx status is still interim until the final response.
+- `Expect` with an unknown expectation value returns 417; malformed Expect values are
+  400. If the server does not support 100-continue it must follow HTTP/1.1 fallback rules
+  (send the final response, close if an unread body remains) and must not hang waiting
+  for a body the client is waiting to send.
+
+### 2.6 Upgrade and 101 Switching Protocols
+
+- A client upgrade request carries `Connection: Upgrade` and `Upgrade: <token>` (and
+  `HTTP2-Settings` for an enabled h2c upgrade). A server may upgrade only when it has a
+  configured handler for the requested protocol and policy allows it; otherwise it
+  ignores the upgrade and serves a normal HTTP response (or returns an explicit error
+  when policy requires it), never a bare 101.
+- On success the server sends `101 Switching Protocols` with matching `Upgrade` and
+  `Connection: Upgrade`; 101 has no body, no chunked framing and no trailers. Immediately
+  after the 101 the connection is handed to the new protocol parser with any bytes already
+  read preserved in order; the HTTP parser must not consume those bytes.
+- Requests with an upgrade must not carry an unread chunked/large body unless the upgrade
+  protocol explicitly defines how it is consumed; otherwise reject/close. Upgrade is
+  distinct from `CONNECT`: a 2xx CONNECT response establishes a tunnel without 101.
+- By default an HTTP client that receives 101 without an enabled upgrade handler rejects
+  it with `HTTP_PROTOCOL_UNSUPPORTED` (as the current client does) and closes the
+  connection. HTTP/2 has its own upgrade rules: TLS ALPN `h2` and plaintext h2c prior
+  knowledge are preferred; `Upgrade: h2c` is opt-in and must preserve stream 1 semantics,
+  or negotiate normally as HTTP/1.1 if not enabled.
+
+### 2.7 Connection reuse and pipelining
+
+- HTTP/1.1 defaults to persistent connections unless `Connection: close` is present;
+  HTTP/1.0 requires `Connection: keep-alive` to reuse. A peer may send `Connection:
+  close` to end reuse after the current response.
+- `Connection` tokens are case-insensitive and may list multiple hop-by-hop names;
+  `close` anywhere disables reuse. A response whose framing is neither length-delimited
+  (chunked or valid Content-Length) nor on a bodyless status/response must close the
+  connection instead of reading until EOF for keep-alive.
+- Sequential requests on a reused connection are parsed in order; pipelined requests (if
+  accepted) must have responses emitted in request order and are bounded by the same
+  request/in-flight limits. Idle and max-requests-per-connection timeouts apply
+  (`HTTP_KEEP_ALIVE_TIMEOUT_SECONDS`, `HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION` are
+  current defaults). A malformed request closes the connection after its error response.
+- Keep-alive reuse is never allowed across a protocol upgrade/error or after an
+  incomplete message; a client discards stale bytes before reusing a connection.
+
+### 2.8 Redirects (client policy)
+
+Redirect responses are handled by the HTTP client adapter, not by a transparent server
+rewrite; a server must not automatically turn non-redirect statuses into redirects.
+
+| Status | Meaning | Followed method/body rule |
+| --- | --- | --- |
+| 301 Moved Permanently | Permanent redirect | May rewrite `POST` to `GET` for legacy compatibility only when configured; otherwise preserve method for non-GET/HEAD unless explicit policy says rewrite |
+| 302 Found | Temporary redirect | Same historical POST->GET compatibility policy as 301; safe methods remain unchanged; 307/308 preferred when preserving semantics |
+| 303 See Other | Redirect to retrieval | Always switch to `GET` except `HEAD` remains `HEAD`; drop request body |
+| 307 Temporary Redirect | Temporary redirect preserving method | Preserve method and body; requires replayable body |
+| 308 Permanent Redirect | Permanent redirect preserving method | Preserve method and body; requires replayable body |
+
+- Resolve relative `Location` using RFC 3986 reference resolution; reject missing/empty
+  or invalid Location (protocol error). `Location` is parsed and forwarded through the
+  same target validation as a normal request.
+- A redirect to the same URL or a cycle stops after a configurable maximum hop count
+  (default small, bounded); exceeding the cap returns a redirect-limit error, never an
+  infinite loop.
+- Cross-origin redirects must strip `Authorization`, `Proxy-Authorization`, `Cookie` and
+  other credential headers unless the redirect target is explicitly authorized to receive
+  them; `Set-Cookie` handling follows the client's cookie policy (not an HTTP adapter
+  implication). HTTPS-to-HTTP downgrade is rejected by default; any opt-in must be
+  explicit and documented.
+- A non-replayable/streaming request body cannot follow a 307/308; return an explicit
+  error rather than sending a truncated/empty body. 303/301/302 rewrites that discard the
+  body may follow without replaying it. Redirects are not followed for `CONNECT`, an
+  active `Upgrade` handshake, or after response body streaming has been committed to the
+  caller.
+
+### 2.9 Server response rules
+
+- The server emits `Content-Length` when the body length is known and chunked when it
+  streams an unknown-length body over HTTP/1.1; HTTP/1.0 responses cannot use chunked and
+  must close without a length if streaming, unless the handler buffers under the body
+  limit. A response to `HEAD`/1xx/204/304 has no body and no chunked framing.
+- A response status line carries the protocol version policy, numeric status and bounded
+  reason phrase; internal error text is not copied into reason phrases or headers.
+  `Allow` is included on 405 and `OPTIONS` responses; `Content-Type`/`Content-Length`
+  rules follow the representation returned by the handler.
+- After response headers/status are committed, errors cannot rewrite the status; the
+  server aborts the stream/connection (or sends terminating trailers where the protocol
+  supports them) and increments the error metric.
+
+## 3. HTTP/2 profile
+
+### 3.1 h2 and h2c negotiation
+
+- TLS uses ALPN: `h2` selects HTTP/2, `http/1.1` selects HTTP/1.x. Plain TCP may use h2c
+  prior knowledge (the `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n` connection preface) or an
+  opt-in HTTP/1.1 `Upgrade: h2c` carrying `HTTP2-Settings`; without either, a plaintext
+  listener is HTTP/1.x. `ProtocolMux` performs ALPN/preface selection and hands already
+  read bytes to the selected parser.
+- A mismatched preface/ALPN result fails explicitly (close with a protocol error) and does
+  not attempt HTTP/1 parsing of an HTTP/2 frame stream or vice versa.
+
+### 3.2 Pseudo-headers, methods and headers
+
+- HTTP/2 request pseudo-headers `:method`, `:scheme`, `:path`, `:authority` must appear
+  before regular fields, exactly once where required, and obey the method token rules in
+  2.2 (case-sensitive; invalid token -> connection/stream protocol error). `CONNECT` uses
+  `:authority` and omits `:scheme`/`:path` in standard form; extended CONNECT is reserved
+  behind its SETTINGS capability and must not be accepted unless configured.
+- `:path` must be non-empty and valid for the method (`*` only for `OPTIONS`); `:method`
+  unknown tokens are valid extension methods but must follow route/405/501 rules above.
+  `:scheme` must be `http` or `https` consistent with TLS.
+- Connection-specific headers (`connection`, `keep-alive`, `proxy-connection`,
+  `transfer-encoding`, `upgrade`) are prohibited in HTTP/2; `te` is allowed only with
+  value `trailers` (case-insensitive) where gRPC/trailers are used. Header names must be
+  lowercase on the wire; uppercase names, NUL/CR/LF/control characters, duplicate
+  pseudo-headers, pseudo-headers after regular fields, and `content-length`/`:path`
+  inconsistencies are protocol errors.
+- Header list size/count, HPACK table size and CONTINUATION fragment limits are enforced
+  (`HTTP2_MAX_HEADER_LIST_SIZE`, `HTTP2_MAX_HEADER_COUNT`, `HTTP2_HEADER_TABLE_SIZE`,
+  `HTTP2_MAX_CONTINUATION_COUNT` are current defaults); an oversized/malformed header
+  block resets the stream or closes the connection with the HTTP/2 error code, never
+  truncates silently.
+- Chunked transfer coding does not exist in HTTP/2; DATA frames delimit the body and
+  `Content-Length`, when present, must equal the total DATA payload or be a stream
+  protocol error. Trailers are a trailing HEADERS block with END_STREAM.
+
+### 3.3 Streams, flow control and shutdown
+
+- Stream states follow RFC 9113 (idle/open/half-closed/closed); DATA after END_STREAM,
+  HEADERS on a closed/even client-invalid stream, WINDOW_UPDATE on a closed stream or
+  invalid frame sizes are connection/stream errors (RST_STREAM vs GOAWAY) not ignored.
+- Flow control is enforced in both directions: send windows are respected, received DATA
+  returns window credit according to consumption/backpressure, and a peer exceeding
+  `HTTP2_MAX_FRAME_SIZE` or stream/message budgets is reset with `ENHANCE_YOUR_CALM`/
+  `FLOW_CONTROL_ERROR`/`FRAME_SIZE_ERROR` as appropriate. A slow consumer must stop
+  consuming and let the window close rather than buffer unbounded.
+- SETTINGS are validated and bounded (`HTTP2_MAX_SETTINGS_COUNT`), unknown settings are
+  ignored as RFC requires, and changes take effect as specified. Concurrent streams are
+  bounded by `HTTP2_MAX_CONCURRENT_STREAMS` and the server's in-flight limits.
+- Graceful shutdown sends GOAWAY with the last accepted stream id, stops accepting new
+  streams, lets accepted streams finish within a bounded grace period, then closes.
+  Cancellation is RST_STREAM with the appropriate error code; handlers/sessions observe
+  cancellation and release resources.
+- Informational responses use HEADERS without END_STREAM (no DATA body); `101` does not
+  exist in HTTP/2 (use extended CONNECT or ALPN/preface). Server push is not part of this
+  contract and is rejected/disabled unless explicitly advertised.
+
+### 3.4 Trailers
+
+- Trailers are a trailing HEADERS block with END_STREAM, containing regular fields only
+  (no pseudo-headers), validated against the same header count/list limits and forbidden
+  fields as HTTP/1.x trailers (section 2.4.4). They are delivered separately in the
+  normalized stream model and must not be merged over initial headers.
+- A trailers block after the peer already sent END_STREAM, or a DATA frame after trailers,
+  is a stream protocol error.
+
+### 3.5 gRPC over HTTP/2
+
+- gRPC requests use HTTP/2, `:method POST`, `:path /package.Service/Method`,
+  `:scheme`/`:authority`, `content-type: application/grpc` (or an explicitly supported
+  gRPC content subtype), and `te: trailers` metadata. HTTP/1.1 gRPC is not supported.
+- Each gRPC message body is an HTTP/2 DATA payload containing one or more 5-byte framed
+  messages: 1-byte compressed flag + 4-byte big-endian message length + message bytes,
+  bounded by `GRPC_MESSAGE_LIMIT`. A compressed flag of 1 requires a negotiated gRPC
+  compression encoding; an unknown/unnegotiated encoding is an explicit error, not
+  plaintext.
+- Unary responses carry initial HEADERS (`:status 200`, `content-type`), DATA message(s),
+  and trailing HEADERS containing `grpc-status` (numeric) and optional `grpc-message`.
+  A call that produces no message uses Trailers-Only HEADERS with `:status 200` (or the
+  HTTP error status where gRPC mapping requires) plus gRPC status/trailers, without a
+  DATA body. Malformed message prefix/length or missing `grpc-status` is a gRPC protocol
+  error (`INTERNAL`/`INVALID_ARGUMENT`), not success.
+- Status mapping uses `grpc_status_from_error` in `include/tinyrpc/http2/grpc.hpp` and
+  preserves the gRPC numeric vocabulary; `grpc-message` is percent-encoded/sanitized and
+  bounded. `grpc-timeout` (units `H`, `M`, `S`, `m`, `u`, `n`) sets the call deadline;
+  timeout -> `DEADLINE_EXCEEDED`, stream reset/cancel -> `CANCELLED`, auth failures ->
+  `UNAUTHENTICATED`/`PERMISSION_DENIED`, resource limits -> `RESOURCE_EXHAUSTED`.
+- Metadata maps to HTTP/2 regular headers (lowercase names); `authorization: Bearer`
+  follows the common auth path (`GrpcBridge` currently maps it to the native auth token),
+  and arbitrary peer headers do not become trusted identity fields. Binary metadata keys
+  (`-bin`) use their documented base64 wire encoding only when supported; unsupported
+  metadata must not be misinterpreted.
+- The current implementation covers unary gRPC over h2c/HTTP/2 with `GrpcRequest`/
+  `GrpcReply` and Trailers-Only; streaming RPCs and generic non-gRPC HTTP/2 method
+  handling are planned extensions (section 6). Interoperability tests target standard
+  gRPC peers (grpc-go, `grpcurl`) and HTTP/2 frame/HPACK conformance tests.
+
+## 4. HTTP/session adapter contract
+
+### 4.1 Normalized mapping
+
+An HTTP adapter maps its wire messages into the session model in
+[`wire_protocol.md`](wire_protocol.md#3-protocol-neutral-session-model):
+
+- HTTP request method -> normalized `method`; request-target/path -> `target`; HTTP
+  version -> protocol profile; headers -> ordered metadata with protocol control fields
+  kept distinct; body/chunks -> body or stream; trailers -> trailing metadata;
+  `Host`/`:authority` + peer address -> routing/authority information (not authenticated
+  identity); deadline/cancel -> call deadline/cancel token.
+- HTTP status/headers/body/trailers -> normalized response status (mapped to
+  `ErrorCode`/gRPC status), metadata, body/stream and trailing metadata. Status is
+  committed at first response HEADERS/status line.
+- HTTP-specific semantics (method safety/idempotency, redirect handling, 100-continue,
+  upgrade) are resolved by the adapter/route policy before calling the common service
+  pipeline; they are not reimplemented inside handlers or interceptors.
+
+### 4.2 Protocol selection
+
+A listener selects HTTP/1.x, HTTP/2, gRPC (HTTP/2 profile) or reserved profiles through
+explicit configuration, `ProtocolMux`/ALPN, HTTP Upgrade, or a dedicated port. Selection
+is once per connection; after selection all bytes (including bytes read during decision)
+go to that parser. A peer requesting an unknown protocol/profile gets an explicit failure
+or connection close; no heuristic fallback across parsers.
+
+### 4.3 Pipeline reuse, limits and backpressure
+
+- Every normalized request invokes the existing service registry, authorization,
+  interceptor chain, identity/peer/rate limiters, metrics, tracing and audit paths.
+  Authentication uses the common credential/token path, never a protocol-specific bypass.
+- Request header/body/stream/trailer limits are applied at parse time and as normalized
+  request limits; handler queues and streaming buffers are bounded. Backpressure follows
+  transport/session flow control; a slow consumer cannot make the adapter buffer an
+  unbounded body/stream.
+- Blocking work (DNS, discovery, blocking exporters) stays off the reactor thread;
+  handlers/stream callbacks obey the same no-block rule as native RPC handlers.
+
+### 4.4 Status and error mapping
+
+| Framework condition | HTTP/1.x status | HTTP/2 / gRPC status | Notes |
+| --- | --- | --- | --- |
+| Invalid/malformed peer message | 400 | HTTP/2 protocol error / `INVALID_ARGUMENT` | Close connection or reset stream per layer |
+| Resource/body/header limit | 413 / 431 / 429 | `RESOURCE_EXHAUSTED` / `ENHANCE_YOUR_CALM` | Map to protocol-specific limit error |
+| Not found / unknown path | 404 | `NOT_FOUND` / `UNIMPLEMENTED` (gRPC path) | gRPC unknown service/method -> `UNIMPLEMENTED` |
+| Method not allowed | 405 + `Allow` | HTTP 405 / `UNIMPLEMENTED` | gRPC rejects non-POST |
+| Auth/permission | 401/403 | `UNAUTHENTICATED`/`PERMISSION_DENIED` | Same auth pipeline as native |
+| Timeout | 408/504 (where a response can be sent) | `DEADLINE_EXCEEDED` | Call deadline applies end-to-end |
+| Cancel/reset | close/abort | `CANCELLED` | Idempotent cleanup |
+| Internal failure | 500 | `INTERNAL` | Bounded message; no internal secrets |
+
+Native `ErrorCode`/`RpcStatus` mappings remain authoritative; HTTP/gRPC status mappings
+are derived, and unknown received status codes are preserved or mapped to an explicit
+unknown/error code without being treated as success.
+
+### 4.5 Shutdown and cancellation
+
+- Graceful shutdown stops accepting new connections/streams, sends protocol shutdown
+  signals (HTTP/1.x `Connection: close` after current response; HTTP/2 GOAWAY; gRPC
+  status `UNAVAILABLE`/`CANCELLED` for unstarted calls where required), and drains
+  accepted work within a bounded grace period before closing.
+- Connection close is idempotent, releases buffers/timers/streams without throwing, and
+  cancels in-flight calls so handlers observe cancellation. Timeouts use the configured
+  call/read/idle limits and never reset per-read for a single request deadline.
+
+## 5. Thrift over HTTP/THeader (reserved)
+
+Thrift is a reserved adapter profile, not implemented in this release. If a Thrift HTTP
+carriage is added, it uses the HTTP adapter above and the normalized session model:
+
+- The profile must declare supported wire protocol(s) (binary/compact), transport framing
+  (framed where applicable), and HTTP method(s). The default is `POST` to the configured
+  Thrift handler path; other methods are rejected with 405/501 per section 2.2 unless a
+  documented profile requires them.
+- Thrift binary/compact messages map to request body bytes without re-encoding; sequence
+  ids, message types (call/reply/exception/oneway) and Thrift exceptions map to the
+  normalized request/response/status contract. `Content-Type` and optional THeader
+  metadata are validated according to the declared profile; unsupported media/profile is
+  415/400/501, never parsed as another profile.
+- Thrift over HTTP obeys HTTP framing (Content-Length/chunked rules in 2.4 on HTTP/1.x,
+  DATA frames on HTTP/2) and the same limits, timeouts, cancellation, backpressure, auth,
+  interceptor, metrics/tracing/audit and graceful-shutdown rules as other adapters.
+- Plain Thrift TCP (framed/unframed + binary/compact over TLS where configured) is covered
+  by the reserved adapter in [`wire_protocol.md`](wire_protocol.md#7-thrift-mapping-requirements-reserved);
+  no C++ ABI or internal-header dependency is part of the interop contract.
+
+## 6. Current implementation snapshot and gap matrix
+
+This section records what is actually implemented in the tree at the time of this
+document; it is not a compatibility promise for future behavior.
+
+### 6.1 Shipped baseline
+
+- **HTTP/1.x message parser and server** (`http/http_message.hpp`, `http/http_server.hpp`):
+  `HttpMethod` currently contains only `GET` and `POST`; the parser accepts origin-form
+  targets, HTTP/1.0 and HTTP/1.1, `Content-Length` bodies, and rejects any
+  `Transfer-Encoding` with `HTTP_MALFORMED_REQUEST`. `HttpResponse::serialize` emits an
+  HTTP/1.0 status line with `Content-Length`; there is no chunked response encoder,
+  redirect handling, 100-continue, or Upgrade implementation. Keep-alive request parsing
+  and bounded header/body limits are implemented.
+- **HTTP/1.x client** (`http/http_client.hpp`): supports GET and POST request methods;
+  responses decode `Content-Length` and chunked bodies, enforce response size limits, and
+  currently drop trailers after decoding. It rejects `101` with
+  `HTTP_PROTOCOL_UNSUPPORTED`, rejects unsupported transfer-codings explicitly, and does
+  not follow redirects. Response framing supports reuse when length-delimited.
+- **HTTP/2 and gRPC baseline** (`http2/server.hpp`, `http2/client.hpp`, `http2/grpc.hpp`,
+  `rpc/grpc_bridge.hpp`): implements HTTP/2 framing, HPACK, SETTINGS, flow control,
+  GOAWAY/RST_STREAM, h2c preface, and a gRPC unary endpoint/bridge over HTTP/2;
+  `GrpcBridge` maps `/package.Service/Method`, auth bearer metadata and errors to gRPC
+  status and rejects async/streaming service methods as `UNIMPLEMENTED`. The HTTP/2
+  server's contract is gRPC-oriented (`GrpcRequest`/`GrpcReply`); it is not yet a generic
+  HTTP/2 application server with arbitrary method/body routes. `ProtocolMux` provides
+  ALPN/preface selection between HTTP/1.x and HTTP/2 on one listener; HTTP/1.1 `Upgrade:
+  h2c` is not implemented.
+- **Thrift**: not implemented; only the reserved contracts in this document and
+  `wire_protocol.md` apply.
+
+### 6.2 Gap matrix
+
+| Capability | Current state | Target contract |
+| --- | --- | --- |
+| HTTP method token vocabulary | `GET`/`POST` enum only | Full standard methods + valid extension tokens (2.2) |
+| HTTP/1.x request chunked decoding | Rejected as malformed | Incremental chunked parser + limits/trailers (2.4) |
+| HTTP/1.x response chunked encoding | Not emitted (HTTP/1.0 + Content-Length) | Chunked streaming responses and bodyless rules (2.4/2.9) |
+| Chunk extensions / trailers | Not parsed/preserved (client drops trailers) | Validated extensions ignored; trailers exposed separately (2.4.4) |
+| HTTP/1.x `100-continue` and other 1xx | Not implemented | Expect handling and interim-response semantics (2.5) |
+| HTTP/1.x `Upgrade`/`101` | Not implemented; client rejects 101 | Opt-in upgrade handoff with no byte loss (2.6) |
+| Redirects | Not followed | Method/body/replay/credential/downgrade policy (2.8) |
+| HEAD/OPTIONS/TRACE/CONNECT | Not implemented | Table and disabled-by-default policy (2.2) |
+| Generic HTTP/2 application semantics | gRPC unary endpoint only | Full method/header/DATA/trailers/streams contract (3) |
+| HTTP/2 streaming/upgrade h2c | HTTP/2 framing/flow control present; HTTP/1.1 h2c Upgrade absent | ALPN/preface plus opt-in Upgrade rules (2.6/3.1) |
+| gRPC streaming / HTTP/1 gRPC | Streaming rejected (`UNIMPLEMENTED`); HTTP/2 only | Streaming profile over HTTP/2, no HTTP/1 gRPC (3.5) |
+| Thrift adapter (TCP/HTTP/THeader) | Not implemented | Reserved profile contract (5 and wire_protocol.md §7) |
+| HTTP/session unified adapter + limits | Separate HTTP/1 and gRPC paths | Normalized model and common pipeline reuse (4) |
+
+### 6.3 Fixture coverage for Commit 6
+
+The shared conformance fixtures will provide byte-level and behavioral vectors for at
+least:
+
+- HTTP/1.x methods: every standard method, extension token, `get` vs `GET`, invalid/overlong
+  tokens, `OPTIONS`/`Allow`, `405`/`501`/`400`, HEAD body suppression, disabled TRACE/CONNECT;
+- HTTP/1.x framing: valid multi-chunk bodies, empty body `0\r\n\r\n`, chunk extensions,
+  uppercase/lowercase hex and leading zeros, trailers (allowed + forbidden), input split
+  at every byte boundary, duplicate/conflicting `Content-Length`, `TE`+`CL`, duplicate or
+  non-final `chunked`, unknown coding, chunk-size overflow/truncation/oversize, header and
+  body limit errors, slow/incomplete chunk timeouts, `100-continue`, 1xx interim responses
+  and `101`/Upgrade handoff;
+- HTTP/1.x client redirect cases for 301/302/303/307/308 with method/body preservation or
+  rewrite, relative/downgrade/cross-origin credential stripping, hop limit and looping;
+- HTTP/2: pseudo-header/method/header validation, forbidden connection headers, DATA/
+  trailers/END_STREAM state errors, flow control/SETTINGS/GOAWAY/RST_STREAM limits,
+  ALPN/h2c preface selection, and generic method semantics;
+- gRPC: unary request/response, Trailers-Only, prefix/compression/timeout/status and
+  metadata mapping, malformed frames, and streaming negative cases until implemented;
+- Thrift reserved cases must assert explicit unsupported-profile failure rather than
+  inventing wire fixtures for an unimplemented adapter.
+
+## 7. Compatibility and versioning
+
+HTTP/1.x, HTTP/2 and gRPC wire behavior changes follow
+[`release_policy.md`](release_policy.md) and the adapter contract in
+[`wire_protocol.md`](wire_protocol.md#8-versioning-compatibility-and-fixture-contract).
+Additive features (for example a new optional method/status or header) must not change
+existing message interpretation silently; peers that do not negotiate a profile or
+capability receive an explicit error or documented HTTP/gRPC status. Public C++ types and
+headers are covered separately by [`public_api.md`](public_api.md); no C++ internal
+layout is part of this protocol contract.
