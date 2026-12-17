@@ -1,9 +1,11 @@
 # Header installation manifest for tinyrpc.
 # Format: <visibility> <path relative to include/>
 #   public   - documented consumer API covered by docs/release_policy.md.
-#              The umbrella header includes every public header.
+#              Must not live under internal/ or detail/; the umbrella header
+#              includes every public header.
 #   internal - implementation/plumbing headers installed because public headers
 #              or header-only mode include them; not stable for direct use.
+#              Must live under an internal/ or detail/ directory.
 # The install rules, standalone header checks and package tests all read this file.
 public tinyrpc/tinyrpc.hpp
 public tinyrpc/audit/audit_log.hpp

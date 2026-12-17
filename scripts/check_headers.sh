@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile every header named in cmake/headers.txt on its own.
+# Validate cmake/headers.txt boundaries and compile every header on its own.
 #
 # A header-only library is consumed by including one header, so "the tests build"
 # does not prove "the header compiles": the tests include the headers in an order
@@ -54,11 +54,15 @@ flags=(-std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror
     -I "${HEADER_DIR}")
 log="${work}/log"
 
-# Compile every header named in cmake/headers.txt on its own, then compile the
-# public umbrella in header-only mode. The manifest is the source of truth: a new
-# header that was not added there is rejected by CMake configure as well.
+# Validate the manifest and compile every header named there on its own, then
+# compile the public umbrella in header-only mode. The manifest is the source of
+# truth: a new header that was not added there is rejected by the shared manifest
+# check and by CMake configure as well.
 manifest="cmake/headers.txt"
 [ -f "${manifest}" ] || { echo "headers: missing ${manifest}" >&2; exit 2; }
+if ! bash scripts/check_headers_manifest.sh --manifest "${manifest}" --include-dir "${HEADER_DIR}"; then
+    exit 1
+fi
 
 total=0
 while read -r visibility header; do

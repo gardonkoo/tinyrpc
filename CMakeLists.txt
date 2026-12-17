@@ -601,8 +601,9 @@ include(CMakePackageConfigHelpers)
 
 # Headers are installed from the manifest in cmake/headers.txt, not by globbing include/.
 # The manifest is also the public/internal boundary: public headers are the advertised
-# surface, internal headers (currently tinyrpc/detail/) are installed only because public
-# templates and header-only mode need them, and are documented as unstable.
+# surface and must not live under internal/ or detail/; internal headers live under a
+# module internal/ or detail/ directory, are installed only because public templates and
+# header-only mode need them, and are documented as unstable.
 set(_tinyrpc_headers_manifest "${PROJECT_SOURCE_DIR}/cmake/headers.txt")
 if(NOT EXISTS "${_tinyrpc_headers_manifest}")
     message(FATAL_ERROR "missing ${_tinyrpc_headers_manifest}")
@@ -625,9 +626,22 @@ foreach(_line IN LISTS _tinyrpc_header_manifest_lines)
     else()
         message(FATAL_ERROR "${_tinyrpc_headers_manifest}: malformed line '${_line}'")
     endif()
+    if(NOT _header MATCHES "^tinyrpc/.+")
+        message(FATAL_ERROR
+            "${_tinyrpc_headers_manifest} header '${_header}' must be relative to include/ under tinyrpc/")
+    endif()
     if(NOT EXISTS "${PROJECT_SOURCE_DIR}/include/${_header}")
         message(FATAL_ERROR
             "${_tinyrpc_headers_manifest} lists '${_header}' but include/${_header} does not exist")
+    endif()
+    if(_visibility STREQUAL "public")
+        if(_header MATCHES "(^|/)(internal|detail)/")
+            message(FATAL_ERROR
+                "${_tinyrpc_headers_manifest} marks public header '${_header}' under internal/ or detail/")
+        endif()
+    elseif(NOT _header MATCHES "(^|/)(internal|detail)/")
+        message(FATAL_ERROR
+            "${_tinyrpc_headers_manifest} marks internal header '${_header}', which is not under internal/ or detail/")
     endif()
     if(_header IN_LIST _tinyrpc_manifest_headers)
         message(FATAL_ERROR "${_tinyrpc_headers_manifest} lists '${_header}' more than once")

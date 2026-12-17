@@ -59,7 +59,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           packages: g++ clang
-      - name: Compile every public header on its own
+      - name: Validate manifest boundaries and compile every header on its own
         run: bash scripts/check_headers.sh --toolchain "${{ matrix.toolchain }}"
 
   includes:
