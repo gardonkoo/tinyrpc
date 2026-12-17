@@ -1,0 +1,14 @@
+{
+  "platforms": {
+    "Linux": { "core": true, "compression": true, "tls": true },
+    "Darwin": { "core": true, "compression": true, "tls": true },
+    "FreeBSD": { "core": true, "compression": true, "tls": true },
+    "NetBSD": { "core": true, "compression": true, "tls": false },
+    "OpenBSD": { "core": true, "compression": true, "tls": false },
+    "DragonFly": { "core": true, "compression": true, "tls": false },
+    "SunOS": { "core": true, "compression": true, "tls": false },
+    "AIX": { "core": true, "compression": true, "tls": false },
+    "Windows": { "core": true, "compression": false, "tls": false },
+    "CYGWIN": { "core": true, "compression": false, "tls": false }
+  }
+}

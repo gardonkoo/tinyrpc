@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile every public header on its own.
+# Compile every header named in cmake/headers.txt on its own.
 #
 # A header-only library is consumed by including one header, so "the tests build"
 # does not prove "the header compiles": the tests include the headers in an order
@@ -54,16 +54,46 @@ flags=(-std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror
     -I "${HEADER_DIR}")
 log="${work}/log"
 
+# Compile every header named in cmake/headers.txt on its own, then compile the
+# public umbrella in header-only mode. The manifest is the source of truth: a new
+# header that was not added there is rejected by CMake configure as well.
+manifest="cmake/headers.txt"
+[ -f "${manifest}" ] || { echo "headers: missing ${manifest}" >&2; exit 2; }
+
 total=0
-for header in $(git ls-files "${HEADER_DIR}/**/*.hpp"); do
+while read -r visibility header; do
+    visibility="${visibility//$'\r'/}"
+    header="${header//$'\r'/}"
+    [ -n "${visibility}" ] || continue
+    case "${visibility}" in
+        \#*) continue ;;
+        public|internal) ;;
+        *)
+            echo "headers: malformed manifest line: ${visibility} ${header}" >&2
+            exit 2
+            ;;
+    esac
+    [ -n "${header}" ] || { echo "headers: missing path in manifest" >&2; exit 2; }
+    [ -f "${HEADER_DIR}/${header}" ] || {
+        echo "headers: manifest lists ${header}, which is missing from ${HEADER_DIR}" >&2
+        exit 1
+    }
     total=$((total + 1))
     unit="${work}/t.cpp"
-    printf '#include "%s"\n' "${header#${HEADER_DIR}/}" > "${unit}"
+    printf '#include "%s"\n' "${header}" > "${unit}"
     if ! "${CXX}" "${flags[@]}" "${unit}" > "${log}" 2>&1; then
         echo "headers: ${header} does not compile on its own" >&2
         cat "${log}" >&2
         exit 1
     fi
-done
+done < "${manifest}"
 
-echo "headers: ${total} public headers compile on their own"
+umbrella="${work}/umbrella_header_only.cpp"
+printf '#include "tinyrpc/tinyrpc.hpp"\nint main() { return 0; }\n' > "${umbrella}"
+if ! "${CXX}" "${flags[@]}" -DTINYRPC_HEADER_ONLY=1 "${umbrella}" > "${log}" 2>&1; then
+    echo "headers: tinyrpc/tinyrpc.hpp does not compile in header-only mode" >&2
+    cat "${log}" >&2
+    exit 1
+fi
+
+echo "headers: ${total} manifest headers compile on their own and the umbrella compiles header-only"

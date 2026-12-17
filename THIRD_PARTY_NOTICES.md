@@ -8,8 +8,9 @@ No third-party source code is vendored in this repository. The components below 
 downloaded at configure time into the build tree (git-ignored) or resolved from the
 packaging system, and are used only by optional targets; the build-time and packaging
 tools listed afterwards are neither downloaded nor redistributed, they come from the
-platform or the CI job's temporary toolchain. The header-only core in `include/tinyrpc`
-and the generated code emitted by `idlc` contain only original code.
+platform or the CI job's temporary toolchain. The core library (the headers in
+`include/tinyrpc`, the units in `src/` that make up `libtinyrpc.a`, and the header-only
+delivery mode) and the generated code emitted by `idlc` contain only original code.
 
 | Component | Version | License | Used by | Upstream |
 | --- | --- | --- | --- | --- |
@@ -61,16 +62,28 @@ linked into the library or into any consumer binary.
 
 ## What gets distributed
 
-- The header-only library is plain original source code and links nothing.
+- The core library (`tinyrpc::tinyrpc`), whether built as the compiled archive or in
+  header-only mode, contains original source code and links no third-party code.
+- The optional `tinyrpc::compress` and `tinyrpc::tls` components link the third-party
+  libraries listed above; their complete copyright and license texts are reproduced in
+  this file.
 - `idlc` links no third-party code.
 - Test, benchmark and fuzz executables link the components above. If you
   redistribute such binaries, ship the matching license text and, for
   Apache-2.0 components, the upstream `NOTICE` file if one is provided.
-- `cmake --install` installs `LICENSE` and this file as
-  `share/doc/tinyrpc/LICENSE` and `share/doc/tinyrpc/THIRD_PARTY_NOTICES.md`.
-- The Conan package carries `LICENSE` and this file under `licenses/` (and the
-  CMake-installed documentation copy); the vcpkg port installs this file together
-  with `LICENSE` as `share/tinyrpc/copyright` through `vcpkg_install_copyright`.
+- Every delivery channel carries `LICENSE` and this complete notice file:
+  - `cmake --install` installs them as `share/doc/tinyrpc/LICENSE` and
+    `share/doc/tinyrpc/THIRD_PARTY_NOTICES.md` alongside the manifest-installed
+    headers and archives.
+  - the CPack archive produced from the install rules contains the same files at
+    the same paths.
+  - the Conan package carries `LICENSE` and this file under `licenses/` in
+    addition to the CMake-installed `share/doc/tinyrpc/` copies.
+  - the vcpkg port installs both together as `share/tinyrpc/copyright` through
+    `vcpkg_install_copyright`, in addition to the `share/doc/tinyrpc/` copies.
+- Consumers include only the public umbrella header `<tinyrpc/tinyrpc.hpp>`; the
+  per-module headers are installed from `cmake/headers.txt` for compatibility and
+  `tinyrpc/detail/` remains implementation-only and unstable.
 
 ## Trademarks
 

@@ -373,14 +373,18 @@ endfunction()
 #mbedTLS 2.28, which has no TLS 1.3, and a backend whose capabilities change with the CI
 #image is a backend whose capability table cannot be trusted.
 set(TINYRPC_OPENSSL_VERSION "3.5.4" CACHE STRING "OpenSSL version to build from source")
+set(TINYRPC_OPENSSL_SHA256
+    "967311f84955316969bdb1d8d4b983718ef42338639c621ec4c34fddef355e99"
+    CACHE STRING "OpenSSL source archive checksum")
 # 3.5 rather than 3.6, deliberately: 3.6 moved its test framework and the PSA crypto provider
 # into git submodules, so a plain source tarball cannot be configured at all ("framework/
 # CMakeLists.txt not found"), and FetchContent has no way to pull submodules. 3.5 is the last
 # line that builds from an archive alone, and it is also the first with TLS 1.3, which is the
 # capability the second backend exists to prove.
 set(TINYRPC_MBEDTLS_VERSION "3.5.2" CACHE STRING "mbedTLS version to fetch")
-set(TINYRPC_MBEDTLS_SHA256 "" CACHE STRING
-    "mbedTLS archive checksum; empty skips the check (pin it before release)")
+set(TINYRPC_MBEDTLS_SHA256
+    "35890edf1a2c7a7e29eac3118d43302c3e1173e0df0ebaf5db56126dabe5bb05"
+    CACHE STRING "mbedTLS archive checksum")
 
 option(TINYRPC_TLS_USE_SYSTEM
        "Link the distribution's static TLS archives instead of building them from source" OFF)
@@ -426,14 +430,62 @@ function(tinyrpc_fetch_openssl)
                 "${OPENSSL_SSL_LIBRARY}; looked for ${_openssl_ssl} and ${_openssl_crypto}.")
         endif()
         add_library(tinyrpc_openssl_static STATIC IMPORTED GLOBAL)
+        set(_openssl_system_link_libs "${_openssl_crypto}")
+        if(CMAKE_DL_LIBS)
+            list(APPEND _openssl_system_link_libs "${CMAKE_DL_LIBS}")
+        endif()
         set_target_properties(tinyrpc_openssl_static PROPERTIES
             IMPORTED_LOCATION "${_openssl_ssl}"
             INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
-            INTERFACE_LINK_LIBRARIES "${_openssl_crypto};dl")
+            INTERFACE_LINK_LIBRARIES "${_openssl_system_link_libs}")
         add_library(tinyrpc::openssl_static ALIAS tinyrpc_openssl_static)
         tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_SSL_ARCHIVE "${_openssl_ssl}")
         tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_CRYPTO_ARCHIVE "${_openssl_crypto}")
         return()
+    endif()
+
+    if(TINYRPC_OPENSSL_SHA256 STREQUAL "")
+        message(FATAL_ERROR "TINYRPC_OPENSSL_SHA256 must be non-empty for reproducible builds")
+    endif()
+
+    # OpenSSL's Configure takes its platform target explicitly instead of probing a host
+    # the way a build for a different architecture must not do. Map only the combinations
+    # declared in cmake/support_matrix.json; everything else fails here with the platform
+    # and processor that were rejected rather than half-way through an ExternalProject.
+    set(_openssl_target "")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
+            set(_openssl_target "linux-x86_64")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
+            set(_openssl_target "linux-aarch64")
+        else()
+            message(FATAL_ERROR
+                "the bundled OpenSSL build does not support Linux processor "
+                "'${CMAKE_SYSTEM_PROCESSOR}'; use TINYRPC_DEPS_USE_SYSTEM=ON or "
+                "TINYRPC_TLS_USE_SYSTEM=ON with a distribution OpenSSL")
+        endif()
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
+            set(_openssl_target "darwin64-x86_64-cc")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
+            set(_openssl_target "darwin64-arm64-cc")
+        else()
+            message(FATAL_ERROR
+                "the bundled OpenSSL build does not support macOS processor "
+                "'${CMAKE_SYSTEM_PROCESSOR}'")
+        endif()
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
+            set(_openssl_target "BSD-x86_64")
+        else()
+            message(FATAL_ERROR
+                "the bundled OpenSSL build does not support FreeBSD processor "
+                "'${CMAKE_SYSTEM_PROCESSOR}'")
+        endif()
+    else()
+        message(FATAL_ERROR
+            "the bundled OpenSSL build does not support platform '${CMAKE_SYSTEM_NAME}'; "
+            "use TINYRPC_DEPS_USE_SYSTEM=ON or TINYRPC_TLS_USE_SYSTEM=ON")
     endif()
 
     include(ExternalProject)
@@ -442,22 +494,33 @@ function(tinyrpc_fetch_openssl)
     # rejects at configure time; creating it now keeps the target honest.
     file(MAKE_DIRECTORY "${_openssl_prefix}/include")
 
+    set(_openssl_configure_command
+        ${CMAKE_COMMAND} -E chdir <SOURCE_DIR>
+        perl Configure no-shared no-tests no-docs no-apps no-legacy
+        --prefix=${_openssl_prefix} --libdir=lib ${_openssl_target})
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+        list(APPEND _openssl_configure_command -fPIC)
+    endif()
+
     ExternalProject_Add(tinyrpc_openssl_build
         URL "https://github.com/openssl/openssl/releases/download/openssl-${TINYRPC_OPENSSL_VERSION}/openssl-${TINYRPC_OPENSSL_VERSION}.tar.gz"
+        URL_HASH SHA256=${TINYRPC_OPENSSL_SHA256}
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-        CONFIGURE_COMMAND ${CMAKE_COMMAND} -E chdir <SOURCE_DIR>
-            perl Configure no-shared no-tests no-docs no-apps no-legacy
-            --prefix=${_openssl_prefix} --libdir=lib linux-x86_64 -fPIC
+        CONFIGURE_COMMAND ${_openssl_configure_command}
         BUILD_COMMAND ${CMAKE_COMMAND} -E chdir <SOURCE_DIR> make -j 8
         INSTALL_COMMAND ${CMAKE_COMMAND} -E chdir <SOURCE_DIR> make install_sw
         BUILD_BYPRODUCTS "${_openssl_prefix}/lib/libssl.a" "${_openssl_prefix}/lib/libcrypto.a"
         UPDATE_COMMAND "")
 
     add_library(tinyrpc_openssl_static STATIC IMPORTED GLOBAL)
+    set(_openssl_vendor_link_libs "${_openssl_prefix}/lib/libcrypto.a")
+    if(CMAKE_DL_LIBS)
+        list(APPEND _openssl_vendor_link_libs "${CMAKE_DL_LIBS}")
+    endif()
     set_target_properties(tinyrpc_openssl_static PROPERTIES
         IMPORTED_LOCATION "${_openssl_prefix}/lib/libssl.a"
         INTERFACE_INCLUDE_DIRECTORIES "${_openssl_prefix}/include"
-        INTERFACE_LINK_LIBRARIES "${_openssl_prefix}/lib/libcrypto.a;Threads::Threads;dl")
+        INTERFACE_LINK_LIBRARIES "${_openssl_vendor_link_libs}")
     add_dependencies(tinyrpc_openssl_static tinyrpc_openssl_build)
     add_library(tinyrpc::openssl_static ALIAS tinyrpc_openssl_static)
     tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_SSL_ARCHIVE "${_openssl_prefix}/lib/libssl.a")
@@ -533,15 +596,12 @@ function(tinyrpc_fetch_mbedtls)
     set(DISABLE_PACKAGE_CONFIG_AND_INSTALL ON CACHE BOOL "" FORCE)
 
     if(TINYRPC_MBEDTLS_SHA256 STREQUAL "")
-        FetchContent_Declare(
-            mbedtls
-            URL https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/v${TINYRPC_MBEDTLS_VERSION})
-    else()
-        FetchContent_Declare(
-            mbedtls
-            URL https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/v${TINYRPC_MBEDTLS_VERSION}
-            URL_HASH SHA256=${TINYRPC_MBEDTLS_SHA256})
+        message(FATAL_ERROR "TINYRPC_MBEDTLS_SHA256 must be non-empty for reproducible builds")
     endif()
+    FetchContent_Declare(
+        mbedtls
+        URL https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/v${TINYRPC_MBEDTLS_VERSION}
+        URL_HASH SHA256=${TINYRPC_MBEDTLS_SHA256})
     tinyrpc_fetch_dependency(mbedtls)
 
     if(NOT TARGET mbedtls)

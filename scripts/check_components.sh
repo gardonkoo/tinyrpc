@@ -32,10 +32,16 @@ echo "check_components: installing ${build} into ${prefix}"
 cmake -S "${root}" -B "${build}" -DCMAKE_INSTALL_PREFIX="${prefix}" >/dev/null
 cmake --build "${build}" --target install >/dev/null
 
+# The installed package must not embed the configure-time prefix. Move it before
+# consuming it so a path accidentally baked into tinyrpcTargets/Vendored fails here.
+mv "${prefix}" "${prefix}-moved"
+prefix="${prefix}-moved"
+
 # The files a consumer actually reads. A missing vendored config or archive is the failure
 # mode this gate exists for: the component targets would link nothing and the consumer
 # would fail with an unresolved reference far from the packaging mistake.
 for file in \
+    include/tinyrpc/tinyrpc.hpp \
     include/tinyrpc/compress/registry.hpp \
     include/tinyrpc/net/tls/registry.hpp \
     lib/libtinyrpc_compress.a \
@@ -50,6 +56,10 @@ for file in \
     share/doc/tinyrpc/THIRD_PARTY_NOTICES.md; do
     [ -s "${prefix}/${file}" ] || fail "the installed package is missing ${file}"
 done
+grep -q "MIT License" "${prefix}/share/doc/tinyrpc/LICENSE" ||
+    fail "installed LICENSE does not contain the MIT license"
+grep -q "Apache License" "${prefix}/share/doc/tinyrpc/THIRD_PARTY_NOTICES.md" ||
+    fail "installed THIRD_PARTY_NOTICES.md has no complete license texts"
 
 # One backend archive named explicitly: the second half of the two-backend promise.
 [ -f "${prefix}/lib/tinyrpc/vendor/libmbedtls.a" ] || fail "no bundled libmbedtls.a"

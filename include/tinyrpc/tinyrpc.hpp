@@ -1,0 +1,88 @@
+#ifndef TINYRPC_TINYRPC_HPP
+#define TINYRPC_TINYRPC_HPP
+
+// Single public entry point for the tinyrpc framework.
+//
+// Include this header instead of reaching into the per-module headers.  Only the
+// documented public headers from cmake/headers.txt are included here; the
+// implementation headers they need are installed but marked internal and are not
+// part of the stable surface.
+
+#include "tinyrpc/audit/audit_log.hpp"
+#include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/compress/compression_options.hpp"
+#include "tinyrpc/compress/registry.hpp"
+#include "tinyrpc/concurrency/thread_pool.hpp"
+#include "tinyrpc/config/ini.hpp"
+#include "tinyrpc/config/json.hpp"
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/governance/circuit_breaker.hpp"
+#include "tinyrpc/governance/identity_limiter.hpp"
+#include "tinyrpc/governance/load_balancer.hpp"
+#include "tinyrpc/governance/peer_limiter.hpp"
+#include "tinyrpc/governance/rate_limiter.hpp"
+#include "tinyrpc/http/admin_server.hpp"
+#include "tinyrpc/http/http_client.hpp"
+#include "tinyrpc/http/http_message.hpp"
+#include "tinyrpc/http/http_server.hpp"
+#include "tinyrpc/http2/client.hpp"
+#include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/server.hpp"
+#include "tinyrpc/idl/binary_codec.hpp"
+#include "tinyrpc/idl/descriptor.hpp"
+#include "tinyrpc/idl/dynamic_message.hpp"
+#include "tinyrpc/idl/loader.hpp"
+#include "tinyrpc/idl/message_stream.hpp"
+#include "tinyrpc/idl/parser.hpp"
+#include "tinyrpc/idl/schema.hpp"
+#include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/memory/memory_pool.hpp"
+#include "tinyrpc/metrics/exemplar.hpp"
+#include "tinyrpc/metrics/otlp_pusher.hpp"
+#include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/async_resolver.hpp"
+#include "tinyrpc/net/connection.hpp"
+#include "tinyrpc/net/connection_manager.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/io_driver.hpp"
+#include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/resolver.hpp"
+#include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/socket_handle.hpp"
+#include "tinyrpc/net/tls/registry.hpp"
+#include "tinyrpc/net/tls/tls.hpp"
+#include "tinyrpc/net/tls/tls_options.hpp"
+#include "tinyrpc/net/tls/tls_transport.hpp"
+#include "tinyrpc/net/transport.hpp"
+#include "tinyrpc/registry/registry.hpp"
+#include "tinyrpc/rpc/authorization.hpp"
+#include "tinyrpc/rpc/connection_pool.hpp"
+#include "tinyrpc/rpc/grpc_bridge.hpp"
+#include "tinyrpc/rpc/idempotency.hpp"
+#include "tinyrpc/rpc/identity_limit.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
+#include "tinyrpc/rpc/peer_limit.hpp"
+#include "tinyrpc/rpc/reflection.hpp"
+#include "tinyrpc/rpc/retry.hpp"
+#include "tinyrpc/rpc/rpc_channel.hpp"
+#include "tinyrpc/rpc/rpc_client.hpp"
+#include "tinyrpc/rpc/rpc_server.hpp"
+#include "tinyrpc/timer/timer_wheel.hpp"
+#include "tinyrpc/trace/batch_exporter.hpp"
+#include "tinyrpc/trace/config.hpp"
+#include "tinyrpc/trace/exporter.hpp"
+#include "tinyrpc/trace/otlp_exporter.hpp"
+#include "tinyrpc/trace/sampler.hpp"
+#include "tinyrpc/trace/span.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/version.hpp"
+
+// POSIX readiness/multiplexing helpers are not available in a native Windows build.
+#if !defined(_WIN32) || defined(__CYGWIN__)
+#include "tinyrpc/http/protocol_mux.hpp"
+#endif
+
+#endif  // TINYRPC_TINYRPC_HPP

@@ -52,8 +52,11 @@ or `MINOR` release is expected to talk to an older peer without any change.
 
 Public, and covered by the versioning rules:
 
-- Everything under `include/tinyrpc/` except `tinyrpc::detail` and headers marked
-  internal in their own comment.
+- The public entry point `<tinyrpc/tinyrpc.hpp>` and the headers marked `public` in
+  [`cmake/headers.txt`](../cmake/headers.txt), except `tinyrpc::detail` and headers listed
+  as `internal` or marked internal in their own comment. The manifest drives installation,
+  standalone-header checks and packaging tests; internal headers are shipped only because
+  public templates and header-only mode need them and are not stable API.
 - The `idlc` command line flags, and the shape of what it generates (header path
   arguments, the names `<Service>Client`, `<Service>`, `<Service>Dispatcher`).
 - Configuration keys documented in [`config_spec.md`](config_spec.md), including their
@@ -116,36 +119,51 @@ changing behavior.
 reference and a `find_package(tinyrpc 0.9)` in the same build cannot disagree about what
 release they are using.
 
-- **Package.** The `include/` tree, `tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`,
-  `tinyrpcTargets.cmake`, `tinyrpcVendored.cmake` (installed by the project's own rules,
-  not copied by the recipe), `LICENSE` and `THIRD_PARTY_NOTICES.md` under `licenses/`
-  (the CMake install also places both under `share/doc/tinyrpc/`), and the README and
-  changelog. The core is `tinyrpc::tinyrpc`.
+- **Package.** The `include/` tree installed from `cmake/headers.txt`, including the
+  public umbrella header `<tinyrpc/tinyrpc.hpp>`, `tinyrpcConfig.cmake`,
+  `tinyrpcConfigVersion.cmake`, `tinyrpcTargets.cmake`,
+  `tinyrpcVendored.cmake` (installed by the project's own rules, not copied by the
+  recipe), `LICENSE` and `THIRD_PARTY_NOTICES.md` under `licenses/` (the CMake install
+  also places both under `share/doc/tinyrpc/`), and the README and changelog. The core is
+  `tinyrpc::tinyrpc`.
 - **Components.** `compression=True` and `tls=True` are options, off by default. With either
   on, the package also carries that component's archive and the third-party statics it was
   built against, and offers `tinyrpc::compress` / `tinyrpc::tls` as Conan components. The
   package is self-contained either way: a Conan consumer of a component needs no
   `conanfile.txt` entry for zlib, zstd, lz4, OpenSSL or mbedTLS.
 - **Not packaged.** `idlc`, the tests, the benchmarks and the fuzz targets.
-- **Platform.** Linux and macOS. `validate()` rejects other `os` settings rather than
-  shipping a package whose reactor cannot compile.
+- **Platform.** The supported matrix is declared once in
+  [`cmake/support_matrix.json`](../cmake/support_matrix.json) and read by CMake,
+  `conanfile.py` and `scripts/check_packaging_metadata.sh`. The core supports Linux,
+  macOS/BSD, other POSIX systems and Windows/Cygwin; the optional compression and TLS
+  components are supported on the POSIX platforms listed there (Linux, macOS and FreeBSD
+  for TLS) and rejected with a clear configure-time error on Windows/Cygwin. Conan's
+  `validate()` rejects the same combinations rather than shipping a package whose
+  reactor cannot compile. The matrix booleans are independent capability flags rather than
+  fixed presets: every subset of the enabled optional features is a valid build.
 
 [vcpkg/](../vcpkg/README.md) carries an overlay port with the same two features, built
 against vcpkg's own zlib/zstd/lz4/openssl/mbedtls through `TINYRPC_DEPS_USE_SYSTEM=ON`.
-Its `vcpkg_install_copyright` call installs `LICENSE` and `THIRD_PARTY_NOTICES.md`
-together as `share/tinyrpc/copyright`, and the CMake install also places both under
-`share/doc/tinyrpc/`. It is an overlay rather than a registry entry because a registry
-portfile pins a release archive and its SHA512, and there is no tag to pin yet.
+Its `vcpkg.json` supports the platforms where those features are declared supported
+(`linux | osx`), and `scripts/check_packaging_metadata.sh` keeps its version in step with
+`include/tinyrpc/version.hpp`. Its `vcpkg_install_copyright` call installs `LICENSE` and
+`THIRD_PARTY_NOTICES.md` together as `share/tinyrpc/copyright`, and the CMake install also
+places both under `share/doc/tinyrpc/`. It is an overlay rather than a registry entry
+because a registry portfile pins a release archive and its SHA512, and there is no tag to
+pin yet.
 
 `scripts/check_conan.sh` is what keeps this honest: it creates the package, then resolves
 it from a generated `conanfile.txt`, builds a consumer against `find_package(tinyrpc 0.9
-CONFIG)`, runs it, and checks the installed layout and that the default package carries no
-archives. It then creates a second package with `compression=True` and builds a consumer
-that asks for the component by name. `scripts/check_components.sh` and
-`scripts/check_system_deps.sh` cover the two `cmake --install` shapes, while
-`scripts/check_vcpkg.sh` installs the overlay port with `compression` and `tls` enabled and
-builds the same separate component consumer against vcpkg's packages. CI runs all four on
-every change.
+CONFIG)`, runs it, checks the installed layout and that the default package carries no
+archives, and consumes a copied package from a relocated path. It then creates a second
+package with `compression=True` and builds a consumer that asks for the component by
+name. `scripts/check_package.sh` covers the compiled-core and header-only `cmake --install`
+shapes, the umbrella-only consumer, prefix relocation and the CPack archive;
+`scripts/check_components.sh` and `scripts/check_system_deps.sh` cover the two optional
+`cmake --install` shapes, while `scripts/check_vcpkg.sh` installs the overlay port with
+`compression` and `tls` enabled and builds the same separate component consumer against
+vcpkg's packages after moving the installed tree. CI runs all of them on the relevant
+tiers.
 
 **Not published.** The recipe lives in this repository; there is no Conan Center entry
 and no private remote. Consumers therefore `conan create` against the tag themselves, or
@@ -155,7 +173,8 @@ implied by the recipe existing.
 
 ## What is not promised yet
 
-A Windows build: the reactor is epoll/kqueue and the sockets are POSIX, so a port is a
-platform abstraction this tree does not have yet, and it is not in the release checklist
-above. The vcpkg port is an overlay port only — it has no registry entry, which is a separate
-decision with its own review.
+Native Windows and Cygwin are supported for the compiled core and header-only core with
+the IOCP / POSIX backend selected by CMake, but the optional compression and TLS
+components are not part of their package yet; see `cmake/support_matrix.json`, which is
+the single source for the supported platform/feature matrix. The vcpkg port is an overlay
+port only — it has no registry entry, which is a separate decision with its own review.

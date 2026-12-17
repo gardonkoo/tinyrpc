@@ -64,9 +64,19 @@ else
 fi
 rm -rf build/gcc/system-deps-mbedtls2
 
-for file in share/doc/tinyrpc/LICENSE share/doc/tinyrpc/THIRD_PARTY_NOTICES.md; do
+mv "${prefix}" "${prefix}-moved"
+prefix="${prefix}-moved"
+
+for file in \
+    include/tinyrpc/tinyrpc.hpp \
+    share/doc/tinyrpc/LICENSE \
+    share/doc/tinyrpc/THIRD_PARTY_NOTICES.md; do
     [ -s "${prefix}/${file}" ] || fail "the installed package is missing ${file}"
 done
+grep -q "MIT License" "${prefix}/share/doc/tinyrpc/LICENSE" ||
+    fail "installed LICENSE does not contain the MIT license"
+grep -q "Apache License" "${prefix}/share/doc/tinyrpc/THIRD_PARTY_NOTICES.md" ||
+    fail "installed THIRD_PARTY_NOTICES.md has no complete license texts"
 
 # The whole point of the switch: nothing of the host's libraries is copied into the
 # package, so the config file must not contain frozen paths to this build either.

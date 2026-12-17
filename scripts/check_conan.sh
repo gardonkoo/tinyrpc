@@ -102,6 +102,7 @@ package_root="$(sed -n 's/^set(tinyrpc_PACKAGE_FOLDER_[A-Z]* "\(.*\)")$/\1/p' "$
 [ -n "${package_root}" ] || fail "${data_file} does not name the package folder"
 
 [ -f "${package_root}/include/tinyrpc/version.hpp" ] || fail "no headers in ${package_root}"
+[ -f "${package_root}/include/tinyrpc/tinyrpc.hpp" ] || fail "no public umbrella header in ${package_root}"
 [ -f "${package_root}/lib/cmake/tinyrpc/tinyrpcConfig.cmake" ] || fail "no CMake config in ${package_root}"
 [ -f "${package_root}/licenses/LICENSE" ] || fail "no license in ${package_root}"
 [ -f "${package_root}/licenses/THIRD_PARTY_NOTICES.md" ] ||
@@ -112,6 +113,25 @@ package_root="$(sed -n 's/^set(tinyrpc_PACKAGE_FOLDER_[A-Z]* "\(.*\)")$/\1/p' "$
     fail "no CMake-installed THIRD_PARTY_NOTICES.md in ${package_root}"
 grep -q "Apache License" "${package_root}/licenses/THIRD_PARTY_NOTICES.md" ||
     fail "the packaged third-party notices have no complete license texts"
+grep -q "MIT License" "${package_root}/licenses/LICENSE" ||
+    fail "the packaged license is not the MIT license"
+
+# Relocated-package check: copy the Conan package out of its cache and consume it with
+# plain CMake. Any build-time prefix baked into the exported targets shows up here.
+relocated="${work}/tinyrpc-relocated"
+cp -a "${package_root}" "${relocated}"
+relocated_build="${work}/consumer-relocated"
+echo "check_conan: consuming the package from a relocated copy"
+cmake -S "${consumer}" -B "${relocated_build}" \
+    -DCMAKE_PREFIX_PATH="${relocated}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DTINYRPC_EXPECTED_VERSION="${version}" >/dev/null
+cmake --build "${relocated_build}" -j "$(nproc 2>/dev/null || echo 2)" >/dev/null
+relocated_output="$("${relocated_build}/consumer")"
+case "${relocated_output}" in
+    *"${version}"*) ;;
+    *) fail "the relocated consumer reports a version other than ${version}" ;;
+esac
 
 # The version file the package carries is generated from the header by CMake, so this
 # catches a package built from a header whose number CMake never read.
@@ -172,15 +192,11 @@ target_link_libraries(consumer PRIVATE tinyrpc::tinyrpc tinyrpc::compress)
 CMAKE
 
 cat > "${component_consumer}/main.cpp" <<'CPP'
+#include <tinyrpc/tinyrpc.hpp>
+
 #include <cstddef>
 #include <cstdio>
 #include <string>
-
-#include "tinyrpc/codec/compression.hpp"
-#include "tinyrpc/compress/registry.hpp"
-#include "tinyrpc/util/buffer.hpp"
-#include "tinyrpc/util/buffer_view.hpp"
-#include "tinyrpc/version.hpp"
 
 int main() {
     std::string payload(4096, 'x');
