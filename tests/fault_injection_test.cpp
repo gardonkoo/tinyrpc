@@ -1,5 +1,3 @@
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include "test_socket_compat.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -50,21 +49,34 @@ struct PeerFrame {
     Buffer payload;
 };
 
-bool write_all(int fd, BufferView data) {
+bool write_all(tinyrpc::NativeSocket fd, BufferView data) {
     std::size_t offset = 0;
     while (offset < data.size()) {
-        const ssize_t sent =
-            ::send(fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
-        if (sent <= 0) {
-            return false;
+        const ssize_t sent = tinyrpc::test::send_bytes(
+            fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        if (sent > 0) {
+            offset += static_cast<std::size_t>(sent);
+            continue;
         }
-        offset += static_cast<std::size_t>(sent);
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd pending{};
+            pending.fd = fd;
+            pending.events = POLLOUT;
+            if (tinyrpc::test::poll(&pending, 1, 1000) <= 0) {
+                return false;
+            }
+            continue;
+        }
+        return false;
     }
     return true;
 }
 
 // Blocking read of exactly one frame, with a clock bound rather than one poll.
-bool read_frame(int fd, Buffer& incoming, PeerFrame& out) {
+bool read_frame(tinyrpc::NativeSocket fd, Buffer& incoming, PeerFrame& out) {
     std::uint8_t chunk[4096];
     out.payload.clear();
     const auto deadline =
@@ -87,10 +99,11 @@ bool read_frame(int fd, Buffer& incoming, PeerFrame& out) {
         pollfd pending{};
         pending.fd = fd;
         pending.events = POLLIN;
-        if (::poll(&pending, 1, static_cast<int>(remaining > 1000 ? 1000 : remaining)) <= 0) {
+        if (tinyrpc::test::poll(&pending, 1,
+                                static_cast<int>(remaining > 1000 ? 1000 : remaining)) <= 0) {
             continue;
         }
-        const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
         if (received <= 0) {
             return false;
         }
@@ -100,7 +113,7 @@ bool read_frame(int fd, Buffer& incoming, PeerFrame& out) {
 
 // The eight byte negotiation answer: the version range and the feature bits, with nothing
 // compressed.
-bool answer_ping(int fd, std::uint16_t min_version, std::uint16_t max_version) {
+bool answer_ping(tinyrpc::NativeSocket fd, std::uint16_t min_version, std::uint16_t max_version) {
     Buffer incoming;
     PeerFrame frame;
     if (!read_frame(fd, incoming, frame) || frame.header.type != MessageType::PING) {
@@ -135,7 +148,8 @@ Expected<void> encode_answer(std::uint64_t request_id, std::string_view payload,
 // these cases are about, and none of them is exercised by a substituted socket.
 class ScriptedPeer {
 public:
-    explicit ScriptedPeer(std::function<void(int fd)> script) : script_(std::move(script)) {
+    explicit ScriptedPeer(std::function<void(tinyrpc::NativeSocket fd)> script)
+        : script_(std::move(script)) {
         auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
         if (!listener.has_value()) {
             return;
@@ -158,40 +172,34 @@ public:
     std::uint16_t port() const noexcept { return port_; }
 
 private:
-    int accept_client() {
+    tinyrpc::NativeSocket accept_client() {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(PEER_TIMEOUT_MS);
         for (;;) {
             if (std::chrono::steady_clock::now() >= deadline) {
-                return -1;
+                return tinyrpc::INVALID_NATIVE_SOCKET;
             }
-            pollfd pending{};
-            pending.fd = listener_.get();
-            pending.events = POLLIN;
-            if (::poll(&pending, 1, 20) <= 0) {
+            if (tinyrpc::wait_socket_ready(listener_.get(), true, false, 20) <= 0) {
                 continue;
             }
-            const int fd = ::accept(listener_.get(), nullptr, nullptr);
-            if (fd >= 0) {
-                return fd;
-            }
-            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                return -1;
+            auto accepted = tinyrpc::accept_socket(listener_.get());
+            if (accepted.has_value()) {
+                return accepted->release();
             }
         }
     }
 
     void serve() {
-        const int fd = accept_client();
-        if (fd < 0) {
+        const tinyrpc::NativeSocket fd = accept_client();
+        if (!tinyrpc::is_valid_native_socket(fd)) {
             return;
         }
         script_(fd);
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
+        tinyrpc::test::shutdown_both(fd);
+        tinyrpc::close_native_socket(fd);
     }
 
-    std::function<void(int fd)> script_;
+    std::function<void(tinyrpc::NativeSocket fd)> script_;
     tinyrpc::FdGuard listener_;
     std::uint16_t port_ = 0;
     std::thread thread_;
@@ -206,7 +214,7 @@ std::chrono::milliseconds elapsed_since(std::chrono::steady_clock::time_point st
 // bytes and re-enter its parser, and the boundaries here fall inside the header, inside the
 // size field and inside the body.
 TEST(FaultInjectionTest, ServesACallWhoseAnswerArrivesInPieces) {
-    ScriptedPeer peer([](int fd) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
@@ -246,7 +254,7 @@ TEST(FaultInjectionTest, ServesACallWhoseAnswerArrivesInPieces) {
 // The answer stops ten bytes in and the peer then says nothing at all. The call has to end
 // with its own deadline instead of waiting for a frame that will never be completed.
 TEST(FaultInjectionTest, EndsTheCallWhenTheAnswerStopsHalfWayThroughItsHeader) {
-    ScriptedPeer peer([](int fd) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
@@ -283,7 +291,7 @@ TEST(FaultInjectionTest, EndsTheCallWhenTheAnswerStopsHalfWayThroughItsHeader) {
 // A peer that hangs up after taking the request. Every caller waiting on that connection is
 // released with a code the facade can act on, and the channel knows it is no longer usable.
 TEST(FaultInjectionTest, FailsTheCallWhenThePeerHangsUpAfterTheRequest) {
-    ScriptedPeer peer([](int fd) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
@@ -307,7 +315,7 @@ TEST(FaultInjectionTest, FailsTheCallWhenThePeerHangsUpAfterTheRequest) {
 // The peer accepts and closes without reading a byte. The call must not sit out its whole
 // deadline against a socket that is already gone.
 TEST(FaultInjectionTest, FailsTheCallWhenThePeerClosesBeforeReadingAnything) {
-    ScriptedPeer peer([](int fd) { (void)fd; });
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) { (void)fd; });
     RpcChannel channel("127.0.0.1", peer.port(), 5000);
 
     const auto started = std::chrono::steady_clock::now();
@@ -319,7 +327,7 @@ TEST(FaultInjectionTest, FailsTheCallWhenThePeerClosesBeforeReadingAnything) {
 // A header that claims more than the frame ceiling is refused before a byte of the body is
 // buffered, because the alternative is allocating what the peer asked for.
 TEST(FaultInjectionTest, RefusesAFrameThatClaimsMoreThanTheCeiling) {
-    ScriptedPeer peer([](int fd) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
@@ -349,7 +357,7 @@ TEST(FaultInjectionTest, RefusesAFrameThatClaimsMoreThanTheCeiling) {
 // A header whose magic is wrong is a desynchronized stream: there is no length field to trust,
 // so the connection cannot be resynchronized and the call fails with a protocol code.
 TEST(FaultInjectionTest, FailsTheCallWhenTheAnswerIsNotAFrame) {
-    ScriptedPeer peer([](int fd) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
@@ -381,13 +389,13 @@ TEST(FaultInjectionTest, FailsTheCallWhenTheAnswerIsNotAFrame) {
 // the socket buffers, so the send path fills up: what matters is that the call ends inside its
 // deadline budget instead of blocking on a peer that is not keeping up.
 TEST(FaultInjectionTest, GivesUpWhenThePeerReadsFarSlowerThanTheClientWrites) {
-    ScriptedPeer peer([](int fd) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
         std::uint8_t chunk[256];
         for (int round = 0; round < 400; ++round) {
-            const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+            const ssize_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
             if (received <= 0) {
                 return;
             }

@@ -9,8 +9,8 @@ namespace tinyrpc::net {
 // Picks the reactor that owns the next accepted connection.
 //
 // The server accepts on a single listener and hands each connection to the next
-// reactor in turn, so the spread does not depend on the kernel's SO_REUSEPORT
-// hash. This is an accept side concern and has nothing to do with the client
+// reactor in turn, so reactor assignment stays deterministic and under server
+// control. This is an accept side concern and has nothing to do with the client
 // side LoadBalancer that chooses a BackendNode for a call; keeping the two names
 // apart avoids reading one as the other.
 class AcceptDispatcher {

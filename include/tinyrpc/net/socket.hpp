@@ -1,6 +1,11 @@
 #ifndef TINYRPC_NET_SOCKET_HPP
 #define TINYRPC_NET_SOCKET_HPP
 
+#include "tinyrpc/net/io_backend.hpp"
+
+#if defined(TINYRPC_IO_IOCP)
+#include "tinyrpc/net/winsock_headers.hpp"
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -8,6 +13,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <cstddef>
@@ -19,9 +25,16 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/net/io_backend.hpp"
+#include "tinyrpc/net/socket_error.hpp"
+#include "tinyrpc/net/socket_handle.hpp"
+#include "tinyrpc/net/winsock.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc {
+
+inline int wait_socket_ready(NativeSocket fd, bool readable, bool writable,
+                             int timeout_ms) noexcept;
 
 #if defined(MSG_NOSIGNAL)
 inline constexpr int SEND_NO_SIGNAL_FLAGS = MSG_NOSIGNAL;
@@ -29,25 +42,35 @@ inline constexpr int SEND_NO_SIGNAL_FLAGS = MSG_NOSIGNAL;
 inline constexpr int SEND_NO_SIGNAL_FLAGS = 0;
 #endif
 
-// Switches fd to non-blocking mode; every reactor managed socket needs it.
-inline Expected<void> set_nonblocking(int fd) {
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags < 0) {
-        return ErrorCode::SOCKET_ERROR;
-    }
-    if (::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        return ErrorCode::SOCKET_ERROR;
+// Switches a socket to non-blocking mode; every reactor managed socket needs it.
+inline Expected<void> set_nonblocking(NativeSocket fd) {
+#if defined(TINYRPC_IO_IOCP)
+    WinsockUlong mode = 1;
+    if (::ioctlsocket(fd, FIONBIO, &mode) == NATIVE_SOCKET_ERROR) {
+        return ErrorCode::SOCKET_IO_ERROR;
     }
     return make_ok();
+#else
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+    if (::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+    return make_ok();
+#endif
 }
 
-// Prepares a socket descriptor the way every tinyrpc socket expects: non-blocking,
-// close-on-exec and, on systems that need it, immune to SIGPIPE. Spelled with
-// fcntl() rather than SOCK_NONBLOCK/SOCK_CLOEXEC so POSIX targets without those
-// Linux socket flags (macOS) can use the same path.
-inline Expected<void> prepare_socket(int fd) {
+// Prepares a socket the way every tinyrpc socket expects: non-blocking,
+// close-on-exec and, on systems that need it, immune to SIGPIPE. Winsock
+// sockets are non-inheritable when created by default and have no SIGPIPE.
+inline Expected<void> prepare_socket(NativeSocket fd) {
+#if defined(TINYRPC_IO_IOCP)
+    return set_nonblocking(fd);
+#else
     if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
-        return ErrorCode::SOCKET_ERROR;
+        return ErrorCode::SOCKET_IO_ERROR;
     }
     const Expected<void> non_blocking = set_nonblocking(fd);
     if (!non_blocking.has_value()) {
@@ -56,18 +79,29 @@ inline Expected<void> prepare_socket(int fd) {
 #if defined(SO_NOSIGPIPE)
     int no_sigpipe = 1;
     if (::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) < 0) {
-        return ErrorCode::SOCKET_ERROR;
+        return ErrorCode::SOCKET_IO_ERROR;
     }
 #endif
     return make_ok();
+#endif
 }
 
 // Creates an unconnected IPv4 TCP socket with the project's default flags.
 inline Expected<FdGuard> create_tcp_socket() {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return ErrorCode::SOCKET_ERROR;
+#if defined(TINYRPC_IO_IOCP)
+    if (!ensure_winsock().has_value()) {
+        return ErrorCode::SOCKET_IO_ERROR;
     }
+    const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == INVALID_SOCKET) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+#else
+    const int fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+#endif
     FdGuard guard(fd);
     const Expected<void> prepared = prepare_socket(fd);
     if (!prepared.has_value()) {
@@ -88,41 +122,36 @@ inline Expected<sockaddr_in> make_ipv4_address(std::string_view ip, std::uint16_
     return address;
 }
 
-// Whether a connect() would even be attempted for this literal. The answer comes from
-// make_ipv4_address(), which is the parser every connect path uses, rather than from a
-// second list of address families kept here: the day IPv6 reaches the transport, this
-// predicate follows it without a second edit. A caller that has just resolved a name
-// needs it because getaddrinfo() answers with both families whether or not the socket
-// layer can use them, and a node nobody can dial is worse than no node -- it takes a
-// turn in the load balancer and fails the call that lands on it.
+// Whether a connect() would even be attempted for this literal.
 inline bool can_dial(std::string_view ip, std::uint16_t port) {
     return make_ipv4_address(ip, port).has_value();
 }
 
 // The peer address of an accepted socket, as the kernel reports it: dotted for IPv4 and
-// colon form for IPv6, with no port. The port is left out on purpose -- a caller that
-// aggregates by /24 or /64 would have to strip it again, and one that keys by literal
-// gets a key that survives the peer reconnecting.
-//
-// Empty when the kernel has no answer: a socket that was closed between accept and this
-// call, a transport with no address peer, a unit test that never connected. Empty is a
-// fact, not an error, and the limiter treats it as "nothing to key on".
-inline std::string peer_text(int fd) {
+// colon form for IPv6, with no port.
+inline std::string peer_text(NativeSocket fd) {
     sockaddr_storage storage{};
+#if defined(TINYRPC_IO_IOCP)
+    int length = static_cast<int>(sizeof(storage));
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&storage), &length) != 0) {
+        return std::string();
+    }
+#else
     socklen_t length = static_cast<socklen_t>(sizeof(storage));
     if (::getpeername(fd, reinterpret_cast<sockaddr*>(&storage), &length) != 0) {
         return std::string();
     }
+#endif
     char text[INET6_ADDRSTRLEN] = {0};
     if (storage.ss_family == AF_INET) {
-        const auto* address = reinterpret_cast<const sockaddr_in*>(&storage);
+        auto* address = reinterpret_cast<sockaddr_in*>(&storage);
         if (::inet_ntop(AF_INET, &address->sin_addr, text, sizeof(text)) == nullptr) {
             return std::string();
         }
         return std::string(text);
     }
     if (storage.ss_family == AF_INET6) {
-        const auto* address = reinterpret_cast<const sockaddr_in6*>(&storage);
+        auto* address = reinterpret_cast<sockaddr_in6*>(&storage);
         if (::inet_ntop(AF_INET6, &address->sin6_addr, text, sizeof(text)) == nullptr) {
             return std::string();
         }
@@ -132,12 +161,9 @@ inline std::string peer_text(int fd) {
 }
 
 // Creates a listening socket bound to ip:port. Port 0 asks the kernel for a
-// free port; read it back with bound_port(). With `reuse_port` several
-// listeners may bind the same port on the same host, which is how a reactor
-// pool spreads accepts across threads.
+// free port; read it back with bound_port().
 inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t port,
-                                             std::uint32_t backlog = SERVER_LISTEN_BACKLOG,
-                                             bool reuse_port = false) {
+                                             std::uint32_t backlog = SERVER_LISTEN_BACKLOG) {
     const auto address = make_ipv4_address(ip, port);
     if (!address.has_value()) {
         return address.error();
@@ -148,35 +174,44 @@ inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t 
         return socket.error();
     }
     FdGuard guard = std::move(*socket);
-    const int fd = guard.get();
+    const NativeSocket fd = guard.get();
 
     int reuse = 1;
-    if (::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
-        return ErrorCode::SOCKET_ERROR;
+#if defined(TINYRPC_IO_IOCP)
+    // Windows SO_REUSEADDR lets a second process bind an active port; exclusive
+    // binding keeps "address already in use" a real error there.
+    if (::setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&reuse),
+                     sizeof(reuse)) != 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
     }
-    if (reuse_port) {
-        if (::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse)) < 0) {
-            return ErrorCode::SOCKET_ERROR;
-        }
+#else
+    if (::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
+                     sizeof(reuse)) != 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
     }
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) < 0) {
-        return ErrorCode::SOCKET_ERROR;
+#endif
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) != 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
     }
-    if (::listen(fd, static_cast<int>(backlog)) < 0) {
-        return ErrorCode::SOCKET_ERROR;
+    if (::listen(fd, static_cast<int>(backlog)) != 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
     }
     return guard;
 }
 
-// Accepts one pending connection as a non-blocking, close-on-exec descriptor.
-// Spelled with accept() plus fcntl() rather than accept4(), so a second POSIX
-// platform without accept4() only supplies this function instead of branching
-// inside every caller.
-inline Expected<FdGuard> accept_socket(int listener_fd) {
+// Accepts one pending connection as a non-blocking socket.
+inline Expected<FdGuard> accept_socket(NativeSocket listener_fd) {
+#if defined(TINYRPC_IO_IOCP)
+    const SOCKET fd = ::accept(listener_fd, nullptr, nullptr);
+    if (fd == INVALID_SOCKET) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+#else
     const int fd = ::accept(listener_fd, nullptr, nullptr);
     if (fd < 0) {
-        return ErrorCode::SOCKET_ERROR;
+        return ErrorCode::SOCKET_IO_ERROR;
     }
+#endif
     FdGuard guard(fd);
     const Expected<void> prepared = prepare_socket(fd);
     if (!prepared.has_value()) {
@@ -187,13 +222,14 @@ inline Expected<FdGuard> accept_socket(int listener_fd) {
 
 // Accepts one pending connection as a non-blocking descriptor tuned for RPC
 // traffic.
-inline Expected<FdGuard> accept_connection(int listener_fd) {
+inline Expected<FdGuard> accept_connection(NativeSocket listener_fd) {
     auto guard = accept_socket(listener_fd);
     if (!guard.has_value()) {
         return guard.error();
     }
     int nodelay = 1;
-    (void)::setsockopt(guard->get(), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    (void)::setsockopt(guard->get(), IPPROTO_TCP, TCP_NODELAY,
+                       reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
     return guard;
 }
 
@@ -210,15 +246,33 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
         return socket.error();
     }
     FdGuard guard = std::move(*socket);
-    const int fd = guard.get();
+    const NativeSocket fd = guard.get();
 
     if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) == 0) {
+        int nodelay = 1;
+        (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
+                           sizeof(nodelay));
         return guard;
     }
-    if (errno != EINPROGRESS) {
-        return ErrorCode::SOCKET_ERROR;
+    const int connect_error = last_socket_error();
+#if defined(TINYRPC_IO_IOCP)
+    if (connect_error != WSAEWOULDBLOCK && connect_error != WSAEINPROGRESS) {
+        return ErrorCode::SOCKET_IO_ERROR;
     }
-
+    const int ready = wait_socket_ready(fd, false, true, static_cast<int>(timeout_ms));
+    if (ready <= 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+    int error = 0;
+    int length = static_cast<int>(sizeof(error));
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) != 0 ||
+        error != 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+#else
+    if (connect_error != EINPROGRESS) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
     pollfd pending{};
     pending.fd = fd;
     pending.events = POLLOUT;
@@ -227,40 +281,168 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
         ready = ::poll(&pending, 1, static_cast<int>(timeout_ms));
     } while (ready < 0 && errno == EINTR);
     if (ready <= 0) {
-        return ErrorCode::SOCKET_ERROR;
+        return ErrorCode::SOCKET_IO_ERROR;
     }
-
     int error = 0;
     socklen_t length = sizeof(error);
     if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error != 0) {
-        return ErrorCode::SOCKET_ERROR;
+        return ErrorCode::SOCKET_IO_ERROR;
     }
+#endif
     // Request/response traffic is small and latency bound; Nagle would hold a
     // request back until the previous one is acknowledged.
     int nodelay = 1;
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
+                       sizeof(nodelay));
     return guard;
 }
 
 // Reads back the local port of a bound socket, useful when binding port 0.
-inline Expected<std::uint16_t> bound_port(int fd) {
+inline Expected<std::uint16_t> bound_port(NativeSocket fd) {
     sockaddr_in address{};
+#if defined(TINYRPC_IO_IOCP)
+    int length = static_cast<int>(sizeof(address));
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+#else
     socklen_t length = sizeof(address);
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) < 0) {
-        return ErrorCode::SOCKET_ERROR;
+        return ErrorCode::SOCKET_IO_ERROR;
     }
+#endif
     return ntohs(address.sin_port);
 }
 
+// Platform-neutral classification of the last socket error.
+inline bool socket_error_would_block(int error) noexcept {
+#if defined(TINYRPC_IO_IOCP)
+    return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS;
+#else
+    return error == EAGAIN || error == EWOULDBLOCK || error == EINPROGRESS;
+#endif
+}
+
+inline bool socket_error_interrupted(int error) noexcept {
+#if defined(TINYRPC_IO_IOCP)
+    return error == WSAEINTR;
+#else
+    return error == EINTR;
+#endif
+}
+
+inline bool socket_error_reset(int error) noexcept {
+#if defined(TINYRPC_IO_IOCP)
+    return error == WSAECONNRESET || error == WSAECONNABORTED || error == WSAENOTCONN;
+#else
+    return error == ECONNRESET || error == ECONNABORTED || error == EPIPE;
+#endif
+}
+
+// Waits for readability and/or writability. Returns > 0 ready, 0 timeout, < 0 error;
+// EINTR is retried internally so callers only distinguish deadline from failure.
+inline int wait_socket_ready(NativeSocket fd, bool readable, bool writable,
+                             int timeout_ms) noexcept {
+#if defined(TINYRPC_IO_IOCP)
+    // WSAPoll does not reliably report a failed non-blocking connect; select()
+    // reports it through exceptfds and works for ordinary readiness too.
+    const int bounded = timeout_ms < 0 ? 0 : timeout_ms;
+    for (;;) {
+        fd_set read_set;
+        fd_set write_set;
+        fd_set except_set;
+        FD_ZERO(&read_set);
+        FD_ZERO(&write_set);
+        FD_ZERO(&except_set);
+        if (readable) {
+            FD_SET(fd, &read_set);
+        }
+        if (writable) {
+            FD_SET(fd, &write_set);
+            FD_SET(fd, &except_set);
+        }
+        TIMEVAL wait{};
+        wait.tv_sec = static_cast<decltype(wait.tv_sec)>(bounded / 1000);
+        wait.tv_usec = static_cast<decltype(wait.tv_usec)>((bounded % 1000) * 1000);
+        const int ready =
+            ::select(0, readable ? &read_set : nullptr, writable ? &write_set : nullptr,
+                     writable ? &except_set : nullptr, &wait);
+        if (ready < 0 && last_socket_error() == WSAEINTR) {
+            continue;
+        }
+        return ready;
+    }
+#else
+    pollfd pending{};
+    pending.fd = fd;
+    pending.events = 0;
+    if (readable) {
+        pending.events = static_cast<short>(pending.events | POLLIN);
+    }
+    if (writable) {
+        pending.events = static_cast<short>(pending.events | POLLOUT);
+    }
+    int ready = 0;
+    do {
+        ready = ::poll(&pending, 1, timeout_ms);
+    } while (ready < 0 && errno == EINTR);
+    return ready;
+#endif
+}
+
+inline std::ptrdiff_t recv_socket(NativeSocket fd, std::uint8_t* destination,
+                                  std::size_t capacity) {
+#if defined(TINYRPC_IO_IOCP)
+    const int received =
+        ::recv(fd, reinterpret_cast<char*>(destination), static_cast<int>(capacity), 0);
+    return static_cast<std::ptrdiff_t>(received);
+#else
+    return ::recv(fd, destination, capacity, 0);
+#endif
+}
+
+inline std::ptrdiff_t send_socket(NativeSocket fd, const std::uint8_t* source, std::size_t size) {
+#if defined(TINYRPC_IO_IOCP)
+    const int sent = ::send(fd, reinterpret_cast<const char*>(source), static_cast<int>(size),
+                            SEND_NO_SIGNAL_FLAGS);
+    return static_cast<std::ptrdiff_t>(sent);
+#else
+    return ::send(fd, source, size, SEND_NO_SIGNAL_FLAGS);
+#endif
+}
+
 // Drains a socket until it would block, the buffer is full or the peer closed.
-inline Expected<std::size_t> read_available(int fd, std::uint8_t* buffer, std::size_t capacity,
-                                            bool& peer_closed) {
+inline Expected<std::size_t> read_available(NativeSocket fd, std::uint8_t* buffer,
+                                            std::size_t capacity, bool& peer_closed) {
     peer_closed = false;
     if (capacity == 0) {
         return std::size_t{0};
     }
     std::size_t total = 0;
     for (;;) {
+#if defined(TINYRPC_IO_IOCP)
+        const int received = ::recv(fd, reinterpret_cast<char*>(buffer + total),
+                                    static_cast<int>(capacity - total), 0);
+        if (received > 0) {
+            total += static_cast<std::size_t>(received);
+            if (total == capacity) {
+                return total;
+            }
+            continue;
+        }
+        if (received == 0) {
+            peer_closed = true;
+            return total;
+        }
+        const int error = last_socket_error();
+        if (error == WSAEINTR) {
+            continue;
+        }
+        if (error == WSAEWOULDBLOCK || error == WSAEINPROGRESS) {
+            return total;
+        }
+        return ErrorCode::SOCKET_IO_ERROR;
+#else
         const ssize_t received = ::recv(fd, buffer + total, capacity - total, 0);
         if (received > 0) {
             total += static_cast<std::size_t>(received);
@@ -279,7 +461,8 @@ inline Expected<std::size_t> read_available(int fd, std::uint8_t* buffer, std::s
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             return total;
         }
-        return ErrorCode::SOCKET_ERROR;
+        return ErrorCode::SOCKET_IO_ERROR;
+#endif
     }
 }
 

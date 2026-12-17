@@ -6,9 +6,11 @@
 // see tinyrpc/detail/core_inline.hpp for why the macro exists.
 
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <ios>
 #include <string>
@@ -25,6 +27,40 @@
 #include "tinyrpc/log/logger.hpp"
 
 namespace tinyrpc::config {
+
+#if defined(__APPLE__) && (!defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || \
+                           __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 260000)
+namespace {
+
+// libc++ before the macOS 26 SDK deletes the floating-point from_chars
+// overload; keep the strtod fallback tied to that deployment target only.
+inline Expected<double> parse_ini_double_fallback(std::string_view raw) {
+    if (raw.empty()) {
+        return ErrorCode::CONFIG_PARSE_ERROR;
+    }
+    const char first = raw.front();
+    if (first == ' ' || first == '\t' || first == '\n' || first == '\r' || first == '\f' ||
+        first == '\v' || first == '+') {
+        return ErrorCode::CONFIG_PARSE_ERROR;
+    }
+    if (raw.size() >= 2 && first == '0' && (raw[1] == 'x' || raw[1] == 'X')) {
+        return ErrorCode::CONFIG_PARSE_ERROR;
+    }
+    const std::string text(raw);
+    errno = 0;
+    char* end = nullptr;
+    const double value = std::strtod(text.c_str(), &end);
+    if (end == text.c_str() || end != text.c_str() + text.size()) {
+        return ErrorCode::CONFIG_PARSE_ERROR;
+    }
+    if (errno == ERANGE) {
+        return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+    }
+    return value;
+}
+
+}  // namespace
+#endif
 
 // This file is a body, not a header with a body: in the header-only build the macro
 // makes every definition inline, and in the compiled build exactly one translation
@@ -152,6 +188,10 @@ TINYRPC_CORE_INLINE Expected<double> IniDocument::get_double(std::string_view se
     if (raw.empty()) {
         return ErrorCode::CONFIG_PARSE_ERROR;
     }
+#if defined(__APPLE__) && (!defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || \
+                           __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 260000)
+    return parse_ini_double_fallback(raw);
+#else
     double value = 0.0;
     const char* first = raw.data();
     const char* last = raw.data() + raw.size();
@@ -163,6 +203,7 @@ TINYRPC_CORE_INLINE Expected<double> IniDocument::get_double(std::string_view se
         return ErrorCode::CONFIG_PARSE_ERROR;
     }
     return value;
+#endif
 }
 
 TINYRPC_CORE_INLINE Expected<bool> IniDocument::get_bool(std::string_view section,

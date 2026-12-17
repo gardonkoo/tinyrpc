@@ -117,6 +117,20 @@ typedef struct tinyrpc_tls_provider_v1 {
 } tinyrpc_tls_provider_v1;
 
 /*
+ * TLS providers are linked as static archives, so no export attributes are
+ * needed. Which provider archives are linked determines availability; the
+ * registry only needs to know whether the toolchain has GNU weak symbols or
+ * has to use MSVC's linker alternatename fallback for missing providers.
+ */
+#if defined(_MSC_VER)
+#define TINYRPC_TLS_HAS_WEAK_SYMBOLS 0
+#elif defined(__GNUC__) || defined(__clang__)
+#define TINYRPC_TLS_HAS_WEAK_SYMBOLS 1
+#else
+#define TINYRPC_TLS_HAS_WEAK_SYMBOLS 0
+#endif
+
+/*
  * The single symbol a backend archive exports. It returns a pointer to a static descriptor
  * whose `abi_version` must equal TINYRPC_TLS_ABI_VERSION; a mismatch is refused instead of
  * being read through a struct that may have grown a field.

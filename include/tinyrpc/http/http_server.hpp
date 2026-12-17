@@ -1,7 +1,6 @@
 #ifndef TINYRPC_HTTP_HTTP_SERVER_HPP
 #define TINYRPC_HTTP_HTTP_SERVER_HPP
 
-#include <sys/socket.h>
 #include <time.h>
 
 #include <atomic>
@@ -20,8 +19,10 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/periodic_timer.hpp"
 #include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/timer/timer_wheel.hpp"
@@ -73,7 +74,12 @@ public:
     explicit HttpServer(Reactor& reactor) : HttpServer(reactor, Options{}) {}
 
     HttpServer(Reactor& reactor, Options options)
-        : reactor_(reactor), options_(std::move(options)) {}
+        : driver_holder_(reactor), driver_(driver_holder_.get()), options_(std::move(options)) {}
+
+    explicit HttpServer(IoDriver& driver) : HttpServer(driver, Options{}) {}
+
+    HttpServer(IoDriver& driver, Options options)
+        : driver_holder_(driver), driver_(driver_holder_.get()), options_(std::move(options)) {}
 
     ~HttpServer() { stop(); }
 
@@ -101,7 +107,7 @@ public:
         acceptor_ =
             std::make_unique<Acceptor>(std::move(*listener), [this] { return accept_pending(); });
         const auto added =
-            reactor_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
+            driver_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             acceptor_.reset();
             return added.error();
@@ -119,10 +125,10 @@ public:
         if (clock_ != nullptr) {
             return make_ok();
         }
-        auto clock = std::make_unique<PeriodicTimer>(reactor_, TIMER_WHEEL_TICK_MS,
+        auto clock = std::make_unique<PeriodicTimer>(driver_, TIMER_WHEEL_TICK_MS,
                                                      [this] { wheel_.advance(now_ms()); });
         if (!clock->valid()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         clock_ = std::move(clock);
         wheel_ms_base_ = steady_now_ms();
@@ -142,7 +148,7 @@ public:
         const std::uint64_t id = next_id_++;
         auto connection = std::make_unique<HttpConnection>(*this, id, std::move(transport));
         HttpConnection* raw = connection.get();
-        const auto added = reactor_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
+        const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             TINYRPC_LOG_DEBUG("http reactor add failed fd=%d", raw->fd());
             return false;
@@ -164,13 +170,13 @@ public:
     // dispatching those same connections.
     void stop() {
         if (acceptor_ != nullptr) {
-            (void)reactor_.remove(acceptor_->fd());
+            (void)driver_.remove(acceptor_->fd());
             acceptor_.reset();
         }
         clock_.reset();
         wheel_.clear();
         for (auto& entry : connections_) {
-            (void)reactor_.remove(entry.second->fd());
+            (void)driver_.remove(entry.second->fd());
             entry.second->close();
         }
         connections_.clear();
@@ -244,7 +250,7 @@ private:
         bool handle_read() override { return on_accept_(); }
         bool handle_write() override { return true; }
         void handle_error() override {}
-        int fd() const override { return fd_.get(); }
+        NativeSocket fd() const override { return fd_.get(); }
 
     private:
         FdGuard fd_;
@@ -256,12 +262,17 @@ private:
         HttpConnection(HttpServer& server, std::uint64_t id, std::unique_ptr<Transport> transport)
             : server_(server), id_(id), transport_(std::move(transport)) {}
 
-        int fd() const override { return transport_ != nullptr ? transport_->fd() : -1; }
+        NativeSocket fd() const override {
+            return transport_ != nullptr ? transport_->fd() : INVALID_NATIVE_SOCKET;
+        }
 
         void close() noexcept {
             if (timer_id_ != 0) {
                 server_.wheel_.cancel(timer_id_);
                 timer_id_ = 0;
+            }
+            if (transport_ != nullptr && is_valid_native_socket(transport_->fd())) {
+                (void)server_.driver_.remove(transport_->fd());
             }
             transport_.reset();
             closed_ = true;
@@ -281,23 +292,22 @@ private:
         bool handle_read() override {
             std::uint8_t chunk[4096];
             for (;;) {
-                // 0 is the peer's EOF, negative with EAGAIN is "nothing right now".
                 // A record layer reports a still-running handshake the same way, so the
                 // reactor keeps asking and no byte is lost while it finishes.
-                const std::ptrdiff_t received =
-                    transport_->read(MutableBufferView(chunk, sizeof(chunk)));
-                if (received > 0) {
-                    incoming_.append(chunk, static_cast<std::size_t>(received));
+                const IoResult received =
+                    server_.driver_.read(*transport_, MutableBufferView(chunk, sizeof(chunk)));
+                if (received.ok() && received.bytes > 0) {
+                    incoming_.append(chunk, static_cast<std::size_t>(received.bytes));
                     continue;
                 }
-                if (received == 0) {
+                if (received.peer_closed()) {
                     finish();
                     return false;
                 }
-                if (errno == EINTR) {
+                if (received.interrupted()) {
                     continue;
                 }
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (received.would_block()) {
                     break;
                 }
                 finish();
@@ -414,16 +424,17 @@ private:
 
         bool flush() {
             while (out_offset_ < outgoing_.size()) {
-                const std::ptrdiff_t sent = transport_->write(
+                const IoResult sent = server_.driver_.write(
+                    *transport_,
                     BufferView(outgoing_.data() + out_offset_, outgoing_.size() - out_offset_));
-                if (sent > 0) {
-                    out_offset_ += static_cast<std::size_t>(sent);
+                if (sent.ok() && sent.bytes > 0) {
+                    out_offset_ += static_cast<std::size_t>(sent.bytes);
                     continue;
                 }
-                if (sent < 0 && errno == EINTR) {
+                if (sent.interrupted()) {
                     continue;
                 }
-                if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+                if ((sent.ok() && sent.bytes == 0) || sent.would_block()) {
                     return true;
                 }
                 return false;
@@ -432,7 +443,7 @@ private:
             // (half a record the socket could not take). An empty write is what retries
             // it; the descriptor stays write-interested until pending_output() is zero.
             if (pending_output() > 0) {
-                (void)transport_->write(BufferView{});
+                (void)server_.driver_.write(*transport_, BufferView{});
             }
             return true;
         }
@@ -442,13 +453,13 @@ private:
         }
 
         void reactor_modify_write() {
-            if (!server_.reactor_.modify(fd(), EventMask::WRITABLE).has_value()) {
+            if (!server_.driver_.modify(fd(), EventMask::WRITABLE).has_value()) {
                 finish();
             }
         }
 
         void reactor_modify_read() {
-            if (!server_.reactor_.modify(fd(), EventMask::READABLE | EventMask::EDGE).has_value()) {
+            if (!server_.driver_.modify(fd(), EventMask::READABLE | EventMask::EDGE).has_value()) {
                 finish();
             }
         }
@@ -543,19 +554,20 @@ private:
         auto owned = std::move(iterator->second);
         connections_.erase(iterator);
         live_connections_.fetch_sub(1, std::memory_order_relaxed);
-        (void)reactor_.remove(owned->fd());
+        (void)driver_.remove(owned->fd());
         owned->close();
     }
 
     bool accept_pending() {
         for (;;) {
-            auto accepted = accept_connection(acceptor_->fd());
-            if (!accepted.has_value()) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            FdGuard accepted;
+            const IoResult result = driver_.accept(acceptor_->fd(), accepted);
+            if (!result.ok() || !accepted.valid()) {
+                if (result.would_block()) {
                     reap_closed();
                     return true;
                 }
-                if (errno == EINTR) {
+                if (result.interrupted()) {
                     continue;
                 }
                 return true;
@@ -567,16 +579,16 @@ private:
             const std::uint64_t id = next_id_++;
             std::unique_ptr<Transport> transport;
             if (options_.transport_factory) {
-                transport = options_.transport_factory(std::move(*accepted));
+                transport = options_.transport_factory(std::move(accepted));
             } else {
-                transport = std::make_unique<PlainTransport>(std::move(*accepted));
+                transport = std::make_unique<PlainTransport>(std::move(accepted));
             }
             if (transport == nullptr) {
                 continue;
             }
             auto connection = std::make_unique<HttpConnection>(*this, id, std::move(transport));
-            const auto added = reactor_.add(connection->fd(), connection.get(),
-                                            EventMask::READABLE | EventMask::EDGE);
+            const auto added = driver_.add(connection->fd(), connection.get(),
+                                           EventMask::READABLE | EventMask::EDGE);
             if (!added.has_value()) {
                 TINYRPC_LOG_DEBUG("http reactor add failed fd=%d", connection->fd());
                 continue;
@@ -608,7 +620,8 @@ private:
 
     std::uint64_t now_ms() const noexcept { return steady_now_ms() - wheel_ms_base_; }
 
-    Reactor& reactor_;
+    IoDriverHolder driver_holder_;
+    IoDriver& driver_;
     std::unique_ptr<Acceptor> acceptor_;
     std::unique_ptr<PeriodicTimer> clock_;
     TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};

@@ -1,18 +1,18 @@
 #include "tinyrpc/net/connection.hpp"
+#include "test_socket_compat.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
-#include <sys/socket.h>
-#include <sys/types.h>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>  // IWYU pragma: keep
@@ -54,8 +54,8 @@ bool send_all(int fd, tinyrpc::BufferView data) {
     std::size_t offset = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (offset < data.size() && std::chrono::steady_clock::now() < deadline) {
-        const ssize_t sent =
-            ::send(fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        const ssize_t sent = tinyrpc::test::send_bytes(
+            fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent > 0) {
             offset += static_cast<std::size_t>(sent);
             continue;
@@ -97,7 +97,7 @@ bool receive_frame(int fd, ReceivedFrame& out) {
         if (decoded.error() != tinyrpc::ErrorCode::TRUNCATED) {
             return false;
         }
-        const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
         if (received > 0) {
             incoming.append(chunk, static_cast<std::size_t>(received));
             continue;
@@ -285,7 +285,7 @@ TEST(ConnectionTest, EvictsIdleConnections) {
 // of queueing unbounded work, and one answer at a time releases one slot and one
 // more buffered frame.
 TEST(ConnectionTest, SuspendsReadsWhenTheInflightWindowIsFull) {
-    constexpr std::size_t kWindow = tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION;
+    static constexpr std::size_t INFLIGHT_WINDOW = tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION;
     std::atomic<std::size_t> handled{0};
     std::atomic<std::uint64_t> connection_id{0};
 
@@ -312,17 +312,17 @@ TEST(ConnectionTest, SuspendsReadsWhenTheInflightWindowIsFull) {
     ASSERT_TRUE(client.has_value());
 
     tinyrpc::Buffer burst;
-    for (std::uint64_t id = 1; id <= kWindow + 3; ++id) {
+    for (std::uint64_t id = 1; id <= INFLIGHT_WINDOW + 3; ++id) {
         burst.append(encode_request(id, "x").view());
     }
     ASSERT_TRUE(send_all(client->get(), burst.view()));
 
-    ASSERT_TRUE(
-        wait_for([&handled] { return handled.load() == kWindow; }, std::chrono::seconds(2)));
+    ASSERT_TRUE(wait_for([&handled] { return handled.load() == INFLIGHT_WINDOW; },
+                         std::chrono::seconds(2)));
     // Nothing more is decoded while the window is full, even though the rest of
     // the burst is already in the read buffer.
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    EXPECT_EQ(handled.load(), kWindow);
+    EXPECT_EQ(handled.load(), INFLIGHT_WINDOW);
 
     FrameHeader response;
     response.type = MessageType::UNARY_RESPONSE;
@@ -334,8 +334,8 @@ TEST(ConnectionTest, SuspendsReadsWhenTheInflightWindowIsFull) {
                                     tinyrpc::BufferView("say", 3), empty.view());
     });
 
-    EXPECT_TRUE(
-        wait_for([&handled] { return handled.load() == kWindow + 1; }, std::chrono::seconds(2)));
+    EXPECT_TRUE(wait_for([&handled] { return handled.load() == INFLIGHT_WINDOW + 1; },
+                         std::chrono::seconds(2)));
 
     reactor.stop();
     loop.join();
@@ -378,7 +378,7 @@ public:
     bool handle_read() override { return true; }
     bool handle_write() override { return true; }
     void handle_error() override {}
-    int fd() const override { return -1; }
+    tinyrpc::NativeSocket fd() const override { return tinyrpc::INVALID_NATIVE_SOCKET; }
 };
 
 tinyrpc::Buffer encode_request(std::uint64_t request_id, std::string_view payload) {
@@ -410,10 +410,12 @@ class ConnectionScriptedTest : public ::testing::Test {
 protected:
     void SetUp() override {
         ASSERT_TRUE(reactor_.open().has_value());
-        int fds[2] = {-1, -1};
-        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+        tinyrpc::NativeSocket fds[2] = {tinyrpc::INVALID_NATIVE_SOCKET,
+                                        tinyrpc::INVALID_NATIVE_SOCKET};
+        ASSERT_TRUE(tinyrpc::test::socket_pair(fds[0], fds[1]));
         socket_.reset(fds[0]);
         peer_.reset(fds[1]);
+        driver_ = std::make_unique<tinyrpc::ReactorIoDriver>(reactor_);
         ASSERT_TRUE(reactor_
                         .add(socket_.get(), &registration_,
                              tinyrpc::EventMask::READABLE | tinyrpc::EventMask::EDGE)
@@ -438,7 +440,7 @@ protected:
     }
 
     tinyrpc::Connection& make_connection(tinyrpc::Connection::FrameHandler handler) {
-        connection_ = std::make_unique<tinyrpc::Connection>(reactor_, std::move(transport_holder_),
+        connection_ = std::make_unique<tinyrpc::Connection>(*driver_, std::move(transport_holder_),
                                                             kConnectionId, std::move(handler));
         return *connection_;
     }
@@ -446,7 +448,7 @@ protected:
     std::ptrdiff_t take_read(tinyrpc::MutableBufferView room) {
         ++read_calls_;
         if (reads_.empty()) {
-            errno = errc(std::errc::resource_unavailable_try_again);
+            tinyrpc::test::set_socket_error(errc(std::errc::resource_unavailable_try_again));
             return -1;
         }
         const ReadStep step = std::move(reads_.front());
@@ -455,7 +457,7 @@ protected:
             const std::size_t count = std::min(static_cast<std::size_t>(step.result), room.size());
             std::memcpy(room.data(), step.bytes.data(), count);
         }
-        errno = step.error;
+        tinyrpc::test::set_socket_error(step.error);
         return step.result;
     }
 
@@ -471,13 +473,14 @@ protected:
             written_.append(reinterpret_cast<const char*>(source.data()),
                             static_cast<std::size_t>(step.result));
         }
-        errno = step.error;
+        tinyrpc::test::set_socket_error(step.error);
         return step.result;
     }
 
     static constexpr std::uint64_t kConnectionId = 7;
 
     tinyrpc::DefaultReactor reactor_;
+    std::unique_ptr<tinyrpc::ReactorIoDriver> driver_;
     NullEventHandler registration_;
     tinyrpc::FdGuard socket_;
     tinyrpc::FdGuard peer_;
@@ -607,7 +610,7 @@ TEST_F(ConnectionScriptedTest, ClosesWhenTheWriteFails) {
 
 TEST_F(ConnectionScriptedTest, ClosesWhenTheResponseCannotBeQueued) {
     tinyrpc::Connection& connection = make_connection(echo_handler());
-    transport_->set_fd(-1);
+    transport_->set_fd(tinyrpc::INVALID_NATIVE_SOCKET);
 
     const tinyrpc::Buffer empty;
     const auto result = connection.send_frame(FrameHeader{}, tinyrpc::BufferView("a"),
@@ -619,7 +622,7 @@ TEST_F(ConnectionScriptedTest, ClosesWhenTheResponseCannotBeQueued) {
 
 TEST_F(ConnectionScriptedTest, RejectsBytesAfterClose) {
     tinyrpc::Connection& connection = make_connection(echo_handler());
-    transport_->set_fd(-1);
+    transport_->set_fd(tinyrpc::INVALID_NATIVE_SOCKET);
 
     const auto result = connection.send_bytes(tinyrpc::BufferView("x"));
     ASSERT_FALSE(result.has_value());
@@ -672,7 +675,11 @@ TEST_F(ConnectionScriptedTest, FailsWhenTheWriteInterestCannotBeArmed) {
     const auto result = connection.send_frame(FrameHeader{}, tinyrpc::BufferView("s"),
                                               tinyrpc::BufferView("m"), empty.view());
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::SOCKET_ERROR);
+#if defined(TINYRPC_IO_IOCP)
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::NOT_FOUND);
+#else
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::SOCKET_IO_ERROR);
+#endif
 }
 
 TEST_F(ConnectionScriptedTest, WaitsWhenTheTransportStillOwesBytes) {
@@ -817,7 +824,7 @@ TEST_F(ConnectionScriptedTest, QueuesTheScatteredFrameWhenTheSocketWouldBlock) {
     header.status = RpcStatus::OK;
 
     transport_->set_write_scatter([&](const tinyrpc::BufferView*, std::size_t) -> std::ptrdiff_t {
-        errno = errc(std::errc::resource_unavailable_try_again);
+        tinyrpc::test::set_socket_error(errc(std::errc::resource_unavailable_try_again));
         return -1;
     });
 

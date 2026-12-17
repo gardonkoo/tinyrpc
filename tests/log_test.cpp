@@ -1,3 +1,4 @@
+#include "test_socket_compat.hpp"
 #include "tinyrpc/log/logger.hpp"
 
 #include <algorithm>
@@ -9,8 +10,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-#include <unistd.h>
 
 #include <gtest/gtest.h>
 
@@ -30,7 +29,7 @@ std::string next_path() {
     // counter on its own names the same file in two cases that run at once and
     // they overwrite each other's log. The pid separates processes, the counter
     // separates cases inside one.
-    return "tinyrpc_log_test_" + std::to_string(::getpid()) + "_" +
+    return "tinyrpc_log_test_" + std::to_string(tinyrpc::test::process_id()) + "_" +
            std::to_string(counter.fetch_add(1)) + ".log";
 }
 
@@ -76,7 +75,7 @@ TEST(LogTest, FiltersBelowConfiguredLevel) {
 
     logger.log(Level::DEBUG, __FILE__, __LINE__, "debug-line");
     logger.log(Level::INFO, __FILE__, __LINE__, "info-line");
-    logger.log(Level::ERROR, __FILE__, __LINE__, "error-line");
+    logger.log(Level::ERR, __FILE__, __LINE__, "error-line");
     logger.stop();
 
     const std::string content = read_file(path);
@@ -143,8 +142,8 @@ TEST(LogTest, ConcurrentProducersLoseNothing) {
     ASSERT_TRUE(logger.set_file(path).has_value());
     ASSERT_TRUE(logger.start().has_value());
 
-    constexpr int THREAD_COUNT = 4;
-    constexpr int RECORDS_PER_THREAD = 250;
+    static constexpr int THREAD_COUNT = 4;
+    static constexpr int RECORDS_PER_THREAD = 250;
     std::atomic<bool> go{false};
     std::vector<std::thread> producers;
     producers.reserve(THREAD_COUNT);

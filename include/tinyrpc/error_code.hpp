@@ -107,7 +107,7 @@ enum class ErrorCode : std::uint16_t {
     MEMORY_POOL_INVALID_BLOCK = 180,
 
     // Network and reactor errors.
-    SOCKET_ERROR = 200,
+    SOCKET_IO_ERROR = 200,
 
     // HTTP admin interface errors.
     HTTP_MALFORMED_REQUEST = 210,
@@ -246,8 +246,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "THREAD_POOL_NOT_RUNNING";
         case ErrorCode::MEMORY_POOL_INVALID_BLOCK:
             return "MEMORY_POOL_INVALID_BLOCK";
-        case ErrorCode::SOCKET_ERROR:
-            return "SOCKET_ERROR";
+        case ErrorCode::SOCKET_IO_ERROR:
+            return "SOCKET_IO_ERROR";
         case ErrorCode::HTTP_MALFORMED_REQUEST:
             return "HTTP_MALFORMED_REQUEST";
         case ErrorCode::HTTP_HEADER_TOO_LARGE:

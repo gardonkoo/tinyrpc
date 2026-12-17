@@ -1,11 +1,10 @@
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <cstdint>
 #include <utility>
 
 #include <gtest/gtest.h>
 
+#include "test_socket_compat.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -31,9 +30,9 @@ tinyrpc::Connection::FrameHandler ignore_frames() {
 // One end of a connected socket pair; the other end is closed, so the socket is
 // a real, registerable descriptor that never delivers anything.
 tinyrpc::FdGuard make_peer() {
-    int fds[2] = {-1, -1};
-    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
-    ::close(fds[1]);
+    tinyrpc::NativeSocket fds[2] = {tinyrpc::INVALID_NATIVE_SOCKET, tinyrpc::INVALID_NATIVE_SOCKET};
+    EXPECT_TRUE(tinyrpc::test::socket_pair(fds[0], fds[1]));
+    tinyrpc::test::close_socket(fds[1]);
     return tinyrpc::FdGuard(fds[0]);
 }
 

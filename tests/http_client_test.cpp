@@ -1,4 +1,5 @@
 #include "tinyrpc/http/http_client.hpp"
+#include "test_socket_compat.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/http/admin_server.hpp"
 #include "tinyrpc/http/http_message.hpp"
@@ -9,9 +10,6 @@
 #include "tinyrpc/util/fd_guard.hpp"
 
 #include <gtest/gtest.h>
-#include <sys/poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <cerrno>  // IWYU pragma: keep
 #include <cstddef>
 #include <cstdint>
@@ -40,7 +38,7 @@ using tinyrpc::metrics::Registry;
 // refuse to reply, close early or answer with a protocol the client must reject.
 class RawPeer {
 public:
-    RawPeer(FdGuard listener, std::function<void(int fd)> handler)
+    RawPeer(FdGuard listener, std::function<void(tinyrpc::NativeSocket fd)> handler)
         : listener_(std::move(listener)), handler_(std::move(handler)) {
         thread_ = std::thread([this] {
             for (;;) {
@@ -66,7 +64,7 @@ public:
 
 private:
     FdGuard listener_;
-    std::function<void(int fd)> handler_;
+    std::function<void(tinyrpc::NativeSocket fd)> handler_;
     std::thread thread_;
 };
 
@@ -81,15 +79,28 @@ static std::uint16_t listen_loopback(FdGuard& listener_out) {
     return port.value_or(0);
 }
 
-void write_raw(int fd, std::string_view data) {
+void write_raw(tinyrpc::NativeSocket fd, std::string_view data) {
     std::size_t offset = 0;
     while (offset < data.size()) {
-        const ssize_t sent =
-            ::send(fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
-        if (sent <= 0) {
-            return;
+        const ssize_t sent = tinyrpc::test::send_bytes(
+            fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        if (sent > 0) {
+            offset += static_cast<std::size_t>(sent);
+            continue;
         }
-        offset += static_cast<std::size_t>(sent);
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd pending{};
+            pending.fd = fd;
+            pending.events = POLLOUT;
+            if (tinyrpc::test::poll(&pending, 1, 1000) <= 0) {
+                return;
+            }
+            continue;
+        }
+        return;
     }
 }
 
@@ -223,7 +234,14 @@ TEST(HttpClientConnectionTest, RefusedConnectionIsClassified) {
     const std::uint16_t port = listen_loopback(listener);
     listener.reset();
 
+#if defined(TINYRPC_IO_IOCP) || defined(__CYGWIN__)
+    // Windows (and Cygwin over Winsock) keeps retrying a refused loopback SYN for
+    // about two seconds before reporting the refusal, so the default one second
+    // timeout races it.
+    HttpClient client("127.0.0.1", port, HttpClientOptions{5000, 5000, 5000});
+#else
     HttpClient client("127.0.0.1", port);
+#endif
     auto response = client.get("/health");
     ASSERT_FALSE(response.has_value());
     EXPECT_EQ(response.error(), ErrorCode::HTTP_CONNECTION_REFUSED);
@@ -242,9 +260,10 @@ TEST(HttpClientConnectionTest, InvalidAddressIsClassified) {
 TEST(HttpClientConnectionTest, SilentPeerTimesOutOnRead) {
     FdGuard listener;
     const std::uint16_t port = listen_loopback(listener);
-    RawPeer peer(std::move(listener), [](int fd) {
-        ::sleep(1);  // accepted but never answers; the client must time out
-        ::close(fd);
+    RawPeer peer(std::move(listener), [](tinyrpc::NativeSocket fd) {
+        std::this_thread::sleep_for(
+            std::chrono::seconds(1));  // accepted but never answers; the client must time out
+        tinyrpc::close_native_socket(fd);
     });
 
     HttpClientOptions options;
@@ -258,7 +277,8 @@ TEST(HttpClientConnectionTest, SilentPeerTimesOutOnRead) {
 TEST(HttpClientConnectionTest, PeerClosedEarlyIsPartialResponse) {
     FdGuard listener;
     const std::uint16_t port = listen_loopback(listener);
-    RawPeer peer(std::move(listener), [](int fd) { ::close(fd); });
+    RawPeer peer(std::move(listener),
+                 [](tinyrpc::NativeSocket fd) { tinyrpc::close_native_socket(fd); });
 
     HttpClient client("127.0.0.1", port);
     auto response = client.get("/health");
@@ -272,7 +292,7 @@ TEST(HttpClientConnectionTest, PeerClosedEarlyIsPartialResponse) {
 TEST(HttpClientConnectionTest, DecodesChunkedResponse) {
     FdGuard listener;
     const std::uint16_t port = listen_loopback(listener);
-    RawPeer peer(std::move(listener), [](int fd) {
+    RawPeer peer(std::move(listener), [](tinyrpc::NativeSocket fd) {
         write_raw(fd,
                   "HTTP/1.1 200 OK\r\n"
                   "Content-Type: text/plain\r\n"
@@ -283,8 +303,8 @@ TEST(HttpClientConnectionTest, DecodesChunkedResponse) {
                   "0\r\n"
                   "X-Trailer: value\r\n"
                   "\r\n");
-        ::sleep(1);
-        ::close(fd);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        tinyrpc::close_native_socket(fd);
     });
 
     HttpClient client("127.0.0.1", port);
@@ -297,14 +317,14 @@ TEST(HttpClientConnectionTest, DecodesChunkedResponse) {
 TEST(HttpClientConnectionTest, RejectsAMalformedChunkedBody) {
     FdGuard listener;
     const std::uint16_t port = listen_loopback(listener);
-    RawPeer peer(std::move(listener), [](int fd) {
+    RawPeer peer(std::move(listener), [](tinyrpc::NativeSocket fd) {
         write_raw(fd,
                   "HTTP/1.1 200 OK\r\n"
                   "Transfer-Encoding: chunked\r\n"
                   "\r\n"
                   "zz\r\nhello\r\n0\r\n\r\n");
-        ::sleep(1);
-        ::close(fd);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        tinyrpc::close_native_socket(fd);
     });
 
     HttpClient client("127.0.0.1", port);
@@ -316,14 +336,14 @@ TEST(HttpClientConnectionTest, RejectsAMalformedChunkedBody) {
 TEST(HttpClientConnectionTest, RejectsUpgradeResponse) {
     FdGuard listener;
     const std::uint16_t port = listen_loopback(listener);
-    RawPeer peer(std::move(listener), [](int fd) {
+    RawPeer peer(std::move(listener), [](tinyrpc::NativeSocket fd) {
         write_raw(fd,
                   "HTTP/1.1 101 Switching Protocols\r\n"
                   "Upgrade: websocket\r\n"
                   "Connection: Upgrade\r\n"
                   "\r\n");
-        ::sleep(1);
-        ::close(fd);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        tinyrpc::close_native_socket(fd);
     });
 
     HttpClient client("127.0.0.1", port);
@@ -374,7 +394,7 @@ public:
     std::uint16_t port() const { return port_; }
 
     void start() {
-        if (listener_.get() < 0) {
+        if (!tinyrpc::is_valid_native_socket(listener_.get())) {
             return;
         }
         thread_ = std::thread([this] { serve(); });
@@ -389,48 +409,44 @@ public:
 private:
     // The listener is non-blocking, so accept goes through poll and retries the
     // transient errors instead of treating EAGAIN as a closed listener.
-    int accept_client() {
+    tinyrpc::NativeSocket accept_client() {
         // A hundred rounds of 20 ms: the bound is a retry budget, not a clock
         // reading, so the case needs no timing facility of its own.
         for (int attempt = 0; attempt < 100; ++attempt) {
-            pollfd pending{};
-            pending.fd = listener_.get();
-            pending.events = POLLIN;
-            if (::poll(&pending, 1, 20) <= 0) {
+            if (tinyrpc::wait_socket_ready(listener_.get(), true, false, 20) <= 0) {
                 continue;
             }
-            const int fd = ::accept(listener_.get(), nullptr, nullptr);
-            if (fd >= 0) {
-                return fd;
-            }
-            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                return -1;
+            auto accepted = tinyrpc::accept_socket(listener_.get());
+            if (accepted.has_value()) {
+                return accepted->release();
             }
         }
-        return -1;
+        return tinyrpc::INVALID_NATIVE_SOCKET;
     }
 
     void serve() {
-        const int fd = accept_client();
-        if (fd < 0) {
+        const tinyrpc::NativeSocket fd = accept_client();
+        if (!tinyrpc::is_valid_native_socket(fd)) {
             return;
         }
-        char sink[4096];
-        (void)::recv(fd, sink, sizeof(sink), 0);
+        if (tinyrpc::wait_socket_ready(fd, true, false, 1000) > 0) {
+            char sink[4096];
+            (void)tinyrpc::test::recv_bytes(fd, sink, sizeof(sink), 0);
+        }
         std::size_t offset = 0;
         while (offset < reply_.size()) {
-            const ssize_t sent = ::send(fd, reply_.data() + offset, reply_.size() - offset,
-                                        tinyrpc::SEND_NO_SIGNAL_FLAGS);
+            const ssize_t sent = tinyrpc::test::send_bytes(
+                fd, reply_.data() + offset, reply_.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent <= 0) {
                 break;
             }
             offset += static_cast<std::size_t>(sent);
         }
         if (hold_open_) {
-            ::usleep(250000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
         }
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
+        tinyrpc::test::shutdown_both(fd);
+        tinyrpc::close_native_socket(fd);
     }
 
     std::string reply_;
@@ -454,6 +470,17 @@ ErrorCode failure_of(ScriptedServer& server) {
 
 TEST(HttpConnectErrnoTest, ClassifiesEveryConnectErrno) {
     using tinyrpc::http::detail::classify_connect_errno;
+#if defined(TINYRPC_IO_IOCP)
+    EXPECT_EQ(classify_connect_errno(WSAECONNREFUSED), ErrorCode::HTTP_CONNECTION_REFUSED);
+    EXPECT_EQ(classify_connect_errno(WSAETIMEDOUT), ErrorCode::CONNECTION_TIMEOUT);
+    EXPECT_EQ(classify_connect_errno(WSAEHOSTUNREACH), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(WSAENETUNREACH), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(WSAEADDRNOTAVAIL), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(WSAEHOSTDOWN), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(WSAENETDOWN), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(WSAEACCES), ErrorCode::ADDRESS_INVALID);
+    EXPECT_EQ(classify_connect_errno(WSAENOTSOCK), ErrorCode::SOCKET_IO_ERROR);
+#else
     EXPECT_EQ(classify_connect_errno(ECONNREFUSED), ErrorCode::HTTP_CONNECTION_REFUSED);
     EXPECT_EQ(classify_connect_errno(ETIMEDOUT), ErrorCode::CONNECTION_TIMEOUT);
     EXPECT_EQ(classify_connect_errno(EHOSTUNREACH), ErrorCode::ADDRESS_INVALID);
@@ -463,7 +490,8 @@ TEST(HttpConnectErrnoTest, ClassifiesEveryConnectErrno) {
     EXPECT_EQ(classify_connect_errno(ENETDOWN), ErrorCode::ADDRESS_INVALID);
     EXPECT_EQ(classify_connect_errno(EACCES), ErrorCode::ADDRESS_INVALID);
     EXPECT_EQ(classify_connect_errno(EPERM), ErrorCode::ADDRESS_INVALID);
-    EXPECT_EQ(classify_connect_errno(EBADF), ErrorCode::SOCKET_ERROR);
+    EXPECT_EQ(classify_connect_errno(EBADF), ErrorCode::SOCKET_IO_ERROR);
+#endif
 }
 
 TEST(HttpClientEdgeTest, RejectsTargetsThatAreNotAbsolute) {
@@ -481,7 +509,11 @@ TEST(HttpClientEdgeTest, ReportsConnectionRefused) {
         ASSERT_TRUE(bound.has_value());
         port = bound.value();
     }
+#if defined(TINYRPC_IO_IOCP) || defined(__CYGWIN__)
+    HttpClient client("127.0.0.1", port, HttpClientOptions{5000, 200, 200});
+#else
     HttpClient client("127.0.0.1", port, HttpClientOptions{200, 200, 200});
+#endif
     EXPECT_EQ(client.get("/").error(), ErrorCode::HTTP_CONNECTION_REFUSED);
 }
 
@@ -603,8 +635,9 @@ std::string raw_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
-                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        const ssize_t sent =
+            tinyrpc::test::send_bytes(socket->get(), request.data() + offset,
+                                      request.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return std::string();
         }
@@ -613,7 +646,7 @@ std::string raw_exchange(std::uint16_t port, std::string_view request) {
     std::string response;
     char chunk[1024];
     for (;;) {
-        const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(socket->get(), chunk, sizeof(chunk), 0);
         if (received > 0) {
             response.append(chunk, static_cast<std::size_t>(received));
             continue;
@@ -628,7 +661,7 @@ std::string raw_exchange(std::uint16_t port, std::string_view request) {
             pollfd pending{};
             pending.fd = socket->get();
             pending.events = POLLIN;
-            if (::poll(&pending, 1, 1000) <= 0) {
+            if (tinyrpc::test::poll(&pending, 1, 1000) <= 0) {
                 break;
             }
             continue;

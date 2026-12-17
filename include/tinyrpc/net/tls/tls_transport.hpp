@@ -42,7 +42,7 @@ public:
     TlsTransport(const TlsTransport&) = delete;
     TlsTransport& operator=(const TlsTransport&) = delete;
 
-    int fd() const noexcept override { return session_->fd(); }
+    NativeSocket fd() const noexcept override { return static_cast<NativeSocket>(session_->fd()); }
 
     std::ptrdiff_t read(MutableBufferView destination) override {
         if (!advance_handshake()) {

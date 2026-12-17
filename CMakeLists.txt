@@ -168,6 +168,16 @@ include(${PROJECT_SOURCE_DIR}/cmake/Dependencies.cmake)
 
 find_package(Threads REQUIRED)
 
+if(WIN32)
+    add_compile_definitions(_WIN32_WINNT=0x0601 NOMINMAX WIN32_LEAN_AND_MEAN)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "CYGWIN")
+    # Cygwin hides POSIX.1-2008 helpers (mkstemp, fdopen, fileno) under -std=c++17
+    # unless a feature level is requested; googletest and the platform layer need them.
+    # The Windows definitions are needed by the opt-in IOCP backend, which includes
+    # Winsock/w32api headers through Cygwin's toolchain.
+    add_compile_definitions(_POSIX_C_SOURCE=200809L _WIN32_WINNT=0x0601 NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

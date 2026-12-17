@@ -1,9 +1,7 @@
 // Error paths of the socket helpers: every one of them has to report a failure
 // instead of returning a descriptor the caller cannot use.
+#include "test_socket_compat.hpp"
 #include "tinyrpc/net/socket.hpp"
-
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <cstdint>
 
@@ -34,21 +32,22 @@ TEST(SocketHelperTest, KnowsWhichLiteralsTheTransportCanDial) {
 }
 
 TEST(SocketHelperTest, RejectsClosedAndInvalidDescriptors) {
-    EXPECT_EQ(tinyrpc::set_nonblocking(-1).error(), ErrorCode::SOCKET_ERROR);
-    EXPECT_EQ(tinyrpc::accept_connection(-1).error(), ErrorCode::SOCKET_ERROR);
-    EXPECT_EQ(tinyrpc::bound_port(-1).error(), ErrorCode::SOCKET_ERROR);
+    EXPECT_EQ(tinyrpc::set_nonblocking(-1).error(), ErrorCode::SOCKET_IO_ERROR);
+    EXPECT_EQ(tinyrpc::accept_connection(-1).error(), ErrorCode::SOCKET_IO_ERROR);
+    EXPECT_EQ(tinyrpc::bound_port(-1).error(), ErrorCode::SOCKET_IO_ERROR);
 
     std::uint8_t buffer[8];
     bool peer_closed = true;
     EXPECT_EQ(tinyrpc::read_available(-1, buffer, sizeof(buffer), peer_closed).error(),
-              ErrorCode::SOCKET_ERROR);
+              ErrorCode::SOCKET_IO_ERROR);
 }
 
 TEST(SocketHelperTest, DrainsASocketUntilThePeerCloses) {
-    int fds[2] = {-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
-    ASSERT_EQ(::write(fds[1], "abc", 3), 3);
-    ::close(fds[1]);
+    tinyrpc::NativeSocket fds[2] = {tinyrpc::INVALID_NATIVE_SOCKET, tinyrpc::INVALID_NATIVE_SOCKET};
+    ASSERT_TRUE(tinyrpc::test::socket_pair(fds[0], fds[1]));
+    ASSERT_EQ(tinyrpc::test::send_bytes(fds[1], "abc", 3), 3);
+    tinyrpc::test::close_socket(fds[1]);
+    ASSERT_GT(tinyrpc::wait_socket_ready(fds[0], true, false, 2000), 0);
 
     std::uint8_t buffer[16];
     bool peer_closed = false;
@@ -56,6 +55,7 @@ TEST(SocketHelperTest, DrainsASocketUntilThePeerCloses) {
     ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
     EXPECT_EQ(first.value(), 3U);
     // The read side sees the hang-up on the next call, not on the data call.
+    ASSERT_GT(tinyrpc::wait_socket_ready(fds[0], true, false, 2000), 0);
     const auto second = tinyrpc::read_available(fds[0], buffer, sizeof(buffer), peer_closed);
     ASSERT_TRUE(second.has_value());
     EXPECT_EQ(second.value(), 0U);
@@ -63,13 +63,15 @@ TEST(SocketHelperTest, DrainsASocketUntilThePeerCloses) {
 
     // A zero capacity request never touches the descriptor.
     EXPECT_EQ(tinyrpc::read_available(fds[0], buffer, 0, peer_closed).value(), 0U);
-    ::close(fds[0]);
+    tinyrpc::test::close_socket(fds[0]);
 }
 
 TEST(SocketHelperTest, FillsTheWholeBufferBeforeReturning) {
-    int fds[2] = {-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
-    ASSERT_EQ(::write(fds[1], "0123456789", 10), 10);
+    tinyrpc::NativeSocket fds[2] = {tinyrpc::INVALID_NATIVE_SOCKET, tinyrpc::INVALID_NATIVE_SOCKET};
+    ASSERT_TRUE(tinyrpc::test::socket_pair(fds[0], fds[1]));
+    ASSERT_EQ(tinyrpc::test::send_bytes(fds[1], "0123456789", 10), 10);
+
+    ASSERT_GT(tinyrpc::wait_socket_ready(fds[0], true, false, 2000), 0);
 
     std::uint8_t buffer[4];
     bool peer_closed = false;
@@ -77,8 +79,8 @@ TEST(SocketHelperTest, FillsTheWholeBufferBeforeReturning) {
     ASSERT_TRUE(read.has_value());
     EXPECT_EQ(read.value(), 4U);
     EXPECT_FALSE(peer_closed);
-    ::close(fds[0]);
-    ::close(fds[1]);
+    tinyrpc::test::close_socket(fds[0]);
+    tinyrpc::test::close_socket(fds[1]);
 }
 
 TEST(SocketHelperTest, BindsAndAcceptsThroughTheHelpers) {

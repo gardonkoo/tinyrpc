@@ -45,8 +45,7 @@ that is a documented toolchain floor rather than a port. The work is two CI jobs
 **Tier 2 — macOS: a kqueue reactor plus three abstractions.** POSIX sockets stay. The
 readiness contract maps cleanly onto `kevent`; what has to be abstracted is the reactor
 itself, the cross-thread wakeup (`eventfd` → `EVFILT_USER` or a self-pipe), the periodic
-timer (`timerfd` → `EVFILT_TIMER`) and `accept4` (`accept` + `fcntl`). `MSG_NOSIGNAL` and
-`SO_REUSEPORT` are handled per platform (`SO_NOSIGPIPE` on macOS). The implemented path is
+timer (`timerfd` → `EVFILT_TIMER`) and `accept4` (`accept` + `fcntl`). `MSG_NOSIGNAL` is handled per platform (`SO_NOSIGPIPE` on macOS). The implemented path is
 `net/kqueue_reactor.hpp` with a self-pipe `Wakeup`, `Reactor::add_timer`/`remove_timer`
 using `EVFILT_TIMER`, and a `macos / clang` CI job.
 
@@ -81,3 +80,54 @@ Then `Wakeup` and the single `PeriodicTimer` (slice 3), then macOS (slice 7), th
 Windows is the expensive one and the only tier that conflicts with the current readiness
 architecture. It needs the `Reactor` interface from step 2b and a place for `WSAStartup`
 from the compiled core. Starting it before either exists means writing the transport twice.
+
+## Windows status
+
+The Windows platform layer and the upper network seam are in place and covered by CI:
+
+- `SocketHandle` RAII wrapper, Winsock startup (`winsock.hpp`), and error
+  mapping (`socket_error.hpp`).
+- `IocpEventLoop` (completion port, timer queue, wake-up) and
+  `IocpCompletionDriver` (`WSARecv` / `WSASend` / `AcceptEx` / `ConnectEx`).
+- The generic `EventLoop` facade selects IOCP on native Windows; Cygwin defaults
+  to the POSIX `poll` reactor and can opt into IOCP with `-DTINYRPC_IO_BACKEND=iocp`
+  (Cygwin's native Winsock headers and `ws2_32` are used for that backend).
+- `IoDriver` / `IoResult` / `IoStatus` (`net/io_driver.hpp`) give the network state
+  machines a platform-neutral vocabulary for bytes moved, would-block, interruption,
+  peer close, fatal errors, readiness registration, timers and posted tasks.
+- `NativeSocket` is `int` on POSIX and `SOCKET` on IOCP builds. `Reactor`,
+  `EventHandler`, `IoDriver` and `Transport` all use it, and the POSIX and Winsock
+  implementations classify socket errors through the same helpers in `socket.hpp`.
+- `ReactorIoDriver` (`net/reactor_io_driver.hpp`) is the readiness implementation over
+  a `Reactor` and owns platform error translation. `IoDriverHolder` keeps the existing
+  `Reactor&` constructors working while callers pass an `IoDriver&`; when the reactor
+  itself exposes an `IoDriver` through `Reactor::io_driver()`, it uses that driver
+  directly.
+- `Connection`, `ConnectionManager`, `PeriodicTimer`, `HttpServer`, `Http2Server`,
+  `ProtocolMux` and `AdminServer` route stream reads/writes, interest changes, timers,
+  accept and posted tasks through the driver seam. `RpcServer` reaches the seam through
+  its `ConnectionManager` and its owned `DefaultReactor` resolves to `IocpReactor` on
+  native Windows.
+- `IocpIoDriver` (`net/iocp_io_driver.hpp`) implements `IoDriver` over
+  `IocpEventLoop` and `IocpCompletionDriver`: `AcceptEx` prepares accepted sockets,
+  `WSARecv` delivers read completions, `WSASend` drains a bounded driver-owned write
+  queue, and timers run on the loop timer queue. `IocpReactor`
+  (`net/iocp_reactor.hpp`) exposes that completion path through the existing `Reactor`
+  facade, so `RpcServer` and `ConnectionManager` run their server data path on IOCP
+  completions instead of `WSAPoll` readiness.
+- `socket.hpp`, `PlainTransport` (including `WSASend` scatter writes), the TCP
+  resolver, the HTTP/1 and HTTP/2 clients, and all accept loops use the shared
+  `NativeSocket` helpers instead of POSIX headers or `errno` directly.
+- `WinsockPollReactor` (`net/winsock_poll_reactor.hpp`) remains available as an
+  explicit `WSAPoll` readiness reactor, but is no longer the native Windows
+  `DefaultReactor`; the default upper-layer runtime uses the IOCP completion driver.
+- CI jobs build the compiled core archive and run the full `tinyrpc_tests` gtest suite
+  together with `tinyrpc_platform_tests` and the end-to-end `tinyrpc_windows_smoke` RPC
+  roundtrip with MSVC, MinGW (UCRT64) and Cygwin (both the default poll backend and
+  the opt-in IOCP backend). The tests reach
+  sockets through `tests/test_socket_compat.hpp`, so the same suite runs on POSIX and
+  Windows. All tinyrpc libraries remain static; the TLS provider ABI intentionally has no
+  DLL export macros.
+- Conan accepts `os=Windows` for the core package (linking `ws2_32`); the optional
+  compression and TLS components are rejected on Windows until those providers are
+  ported.

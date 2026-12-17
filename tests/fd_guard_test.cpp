@@ -1,58 +1,61 @@
 #include "tinyrpc/util/fd_guard.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <utility>
 
 #include <gtest/gtest.h>
 
+#include "test_socket_compat.hpp"
+#include "tinyrpc/net/socket.hpp"
+
 namespace {
 
-bool is_closed(int fd) {
+bool is_closed(tinyrpc::NativeSocket fd) {
+#if defined(TINYRPC_IO_IOCP)
+    int type = 0;
+    int length = static_cast<int>(sizeof(type));
+    return ::getsockopt(fd, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) ==
+               tinyrpc::NATIVE_SOCKET_ERROR &&
+           ::WSAGetLastError() == WSAENOTSOCK;
+#else
     errno = 0;
     return ::fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+#endif
 }
 
-struct PipePair {
-    PipePair() {
-        const int result = ::pipe(raw);
-        (void)result;
+struct SocketPair {
+    SocketPair() { valid = tinyrpc::test::socket_pair(raw[0], raw[1]); }
+    ~SocketPair() {
+        tinyrpc::test::close_socket(raw[0]);
+        tinyrpc::test::close_socket(raw[1]);
     }
-    ~PipePair() {
-        if (raw[0] >= 0) {
-            ::close(raw[0]);
-        }
-        if (raw[1] >= 0) {
-            ::close(raw[1]);
-        }
-    }
-    int raw[2] = {-1, -1};
+    tinyrpc::NativeSocket raw[2] = {tinyrpc::INVALID_NATIVE_SOCKET, tinyrpc::INVALID_NATIVE_SOCKET};
+    bool valid = false;
 };
 
 TEST(FdGuardTest, ClosesDescriptorOnScopeExit) {
-    PipePair pipe_pair;
-    ASSERT_GE(pipe_pair.raw[0], 0);
-    ASSERT_GE(pipe_pair.raw[1], 0);
-    const int write_end = pipe_pair.raw[1];
+    SocketPair pair;
+    ASSERT_TRUE(pair.valid);
+    const tinyrpc::NativeSocket write_end = pair.raw[1];
 
     {
         tinyrpc::FdGuard guard(write_end);
         EXPECT_TRUE(guard.valid());
         EXPECT_EQ(guard.get(), write_end);
-        ASSERT_EQ(::write(guard.get(), "x", 1), 1);
+        ASSERT_EQ(tinyrpc::test::send_bytes(guard.get(), "x", 1), 1);
     }
 
     EXPECT_TRUE(is_closed(write_end));
 
+    ASSERT_GT(tinyrpc::wait_socket_ready(pair.raw[0], true, false, 2000), 0);
     char byte = 0;
-    EXPECT_EQ(::read(pipe_pair.raw[0], &byte, 1), 1);
+    EXPECT_EQ(tinyrpc::test::recv_bytes(pair.raw[0], &byte, 1), 1);
     EXPECT_EQ(byte, 'x');
 }
 
 TEST(FdGuardTest, MoveTransfersOwnership) {
-    PipePair pipe_pair;
-    const int read_end = pipe_pair.raw[0];
+    SocketPair pair;
+    ASSERT_TRUE(pair.valid);
+    const tinyrpc::NativeSocket read_end = pair.raw[0];
 
     {
         tinyrpc::FdGuard first(read_end);
@@ -71,10 +74,11 @@ TEST(FdGuardTest, MoveTransfersOwnership) {
 }
 
 TEST(FdGuardTest, ReleaseGivesUpOwnership) {
-    PipePair pipe_pair;
-    const int write_end = pipe_pair.raw[1];
+    SocketPair pair;
+    ASSERT_TRUE(pair.valid);
+    const tinyrpc::NativeSocket write_end = pair.raw[1];
 
-    int released = -1;
+    tinyrpc::NativeSocket released = tinyrpc::INVALID_NATIVE_SOCKET;
     {
         tinyrpc::FdGuard guard(write_end);
         released = guard.release();
@@ -92,9 +96,10 @@ TEST(FdGuardTest, ReleaseGivesUpOwnership) {
 }
 
 TEST(FdGuardTest, ResetClosesPreviousDescriptor) {
-    PipePair pipe_pair;
-    const int read_end = pipe_pair.raw[0];
-    const int write_end = pipe_pair.raw[1];
+    SocketPair pair;
+    ASSERT_TRUE(pair.valid);
+    const tinyrpc::NativeSocket read_end = pair.raw[0];
+    const tinyrpc::NativeSocket write_end = pair.raw[1];
 
     {
         tinyrpc::FdGuard guard(read_end);

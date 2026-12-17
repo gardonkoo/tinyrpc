@@ -1,10 +1,7 @@
 #ifndef TINYRPC_NET_CONNECTION_HPP
 #define TINYRPC_NET_CONNECTION_HPP
 
-#include <sys/socket.h>
-
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -17,7 +14,9 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/reactor_io_driver.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -41,9 +40,19 @@ public:
     // when there is none to read. It is a constructor argument rather than a getpeername()
     // call here because the transport may own the descriptor by now, and because the
     // server reads it on every frame it dispatches.
+    Connection(IoDriver& driver, std::unique_ptr<Transport> transport, std::uint64_t id,
+               FrameHandler handler, std::string peer = {})
+        : driver_holder_(driver),
+          transport_(std::move(transport)),
+          id_(id),
+          handler_(std::move(handler)),
+          peer_(std::move(peer)),
+          last_active_(std::chrono::steady_clock::now()) {}
+
+    // Compatibility overload for callers that still own a Reactor directly.
     Connection(Reactor& reactor, std::unique_ptr<Transport> transport, std::uint64_t id,
                FrameHandler handler, std::string peer = {})
-        : reactor_(reactor),
+        : driver_holder_(reactor),
           transport_(std::move(transport)),
           id_(id),
           handler_(std::move(handler)),
@@ -51,10 +60,17 @@ public:
           last_active_(std::chrono::steady_clock::now()) {}
 
     // Convenience for callers that have no transport of their own: plain TCP.
+    Connection(IoDriver& driver, FdGuard socket, std::uint64_t id, FrameHandler handler,
+               std::string peer = {})
+        : Connection(driver, std::make_unique<PlainTransport>(std::move(socket)), id,
+                     std::move(handler), std::move(peer)) {}
+
     Connection(Reactor& reactor, FdGuard socket, std::uint64_t id, FrameHandler handler,
                std::string peer = {})
         : Connection(reactor, std::make_unique<PlainTransport>(std::move(socket)), id,
                      std::move(handler), std::move(peer)) {}
+
+    IoDriver& io_driver() const noexcept { return driver_holder_.get(); }
 
     ~Connection() override { close(); }
 
@@ -76,9 +92,9 @@ public:
             // small request costs one small chunk rather than a full
             // CONNECTION_READ_BUFFER_SIZE allocation.
             const MutableBufferView room = in_.writable_chunk(CONNECTION_READ_BUFFER_SIZE);
-            const std::ptrdiff_t received = transport_->read(room);
-            if (received > 0) {
-                in_.commit(static_cast<std::size_t>(received));
+            const IoResult received = driver_holder_.get().read(*transport_, room);
+            if (received.ok() && received.bytes > 0) {
+                in_.commit(static_cast<std::size_t>(received.bytes));
                 last_active_ = std::chrono::steady_clock::now();
                 if (in_.size() > RPC_FRAME_MAX_TOTAL_SIZE * 2) {
                     TINYRPC_LOG_WARN("connection id=%llu exceeded the read buffer bound", id_);
@@ -87,18 +103,19 @@ public:
                 }
                 continue;
             }
-            if (received == 0) {
+            if (received.peer_closed()) {
                 TINYRPC_LOG_DEBUG("connection id=%llu closed by peer", id_);
                 closed_ = true;
                 return false;
             }
-            if (errno == EINTR) {
+            if (received.interrupted()) {
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (received.would_block()) {
                 break;
             }
-            TINYRPC_LOG_WARN("connection id=%llu recv failed: errno=%d", id_, errno);
+            TINYRPC_LOG_WARN("connection id=%llu recv failed: status=%u", id_,
+                             static_cast<unsigned>(received.status));
             closed_ = true;
             return false;
         }
@@ -117,7 +134,7 @@ public:
         --batch_depth_;
         if (keep && batch_depth_ == 0) {
             if (const auto flushed = flush_writes(); !flushed.has_value()) {
-                TINYRPC_LOG_WARN("connection id=%llu send failed: errno=%d", id_, errno);
+                TINYRPC_LOG_WARN("connection id=%llu send failed", id_);
                 closed_ = true;
                 return false;
             }
@@ -128,7 +145,7 @@ public:
     bool handle_write() override {
         const auto flushed = flush_writes();
         if (!flushed.has_value()) {
-            TINYRPC_LOG_WARN("connection id=%llu send failed: errno=%d", id_, errno);
+            TINYRPC_LOG_WARN("connection id=%llu send failed", id_);
             closed_ = true;
             return false;
         }
@@ -139,10 +156,10 @@ public:
         TINYRPC_LOG_WARN("connection id=%llu reported reactor error", id_);
         // The reactor keeps reporting the failed descriptor until it is unregistered.
         closed_ = true;
-        (void)reactor_.remove(transport_->fd());
+        (void)driver_holder_.get().remove(transport_->fd());
     }
 
-    int fd() const override { return transport_->fd(); }
+    NativeSocket fd() const override { return transport_->fd(); }
 
     std::uint64_t id() const noexcept { return id_; }
 
@@ -161,7 +178,7 @@ public:
     Buffer& read_buffer() noexcept { return in_; }
 
     bool closed() const noexcept {
-        return closed_ || transport_ == nullptr || transport_->fd() < 0;
+        return closed_ || transport_ == nullptr || !is_valid_native_socket(transport_->fd());
     }
 
     std::chrono::steady_clock::time_point last_active() const noexcept { return last_active_; }
@@ -286,14 +303,13 @@ public:
         }
         const std::size_t prefix = write_.size();
         const std::array<BufferView, 2> parts{write_.view(), payload};
-        const std::ptrdiff_t accepted = transport_->write_scatter(parts.data(), parts.size());
-        const bool interrupted = accepted < 0 && errno == EINTR;
-        const bool would_block = accepted < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
-        if (accepted < 0 && !interrupted && !would_block) {
+        const IoResult accepted =
+            driver_holder_.get().write_scatter(*transport_, parts.data(), parts.size());
+        if (accepted.failed()) {
             write_.resize(start);
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
-        if (accepted <= 0) {
+        if (accepted.interrupted() || accepted.would_block() || accepted.bytes <= 0) {
             // Interrupted or would-block before a byte moved: the frame waits behind its
             // prefix, and the next write event retries it when the socket has room.
             const Expected<void> queued = append_to_backlog(payload);
@@ -301,9 +317,9 @@ public:
                 write_.resize(start);
                 return queued.error();
             }
-            return interrupted ? flush_writes() : set_write_interest(true);
+            return accepted.interrupted() ? flush_writes() : set_write_interest(true);
         }
-        const std::size_t moved = static_cast<std::size_t>(accepted);
+        const std::size_t moved = static_cast<std::size_t>(accepted.bytes);
         const std::size_t prefix_sent = moved < prefix ? moved : prefix;
         write_.consume(prefix_sent);
         // Only the tail the socket could not take is copied; the common case copies nothing.
@@ -353,8 +369,8 @@ public:
             return;
         }
         closed_ = true;
-        if (transport_ != nullptr && transport_->fd() >= 0) {
-            (void)reactor_.remove(transport_->fd());
+        if (transport_ != nullptr && is_valid_native_socket(transport_->fd())) {
+            (void)driver_holder_.get().remove(transport_->fd());
         }
         transport_.reset();
         in_.clear();
@@ -414,30 +430,30 @@ private:
 
     Expected<void> flush_writes() {
         while (!write_.empty()) {
-            const std::ptrdiff_t sent = transport_->write(write_.view());
-            if (sent > 0) {
-                write_.consume(static_cast<std::size_t>(sent));
+            const IoResult sent = driver_holder_.get().write(*transport_, write_.view());
+            if (sent.ok() && sent.bytes > 0) {
+                write_.consume(static_cast<std::size_t>(sent.bytes));
                 continue;
             }
-            if (sent < 0 && errno == EINTR) {
+            if (sent.interrupted()) {
                 continue;
             }
             // A transport reports "cannot take more right now" as 0. Plain TCP
             // reaches it through a full socket buffer, a record layer through a
             // half written record, so both wait for the same writability event.
-            if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            if ((sent.ok() && sent.bytes == 0) || sent.would_block()) {
                 return set_write_interest(true);
             }
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         // The backlog is empty, but a buffering transport may still owe bytes. write(empty)
         // is the seam's way of saying "flush what you already hold", and skipping it would
         // spin: the reactor would arm write interest, the socket is writable immediately,
         // and the write event would fire again without a byte of the held record moving.
         if (transport_->pending_output() != 0) {
-            const std::ptrdiff_t flushed = transport_->write(BufferView{});
-            if (flushed < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                return ErrorCode::SOCKET_ERROR;
+            const IoResult flushed = driver_holder_.get().write(*transport_, BufferView{});
+            if (flushed.failed()) {
+                return ErrorCode::SOCKET_IO_ERROR;
             }
             if (transport_->pending_output() != 0) {
                 // Still owed: the socket is full, and the next write event retries it.
@@ -491,10 +507,10 @@ private:
         if (write_interest_) {
             events = events | EventMask::WRITABLE;
         }
-        return reactor_.modify(transport_->fd(), events);
+        return driver_holder_.get().modify(transport_->fd(), events);
     }
 
-    Reactor& reactor_;
+    IoDriverHolder driver_holder_;
     std::unique_ptr<Transport> transport_;
     std::uint64_t id_ = 0;
     FrameHandler handler_;

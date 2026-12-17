@@ -5,20 +5,28 @@
 #include <functional>
 #include <utility>
 
+#include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/reactor_io_driver.hpp"
 
 namespace tinyrpc {
 
-// A periodic timer serviced by a reactor; handle_read() invokes the callback.
+// A periodic timer serviced by an I/O driver; handle_read() invokes the callback.
 //
 // One instance clocks a whole server's timing wheel, so every server shares this
 // implementation instead of carrying its own copy of the timer setup. The
-// reactor picks the platform timer: timerfd on Linux and EVFILT_TIMER on macOS.
+// driver picks the platform timer: timerfd on Linux, EVFILT_TIMER on macOS and
+// the loop's timer queue on IOCP.
 class PeriodicTimer : public EventHandler {
 public:
     PeriodicTimer(Reactor& reactor, std::uint32_t interval_ms, std::function<void()> on_tick)
-        : reactor_(reactor), on_tick_(std::move(on_tick)) {
-        valid_ = reactor_.add_timer(this, interval_ms).has_value();
+        : driver_holder_(reactor), driver_(driver_holder_.get()), on_tick_(std::move(on_tick)) {
+        valid_ = driver_.add_timer(this, interval_ms).has_value();
+    }
+
+    PeriodicTimer(IoDriver& driver, std::uint32_t interval_ms, std::function<void()> on_tick)
+        : driver_holder_(driver), driver_(driver_holder_.get()), on_tick_(std::move(on_tick)) {
+        valid_ = driver_.add_timer(this, interval_ms).has_value();
     }
 
     ~PeriodicTimer() override { disarm(); }
@@ -39,7 +47,7 @@ public:
 
     void handle_error() override { disarm(); }
 
-    int fd() const override { return -1; }
+    NativeSocket fd() const override { return INVALID_NATIVE_SOCKET; }
 
 private:
     void disarm() noexcept {
@@ -47,10 +55,11 @@ private:
             return;
         }
         valid_ = false;
-        reactor_.remove_timer(this);
+        driver_.remove_timer(this);
     }
 
-    Reactor& reactor_;
+    IoDriverHolder driver_holder_;
+    IoDriver& driver_;
     bool valid_ = false;
     std::function<void()> on_tick_;
 };

@@ -1,3 +1,4 @@
+#include "test_socket_compat.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/idl/loader.hpp"
 #include "tinyrpc/idl/parser.hpp"
@@ -10,8 +11,6 @@
 #include <fstream>
 #include <string>
 #include <string_view>
-
-#include <unistd.h>
 
 namespace {
 
@@ -29,7 +28,7 @@ public:
     Tree() {
         static std::atomic<int> counter{0};
         path_ = std::filesystem::temp_directory_path() /
-                ("tinyrpc_idl_import_" + std::to_string(::getpid()) + "_" +
+                ("tinyrpc_idl_import_" + std::to_string(tinyrpc::test::process_id()) + "_" +
                  std::to_string(counter.fetch_add(1)));
         std::filesystem::remove_all(path_);
         std::filesystem::create_directories(path_);

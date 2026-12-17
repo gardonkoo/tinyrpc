@@ -142,7 +142,7 @@ TEST(OtlpEncodingTest, EscapesStringsThatWouldBreakTheDocument) {
     record.method = "New\nline";
 
     const std::string body = encode_otlp_json({record}, "tinyrpc");
-    EXPECT_NE(body.find(R"("name":"Quo\"te\\Slash/New\nline")"), std::string::npos) << body;
+    EXPECT_NE(body.find("\"name\":\"Quo\\\"te\\\\Slash/New\\nline\""), std::string::npos) << body;
 }
 
 // The whole point of the sink: one POST per batch, and the spans count as exported when

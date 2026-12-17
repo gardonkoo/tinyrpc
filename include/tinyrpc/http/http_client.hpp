@@ -1,10 +1,6 @@
 #ifndef TINYRPC_HTTP_HTTP_CLIENT_HPP
 #define TINYRPC_HTTP_HTTP_CLIENT_HPP
 
-#include <poll.h>
-#include <sys/socket.h>
-
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -62,8 +58,25 @@ namespace detail {
 
 // Maps a connect-time errno onto the closest framework error. Keeps refused,
 // timed out and unreachable/invalid peers distinguishable instead of collapsing
-// everything into SOCKET_ERROR.
+// everything into SOCKET_IO_ERROR.
 inline ErrorCode classify_connect_errno(int err) noexcept {
+#if defined(TINYRPC_IO_IOCP)
+    switch (err) {
+        case WSAECONNREFUSED:
+            return ErrorCode::HTTP_CONNECTION_REFUSED;
+        case WSAETIMEDOUT:
+            return ErrorCode::CONNECTION_TIMEOUT;
+        case WSAEHOSTUNREACH:
+        case WSAENETUNREACH:
+        case WSAEADDRNOTAVAIL:
+        case WSAEHOSTDOWN:
+        case WSAENETDOWN:
+        case WSAEACCES:
+            return ErrorCode::ADDRESS_INVALID;
+        default:
+            return ErrorCode::SOCKET_IO_ERROR;
+    }
+#else
     switch (err) {
         case ECONNREFUSED:
             return ErrorCode::HTTP_CONNECTION_REFUSED;
@@ -78,8 +91,9 @@ inline ErrorCode classify_connect_errno(int err) noexcept {
         case EPERM:
             return ErrorCode::ADDRESS_INVALID;
         default:
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
     }
+#endif
 }
 
 }  // namespace detail
@@ -237,25 +251,21 @@ private:
 
         auto socket = create_tcp_socket();
         if (!socket.has_value()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         FdGuard guard = std::move(*socket);
-        const int fd = guard.get();
+        const NativeSocket fd = guard.get();
 
         if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) == 0) {
             return adopt(std::move(guard));
         }
-        if (errno != EINPROGRESS) {
-            return detail::classify_connect_errno(errno);
+        const int connect_error = last_socket_error();
+        if (!socket_error_would_block(connect_error)) {
+            return detail::classify_connect_errno(connect_error);
         }
 
-        pollfd pending{};
-        pending.fd = fd;
-        pending.events = POLLOUT;
-        int ready = 0;
-        do {
-            ready = ::poll(&pending, 1, static_cast<int>(options_.connect_timeout_ms));
-        } while (ready < 0 && errno == EINTR);
+        const int ready =
+            wait_socket_ready(fd, false, true, static_cast<int>(options_.connect_timeout_ms));
         if (ready == 0) {
             return ErrorCode::CONNECTION_TIMEOUT;
         }
@@ -264,16 +274,24 @@ private:
         }
 
         int error = 0;
+#if defined(TINYRPC_IO_IOCP)
+        int length = static_cast<int>(sizeof(error));
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) != 0) {
+            return ErrorCode::SOCKET_IO_ERROR;
+        }
+#else
         socklen_t length = sizeof(error);
         if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
+#endif
         if (error != 0) {
             return detail::classify_connect_errno(error);
         }
 
         int nodelay = 1;
-        (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
+                           sizeof(nodelay));
         return adopt(std::move(guard));
     }
 
@@ -288,9 +306,9 @@ private:
         } else {
             transport_ = std::make_unique<PlainTransport>(std::move(socket));
         }
-        if (transport_ == nullptr || transport_->fd() < 0) {
+        if (transport_ == nullptr || !is_valid_native_socket(transport_->fd())) {
             transport_.reset();
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         reusable_ = options_.keep_alive_enabled;
         return make_ok();
@@ -304,18 +322,16 @@ private:
             if (remaining <= 0) {
                 return false;
             }
-            pollfd pending{};
-            pending.fd = transport_->fd();
-            pending.events = events;
             const int timeout = remaining > 1000 ? 1000 : static_cast<int>(remaining);
-            const int ready = ::poll(&pending, 1, timeout);
+            const int ready =
+                wait_socket_ready(transport_->fd(), events == POLLIN, events == POLLOUT, timeout);
             if (ready > 0) {
                 return true;
             }
             if (ready == 0) {
                 return false;
             }
-            if (errno == EINTR) {
+            if (socket_error_interrupted(last_socket_error())) {
                 continue;
             }
             return false;
@@ -331,13 +347,14 @@ private:
                 offset += static_cast<std::size_t>(sent);
                 continue;
             }
-            if (sent < 0 && errno == EINTR) {
+            const int send_error = sent < 0 ? last_socket_error() : 0;
+            if (sent < 0 && socket_error_interrupted(send_error)) {
                 continue;
             }
             // 0 is "the stream cannot take more right now" (a record still being
-            // flushed, a handshake in progress); negative with EAGAIN is the same
+            // flushed, a handshake in progress); negative with would-block is the same
             // condition from a plain socket. Both wait for write readiness.
-            if (sent == 0 || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            if (sent == 0 || (sent < 0 && socket_error_would_block(send_error))) {
                 if (!wait_ready(POLLOUT, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
@@ -363,16 +380,17 @@ private:
                 peer_closed = true;
                 return make_ok();
             }
-            if (errno == EINTR) {
+            const int read_error = last_socket_error();
+            if (socket_error_interrupted(read_error)) {
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (socket_error_would_block(read_error)) {
                 if (!wait_ready(POLLIN, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
                 continue;
             }
-            if (errno == ECONNRESET) {
+            if (socket_error_reset(read_error)) {
                 peer_closed = true;
                 return make_ok();
             }

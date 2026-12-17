@@ -39,7 +39,7 @@ public:
     Expected<std::int64_t> get_int(std::string_view section, std::string_view key) const;
 
     // A decimal floating point value, for the handful of settings that are a ratio rather
-    // than a count (the sampling share is the one in this library). Parsed by from_chars
+    // than a count (the sampling share is the one in this library). Parsed strictly
     // with the same error split as get_int: junk is a parse error, a value the double
     // cannot hold is out of range. A non-finite spelling such as `inf` or `nan` parses
     // successfully here because it is a valid double; rejecting it belongs to the

@@ -12,8 +12,8 @@
 namespace {
 
 using tinyrpc::EventLoop;
+using tinyrpc::INVALID_TIMER_ID;
 using tinyrpc::IoBackend;
-using tinyrpc::kInvalidTimerId;
 using tinyrpc::TimerId;
 
 class RunningLoop {
@@ -38,7 +38,9 @@ private:
 };
 
 TEST(EventLoopTest, DefaultBackendMatchesPlatform) {
-#if defined(TINYRPC_REACTOR_EPOLL)
+#if defined(TINYRPC_IO_IOCP)
+    EXPECT_EQ(tinyrpc::default_io_backend(), IoBackend::Iocp);
+#elif defined(TINYRPC_REACTOR_EPOLL)
     EXPECT_EQ(tinyrpc::default_io_backend(), IoBackend::Epoll);
 #elif defined(TINYRPC_REACTOR_KQUEUE)
     EXPECT_EQ(tinyrpc::default_io_backend(), IoBackend::Kqueue);
@@ -53,9 +55,9 @@ TEST(EventLoopTest, OpensIdempotentlyAndRejectsInvalidRequests) {
     EXPECT_EQ(loop->run().error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
     ASSERT_TRUE(loop->open().has_value());
     EXPECT_TRUE(loop->open().has_value());
-    EXPECT_EQ(loop->schedule_after(std::chrono::milliseconds(0), [] {}), kInvalidTimerId);
-    EXPECT_EQ(loop->schedule_after(std::chrono::milliseconds(1), {}), kInvalidTimerId);
-    loop->cancel_timer(kInvalidTimerId);
+    EXPECT_EQ(loop->schedule_after(std::chrono::milliseconds(0), [] {}), INVALID_TIMER_ID);
+    EXPECT_EQ(loop->schedule_after(std::chrono::milliseconds(1), {}), INVALID_TIMER_ID);
+    loop->cancel_timer(INVALID_TIMER_ID);
     loop->cancel_timer(12345);
 }
 
@@ -110,14 +112,14 @@ TEST(EventLoopTest, TimersFireInDeadlineOrderAndCancelledTimerDoesNotRun) {
         });
     const TimerId cancelled =
         loop->schedule_after(std::chrono::milliseconds(120), [&fired] { fired.push_back(99); });
-    ASSERT_NE(first, kInvalidTimerId);
-    ASSERT_NE(second, kInvalidTimerId);
-    ASSERT_NE(cancelled, kInvalidTimerId);
+    ASSERT_NE(first, INVALID_TIMER_ID);
+    ASSERT_NE(second, INVALID_TIMER_ID);
+    ASSERT_NE(cancelled, INVALID_TIMER_ID);
     loop->cancel_timer(cancelled);
 
     const TimerId stopper =
         loop->schedule_after(std::chrono::milliseconds(400), [&loop] { loop->stop(); });
-    ASSERT_NE(stopper, kInvalidTimerId);
+    ASSERT_NE(stopper, INVALID_TIMER_ID);
 
     ASSERT_TRUE(loop->run().has_value());
     EXPECT_FALSE(loop->running());
@@ -129,14 +131,14 @@ TEST(EventLoopTest, TimerCanCancelItselfFromItsCallback) {
     auto loop = tinyrpc::make_default_event_loop();
     ASSERT_TRUE(loop->open().has_value());
 
-    TimerId id = kInvalidTimerId;
+    TimerId id = INVALID_TIMER_ID;
     int fired = 0;
     id = loop->schedule_after(std::chrono::milliseconds(20), [&loop, &id, &fired] {
         ++fired;
         loop->cancel_timer(id);
         loop->stop();
     });
-    ASSERT_NE(id, kInvalidTimerId);
+    ASSERT_NE(id, INVALID_TIMER_ID);
     ASSERT_TRUE(loop->run().has_value());
     EXPECT_EQ(fired, 1);
 }

@@ -1,6 +1,8 @@
 #include "tinyrpc/audit/audit_log.hpp"
 #include "tinyrpc/codec/compression.hpp"
+#if defined(TINYRPC_TEST_COMPRESSION)
 #include "tinyrpc/compress/zstd_compressor.hpp"
+#endif
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -417,6 +419,7 @@ TEST_F(RpcStreamTest, CapsTheStreamsOneConnectionMayHold) {
     EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
 }
 
+#if defined(TINYRPC_TEST_COMPRESSION)
 // Compression on the stream path: the same agreement the unary calls make, applied to
 // messages travelling both ways. Counting the calls is what proves the frames really
 // carried squeezed bytes, because a payload that arrives intact only proves both sides
@@ -600,6 +603,8 @@ TEST_F(StreamCompressionTest, CompressionDoesNotChangeWhatTheWindowCounts) {
     EXPECT_GE(server_spy->squeezed(), 200U);
     stream.cancel();
 }
+
+#endif  // defined(TINYRPC_TEST_COMPRESSION)
 
 TEST_F(RpcStreamTest, RefusesMessagesOnceTheStreamIsOver) {
     RpcChannel channel("127.0.0.1", port(), 3000);

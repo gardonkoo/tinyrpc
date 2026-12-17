@@ -5,8 +5,11 @@
 #include <functional>
 
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/net/socket_handle.hpp"
 
 namespace tinyrpc {
+
+class IoDriver;
 
 // What a handler asks the reactor to watch for, spelled without any platform
 // event constant so another backend can map the bits to its own readiness flags.
@@ -54,7 +57,7 @@ public:
 
     virtual void handle_error() = 0;
 
-    virtual int fd() const = 0;
+    virtual NativeSocket fd() const = 0;
 };
 
 // Readiness loop contract shared by every backend.
@@ -75,12 +78,12 @@ public:
     virtual bool is_open() const noexcept = 0;
 
     // Registers fd with the given interests (readable, edge triggered by default).
-    virtual Expected<void> add(int fd, EventHandler* handler,
+    virtual Expected<void> add(NativeSocket fd, EventHandler* handler,
                                EventMask events = EventMask::READABLE | EventMask::EDGE) = 0;
 
-    virtual Expected<void> modify(int fd, EventMask events) = 0;
+    virtual Expected<void> modify(NativeSocket fd, EventMask events) = 0;
 
-    virtual Expected<void> remove(int fd) = 0;
+    virtual Expected<void> remove(NativeSocket fd) = 0;
 
     // Arms a periodic timer owned by the reactor itself. The handler's
     // handle_read() runs once per interval; descriptor-based reactors build a
@@ -100,6 +103,11 @@ public:
     virtual void stop() = 0;
 
     virtual bool running() const noexcept = 0;
+
+    // Returns the IoDriver that carries the actual byte movement when the
+    // reactor itself is a completion backend. Readiness reactors return null,
+    // so callers keep wrapping them in ReactorIoDriver.
+    virtual IoDriver* io_driver() noexcept { return nullptr; }
 
 protected:
     Reactor() = default;

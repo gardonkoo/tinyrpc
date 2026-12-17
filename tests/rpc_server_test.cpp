@@ -1,4 +1,5 @@
 #include "tinyrpc/rpc/rpc_server.hpp"
+#include "test_socket_compat.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -14,9 +15,6 @@
 #include "tinyrpc/util/buffer_view.hpp"
 
 #include <gtest/gtest.h>
-#include <sys/poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -289,22 +287,22 @@ TEST_F(RpcServerAsyncTest, TellsTheWorkerThatTheCallerCancelled) {
     auto started = std::make_shared<std::atomic<bool>>(false);
     auto cancelled_seen = std::make_shared<std::atomic<bool>>(false);
     auto finished = std::make_shared<std::atomic<bool>>(false);
-    ASSERT_TRUE(
-        server_
-            ->register_async_service("Slow",
-                                     [started, cancelled_seen, finished](
-                                         RpcServer::RequestContext context, Buffer request) {
-                                         (void)request;
-                                         started->store(true, std::memory_order_release);
-                                         for (int attempt = 0;
-                                              attempt < 8000 && !context.cancelled(); ++attempt) {
-                                             ::usleep(1000);
-                                         }
-                                         cancelled_seen->store(context.cancelled());
-                                         finished->store(true, std::memory_order_release);
-                                         context.reply(Buffer{});
-                                     })
-            .has_value());
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Slow",
+                        [started, cancelled_seen, finished](RpcServer::RequestContext context,
+                                                            Buffer request) {
+                            (void)request;
+                            started->store(true, std::memory_order_release);
+                            for (int attempt = 0; attempt < 8000 && !context.cancelled();
+                                 ++attempt) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            cancelled_seen->store(context.cancelled());
+                            finished->store(true, std::memory_order_release);
+                            context.reply(Buffer{});
+                        })
+                    .has_value());
     ASSERT_TRUE(server_
                     ->register_async_service("Fast",
                                              [](RpcServer::RequestContext context, Buffer request) {
@@ -334,10 +332,11 @@ TEST_F(RpcServerAsyncTest, TellsTheWorkerThatTheCallerCancelled) {
     };
 
     const Buffer request = encode_request("Slow", 700, "work");
-    ASSERT_EQ(::send(peer->get(), request.data(), request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
     for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
-        ::usleep(1000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ASSERT_TRUE(started->load(std::memory_order_acquire));
 
@@ -348,11 +347,12 @@ TEST_F(RpcServerAsyncTest, TellsTheWorkerThatTheCallerCancelled) {
     ASSERT_TRUE(tinyrpc::codec::encode_frame(cancel_header, BufferView{}, BufferView{},
                                              BufferView{}, cancel)
                     .has_value());
-    ASSERT_EQ(::send(peer->get(), cancel.data(), cancel.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), cancel.data(), cancel.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(cancel.size()));
 
     for (int attempt = 0; attempt < 8000 && !finished->load(std::memory_order_acquire); ++attempt) {
-        ::usleep(1000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_TRUE(finished->load(std::memory_order_acquire));
     EXPECT_TRUE(cancelled_seen->load(std::memory_order_acquire));
@@ -360,7 +360,8 @@ TEST_F(RpcServerAsyncTest, TellsTheWorkerThatTheCallerCancelled) {
     // The connection is still usable: the next request on the same socket is served, and
     // whatever the cancelled handler produced is gone rather than mistaken for its answer.
     const Buffer next = encode_request("Fast", 701, "after");
-    ASSERT_EQ(::send(peer->get(), next.data(), next.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), next.data(), next.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(next.size()));
     tinyrpc::codec::FrameHeader reply_header;
     std::string payload;
@@ -611,7 +612,8 @@ TEST_F(RpcServerAsyncTest, ServesTwoPinnedRequestsOverOneConnection) {
     Buffer frames;
     frames.append(encode_request(901, first).view());
     frames.append(encode_request(902, second).view());
-    ASSERT_EQ(::send(peer->get(), frames.data(), frames.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), frames.data(), frames.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(frames.size()));
 
     Buffer incoming;
@@ -674,7 +676,7 @@ bool read_frame(int fd, Buffer& incoming, tinyrpc::codec::FrameHeader& header,
         if (decoded.error() != ErrorCode::TRUNCATED) {
             return false;
         }
-        const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
         if (received > 0) {
             incoming.append(chunk, static_cast<std::size_t>(received));
             continue;
@@ -742,7 +744,8 @@ TEST(RpcServerPingTest, AnswersWithItsOwnRange) {
     auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
     ASSERT_TRUE(client.has_value());
     const Buffer ping = encode_ping(7, {1, 1});
-    ASSERT_EQ(::send(client->get(), ping.data(), ping.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), ping.data(), ping.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(ping.size()));
 
     tinyrpc::codec::FrameHeader header;
@@ -784,7 +787,8 @@ TEST(RpcServerPingTest, RejectsAnIncompatibleRange) {
     // supported range cannot silently turn this into an overlapping offer.
     const auto above = static_cast<std::uint16_t>(tinyrpc::RPC_PROTOCOL_VERSION_MAX + 1);
     const Buffer ping = encode_ping(11, {above, static_cast<std::uint16_t>(above + 1)});
-    ASSERT_EQ(::send(client->get(), ping.data(), ping.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), ping.data(), ping.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(ping.size()));
 
     tinyrpc::codec::FrameHeader header;
@@ -857,7 +861,8 @@ TEST(RpcServerMetadataTest, AnswersAnExpiredDeadlineWithoutDispatching) {
     ASSERT_TRUE(client.has_value());
 
     const Buffer expired = encode_request_with_deadline("Echo", 31, now_unix_ms() - 1000);
-    ASSERT_EQ(::send(client->get(), expired.data(), expired.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), expired.data(), expired.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(expired.size()));
     tinyrpc::codec::FrameHeader header;
     std::string payload;
@@ -868,7 +873,8 @@ TEST(RpcServerMetadataTest, AnswersAnExpiredDeadlineWithoutDispatching) {
     EXPECT_EQ(handled.load(), 0);
 
     const Buffer fresh = encode_request_with_deadline("Echo", 32, now_unix_ms() + 30000);
-    ASSERT_EQ(::send(client->get(), fresh.data(), fresh.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), fresh.data(), fresh.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(fresh.size()));
     ASSERT_TRUE(read_frame(client->get(), header, payload));
     EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OK);
@@ -935,7 +941,8 @@ TEST(RpcServerDeadlineTest, ExpiresAnAsyncHandlerThatNeverReplies) {
     auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
     ASSERT_TRUE(client.has_value());
     const Buffer request = encode_request_with_deadline("Slow", 41, now_unix_ms() + 50);
-    ASSERT_EQ(::send(client->get(), request.data(), request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
 
     tinyrpc::codec::FrameHeader header;
@@ -978,7 +985,8 @@ TEST(RpcServerDeadlineTest, AnswersOnceWhenTheHandlerWins) {
     auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
     ASSERT_TRUE(client.has_value());
     const Buffer request = encode_request_with_deadline("Fast", 42, now_unix_ms() + 50);
-    ASSERT_EQ(::send(client->get(), request.data(), request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
 
     tinyrpc::codec::FrameHeader header;
@@ -990,7 +998,7 @@ TEST(RpcServerDeadlineTest, AnswersOnceWhenTheHandlerWins) {
     // Well past the deadline: a duplicated answer would already be on the wire.
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     std::uint8_t extra[64];
-    EXPECT_LE(::recv(client->get(), extra, sizeof(extra), MSG_DONTWAIT), 0);
+    EXPECT_LE(tinyrpc::test::recv_bytes(client->get(), extra, sizeof(extra), 0), 0);
 
     client->reset();
     server.stop();
@@ -1097,7 +1105,8 @@ TEST(RpcServerNegotiationStateTest, ServesMetadataOnTheOnlyVersion) {
     ASSERT_TRUE(client.has_value());
 
     const Buffer ping = encode_ping(51, {1, 1});
-    ASSERT_EQ(::send(client->get(), ping.data(), ping.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), ping.data(), ping.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(ping.size()));
     tinyrpc::codec::FrameHeader header;
     std::string payload;
@@ -1108,7 +1117,8 @@ TEST(RpcServerNegotiationStateTest, ServesMetadataOnTheOnlyVersion) {
     tinyrpc::codec::TraceId trace_id{};
     trace_id.fill(0x22);
     const Buffer traced = encode_traced_request("Echo", 52, trace_id, 0x53);
-    ASSERT_EQ(::send(client->get(), traced.data(), traced.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), traced.data(), traced.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(traced.size()));
     // The block is part of the version that PING just settled, so the frame is served
     // rather than refused for contradicting its own handshake.
@@ -1119,7 +1129,8 @@ TEST(RpcServerNegotiationStateTest, ServesMetadataOnTheOnlyVersion) {
 
     // A frame without the block takes the same path on the same socket.
     const Buffer plain = encode_plain_request("Echo", 53, "still here");
-    ASSERT_EQ(::send(client->get(), plain.data(), plain.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), plain.data(), plain.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(plain.size()));
     ASSERT_TRUE(read_frame(client->get(), header, payload));
     EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OK);
@@ -1147,7 +1158,8 @@ TEST(RpcServerNegotiationStateTest, AcceptsMetadataAfterNegotiating) {
 
     const Buffer ping =
         encode_ping(61, {tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION});
-    ASSERT_EQ(::send(client->get(), ping.data(), ping.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), ping.data(), ping.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(ping.size()));
     tinyrpc::codec::FrameHeader header;
     std::string payload;
@@ -1157,7 +1169,8 @@ TEST(RpcServerNegotiationStateTest, AcceptsMetadataAfterNegotiating) {
     tinyrpc::codec::TraceId trace_id{};
     trace_id.fill(0x33);
     const Buffer traced = encode_traced_request("Echo", 62, trace_id, 0x63);
-    ASSERT_EQ(::send(client->get(), traced.data(), traced.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), traced.data(), traced.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(traced.size()));
     ASSERT_TRUE(read_frame(client->get(), header, payload));
     EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OK);
@@ -1268,7 +1281,8 @@ TEST(RpcServerTraceTest, ExportsOneSpanForADeadlineExpiredAsyncRequest) {
     auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
     ASSERT_TRUE(client.has_value());
     const Buffer request = encode_request_with_deadline("Slow", 71, now_unix_ms() + 50);
-    ASSERT_EQ(::send(client->get(), request.data(), request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
 
     tinyrpc::codec::FrameHeader header;
@@ -1315,7 +1329,8 @@ TEST(RpcServerTraceTest, MintsIdsForAPeerThatSentNone) {
     auto client = tinyrpc::connect_tcp("127.0.0.1", server.port());
     ASSERT_TRUE(client.has_value());
     const Buffer request = encode_request_with_deadline("Report", 81, now_unix_ms() + 30000);
-    ASSERT_EQ(::send(client->get(), request.data(), request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
 
     tinyrpc::codec::FrameHeader header;
@@ -1485,14 +1500,14 @@ TEST(RpcServerStartupTest, RefusesToStartWhenNoReactorCouldBeBuilt) {
     RpcServer none(0);
     const auto started = none.start("127.0.0.1", 0);
     ASSERT_FALSE(started.has_value());
-    EXPECT_EQ(started.error(), ErrorCode::SOCKET_ERROR);
+    EXPECT_EQ(started.error(), ErrorCode::SOCKET_IO_ERROR);
 }
 
 TEST(RpcServerStartupTest, RefusesMoreReactorsThanTheLimit) {
     RpcServer too_many(tinyrpc::SERVER_MAX_ENDPOINT_COUNT + 1);
     const auto started = too_many.start("127.0.0.1", 0);
     ASSERT_FALSE(started.has_value());
-    EXPECT_EQ(started.error(), ErrorCode::SOCKET_ERROR);
+    EXPECT_EQ(started.error(), ErrorCode::SOCKET_IO_ERROR);
 }
 
 TEST(RpcServerStartupTest, ReportsASharedListenerThatCannotBind) {
@@ -1553,11 +1568,11 @@ protected:
             pollfd pending{};
             pending.fd = fd;
             pending.events = POLLIN;
-            if (::poll(&pending, 1, 50) <= 0) {
+            if (tinyrpc::test::poll(&pending, 1, 50) <= 0) {
                 continue;
             }
             std::uint8_t chunk[512];
-            const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+            const ssize_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
             if (received <= 0) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
@@ -1571,7 +1586,8 @@ protected:
         Buffer encoded;
         ASSERT_TRUE(
             tinyrpc::codec::encode_frame(header, service, method, payload, encoded).has_value());
-        ASSERT_EQ(::send(fd, encoded.data(), encoded.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+        ASSERT_EQ(tinyrpc::test::send_bytes(fd, encoded.data(), encoded.size(),
+                                            tinyrpc::SEND_NO_SIGNAL_FLAGS),
                   static_cast<ssize_t>(encoded.size()));
     }
 
@@ -1583,7 +1599,8 @@ protected:
         tinyrpc::codec::FrameHeader announced = header;
         announced.frame_size = static_cast<std::uint32_t>(bytes.size());
         tinyrpc::codec::encode_frame_header(announced, bytes.data());
-        ASSERT_EQ(::send(fd, bytes.data(), bytes.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+        ASSERT_EQ(tinyrpc::test::send_bytes(fd, bytes.data(), bytes.size(),
+                                            tinyrpc::SEND_NO_SIGNAL_FLAGS),
                   static_cast<ssize_t>(bytes.size()));
     }
 
@@ -1791,7 +1808,7 @@ TEST(RpcServerBindTest, ReportsAPortThatIsAlreadyInUse) {
     RpcServer server(reactor);
     const auto started = server.start("127.0.0.1", port.value());
     EXPECT_FALSE(started.has_value());
-    EXPECT_EQ(started.error(), ErrorCode::SOCKET_ERROR);
+    EXPECT_EQ(started.error(), ErrorCode::SOCKET_IO_ERROR);
     EXPECT_EQ(server.port(), 0U);
 }
 

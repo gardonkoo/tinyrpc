@@ -1,9 +1,15 @@
 #ifndef TINYRPC_NET_TRANSPORT_HPP
 #define TINYRPC_NET_TRANSPORT_HPP
 
+#include "tinyrpc/net/io_backend.hpp"
+
+#if defined(TINYRPC_IO_IOCP)
+#include "tinyrpc/net/winsock_headers.hpp"
+#else
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#endif
 
 #include <array>
 #include <cstddef>
@@ -38,10 +44,10 @@ public:
 
     virtual ~Transport() = default;
 
-    // The descriptor the reactor watches. A transport that buffers internally
-    // still reports the socket underneath: epoll interest is about when to ask,
+    // The native handle the reactor watches. A transport that buffers internally
+    // still reports the socket underneath: readiness interest is about when to ask,
     // not about who moves the bytes.
-    virtual int fd() const noexcept = 0;
+    virtual NativeSocket fd() const noexcept = 0;
 
     // Reads available plaintext into `destination`.
     virtual std::ptrdiff_t read(MutableBufferView destination) = 0;
@@ -52,15 +58,8 @@ public:
     // Hands several buffers to the stream in the order given, and reports the total it
     // accepted. This is what keeps a reply from being copied into the connection's backlog
     // before it can leave: the prefix and the body go out as one call.
-    //
-    // A short return means the last buffer it reached was taken partly or not at all, so
-    // the caller keeps exactly the tail that was not accepted. A fatal error after some
-    // bytes moved is reported as the accepted count: the caller retries the remainder and
-    // the next call surfaces the error.
     virtual std::ptrdiff_t write_scatter(const BufferView* parts, std::size_t count) {
         // A stream with no scatter support of its own writes each part separately, in order.
-        // A record layer lands here, and one record per part is legal and keeps the bytes
-        // where framing put them.
         std::ptrdiff_t total = 0;
         for (std::size_t index = 0; index < count; ++index) {
             const BufferView part = parts[index];
@@ -80,15 +79,10 @@ public:
     }
 
     // Bytes this transport still owes the socket while the caller's write backlog
-    // is empty — a partially written record, for instance. Plain TCP always
-    // returns 0, because a short send leaves the rest in the caller's backlog.
+    // is empty — a partially written record, for instance.
     virtual std::size_t pending_output() const noexcept { return 0; }
 
-    // The application protocol this stream negotiated, or empty when it negotiated none:
-    // plain TCP has nothing to negotiate, and a TLS stream whose peer sent no ALPN is
-    // unidentified rather than wrong. A listener that serves more than one protocol reads
-    // this before it reads the first byte, because after a TLS handshake the first byte no
-    // longer says which protocol the peer intends.
+    // The application protocol this stream negotiated, or empty when it negotiated none.
     virtual std::string_view negotiated_protocol() const noexcept { return {}; }
 
 protected:
@@ -102,17 +96,73 @@ class PlainTransport final : public Transport {
 public:
     explicit PlainTransport(FdGuard socket) : socket_(std::move(socket)) {}
 
-    int fd() const noexcept override { return socket_.get(); }
+    ~PlainTransport() override {
+#if defined(TINYRPC_IO_IOCP)
+        // Closing a Winsock socket with an outstanding overlapped receive can turn
+        // the peer's EOF into a reset; send our FIN while the handle is still ours.
+        if (socket_.valid()) {
+            (void)::shutdown(socket_.get(), SD_SEND);
+        }
+#endif
+    }
+
+    NativeSocket fd() const noexcept override { return socket_.get(); }
 
     std::ptrdiff_t read(MutableBufferView destination) override {
+#if defined(TINYRPC_IO_IOCP)
+        const int received = ::recv(socket_.get(), reinterpret_cast<char*>(destination.data()),
+                                    static_cast<int>(destination.size()), 0);
+        return static_cast<std::ptrdiff_t>(received);
+#else
         return ::recv(socket_.get(), destination.data(), destination.size(), 0);
+#endif
     }
 
     std::ptrdiff_t write(BufferView source) override {
+#if defined(TINYRPC_IO_IOCP)
+        const int sent = ::send(socket_.get(), reinterpret_cast<const char*>(source.data()),
+                                static_cast<int>(source.size()), tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        return static_cast<std::ptrdiff_t>(sent);
+#else
         return ::send(socket_.get(), source.data(), source.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS);
+#endif
     }
 
     std::ptrdiff_t write_scatter(const BufferView* parts, std::size_t count) override {
+#if defined(TINYRPC_IO_IOCP)
+        // WSASend takes the whole batch with the same short-write contract as sendmsg:
+        // a reply's prefix and body leave in one overlapped-capable call.
+        std::ptrdiff_t total = 0;
+        std::size_t next = 0;
+        while (next < count) {
+            std::array<WSABUF, MAX_SCATTER_PARTS> buffers{};
+            std::size_t used = 0;
+            std::size_t batched = 0;
+            while (next < count && used < buffers.size()) {
+                const BufferView part = parts[next++];
+                if (part.empty()) {
+                    continue;
+                }
+                buffers[used].buf = const_cast<char*>(reinterpret_cast<const char*>(part.data()));
+                buffers[used].len = static_cast<ULONG>(part.size());
+                batched += part.size();
+                ++used;
+            }
+            if (used == 0) {
+                break;
+            }
+            DWORD sent = 0;
+            if (::WSASend(socket_.get(), buffers.data(), static_cast<DWORD>(used), &sent, 0,
+                          nullptr, nullptr) == SOCKET_ERROR) {
+                return total == 0 ? -1 : total;
+            }
+            total += static_cast<std::ptrdiff_t>(sent);
+            if (static_cast<std::size_t>(sent) < batched) {
+                break;
+            }
+        }
+        return total;
+#else
         // One sendmsg for the whole frame: the prefix and the body leave in a single syscall,
         // and MSG_NOSIGNAL keeps a peer that went away from raising SIGPIPE, exactly as the
         // single buffer path does. The kernel takes at most IOV_MAX buffers per call, so a
@@ -120,7 +170,7 @@ public:
         std::ptrdiff_t total = 0;
         std::size_t next = 0;
         while (next < count) {
-            std::array<iovec, kMaxScatterParts> iovecs{};
+            std::array<iovec, MAX_SCATTER_PARTS> iovecs{};
             std::size_t used = 0;
             std::size_t batched = 0;
             while (next < count && used < iovecs.size()) {
@@ -128,8 +178,7 @@ public:
                 if (part.empty()) {
                     continue;
                 }
-                // sendmsg never writes through iov_base, but iovec is declared with a
-                // mutable pointer, so the cast is the API's, not ours.
+                // sendmsg only reads through iov_base, but POSIX declares the field mutable.
                 // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
                 iovecs[used].iov_base = const_cast<std::uint8_t*>(part.data());
                 iovecs[used].iov_len = part.size();
@@ -154,12 +203,13 @@ public:
             }
         }
         return total;
+#endif
     }
 
 private:
     // IOV_MAX is 1024 on Linux, but a frame is two buffers and the split exists only so a
     // queue built by a caller with many parts still goes out in order.
-    static constexpr std::size_t kMaxScatterParts = 64;
+    static constexpr std::size_t MAX_SCATTER_PARTS = 64;
 
     FdGuard socket_;
 };

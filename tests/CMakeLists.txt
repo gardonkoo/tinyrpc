@@ -44,6 +44,9 @@ add_executable(tinyrpc_tests
     memory_pool_test.cpp
     reactor_test.cpp
     event_loop_test.cpp
+    io_driver_test.cpp
+    socket_platform_test.cpp
+    iocp_event_loop_test.cpp
     connection_test.cpp
     connection_manager_test.cpp
     timer_wheel_test.cpp
@@ -108,6 +111,7 @@ add_executable(tinyrpc_tests
 # does not carry zstd would otherwise fail to link a test that exercises it.
 if(TARGET tinyrpc_compress)
     target_sources(tinyrpc_tests PRIVATE compression_test.cpp)
+    target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_TEST_COMPRESSION=1)
 endif()
 
 # TLS is an optional component too, and its end to end test is the only thing that proves
@@ -131,6 +135,9 @@ if(TARGET tinyrpc_compress)
 endif()
 if(TARGET tinyrpc_tls)
     target_link_libraries(tinyrpc_tests PRIVATE tinyrpc::tls)
+endif()
+if(_tinyrpc_io_backend STREQUAL "iocp")
+    target_link_libraries(tinyrpc_tests PRIVATE ws2_32)
 endif()
 
 include(GoogleTest)
@@ -318,4 +325,31 @@ if(TARGET idlc)
             "${TINYRPC_FEATURES_SERVER_HEADER}"
             "${TINYRPC_CHAT_HEADER}" "${TINYRPC_CHAT_CLIENT_HEADER}" "${TINYRPC_CHAT_SERVER_HEADER}"
             "${TINYRPC_SPLIT_HEADER}")
+endif()
+
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "CYGWIN")
+    # Windows platform-layer tests: SocketHandle, winsock, socket error mapping,
+    # event loop facade and (on IOCP backend builds) the IOCP driver. The full
+    # gtest suite is built separately as tinyrpc_tests; see docs/cross_platform.md.
+    add_executable(tinyrpc_platform_tests
+        event_loop_test.cpp
+        socket_platform_test.cpp
+        iocp_event_loop_test.cpp)
+    tinyrpc_apply_compile_options(tinyrpc_platform_tests)
+    target_include_directories(tinyrpc_platform_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+    target_compile_definitions(tinyrpc_platform_tests PRIVATE ${_tinyrpc_io_compile_definitions})
+    target_link_libraries(tinyrpc_platform_tests PRIVATE GTest::gmock_main Threads::Threads)
+    if(_tinyrpc_io_backend STREQUAL "iocp")
+        target_link_libraries(tinyrpc_platform_tests PRIVATE ws2_32)
+    endif()
+    gtest_discover_tests(tinyrpc_platform_tests)
+
+    # End-to-end smoke test for the native Windows upper network layer: builds the
+    # compiled core archive, runs RpcServer over the readiness reactor/driver seam
+    # and performs one RpcChannel call. It has no gtest dependency so the same
+    # binary validates MSVC, MinGW and Cygwin jobs.
+    add_executable(tinyrpc_windows_smoke windows_smoke.cpp)
+    tinyrpc_apply_compile_options(tinyrpc_windows_smoke)
+    target_link_libraries(tinyrpc_windows_smoke PRIVATE tinyrpc Threads::Threads)
+    add_test(NAME tinyrpc_windows_smoke COMMAND tinyrpc_windows_smoke)
 endif()

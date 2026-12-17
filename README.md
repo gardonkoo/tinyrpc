@@ -763,12 +763,11 @@ server.stop();                                  // stops the reactors and joins
 ```
 
 A single listener is registered on the first reactor and every accepted
-connection is handed to the next reactor in round-robin order, so the load does
-not depend on the kernel's `SO_REUSEPORT` hash. All reactors share one immutable
-service table published behind an atomic pointer: lookups never take a lock, and
-a handler never runs under the registry lock. `accepted_count()` and
-`accepted_count(index)` expose the per endpoint accept counters for metrics. The
-single reactor constructor remains for callers that drive `reactor.run()`
+connection is handed to the next reactor in round-robin order. All reactors share
+one immutable service table published behind an atomic pointer: lookups never
+take a lock, and a handler never runs under the registry lock. `accepted_count()`
+and `accepted_count(index)` expose the per endpoint accept counters for metrics.
+The single reactor constructor remains for callers that drive `reactor.run()`
 themselves.
 
 ### Async services
@@ -1878,7 +1877,7 @@ connections.transport_factory = tinyrpc::tls::make_transport_factory(server_cont
 | `HTTP_PROTOCOL_UNSUPPORTED` | unknown transfer coding, or a `101` upgrade answer |
 | `HTTP_PARTIAL_RESPONSE` | peer closed before the declared body arrived |
 | `HTTP_MALFORMED_RESPONSE` | status line, headers, `Content-Length` or chunk framing invalid |
-| `IO_ERROR` / `SOCKET_ERROR` | other socket or OS failure |
+| `IO_ERROR` / `SOCKET_IO_ERROR` | other socket or OS failure |
 
 ### Not supported
 

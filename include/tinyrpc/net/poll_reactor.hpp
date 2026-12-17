@@ -49,7 +49,7 @@ public:
             return make_ok();
         }
         if (!wake_.open()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         TINYRPC_LOG_DEBUG("reactor opened: poll wake_fd=%d", wake_.fd());
         running_.store(true, std::memory_order_release);
@@ -64,7 +64,7 @@ public:
             return ErrorCode::INVALID_ARGUMENT;
         }
         if (handlers_.find(fd) != handlers_.end()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         handlers_.emplace(fd, Registration{handler, events, 0, 0});
         return make_ok();
@@ -76,7 +76,7 @@ public:
         }
         const auto found = handlers_.find(fd);
         if (found == handlers_.end()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         found->second.events = events;
         found->second.latched = 0;
@@ -90,7 +90,7 @@ public:
         }
         const auto found = handlers_.find(fd);
         if (found == handlers_.end()) {
-            return ErrorCode::SOCKET_ERROR;
+            return ErrorCode::SOCKET_IO_ERROR;
         }
         handlers_.erase(found);
         return make_ok();
@@ -112,7 +112,7 @@ public:
 
     void remove_timer(EventHandler* handler) override { (void)timers_.erase(handler); }
 
-    // Blocks and dispatches until stop() is called; returns SOCKET_ERROR when
+    // Blocks and dispatches until stop() is called; returns SOCKET_IO_ERROR when
     // poll() fails for a reason other than EINTR.
     Expected<void> run() override {
         if (!is_open()) {
@@ -142,7 +142,7 @@ public:
                 }
                 TINYRPC_LOG_ERROR("poll failed: errno=%d", errno);
                 running_.store(false, std::memory_order_release);
-                return ErrorCode::SOCKET_ERROR;
+                return ErrorCode::SOCKET_IO_ERROR;
             }
             dispatched_.fetch_add(static_cast<std::uint64_t>(ready), std::memory_order_relaxed);
             if (ready > 0) {

@@ -96,10 +96,16 @@ class TinyrpcConan(ConanFile):
         # consumer. C++17 on glibc Linux needs GCC 8+ (Debian 11/12, Ubuntu
         # 22.04 and CentOS Stream 9 all clear it); CentOS 7 would need
         # devtoolset and is below the floor.
-        if self.settings.os not in ("Linux", "Macos", "FreeBSD", "SunOS", "AIX"):
+        if self.settings.os not in ("Linux", "Macos", "FreeBSD", "SunOS", "AIX", "Windows"):
             raise ConanInvalidConfiguration(
                 "tinyrpc targets POSIX systems (Linux epoll, BSD/macOS kqueue, "
-                f"generic poll); there is no build for {self.settings.os}"
+                "generic poll) and Windows (IOCP platform layer with the Winsock "
+                f"readiness reactor); there is no build for {self.settings.os}"
+            )
+        if self.settings.os == "Windows" and (self.options.compression or self.options.tls):
+            raise ConanInvalidConfiguration(
+                "the optional compression and TLS components are not part of the "
+                "Windows package yet; disable both options for Windows"
             )
 
     def layout(self):
@@ -182,7 +188,11 @@ class TinyrpcConan(ConanFile):
         # the reactor wakeup all create one, and the imported CMake target in the project
         # links Threads::Threads for the same reason. CMakeDeps expresses that with
         # find_dependency, and a plain -pthread is what a consumer outside CMake needs.
-        core.system_libs = ["pthread"]
+        # Windows threads are part of the CRT, while Winsock needs ws2_32 linked.
+        if self.settings.os == "Windows":
+            core.system_libs = ["ws2_32"]
+        else:
+            core.system_libs = ["pthread"]
 
         if self.options.compression:
             compress = self.cpp_info.components["compress"]

@@ -232,6 +232,7 @@ TEST_F(ProtocolMuxTest, ChoosesByAlpnAcrossEveryProvider) {
             << "one connection per version, decided by ALPN";
         EXPECT_EQ(mux.http2_connection_count(), 1U);
 
+        loop.stop();
         mux.stop();
         h1.stop();
         h2.stop();

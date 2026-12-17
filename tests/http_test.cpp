@@ -1,3 +1,4 @@
+#include "test_socket_compat.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/http/admin_server.hpp"
 #include "tinyrpc/http/http_client.hpp"
@@ -10,9 +11,6 @@
 #include "tinyrpc/util/fd_guard.hpp"
 
 #include <gtest/gtest.h>
-#include <sys/poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <cerrno>  // IWYU pragma: keep
 #include <cstddef>
 #include <cstdint>
@@ -174,8 +172,9 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
-                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        const ssize_t sent =
+            tinyrpc::test::send_bytes(socket->get(), request.data() + offset,
+                                      request.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return std::string();
         }
@@ -184,7 +183,7 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
     std::string response;
     char chunk[1024];
     for (;;) {
-        const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(socket->get(), chunk, sizeof(chunk), 0);
         if (received > 0) {
             response.append(chunk, static_cast<std::size_t>(received));
             continue;
@@ -199,7 +198,7 @@ std::string http_exchange(std::uint16_t port, std::string_view request) {
             pollfd pending{};
             pending.fd = socket->get();
             pending.events = POLLIN;
-            if (::poll(&pending, 1, 1000) <= 0) {
+            if (tinyrpc::test::poll(&pending, 1, 1000) <= 0) {
                 break;
             }
             continue;
@@ -425,11 +424,11 @@ using tinyrpc::http::HttpRequest;
 using tinyrpc::http::HttpResponse;
 using tinyrpc::http::HttpServer;
 
-bool write_all(int fd, std::string_view data) {
+bool write_all(tinyrpc::NativeSocket fd, std::string_view data) {
     std::size_t offset = 0;
     while (offset < data.size()) {
-        const ssize_t sent =
-            ::send(fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        const ssize_t sent = tinyrpc::test::send_bytes(
+            fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent > 0) {
             offset += static_cast<std::size_t>(sent);
             continue;
@@ -441,7 +440,7 @@ bool write_all(int fd, std::string_view data) {
             pollfd pending{};
             pending.fd = fd;
             pending.events = POLLOUT;
-            if (::poll(&pending, 1, 1000) <= 0) {
+            if (tinyrpc::test::poll(&pending, 1, 1000) <= 0) {
                 return false;
             }
             continue;
@@ -488,7 +487,7 @@ struct HttpReply {
 
 // Reads one full HTTP response. On peer EOF before a complete body the result
 // is flagged with eof = true.
-HttpReply read_reply(int fd, int timeout_ms = 1000) {
+HttpReply read_reply(tinyrpc::NativeSocket fd, int timeout_ms = 1000) {
     HttpReply result;
     std::string buffer;
 
@@ -496,11 +495,11 @@ HttpReply read_reply(int fd, int timeout_ms = 1000) {
         pollfd pending{};
         pending.fd = fd;
         pending.events = POLLIN;
-        if (::poll(&pending, 1, timeout_ms) <= 0) {
+        if (tinyrpc::test::poll(&pending, 1, timeout_ms) <= 0) {
             return false;
         }
         char chunk[2048];
-        const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
         if (received == 0) {
             result.eof = true;
             return false;
@@ -559,16 +558,16 @@ HttpReply read_reply(int fd, int timeout_ms = 1000) {
     return result;
 }
 
-bool wait_eof(int fd, int timeout_ms) {
+bool wait_eof(tinyrpc::NativeSocket fd, int timeout_ms) {
     pollfd pending{};
     pending.fd = fd;
     pending.events = POLLIN;
     const int step = 50;
     int waited = 0;
     while (waited < timeout_ms) {
-        if (::poll(&pending, 1, step) > 0) {
+        if (tinyrpc::test::poll(&pending, 1, step) > 0) {
             char byte = 0;
-            const ssize_t received = ::recv(fd, &byte, 1, 0);
+            const ssize_t received = tinyrpc::test::recv_bytes(fd, &byte, 1, 0);
             if (received == 0) {
                 return true;
             }
@@ -771,14 +770,19 @@ public:
 
     void start() {
         thread_ = std::thread([this] {
-            const int fd = ::accept(listener_.get(), nullptr, nullptr);
-            if (fd < 0) {
+            if (tinyrpc::wait_socket_ready(listener_.get(), true, false, 3000) <= 0) {
                 return;
             }
-            char sink[4096];
-            (void)::recv(fd, sink, sizeof(sink), 0);
+            auto accepted = tinyrpc::accept_socket(listener_.get());
+            if (!accepted.has_value()) {
+                return;
+            }
+            const tinyrpc::NativeSocket fd = accepted->get();
+            if (tinyrpc::wait_socket_ready(fd, true, false, 500) > 0) {
+                char sink[4096];
+                (void)tinyrpc::test::recv_bytes(fd, sink, sizeof(sink), 0);
+            }
             std::this_thread::sleep_for(hold_);
-            ::close(fd);
         });
     }
 
@@ -839,8 +843,9 @@ protected:
         }
         std::size_t offset = 0;
         while (offset < request.size()) {
-            const ssize_t sent = ::send(socket->get(), request.data() + offset,
-                                        request.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
+            const ssize_t sent =
+                tinyrpc::test::send_bytes(socket->get(), request.data() + offset,
+                                          request.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
             if (sent <= 0) {
                 return std::string();
             }
@@ -849,7 +854,8 @@ protected:
         std::string response;
         char chunk[1024];
         for (;;) {
-            const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+            const ssize_t received =
+                tinyrpc::test::recv_bytes(socket->get(), chunk, sizeof(chunk), 0);
             if (received > 0) {
                 response.append(chunk, static_cast<std::size_t>(received));
                 continue;
@@ -864,7 +870,7 @@ protected:
                 pollfd pending{};
                 pending.fd = socket->get();
                 pending.events = POLLIN;
-                if (::poll(&pending, 1, 1000) <= 0) {
+                if (tinyrpc::test::poll(&pending, 1, 1000) <= 0) {
                     break;
                 }
                 continue;
@@ -905,7 +911,8 @@ TEST_F(HttpLifecycleTest, FinishesALargeBodyOnceThePeerReads) {
     auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
     ASSERT_TRUE(socket.has_value());
     const std::string request = "GET /big HTTP/1.0\r\n\r\n";
-    ASSERT_EQ(::send(socket->get(), request.data(), request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(socket->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
 
     // Leave the peer unread long enough for the server's first send to short-write.
@@ -914,7 +921,7 @@ TEST_F(HttpLifecycleTest, FinishesALargeBodyOnceThePeerReads) {
     std::string response;
     char chunk[4096];
     for (;;) {
-        const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(socket->get(), chunk, sizeof(chunk), 0);
         if (received > 0) {
             response.append(chunk, static_cast<std::size_t>(received));
             continue;
@@ -929,7 +936,7 @@ TEST_F(HttpLifecycleTest, FinishesALargeBodyOnceThePeerReads) {
             pollfd pending{};
             pending.fd = socket->get();
             pending.events = POLLIN;
-            if (::poll(&pending, 1, 2000) <= 0) {
+            if (tinyrpc::test::poll(&pending, 1, 2000) <= 0) {
                 break;
             }
             continue;
@@ -980,7 +987,8 @@ TEST_F(HttpIdleTimeoutTest, ClosesAnIdleKeepAliveConnection) {
     auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
     ASSERT_TRUE(socket.has_value());
     const std::string request = "GET /ok HTTP/1.1\r\n\r\n";
-    ASSERT_EQ(::send(socket->get(), request.data(), request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+    ASSERT_EQ(tinyrpc::test::send_bytes(socket->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
 
     // The descriptor is non-blocking, so every read waits for readiness first.
@@ -993,10 +1001,10 @@ TEST_F(HttpIdleTimeoutTest, ClosesAnIdleKeepAliveConnection) {
         pollfd pending{};
         pending.fd = socket->get();
         pending.events = POLLIN;
-        if (::poll(&pending, 1, 50) <= 0) {
+        if (tinyrpc::test::poll(&pending, 1, 50) <= 0) {
             continue;
         }
-        const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(socket->get(), chunk, sizeof(chunk), 0);
         if (received > 0) {
             response.append(chunk, static_cast<std::size_t>(received));
             continue;

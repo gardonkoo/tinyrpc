@@ -3,6 +3,14 @@
 
 #include <cstdint>
 
+#if (defined(_WIN32) || defined(__CYGWIN__)) && (!defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0601)
+// CancelIoEx and the IOCP socket extensions need Windows 7 or newer. MinGW
+// headers default to 0x0502 unless the build overrides it; Cygwin's w32api
+// headers need the same floor before they expose the overlapped socket APIs.
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+
 // Build-time I/O backend selection.
 //
 // CMake maps TINYRPC_IO_BACKEND to one of the macros below. A consumer that

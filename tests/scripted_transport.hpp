@@ -1,10 +1,12 @@
 #ifndef TINYRPC_TESTS_SCRIPTED_TRANSPORT_HPP
 #define TINYRPC_TESTS_SCRIPTED_TRANSPORT_HPP
 
+#include <cerrno>
 #include <cstddef>
 #include <functional>
 #include <utility>
 
+#include "test_socket_compat.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -20,7 +22,7 @@ public:
     using ScatterWriteHandler =
         std::function<std::ptrdiff_t(const tinyrpc::BufferView* parts, std::size_t count)>;
 
-    int fd() const noexcept override { return fd_; }
+    tinyrpc::NativeSocket fd() const noexcept override { return fd_; }
 
     std::ptrdiff_t read(tinyrpc::MutableBufferView destination) override {
         return read_handler_ == nullptr ? -1 : read_handler_(destination);
@@ -44,17 +46,18 @@ public:
 
     std::size_t pending_output() const noexcept override { return pending_output_; }
 
-    void set_fd(int fd) noexcept { fd_ = fd; }
+    void set_fd(tinyrpc::NativeSocket fd) noexcept { fd_ = fd; }
     void set_read(ReadHandler handler) { read_handler_ = std::move(handler); }
     void set_write(WriteHandler handler) { write_handler_ = std::move(handler); }
     void set_write_scatter(ScatterWriteHandler handler) {
         scatter_write_handler_ = std::move(handler);
     }
     void set_pending_output(std::size_t pending) noexcept { pending_output_ = pending; }
+    void set_errno(int value) noexcept { tinyrpc::test::set_socket_error(value); }
     std::size_t write_scatter_calls() const noexcept { return write_scatter_calls_; }
 
 private:
-    int fd_ = -1;
+    tinyrpc::NativeSocket fd_ = tinyrpc::INVALID_NATIVE_SOCKET;
     std::size_t pending_output_ = 0;
     std::size_t write_scatter_calls_ = 0;
     ReadHandler read_handler_;

@@ -185,7 +185,7 @@ TEST(ExpectedVoidAssignTest, CopiesAndMovesTheStatusOnlySpecialisation) {
     Expected<void, ErrorCode> moved = ErrorCode::CONNECTION_TIMEOUT;
     moved = std::move(ok);
     EXPECT_TRUE(moved.has_value());
-    Expected<void, ErrorCode> late = ErrorCode::SOCKET_ERROR;
+    Expected<void, ErrorCode> late = ErrorCode::SOCKET_IO_ERROR;
     moved = std::move(late);
     EXPECT_FALSE(moved.has_value());
     moved = std::move(failed);

@@ -1,7 +1,5 @@
 #include "tinyrpc/rpc/rpc_channel.hpp"
-
-#include <sys/socket.h>
-#include <unistd.h>
+#include "test_socket_compat.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -48,15 +46,28 @@ std::string text(const Buffer& buffer) {
     return std::string(reinterpret_cast<const char*>(view.data()), view.size());
 }
 
-bool write_all(int fd, BufferView data) {
+bool write_all(tinyrpc::NativeSocket fd, BufferView data) {
     std::size_t offset = 0;
     while (offset < data.size()) {
-        const ssize_t sent =
-            ::send(fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
-        if (sent <= 0) {
-            return false;
+        const ssize_t sent = tinyrpc::test::send_bytes(
+            fd, data.data() + offset, data.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        if (sent > 0) {
+            offset += static_cast<std::size_t>(sent);
+            continue;
         }
-        offset += static_cast<std::size_t>(sent);
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd pending{};
+            pending.fd = fd;
+            pending.events = POLLOUT;
+            if (tinyrpc::test::poll(&pending, 1, 1000) <= 0) {
+                return false;
+            }
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -70,7 +81,7 @@ bool write_all(int fd, BufferView data) {
 constexpr int PEER_FRAME_TIMEOUT_MS = 15'000;
 
 // Blocking read of exactly one frame.
-bool read_frame(int fd, Buffer& incoming, PeerFrame& out) {
+bool read_frame(tinyrpc::NativeSocket fd, Buffer& incoming, PeerFrame& out) {
     std::uint8_t chunk[4096];
     out.payload.clear();
     const auto deadline =
@@ -94,10 +105,11 @@ bool read_frame(int fd, Buffer& incoming, PeerFrame& out) {
         pollfd pending{};
         pending.fd = fd;
         pending.events = POLLIN;
-        if (::poll(&pending, 1, static_cast<int>(remaining > 1000 ? 1000 : remaining)) <= 0) {
+        if (tinyrpc::test::poll(&pending, 1,
+                                static_cast<int>(remaining > 1000 ? 1000 : remaining)) <= 0) {
             continue;
         }
-        const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
         if (received <= 0) {
             return false;
         }
@@ -105,7 +117,7 @@ bool read_frame(int fd, Buffer& incoming, PeerFrame& out) {
     }
 }
 
-bool answer_ping(int fd, std::uint16_t min_version, std::uint16_t max_version) {
+bool answer_ping(tinyrpc::NativeSocket fd, std::uint16_t min_version, std::uint16_t max_version) {
     Buffer incoming;
     PeerFrame frame;
     if (!read_frame(fd, incoming, frame) || frame.header.type != MessageType::PING) {
@@ -127,7 +139,7 @@ bool answer_ping(int fd, std::uint16_t min_version, std::uint16_t max_version) {
     return framed.has_value() && write_all(fd, encoded.view());
 }
 
-bool answer(int fd, std::uint64_t request_id, std::string_view payload) {
+bool answer(tinyrpc::NativeSocket fd, std::uint64_t request_id, std::string_view payload) {
     FrameHeader header{};
     header.type = MessageType::UNARY_RESPONSE;
     header.status = RpcStatus::OK;
@@ -143,7 +155,7 @@ bool answer(int fd, std::uint64_t request_id, std::string_view payload) {
 // and its deadline arithmetic, none of which a substituted socket would exercise.
 class ScriptedPeer {
 public:
-    explicit ScriptedPeer(std::function<void(int fd)> script, int connections = 1)
+    explicit ScriptedPeer(std::function<void(tinyrpc::NativeSocket fd)> script, int connections = 1)
         : script_(std::move(script)), connections_(connections) {
         auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
         if (!listener.has_value()) {
@@ -172,25 +184,19 @@ private:
     // sanitizer build the client may take seconds to make its first connection, and a peer
     // that stopped accepting before that would leave every call waiting for an answer that
     // nobody was there to produce.
-    int accept_client() {
+    tinyrpc::NativeSocket accept_client() {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(PEER_FRAME_TIMEOUT_MS);
         for (;;) {
             if (std::chrono::steady_clock::now() >= deadline) {
-                return -1;
+                return tinyrpc::INVALID_NATIVE_SOCKET;
             }
-            pollfd pending{};
-            pending.fd = listener_.get();
-            pending.events = POLLIN;
-            if (::poll(&pending, 1, 20) <= 0) {
+            if (tinyrpc::wait_socket_ready(listener_.get(), true, false, 20) <= 0) {
                 continue;
             }
-            const int fd = ::accept(listener_.get(), nullptr, nullptr);
-            if (fd >= 0) {
-                return fd;
-            }
-            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                return -1;
+            auto accepted = tinyrpc::accept_socket(listener_.get());
+            if (accepted.has_value()) {
+                return accepted->release();
             }
         }
     }
@@ -201,17 +207,17 @@ private:
         // the only way to prove the second call went out on a new stream rather than on the
         // one the first call tore down.
         for (int served = 0; served < connections_; ++served) {
-            const int fd = accept_client();
-            if (fd < 0) {
+            const tinyrpc::NativeSocket fd = accept_client();
+            if (!tinyrpc::is_valid_native_socket(fd)) {
                 return;
             }
             script_(fd);
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
+            tinyrpc::test::shutdown_both(fd);
+            tinyrpc::close_native_socket(fd);
         }
     }
 
-    std::function<void(int fd)> script_;
+    std::function<void(tinyrpc::NativeSocket fd)> script_;
     int connections_ = 1;
     tinyrpc::FdGuard listener_;
     std::uint16_t port_ = 0;
@@ -237,7 +243,7 @@ private:
 // Both answers arrive after both requests are on the wire, and in the opposite order,
 // which is only survivable if the channel routes by request id instead of by arrival.
 TEST(RpcChannelMultiplexTest, AnswersEveryCallWhenThePeerRepliesOutOfOrder) {
-    ScriptedPeer peer([](int fd) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
@@ -300,7 +306,7 @@ TEST(RpcChannelMultiplexTest, AnswersEveryCallWhenThePeerRepliesOutOfOrder) {
 // the peer invented.
 TEST(RpcChannelMultiplexTest, CancelsAndDropsTheAnswerToACallThatAlreadyGaveUp) {
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
-    ScriptedPeer peer([cancelled](int fd) {
+    ScriptedPeer peer([cancelled](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
@@ -345,7 +351,7 @@ TEST(RpcChannelMultiplexTest, CancelsAndDropsTheAnswerToACallThatAlreadyGaveUp) 
 // conversation, so every call on the connection fails instead of waiting out its own
 // deadline against a stream that can no longer be trusted.
 TEST(RpcChannelMultiplexTest, FailsEveryCallWhenAnAnswerNamesNoRequestInFlight) {
-    ScriptedPeer peer([](int fd) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
@@ -396,7 +402,7 @@ TEST(RpcChannelMultiplexTest, FailsEveryCallWhenAnAnswerNamesNoRequestInFlight) 
 TEST(RpcChannelMultiplexTest, ReconnectsAfterOneCallTearsDownTheConnectionOfAnother) {
     auto script_runs = std::make_shared<std::atomic<int>>(0);
     ScriptedPeer peer(
-        [script_runs](int fd) {
+        [script_runs](tinyrpc::NativeSocket fd) {
             if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
                 return;
             }
@@ -458,7 +464,7 @@ TEST(RpcChannelMultiplexTest, ReconnectsAfterOneCallTearsDownTheConnectionOfAnot
 // into one stream rather than a lock around the call.
 TEST(RpcChannelMultiplexTest, SendsTheSecondCallBeforeTheFirstAnswerIsIn) {
     auto overlapped = std::make_shared<std::atomic<bool>>(false);
-    ScriptedPeer peer([overlapped](int fd) {
+    ScriptedPeer peer([overlapped](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
@@ -481,7 +487,7 @@ TEST(RpcChannelMultiplexTest, SendsTheSecondCallBeforeTheFirstAnswerIsIn) {
             pollfd pending{};
             pending.fd = fd;
             pending.events = POLLIN;
-            second_arrived = ::poll(&pending, 1, 3000) > 0;
+            second_arrived = tinyrpc::test::poll(&pending, 1, 3000) > 0;
         }
         if (second_arrived) {
             overlapped->store(true, std::memory_order_release);
