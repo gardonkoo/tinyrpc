@@ -1,10 +1,10 @@
 {
   "name": "tinyrpc",
   "version": "0.9.0",
-  "description": "Lightweight header-only C++17 RPC framework",
+  "description": "Lightweight C++17 RPC framework with a compiled core and a header-only switch",
   "homepage": "https://github.com/gardonkoo/tinyrpc",
   "license": "MIT",
-  "supports": "linux",
+  "supports": "linux | osx",
   "dependencies": [
     {
       "name": "vcpkg-cmake",

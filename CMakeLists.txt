@@ -90,6 +90,10 @@ option(TINYRPC_ENABLE_WERROR "Treat warnings as errors" ON)
 option(TINYRPC_LOG_DISABLE "Disable the async logger globally" OFF)
 option(TINYRPC_ENABLE_IWYU "Fail the build on an unused include (include-what-you-use)" OFF)
 option(TINYRPC_ENABLE_COMPRESSION "Build the optional payload compression component" ON)
+option(TINYRPC_ENABLE_TLS "Link TLS support into the build" OFF)
+set(TINYRPC_TLS_BACKENDS "both" CACHE STRING
+    "TLS backends to link: both | openssl | mbedtls")
+set_property(CACHE TINYRPC_TLS_BACKENDS PROPERTY STRINGS both openssl mbedtls)
 #Reflection is on by default because it is the one thing a new server is asked for first --
 #"what can I call, and with what" -- and a service that cannot answer that is discovered only
 #by reading the caller's source. It is a header only handler that registers one more service,
@@ -163,6 +167,54 @@ else()
     endif()
 endif()
 message(STATUS "tinyrpc I/O backend: ${_tinyrpc_io_backend}")
+
+# Platform/feature support is declared once in cmake/support_matrix.json and read by
+# CMake, conanfile.py and scripts/check_packaging_metadata.sh.  Refuse an unsupported
+# combination before any dependency is fetched so a Windows configure without the
+# optional components disabled fails immediately instead of halfway through a build.
+if(CMAKE_SYSTEM_NAME STREQUAL "CYGWIN")
+    set(_tinyrpc_platform "CYGWIN")
+elseif(WIN32)
+    set(_tinyrpc_platform "Windows")
+else()
+    set(_tinyrpc_platform "${CMAKE_SYSTEM_NAME}")
+endif()
+
+set(_tinyrpc_support_matrix "${PROJECT_SOURCE_DIR}/cmake/support_matrix.json")
+if(NOT EXISTS "${_tinyrpc_support_matrix}")
+    message(FATAL_ERROR "missing ${_tinyrpc_support_matrix}")
+endif()
+file(READ "${_tinyrpc_support_matrix}" _tinyrpc_support_json)
+string(JSON _tinyrpc_core_supported ERROR_VARIABLE _tinyrpc_json_error
+    GET "${_tinyrpc_support_json}" "platforms" "${_tinyrpc_platform}" "core")
+if(_tinyrpc_json_error)
+    message(FATAL_ERROR
+        "tinyrpc does not support platform '${_tinyrpc_platform}'; see cmake/support_matrix.json")
+endif()
+if(NOT _tinyrpc_core_supported)
+    message(FATAL_ERROR "tinyrpc core is not supported on platform '${_tinyrpc_platform}'")
+endif()
+
+foreach(_feature TINYRPC_ENABLE_COMPRESSION TINYRPC_ENABLE_TLS)
+    if(${_feature})
+        if("${_feature}" STREQUAL "TINYRPC_ENABLE_COMPRESSION")
+            set(_matrix_feature "compression")
+        else()
+            set(_matrix_feature "tls")
+        endif()
+        string(JSON _feature_supported GET "${_tinyrpc_support_json}"
+            "platforms" "${_tinyrpc_platform}" "${_matrix_feature}")
+        if(NOT _feature_supported)
+            message(FATAL_ERROR
+                "${_feature}=ON is not supported on platform '${_tinyrpc_platform}' "
+                "(cmake/support_matrix.json). Disable ${_feature} for this platform.")
+        endif()
+    endif()
+endforeach()
+if(TINYRPC_ENABLE_TLS AND NOT TINYRPC_TLS_BACKENDS MATCHES "^(both|openssl|mbedtls)$")
+    message(FATAL_ERROR
+        "TINYRPC_TLS_BACKENDS must be both, openssl, or mbedtls (got '${TINYRPC_TLS_BACKENDS}')")
+endif()
 
 include(${PROJECT_SOURCE_DIR}/cmake/Dependencies.cmake)
 
@@ -475,11 +527,6 @@ endif()
 #library behind that ABI is what keeps OpenSSL's headers out of the public include tree —
 #a consumer of tinyrpc::tls never sees an SSL_CTX, and moving to a different library is a
 #matter of linking another archive with the same entry point.
-option(TINYRPC_ENABLE_TLS "Link TLS support into the build" OFF)
-set(TINYRPC_TLS_BACKENDS "both" CACHE STRING
-    "TLS backends to link: both | openssl | mbedtls")
-set_property(CACHE TINYRPC_TLS_BACKENDS PROPERTY STRINGS both openssl mbedtls)
-
 if(TINYRPC_ENABLE_TLS)
 #Every backend that this build compiles gets a strong declaration in the registry, so the
 #linker extracts its archive member and the provider is present in the binary. Turning the
@@ -552,7 +599,98 @@ endif()
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
 include(CMakePackageConfigHelpers)
 
-install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+# Headers are installed from the manifest in cmake/headers.txt, not by globbing include/.
+# The manifest is also the public/internal boundary: public headers are the advertised
+# surface, internal headers (currently tinyrpc/detail/) are installed only because public
+# templates and header-only mode need them, and are documented as unstable.
+set(_tinyrpc_headers_manifest "${PROJECT_SOURCE_DIR}/cmake/headers.txt")
+if(NOT EXISTS "${_tinyrpc_headers_manifest}")
+    message(FATAL_ERROR "missing ${_tinyrpc_headers_manifest}")
+endif()
+file(STRINGS "${_tinyrpc_headers_manifest}" _tinyrpc_header_manifest_lines)
+set(_tinyrpc_public_headers "")
+set(_tinyrpc_internal_headers "")
+set(_tinyrpc_manifest_headers "")
+foreach(_line IN LISTS _tinyrpc_header_manifest_lines)
+    string(STRIP "${_line}" _line)
+    if(_line STREQUAL "" OR _line MATCHES "^#")
+        continue()
+    endif()
+    if(_line MATCHES "^public[ \t]+(.+)$")
+        set(_visibility "public")
+        set(_header "${CMAKE_MATCH_1}")
+    elseif(_line MATCHES "^internal[ \t]+(.+)$")
+        set(_visibility "internal")
+        set(_header "${CMAKE_MATCH_1}")
+    else()
+        message(FATAL_ERROR "${_tinyrpc_headers_manifest}: malformed line '${_line}'")
+    endif()
+    if(NOT EXISTS "${PROJECT_SOURCE_DIR}/include/${_header}")
+        message(FATAL_ERROR
+            "${_tinyrpc_headers_manifest} lists '${_header}' but include/${_header} does not exist")
+    endif()
+    if(_header IN_LIST _tinyrpc_manifest_headers)
+        message(FATAL_ERROR "${_tinyrpc_headers_manifest} lists '${_header}' more than once")
+    endif()
+    list(APPEND _tinyrpc_manifest_headers "${_header}")
+    if(_visibility STREQUAL "public")
+        list(APPEND _tinyrpc_public_headers "${_header}")
+    else()
+        list(APPEND _tinyrpc_internal_headers "${_header}")
+    endif()
+endforeach()
+
+if(NOT "tinyrpc/tinyrpc.hpp" IN_LIST _tinyrpc_public_headers)
+    message(FATAL_ERROR "cmake/headers.txt must list the public umbrella tinyrpc/tinyrpc.hpp")
+endif()
+
+# The umbrella is the advertised entry point, so it must include every public header and no
+# internal header.  Public headers may include internal headers transitively; that does not
+# make those implementation headers part of the advertised surface.
+file(STRINGS "${PROJECT_SOURCE_DIR}/include/tinyrpc/tinyrpc.hpp" _tinyrpc_umbrella_lines
+    REGEX "^[ \t]*#include[ \t]+\"tinyrpc/[^\"]+\"")
+set(_tinyrpc_umbrella_headers "")
+foreach(_line IN LISTS _tinyrpc_umbrella_lines)
+    string(REGEX MATCH "\"(tinyrpc/[^\"]+)\"" _match "${_line}")
+    list(APPEND _tinyrpc_umbrella_headers "${CMAKE_MATCH_1}")
+endforeach()
+foreach(_header IN LISTS _tinyrpc_umbrella_headers)
+    if(NOT _header IN_LIST _tinyrpc_manifest_headers)
+        message(FATAL_ERROR
+            "tinyrpc/tinyrpc.hpp includes ${_header}, which is missing from cmake/headers.txt")
+    endif()
+endforeach()
+foreach(_header IN LISTS _tinyrpc_public_headers)
+    if(_header STREQUAL "tinyrpc/tinyrpc.hpp")
+        continue()
+    endif()
+    if(NOT _header IN_LIST _tinyrpc_umbrella_headers)
+        message(FATAL_ERROR "tinyrpc/tinyrpc.hpp must include public header ${_header}")
+    endif()
+endforeach()
+foreach(_header IN LISTS _tinyrpc_internal_headers)
+    if(_header IN_LIST _tinyrpc_umbrella_headers)
+        message(FATAL_ERROR "tinyrpc/tinyrpc.hpp must not include internal header ${_header}")
+    endif()
+endforeach()
+
+# A header present in include/ but absent from the manifest would silently disappear from
+# every package, so completeness is a configure-time invariant rather than a review habit.
+file(GLOB_RECURSE _tinyrpc_disk_headers RELATIVE "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/include/tinyrpc/*.hpp"
+    "${PROJECT_SOURCE_DIR}/include/tinyrpc/*.h")
+foreach(_disk_header IN LISTS _tinyrpc_disk_headers)
+    if(NOT _disk_header IN_LIST _tinyrpc_manifest_headers)
+        message(FATAL_ERROR
+            "include/${_disk_header} is missing from cmake/headers.txt; add it as public or internal")
+    endif()
+endforeach()
+
+foreach(_header IN LISTS _tinyrpc_manifest_headers)
+    get_filename_component(_header_dir "${_header}" DIRECTORY)
+    install(FILES "${PROJECT_SOURCE_DIR}/include/${_header}"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/${_header_dir}")
+endforeach()
 
 # The license and the complete third-party notices travel with every install shape:
 # a package that ships headers and archives without them is not redistributable.
@@ -663,5 +801,17 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/tinyrpcConfigVersion.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/tinyrpcVendored.cmake"
     DESTINATION "${TINYRPC_CMAKE_DIR}")
+
+# CPack archive is a delivery channel of its own: the archive is produced from the same
+# install rules, so LICENSE, THIRD_PARTY_NOTICES.md, the public umbrella and every manifest
+# header travel with it instead of being an afterthought in a release script.
+set(CPACK_PACKAGE_NAME "tinyrpc")
+set(CPACK_PACKAGE_VENDOR "tinyrpc")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "${PROJECT_DESCRIPTION}")
+set(CPACK_PACKAGE_FILE_NAME "tinyrpc-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}")
+set(CPACK_RESOURCE_FILE_LICENSE "${PROJECT_SOURCE_DIR}/LICENSE")
+set(CPACK_GENERATOR "TGZ")
+include(CPack)
 
 message(STATUS "tinyrpc ${PROJECT_VERSION} | build type: ${CMAKE_BUILD_TYPE} | ASAN: ${TINYRPC_ENABLE_ASAN} | TSAN: ${TINYRPC_ENABLE_TSAN} | UBSAN: ${TINYRPC_ENABLE_UBSAN} | iwyu: ${TINYRPC_ENABLE_IWYU}")

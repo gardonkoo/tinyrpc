@@ -18,6 +18,7 @@ protocol should not pay for a TLS stack it never loads. `tls_backends` chooses h
 backends that build carries; both is the same default the CMake project uses.
 """
 
+import json
 import os
 import re
 
@@ -35,7 +36,7 @@ class TinyrpcConan(ConanFile):
     license = "MIT"
     url = "https://github.com/gardonkoo/tinyrpc"
     homepage = "https://github.com/gardonkoo/tinyrpc"
-    topics = ("rpc", "header-only", "cpp17", "epoll", "kqueue", "protobuf-free")
+    topics = ("rpc", "cpp17", "epoll", "kqueue", "protobuf-free")
     # static-library, not header-library, because the optional components put archives in
     # the package. The package_id below is what makes the header-only configuration collapse
     # back to a settings-free id, so the default package stays one package per version.
@@ -58,6 +59,9 @@ class TinyrpcConan(ConanFile):
     # error that says nothing about packaging. `src/` is exported because the core is
     # compiled now, not only because a build with `compression=True` or `tls=True` has
     # something to compile: the two `src/config/` units belong to the default package.
+    # validate() runs against the exported recipe folder before source() materializes
+    # exports_sources, so the support matrix must also be exported with the recipe itself.
+    exports = "cmake/support_matrix.json"
     exports_sources = (
         "CMakeLists.txt",
         "cmake/*",
@@ -89,24 +93,31 @@ class TinyrpcConan(ConanFile):
         self.version = f"{parts['MAJOR']}.{parts['MINOR']}.{parts['PATCH']}"
 
     def validate(self):
-        # Linux (epoll), macOS and FreeBSD/OpenBSD/NetBSD/DragonFly (kqueue),
-        # and the remaining POSIX systems Conan knows (SunOS, AIX) via the poll
-        # reactor; all keep the POSIX socket layer. Shipping a package for a
-        # platform it cannot build on would only move the failure to the
-        # consumer. C++17 on glibc Linux needs GCC 8+ (Debian 11/12, Ubuntu
-        # 22.04 and CentOS Stream 9 all clear it); CentOS 7 would need
-        # devtoolset and is below the floor.
-        if self.settings.os not in ("Linux", "Macos", "FreeBSD", "SunOS", "AIX", "Windows"):
+        # cmake/support_matrix.json is the single declaration of platform and feature
+        # support used by CMake, this recipe and the metadata check script.  Keeping the
+        # recipe on that table prevents a Conan binary that disagrees with what the CMake
+        # build would accept for the same target.
+        candidates = (
+            os.path.join(self.recipe_folder, "cmake", "support_matrix.json"),
+            os.path.join(self.recipe_folder, "support_matrix.json"),
+        )
+        matrix_path = next((path for path in candidates if os.path.isfile(path)), candidates[0])
+        matrix = json.loads(load(self, matrix_path))
+        platform = str(self.settings.os)
+        if platform == "Macos":
+            platform = "Darwin"
+        rules = matrix.get("platforms", {}).get(platform)
+        if not rules or not rules.get("core", False):
             raise ConanInvalidConfiguration(
-                "tinyrpc targets POSIX systems (Linux epoll, BSD/macOS kqueue, "
-                "generic poll) and Windows (IOCP platform layer with the Winsock "
-                f"readiness reactor); there is no build for {self.settings.os}"
+                f"tinyrpc does not support platform {self.settings.os}; "
+                "see cmake/support_matrix.json"
             )
-        if self.settings.os == "Windows" and (self.options.compression or self.options.tls):
-            raise ConanInvalidConfiguration(
-                "the optional compression and TLS components are not part of the "
-                "Windows package yet; disable both options for Windows"
-            )
+        for option, feature in (("compression", "compression"), ("tls", "tls")):
+            if getattr(self.options, option) and not rules.get(feature, False):
+                raise ConanInvalidConfiguration(
+                    f"the {feature} component is not supported on {self.settings.os}; "
+                    "disable it for this platform (see cmake/support_matrix.json)"
+                )
 
     def layout(self):
         cmake_layout(self)
@@ -210,7 +221,8 @@ class TinyrpcConan(ConanFile):
             libs = ["tinyrpc_tls"]
             if self.options.tls_backends in ("both", "openssl"):
                 libs += ["tinyrpc_tls_openssl", "ssl", "crypto"]
-                tls.system_libs = ["dl"]
+                if self.settings.os == "Linux":
+                    tls.system_libs = ["dl"]
             if self.options.tls_backends in ("both", "mbedtls"):
                 libs += ["tinyrpc_tls_mbedtls", "mbedtls", "mbedx509", "mbedcrypto"]
             tls.libs = libs

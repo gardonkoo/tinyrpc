@@ -1,9 +1,7 @@
+#include <tinyrpc/tinyrpc.hpp>
+
 #include <cstdio>
 #include <string_view>
-
-#include "tinyrpc/error_code.hpp"
-#include "tinyrpc/util/buffer.hpp"
-#include "tinyrpc/version.hpp"
 
 // A package that installs but does not compile is the failure this consumer exists to
 // catch, so it does not just include the headers: it builds a Buffer, asks for an error

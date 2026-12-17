@@ -22,7 +22,13 @@ cmake --install build/release --prefix "$HOME/.local"
 
 `cmake --install` writes `share/doc/tinyrpc/LICENSE` and
 `share/doc/tinyrpc/THIRD_PARTY_NOTICES.md` alongside the headers, archive and
-CMake package files.
+CMake package files. Installed consumers include only the public umbrella header
+`<tinyrpc/tinyrpc.hpp>`. On Windows/Cygwin the core builds with the optional features
+disabled (`-DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF`); the single
+platform/feature support table lives in `cmake/support_matrix.json`. Its booleans are
+independent capabilities, not fixed build presets: Linux, Darwin and FreeBSD accept every
+combination of compression and TLS on/off, the BSD/Solaris/AIX rows accept compression
+only or both optional features off, and Windows/Cygwin are core-only (both off).
 
 Point a separate project at that prefix. `CMakeLists.txt`:
 
@@ -40,9 +46,7 @@ target_link_libraries(quickstart PRIVATE tinyrpc::tinyrpc)
 service, and calls it through `RpcChannel`:
 
 ```cpp
-#include "tinyrpc/rpc/rpc_channel.hpp"
-#include "tinyrpc/rpc/rpc_server.hpp"
-#include "tinyrpc/util/buffer.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 #include <cstdio>
 #include <string_view>
@@ -90,7 +94,8 @@ cmake --build build -j
 
 ```
 conanfile.py            Conan 2 recipe (core, or core plus the optional components)
-include/tinyrpc/        public headers (the core library's interface)
+include/tinyrpc/        installed headers; cmake/headers.txt marks public vs internal
+  tinyrpc.hpp           public umbrella header (single include entry point)
   detail/               implementation headers, included once by src/ or inlined
   constants.hpp         protocol constants and hard limits
   version.hpp           the release number, read out of here by CMake
@@ -598,7 +603,7 @@ message Choice {
 ## Logging
 
 ```cpp
-#include "tinyrpc/log/logger.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::log::logger().set_level(tinyrpc::log::Level::DEBUG);
 TINYRPC_LOG_INFO("listening on port %d", 9000);
@@ -613,7 +618,7 @@ must observe the sink immediately.
 ## Thread pool
 
 ```cpp
-#include "tinyrpc/concurrency/thread_pool.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::ThreadPool pool;                       // 2..64 workers, bounded queue
 pool.start();
@@ -637,7 +642,7 @@ tasks accepted while it was running.
 ## Memory pool
 
 ```cpp
-#include "tinyrpc/memory/memory_pool.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::MemoryPool pool;                       // 1024 preallocated, 65536 cap
 auto block = pool.acquire();                    // Expected<MemoryBlock>
@@ -661,8 +666,7 @@ without bound. Payloads larger than one block must not use the pool.
 ## Reactor
 
 ```cpp
-#include "tinyrpc/net/default_reactor.hpp"
-#include "tinyrpc/net/socket.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::DefaultReactor reactor;
 reactor.open();
@@ -689,7 +693,7 @@ select kqueue, and other POSIX systems use `poll()`.
 ## Connections
 
 ```cpp
-#include "tinyrpc/net/connection_manager.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::EpollReactor reactor;
 reactor.open();
@@ -725,8 +729,7 @@ the async logger.
 ## RPC server and client channel
 
 ```cpp
-#include "tinyrpc/rpc/rpc_channel.hpp"
-#include "tinyrpc/rpc/rpc_server.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::EpollReactor reactor;
 reactor.open();
@@ -970,7 +973,7 @@ path over a loopback socket.
 ## Client connection pool
 
 ```cpp
-#include "tinyrpc/rpc/connection_pool.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::rpc::ConnectionPool pool("127.0.0.1", 9000);   // one pool per node
 auto lease = pool.acquire();                            // Expected<ConnectionLease>
@@ -1013,7 +1016,7 @@ call path, so callers do not have to re-derive the ordering or the failure
 feedback loops:
 
 ```cpp
-#include "tinyrpc/rpc/rpc_client.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::rpc::RpcClientOptions options;
 options.rate_per_second = 5000.0;           // 0 disables the limiter
@@ -1103,7 +1106,7 @@ sample_ratio = 0.1               ; keep a tenth of the traces
 ```
 
 ```cpp
-#include "tinyrpc/trace/config.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 auto document = tinyrpc::config::IniDocument::load_file("examples/server.ini");
 auto options = tinyrpc::trace::parse_trace_options(document.value());
@@ -1143,7 +1146,7 @@ collector behind it. The keys and their bounds are in `docs/config_spec.md`
 ## Configuration
 
 ```cpp
-#include "tinyrpc/config/ini.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 auto document = tinyrpc::config::IniDocument::load_file("examples/server.ini");
 if (!document) {
@@ -1164,7 +1167,7 @@ sample covering the server, thread pool, memory pool and log settings.
 ### Dynamic JSON
 
 ```cpp
-#include "tinyrpc/config/json.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 auto document = tinyrpc::config::JsonParser::parse(payload);
 if (!document) {
@@ -1186,7 +1189,7 @@ non-standard numbers, and reports accessor type errors as
 ## Load balancing
 
 ```cpp
-#include "tinyrpc/governance/load_balancer.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::governance::RoundRobinLoadBalancer balancer;
 balancer.add_node({"node-a", "10.0.0.1", 9000, 2});   // name, host, port, weight
@@ -1304,7 +1307,7 @@ when its mtime moves; `DnsRegistry` expands a name into its addresses and
 follows the answers as they change.
 
 ```cpp
-#include "tinyrpc/registry/registry.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 auto source = tinyrpc::registry::FileRegistry::open("backend.json").value();
 auto discovery = tinyrpc::registry::DnsRegistry::open(source).value();
@@ -1380,8 +1383,7 @@ loop that stops serving.
 ## Circuit breaking and rate limiting
 
 ```cpp
-#include "tinyrpc/governance/circuit_breaker.hpp"
-#include "tinyrpc/governance/rate_limiter.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::governance::CircuitBreaker breaker({5, 5000});
 if (!breaker.allow(now_ms)) {
@@ -1410,8 +1412,7 @@ balancer apart. `IdentityRateLimiter` adds a bucket per caller identity, and
 resolved:
 
 ```cpp
-#include "tinyrpc/governance/identity_limiter.hpp"
-#include "tinyrpc/rpc/identity_limit.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 auto quota = std::make_shared<tinyrpc::governance::IdentityRateLimiter>();
 options.interceptors.add(tinyrpc::rpc::make_audit_interceptor(sink));
@@ -1437,9 +1438,7 @@ and does not belong in a series name.
 ## Interceptors, retries and deduplication
 
 ```cpp
-#include "tinyrpc/rpc/idempotency.hpp"
-#include "tinyrpc/rpc/interceptor.hpp"
-#include "tinyrpc/rpc/retry.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 // Server: auth, audit and per-method capacity as links around every routed call.
 tinyrpc::rpc::AuthOptions auth;
@@ -1513,7 +1512,7 @@ retry whose answer was lost, and does not claim exactly-once execution.
 ## Timers
 
 ```cpp
-#include "tinyrpc/timer/timer_wheel.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::TimerWheel wheel;                      // 512 slots x 100 ms
 const std::uint64_t id = wheel.schedule(3000, [] { /* deadline hit */ });
@@ -1855,7 +1854,7 @@ explicit deadline. All failures travel through `Expected<T, ErrorCode>`; the
 client never throws.
 
 ```cpp
-#include "tinyrpc/http/http_client.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::http::HttpClient client("127.0.0.1", 9100);
 
@@ -1969,7 +1968,7 @@ management, or any of the language SDKs for a client the native protocol does
 not cover.
 
 ```cpp
-#include "tinyrpc/http2/server.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::EpollReactor reactor;
 tinyrpc::http2::Http2Server grpc(reactor);
@@ -2078,7 +2077,7 @@ listener, so an existing HTTP/1 port can gain a gRPC endpoint without a second
 port number, a second certificate or a proxy in between.
 
 ```cpp
-#include "tinyrpc/http/protocol_mux.hpp"
+#include <tinyrpc/tinyrpc.hpp>
 
 tinyrpc::http::ProtocolMux mux(reactor);
 mux.use_http1(http);   // an http::HttpServer

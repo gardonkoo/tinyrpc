@@ -56,6 +56,8 @@ echo "check_vcpkg: installing tinyrpc[compression,tls]"
 )
 
 prefix="${installed}/${triplet}"
+[ -f "${prefix}/include/tinyrpc/tinyrpc.hpp" ] ||
+    fail "the vcpkg package does not carry the public umbrella header"
 [ -f "${prefix}/include/tinyrpc/version.hpp" ] ||
     fail "the vcpkg package does not carry tinyrpc headers"
 [ -f "${prefix}/share/tinyrpc/tinyrpcConfig.cmake" ] ||
@@ -72,11 +74,19 @@ grep -q "MIT License" "${prefix}/share/tinyrpc/copyright" ||
     fail "the vcpkg copyright file does not contain LICENSE"
 grep -q "Third-party notices" "${prefix}/share/tinyrpc/copyright" ||
     fail "the vcpkg copyright file does not contain THIRD_PARTY_NOTICES.md"
+grep -q "Apache License" "${prefix}/share/tinyrpc/copyright" ||
+    fail "the vcpkg copyright file does not contain complete third-party license texts"
 for file in share/doc/tinyrpc/LICENSE share/doc/tinyrpc/THIRD_PARTY_NOTICES.md; do
     [ -s "${prefix}/${file}" ] || fail "the vcpkg package is missing ${file}"
 done
 
-echo "check_vcpkg: building a separate project against ${prefix}"
+# Move the installed tree before consuming it: the export files must not bake in the
+# original temp prefix.
+mv "${installed}" "${installed}-moved"
+installed="${installed}-moved"
+prefix="${installed}/${triplet}"
+
+echo "check_vcpkg: building a separate project against moved prefix ${prefix}"
 cmake -S "${root}/scripts/component-consumer" -B "${consumer_build}" \
     -DCMAKE_TOOLCHAIN_FILE="${vcpkg_root}/scripts/buildsystems/vcpkg.cmake" \
     -DVCPKG_INSTALLED_DIR="${installed}" \

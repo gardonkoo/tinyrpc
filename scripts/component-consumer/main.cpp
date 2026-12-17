@@ -6,17 +6,13 @@
 // but whose entry symbol did not survive, a `tinyrpc::vendor_*` name nobody defined. So
 // this program asks each registry what it carries and then actually round-trips a payload
 // through every compressor, which is a call into each vendor archive in turn.
+#include <tinyrpc/tinyrpc.hpp>
+
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <string_view>
-
-#include "tinyrpc/codec/compression.hpp"
-#include "tinyrpc/compress/registry.hpp"
-#include "tinyrpc/net/tls/registry.hpp"
-#include "tinyrpc/util/buffer.hpp"
-#include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
 

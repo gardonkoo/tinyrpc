@@ -78,4 +78,8 @@ else
     tag=""
 fi
 
-echo "check_version: ${version} (headers, CMake and changelog agree${tag:+, tag ${tag}})"
+# Packaging metadata is another place the release number can drift; keep it on the
+# same gate so a CI run fails before a package is built from disagreeing metadata.
+bash "${root}/scripts/check_packaging_metadata.sh"
+
+echo "check_version: ${version} (headers, CMake, packaging metadata and changelog agree${tag:+, tag ${tag}})"

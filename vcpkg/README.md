@@ -20,17 +20,22 @@ fixup — stays as it is.
 
 | feature | what it adds | dependencies |
 | --- | --- | --- |
-| *(none)* | the header core: `tinyrpc::tinyrpc` | — |
+| *(none)* | the compiled core `tinyrpc::tinyrpc` (or the `TINYRPC_HEADER_ONLY` source build) | — |
 | `compression` | `tinyrpc::compress` — zstd, gzip, lz4 | `zlib`, `zstd`, `lz4` |
 | `tls` | `tinyrpc::tls` — OpenSSL and mbedTLS backends | `openssl`, `mbedtls` |
+
+The port supports `linux | osx`, matching the platforms where the shared
+`cmake/support_matrix.json` enables the optional components. The package installs the
+manifest headers from `cmake/headers.txt` and exposes `<tinyrpc/tinyrpc.hpp>` as the
+single public include entry point.
 
 ```sh
 vcpkg install "tinyrpc[compression,tls]" --overlay-ports=path/to/tinyrpc/vcpkg/ports
 ```
 
 Both features are off by default for the same reason they are off in the CMake project: the
-core is a header-only library with no dependencies, and a consumer that never compresses or
-speaks TLS should not pay for either.
+core (compiled archive or header-only switch) has no third-party dependency, and a consumer
+that never compresses or speaks TLS should not pay for either.
 
 ## What the port relies on
 
