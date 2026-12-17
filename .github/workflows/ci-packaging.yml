@@ -1,0 +1,140 @@
+name: CI packaging and TLS
+
+on:
+  workflow_call:
+    inputs:
+      tier:
+        description: pr or full
+        required: true
+        type: string
+      code:
+        description: Whether build and package jobs should run
+        required: true
+        type: boolean
+      packaging:
+        description: Packaging or public-surface paths changed
+        required: true
+        type: boolean
+      tls_compress:
+        description: TLS or compression paths changed
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: installed package
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make
+      - name: Install and consume the package
+        run: bash scripts/check_package.sh
+
+  conan:
+    name: conan package
+    if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make python3-venv
+      - name: Install Conan
+        run: |
+          python3 -m venv "$RUNNER_TEMP/conan"
+          "$RUNNER_TEMP/conan/bin/pip" install --quiet --upgrade pip
+          "$RUNNER_TEMP/conan/bin/pip" install --quiet "conan>=2.4,<3"
+          "$RUNNER_TEMP/conan/bin/conan" --version
+      - name: Create the package and consume it
+        run: bash scripts/check_conan.sh "$RUNNER_TEMP/conan/bin/conan"
+
+  vcpkg:
+    name: vcpkg package
+    if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make curl zip unzip tar pkg-config perl
+      - name: Install vcpkg
+        run: |
+          git clone --depth 1 --branch 2026.10.16 \
+            https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          test "$(git -C "$RUNNER_TEMP/vcpkg" rev-parse HEAD)" = \
+            "9eec002df1cd109f8f104cd966a763daf9751489"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          "$RUNNER_TEMP/vcpkg/vcpkg" version
+      - name: Create the package and consume it
+        run: bash scripts/check_vcpkg.sh "$RUNNER_TEMP/vcpkg"
+
+  packaging-system:
+    name: packaging (system deps)
+    if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain and libraries
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make zlib1g-dev libzstd-dev liblz4-dev libssl-dev libmbedtls-dev
+      - name: Build, install and consume against the system libraries
+        run: bash scripts/check_system_deps.sh
+
+  tls:
+    name: tls (both backends)
+    if: inputs.code && (inputs.tier == 'full' || inputs.tls_compress)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make perl util-linux
+      - name: Cache fetched dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/tls/_deps
+          key: deps-${{ runner.os }}-tls-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-tls-
+      - name: Configure
+        run: |
+          cmake -S . -B build/tls \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_ENABLE_TLS=ON \
+            -DTINYRPC_TLS_BACKENDS=both \
+            -DTINYRPC_BUILD_TESTS=ON \
+            -DTINYRPC_BUILD_BENCHMARK=OFF \
+            -DTINYRPC_BUILD_FUZZ=OFF
+      - name: Build
+        run: cmake --build build/tls -j "$(nproc)"
+      - name: Test
+        run: ctest --test-dir build/tls --output-on-failure -j "$(nproc)"
+      - name: Install the package and consume both components
+        run: bash scripts/check_components.sh build/tls
+      - name: Check both providers are in the binary
+        run: |
+          output=$(./build/tls/tests/tinyrpc_tests \
+            --gtest_filter='TlsRegistryTest.ListsTheProvidersTheBinaryCarries' 2>&1)
+          echo "$output"
+          for provider in openssl mbedtls; do
+            if ! echo "$output" | grep -q "$provider"; then
+              echo "::error::$provider is not linked into the test binary"
+              exit 1
+            fi
+          done

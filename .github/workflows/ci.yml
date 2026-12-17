@@ -1,43 +1,17 @@
-# Continuous integration.
+# Continuous integration entry point.
 #
-# The gates mirror what proj.rules section 13 asks a change to pass: the unit
-# tests in Release, in ASAN and UBSAN together, and in TSAN; the fuzz entry points
-# under honggfuzz; plus the formatting, unused-include, standalone-header,
-# clang-tidy, coverage and consumed-install checks. The build itself is always driven through
-# scripts/build.sh so a developer and CI configure the same way.
+# The platform and quality detail lives in reusable workflows:
+#   ci-linux.yml     Linux matrix, macOS, FreeBSD, Solaris, distro and header-only
+#   ci-windows.yml   MSVC, MinGW and Cygwin (poll + IOCP)
+#   ci-quality.yml   version, format, headers, IWYU, clang-tidy, coverage, fuzz, fault injection
+#   ci-packaging.yml installed package, Conan, vcpkg, system deps and TLS
 #
-# Two details are runner specific and deliberate:
-#   * TSAN needs `setarch -R` on current kernels, otherwise the sanitizer aborts
-#     with "unexpected memory mapping" before a single test runs.
-#   * clang-format is pinned to the major version in .clang-format users run
-#     locally (18); a different major reflows unrelated lines.
-#
-# Actions are pinned to commit SHAs (the trailing comment names the release they
-# belong to) and .github/dependabot.yml moves them: a tag can be repointed, a SHA
-# cannot.
-#
-# Every job installs its packages through .github/actions/setup, which takes the
-# package list as its input: what a job needs is stated once, in that job, and the
-# apt incantation (drop the two volatile repositories, tolerate a flaky index,
-# install without recommends) is stated once, in the action.
-#
-# That apt call is the one place this workflow is tied to its image, and the tie is
-# deliberate rather than accidental. The Linux jobs use the apt action; macOS runs
-# on its own host image, while FreeBSD and Solaris run in their own VMs, so every
-# operating-system leg exercises the backend its target actually selects: epoll on
-# Linux, kqueue on Apple/BSD, and poll on Solaris.
-# The Ubuntu image is pinned to ubuntu-24.04 instead of -latest because the checks are
-# measured against the versions it ships (clang 18, clang-tidy 18, iwyu 0.21); moving the
-# distro or a self-hosted runner breaks every package name here at once, and that is
-# why the names live in one file rather than in twelve jobs.
-#
-# The jobs are not all peers, but they do all start at once. A separate build gate
-# was tried and dropped: a tree that does not compile already fails in every job at
-# about the same three minutes it takes to compile, and they fail in parallel, so a
-# gate saved runner minutes and queue slots without making the red run any shorter —
-# while on a green run it held fourteen jobs back for three minutes. The jobs that
-# can be split without losing coverage are split (`fuzz` per target, `tidy` per
-# shard), and the split is always a partition, never a sample.
+# A pull request runs the representative tier; main, the nightly schedule,
+# workflow_dispatch, an explicit `ci:full` label or any CI/build-system change
+# runs the full tier. Every platform/backend family is represented on a normal
+# pull request and every existing leg, fuzz target and package channel remains
+# in the full tier. Branch protection should require only the aggregate
+# `ci-required` check; its individual jobs remain visible for diagnosis.
 
 name: CI
 
@@ -45,34 +19,34 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  schedule:
+    - cron: '43 1 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Every gate below says whether a change needs it, but only after this job has said
-  # what the change is. The reason it is a job with steps rather than `paths-ignore` on
-  # the trigger: a workflow that does not start produces no check run at all, and a
-  # required check that never reports keeps a pull request permanently unmergeable.
-  # Here the jobs always run and always report; only the steps that build are skipped,
-  # so a documentation-only change costs a handful of seconds instead of eleven builds.
-  #
-  # The classification is deliberately pessimistic. Anything that is not a Markdown
-  # file, a file under docs/ or one of the two licence notices counts as code, so a new
-  # directory is built by default rather than silently skipped; and if the diff cannot
-  # be taken — a base commit that is not in the clone, a shallow checkout — the answer
-  # is "build it", never "skip it".
   changes:
     name: changed paths
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      tier: ${{ steps.classify.outputs.tier }}
       code: ${{ steps.classify.outputs.code }}
+      docs: ${{ steps.classify.outputs.docs }}
+      core_net: ${{ steps.classify.outputs.core_net }}
+      http_grpc: ${{ steps.classify.outputs.http_grpc }}
+      packaging: ${{ steps.classify.outputs.packaging }}
+      ci: ${{ steps.classify.outputs.ci }}
+      tls_compress: ${{ steps.classify.outputs.tls_compress }}
+      windows: ${{ steps.classify.outputs.windows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,1009 +57,139 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full') }}
         run: |
-          # Pushes to main and manual dispatches are always the full set: main is the
-          # place the whole gate is the record of what is known good.
+          # Pushes to main, the nightly schedule and manual dispatches are always
+          # the full set. A pull request can opt in with the `ci:full` label.
           if [ "${EVENT}" != "pull_request" ]; then
-            echo "code=true" >>"${GITHUB_OUTPUT}"
-            echo "not a pull request: every gate runs"
+            cat >>"${GITHUB_OUTPUT}" <<'EOF'
+          tier=full
+          code=true
+          docs=false
+          core_net=true
+          http_grpc=true
+          packaging=true
+          ci=true
+          tls_compress=true
+          windows=true
+          EOF
+            echo "not a pull request: full tier"
             exit 0
           fi
+
           git fetch --no-tags --quiet origin "${BASE_SHA}" 2>/dev/null || true
           if ! changed=$(git diff --name-only "${BASE_SHA}...HEAD"); then
-            echo "code=true" >>"${GITHUB_OUTPUT}"
-            echo "::warning::cannot diff against ${BASE_SHA}; running every gate"
+            echo "::warning::cannot diff against ${BASE_SHA}; running the full tier"
+            python3 scripts/ci_classify.py --event "${EVENT}" \
+              --full-label "${FULL_LABEL:-false}" --diff-failed --changed-file /dev/null \
+              >>"${GITHUB_OUTPUT}"
             exit 0
           fi
+
           printf '%s\n' "${changed}" | sed '/^$/d' | sort >"${RUNNER_TEMP}/changed.txt"
           echo "changed files:"
           sed 's/^/  /' "${RUNNER_TEMP}/changed.txt"
-          # An empty diff is an anomaly, not a documentation-only change, so it takes
-          # the same way out as a failed diff: build everything.
-          if [ ! -s "${RUNNER_TEMP}/changed.txt" ]; then
-            echo "code=true" >>"${GITHUB_OUTPUT}"
-            echo "::warning::empty diff; running every gate"
-            exit 0
-          fi
-          if [ -z "$(grep -v -E '\.md$|^docs/|^LICENSE$|^THIRD_PARTY_NOTICES\.md$' \
-              "${RUNNER_TEMP}/changed.txt")" ]; then
-            echo "code=false" >>"${GITHUB_OUTPUT}"
-            echo "documentation only: the build gates skip their build"
-          else
-            echo "code=true" >>"${GITHUB_OUTPUT}"
-          fi
 
-  # The version is written down once, in include/tinyrpc/version.hpp, and read from
-  # there by CMake. The changelog section and the release tag are the two places a
-  # human retypes it, so those are the two this job checks. It reads files and runs
-  # git; it does not build, which is why it can run alongside the matrix instead of
-  # behind it.
-  version:
-    name: version agreement
+          # The classifier treats an empty diff and an unknown path as "run
+          # everything", never as "skip the build".
+          python3 scripts/ci_classify.py --event "${EVENT}" \
+            --full-label "${FULL_LABEL:-false}" \
+            --changed-file "${RUNNER_TEMP}/changed.txt" >>"${GITHUB_OUTPUT}"
+
+  linux:
+    needs: [changes]
+    if: needs.changes.result == 'success' && needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/ci-linux.yml
+    with:
+      tier: ${{ needs.changes.outputs.tier }}
+      code: ${{ needs.changes.outputs.code == 'true' }}
+
+  windows:
+    needs: [changes]
+    if: needs.changes.result == 'success'
+    uses: ./.github/workflows/ci-windows.yml
+    with:
+      tier: ${{ needs.changes.outputs.tier }}
+      code: ${{ needs.changes.outputs.code == 'true' }}
+
+  quality:
+    needs: [changes]
+    if: needs.changes.result == 'success'
+    uses: ./.github/workflows/ci-quality.yml
+    with:
+      tier: ${{ needs.changes.outputs.tier }}
+      code: ${{ needs.changes.outputs.code == 'true' }}
+
+  packaging:
+    needs: [changes]
+    if: needs.changes.result == 'success'
+    uses: ./.github/workflows/ci-packaging.yml
+    with:
+      tier: ${{ needs.changes.outputs.tier }}
+      code: ${{ needs.changes.outputs.code == 'true' }}
+      packaging: ${{ needs.changes.outputs.packaging == 'true' }}
+      tls_compress: ${{ needs.changes.outputs.tls_compress == 'true' }}
+
+  benchmark:
+    needs: [changes]
+    if: needs.changes.result == 'success' && needs.changes.outputs.tier == 'full'
+    uses: ./.github/workflows/benchmark.yml
+
+  soak:
+    needs: [changes]
+    if: needs.changes.result == 'success' && needs.changes.outputs.tier == 'full'
+    uses: ./.github/workflows/soak.yml
+    with:
+      minutes: '10'
+
+  ci-required:
+    name: ci-required
+    if: always()
+    needs: [changes, linux, windows, quality, packaging, benchmark, soak]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # A shallow clone carries no tags, and a tag that disagrees with the headers
-          # is exactly the failure this job exists to catch on a release commit.
-          fetch-depth: 0
 
-      - name: Check the header, the changelog and the tag agree
-        run: bash scripts/check_version.sh
-
-  format:
-    name: clang-format
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # The major is pinned because a different one reflows unrelated lines.
-      - name: Install toolchain
-        uses: ./.github/actions/setup
-        with:
-          packages: clang-format-18
-
-      - name: Check formatting
+      - name: Verify every required gate
         run: |
-          mapfile -d '' files < <(git ls-files -z -- '*.hpp' '*.cpp' '*.cc' '*.cxx')
-          echo "checking ${#files[@]} file(s)"
-          clang-format-18 --dry-run -Werror "${files[@]}"
+          failed=0
+          check() {
+            name="$1"
+            result="$2"
+            echo "${name}: ${result}"
+            case "${result}" in
+              success|skipped) ;;
+              *)
+                echo "::error::${name} gate ended as ${result}"
+                failed=1
+                ;;
+            esac
+          }
+          check changes "${{ needs.changes.result }}"
+          check linux "${{ needs.linux.result }}"
+          check windows "${{ needs.windows.result }}"
+          check quality "${{ needs.quality.result }}"
+          check packaging "${{ needs.packaging.result }}"
+          check benchmark "${{ needs.benchmark.result }}"
+          check soak "${{ needs.soak.result }}"
+          exit "${failed}"
 
-  # Both Linux architectures, the same matrix on each. arm64 is a supported platform on the same
-  # terms as x86-64 rather than a platform this happens to work on: an inline function or a
-  # header that only one of the two accepts is a defect for half the people who would link the
-  # library, and a `std::atomic` whose lock-free property differs between them changes a hot
-  # path's cost. Every combination therefore runs twice, once per architecture, and the job name
-  # says which one it ran on.
-  #
-  # Six combinations and not one: a sanitizer is a property of the architecture as much as of the
-  # compiler -- alignment, the atomics a lock-free queue leans on and the timing TSAN judges all
-  # differ between the two -- so "it builds on arm64" is not the same claim as "it builds and
-  # passes on arm64". A separate `test-arm` job was the alternative and it made the second
-  # architecture look like an appendix: it restated checkout, install and build, and it could not
-  # express a matrix at all.
-  test:
-    name: ${{ matrix.toolchain }} / ${{ matrix.mode }} (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
-    needs: [changes]
-    # ccache is configured here rather than in scripts/build.sh: the script stays usable
-    # on a machine that has no ccache, and the cache directory, its ceiling and the two
-    # leniencies it needs are properties of this runner, not of the build.
-    #
-    # The directory sits inside the workspace so the string ccache writes to and the
-    # string the cache step restores are one and the same.
-    env:
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
-      # Relative paths in the manifest and in the debug info, so an entry keeps working
-      # whatever directory the checkout lands in.
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_NOHASHDIR: '1'
-      # The content of the compiler, not its mtime: an image whose gcc was rebuilt must
-      # miss, and a compiler restored from a cache must not pretend it changed.
-      CCACHE_COMPILERCHECK: content
-      # The fetched dependency tree is restored with the mtimes of the machine that
-      # produced it, and the checkout writes fresh ones for its own files. Without this
-      # every unit falls back from the direct lookup to a preprocessor run, which is
-      # still faster than compiling but a third of the win.
-      CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
-      CCACHE_MAXSIZE: 500M
-    strategy:
-      fail-fast: false
-      matrix:
-        # The library is header-only, so a header that only GCC accepts is a
-        # defect for half the users; both compilers run every mode.
-        #
-        # ASAN and UBSAN compose in one binary, which is how the fuzz mode has always
-        # built and what proj.rules allows, so they are one mode: six jobs carry the
-        # same four variants that used to need eight. The tests inside every mode run
-        # in parallel (scripts/build.sh), and TSAN stays on its own because it is the
-        # one sanitizer that cannot be combined with ASAN.
-        #
-        # `arch` is crossed with the other two axes rather than appended to it: the
-        # label picks the runner through the include list below, and every combination
-        # is a leg on both architectures. A sanitizer run is the one that catches an
-        # atomic that stops being lock-free on arm64 or a `char` signedness assumption in
-        # a decoder, so "the same matrix on each" is the claim worth making.
-        toolchain: [gcc, clang]
-        mode: [release, san, tsan]
-        arch: [x86-64, arm64]
-        # An include entry is merged into the combinations whose keys it agrees with, so
-        # this maps the label to its runner without listing twelve legs by hand; adding an
-        # architecture is one more pair here plus one more label above.
-        include:
-          - arch: x86-64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          # util-linux is what `setarch -R` comes from, and TSAN is unusable
-          # without it on current kernels. ccache is what makes the second build of a
-          # commit a link instead of eighty compiles.
-          #
-          # The list is the same on both architectures: the arm64 image answers to the
-          # same package names, which is why the action needed no arm64 branch and why
-          # the arm64 legs need no list of their own.
-          packages: g++ clang cmake make util-linux ccache
-
-      # Both cache keys carry `matrix.arch`, and that is not a detail: an entry holds object
-      # bytes, `runner.os` is `Linux` on both architectures, and a key without the label
-      # would hand an arm64 leg a tree configured by an x86-64 one -- a FetchContent
-      # subbuild records the absolute paths of the machine that produced it, so the restore
-      # would look successful and then refetch.
-
-      # The fetched test dependency is small, but it is fetched over the network on
-      # every run; keeping the source tree of a completed fetch removes that from
-      # the critical path of every mode.
-      #
-      # The mode is part of the key and has to stay there. A FetchContent subbuild
-      # inside `_deps` records absolute paths, so restoring a `release` tree into
-      # `san` makes CMake see a subbuild configured somewhere else and refetch it:
-      # one shared entry would save a download and cost the build.
-      - name: Cache fetched dependencies
-        if: needs.changes.outputs.code == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/${{ matrix.toolchain }}/${{ matrix.mode }}/_deps
-          key: deps-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ matrix.mode }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
-          restore-keys: |
-            deps-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ matrix.mode }}-
-
-      # A warm compiler cache is the difference between a repeat build and a link. Every
-      # mode compiles the same eighty-odd units and a pull request usually changes a
-      # handful, so the entry left behind by the previous commit is almost always still
-      # valid. The key carries the commit and the restore prefix does not, which is what
-      # makes the previous commit's entry the one restored here.
-      #
-      # This step only restores. Writes happen on a push to main, in the step after the
-      # build: a review round therefore costs no cache traffic, and the entry a pull
-      # request restores is always the newest commit that reached main.
-      - name: Restore the compiler cache
-        if: needs.changes.outputs.code == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ccache
-          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ matrix.mode }}-v1-${{ github.sha }}
-          restore-keys: |
-            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ matrix.mode }}-v1-
-
-      - name: Build and test
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          case "${{ matrix.mode }}" in
-            release|san)
-              bash scripts/build.sh --toolchain "${{ matrix.toolchain }}" "${{ matrix.mode }}"
-              ;;
-            tsan)
-              # ThreadSanitizer misreads the address space layout under ASLR on
-              # some kernels and reports races that are not there.
-              setarch "$(uname -m)" -R \
-                bash scripts/build.sh --toolchain "${{ matrix.toolchain }}" tsan
-              ;;
-            *)
-              echo "unknown mode: ${{ matrix.mode }}" >&2
-              exit 2
-              ;;
-          esac
-
-      # The producer side of the cache above: only a push to main writes, so the entry a
-      # pull request restores is the newest commit that reached main for that mode. A
-      # re-run of the same commit finds its key already taken; that is the cache being
-      # right about a key it has, not a failure worth failing the job for.
-      - name: Save the compiler cache
-        if: github.event_name == 'push' && needs.changes.outputs.code == 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ccache
-          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.toolchain }}-${{ matrix.mode }}-v1-${{ github.sha }}
-
-      # The hit rate is the number that decides whether the cache earns its place, so it
-      # is printed on every run instead of living in a dashboard nobody opens. It runs
-      # after a failed build as well: a run that compiled everything is exactly the one
-      # whose numbers are worth reading.
-      - name: Report the compiler cache
-        if: always() && needs.changes.outputs.code == 'true'
-        run: ccache --show-stats || true
-
-  # macOS runs the kqueue reactor, EVFILT_TIMER and the self-pipe wakeup through the
-  # same CMake build helper as Linux. It has no arm/x86 matrix of its own because
-  # macos-15 is pinned (not macos-latest) and Apple clang is the only compiler
-  # that ships with Xcode there.
-  macos:
-    name: macos / clang
-    runs-on: macos-15
-    timeout-minutes: 40
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build and test
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/build.sh --toolchain clang release
-
-  # Solaris is the CI leg for the generic POSIX poll reactor: it is a Unix
-  # system with neither epoll nor kqueue, so DefaultReactor selects PollReactor.
-  # Like FreeBSD it runs the distribution's own image in a VM, which is the
-  # libc, headers and compiler a Solaris user has rather than an Ubuntu
-  # cross-build or a forced compile-time override.
-  windows-msvc:
-    name: windows / msvc (${{ matrix.config }})
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: windows-2022
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        config: [Release]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Configure
-        shell: pwsh
-        run: |
-          cmake -S . -B build/msvc -G "Visual Studio 17 2022" -A x64 `
-            -DCMAKE_BUILD_TYPE=${{ matrix.config }} `
-            -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF `
-            -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF `
-            -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
-      - name: Build core and tests
-        shell: pwsh
-        run: cmake --build build/msvc --config ${{ matrix.config }} --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel
-      - name: Test full gtest suite, platform layer and Windows smoke
-        shell: pwsh
-        run: ctest --test-dir build/msvc -C ${{ matrix.config }} --output-on-failure -E "_NOT_BUILT$"
-
-  windows-mingw:
-    name: windows / mingw (ucrt64)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: windows-2022
-    timeout-minutes: 40
-    defaults:
-      run:
-        shell: msys2 {0}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
-        with:
-          msystem: UCRT64
-          update: false
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ninja
-      - name: Configure
-        run: |
-          cmake -S . -B build/mingw -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF \
-            -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF \
-            -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
-      - name: Build core and tests
-        run: cmake --build build/mingw --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel
-      - name: Test full gtest suite, platform layer and Windows smoke
-        run: ctest --test-dir build/mingw --output-on-failure -E "_NOT_BUILT$"
-
-  windows-cygwin:
-    name: windows / cygwin (poll reactor)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: windows-2022
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
-        with:
-          packages: cmake make gcc-g++ git python3
-          site: https://cygwin.mirror.constant.com/
-      # Cygwin exercises the poll backend; the compiled core archive is already
-      # covered by the native Windows jobs, so this leg uses the header-only form.
-      - name: Configure, build and test (default poll backend)
-        shell: pwsh
-        run: |
-          $ws = & cygpath.exe -u $env:GITHUB_WORKSPACE
-          $cmd = "set -e; cd '$ws'; cmake -S . -B build/cygwin -G 'Unix Makefiles' -DCMAKE_MAKE_PROGRAM=/usr/bin/make -DCMAKE_BUILD_TYPE=Release -DTINYRPC_HEADER_ONLY=ON -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF; cmake --build build/cygwin --target tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel; ctest --test-dir build/cygwin --output-on-failure -E '_NOT_BUILT'"
-          & bash.exe -lc $cmd
-
-  windows-cygwin-iocp:
-    name: windows / cygwin (iocp backend)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: windows-2022
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
-        with:
-          packages: cmake make gcc-g++ git python3
-          site: https://cygwin.mirror.constant.com/
-      # Cygwin IOCP is an explicit opt-in that switches sockets to the native
-      # Winsock layer and runs the server data path on completion ports.
-      - name: Configure, build and test (iocp backend)
-        shell: pwsh
-        run: |
-          $ws = & cygpath.exe -u $env:GITHUB_WORKSPACE
-          $cmd = "set -e; cd '$ws'; cmake -S . -B build/cygwin-iocp -G 'Unix Makefiles' -DCMAKE_MAKE_PROGRAM=/usr/bin/make -DCMAKE_BUILD_TYPE=Release -DTINYRPC_HEADER_ONLY=ON -DTINYRPC_IO_BACKEND=iocp -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF; cmake --build build/cygwin-iocp --target tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke --parallel; ctest --test-dir build/cygwin-iocp --output-on-failure -E '_NOT_BUILT'"
-          & bash.exe -lc $cmd
-
-  solaris:
-    name: solaris / gcc
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build and test in Solaris
-        if: needs.changes.outputs.code == 'true'
-        uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7 # v1
-        with:
-          release: "11.4-gcc"
-          run: |
-            # zlib's upstream CMake also defines an unused shared target with a
-            # GNU version script that Solaris ld cannot consume. Build only the
-            # test executable so the static zlib archive is linked and the
-            # shared libz.so target is never built.
-            cmake -S . -B build/solaris -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DTINYRPC_BUILD_TESTS=ON \
-              -DTINYRPC_BUILD_IDLC=OFF
-            cmake --build build/solaris --target tinyrpc_tests tinyrpc_conformance
-            ctest --test-dir build/solaris --output-on-failure --parallel "$(psrinfo | wc -l)"
-
-  # FreeBSD is the BSD CI representative; macOS is the other kqueue leg. The VM
-  # action runs the distribution's own image, so the libc, headers and clang are
-  # the ones a FreeBSD user has rather than an Ubuntu cross-build.
-  freebsd:
-    name: freebsd / clang
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build and test in FreeBSD
-        if: needs.changes.outputs.code == 'true'
-        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
-        with:
-          usesh: true
-          prepare: |
-            pkg install -y cmake ninja
-          run: |
-            cmake -S . -B build/freebsd -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DTINYRPC_BUILD_TESTS=ON \
-              -DTINYRPC_BUILD_IDLC=OFF
-            cmake --build build/freebsd -j "$(sysctl -n hw.ncpu)"
-            ctest --test-dir build/freebsd --output-on-failure --parallel "$(sysctl -n hw.ncpu)"
-
-  # The two Tier 1 Linux distributions build and run the unit suite only. They do
-  # not carry the analyser toolchain the Ubuntu 24.04 gates are pinned to, and they
-  # are not expected to: what they prove is that the C++17 floor (GCC 8+) and the
-  # packages a user actually installs are enough to compile and test the tree.
-  # The containers are the distribution's own image, so the libstdc++ and CMake the
-  # job uses are the ones that distribution ships instead of a newer host's.
-  ubuntu-22-04:
-    name: ubuntu-22.04 / gcc
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    needs: [changes]
-    container: ubuntu:22.04
-    steps:
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates cmake g++ git make python3
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Configure
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          cmake -S . -B build/distro \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DTINYRPC_BUILD_TESTS=ON \
-            -DTINYRPC_BUILD_IDLC=OFF
-
-      - name: Build
-        if: needs.changes.outputs.code == 'true'
-        run: cmake --build build/distro -j "$(nproc)"
-
-      - name: Test
-        if: needs.changes.outputs.code == 'true'
-        run: ctest --test-dir build/distro --output-on-failure --parallel "$(nproc)"
-
-  centos-stream-9:
-    name: centos-stream-9 / gcc
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    needs: [changes]
-    container: quay.io/centos/centos:stream9
-    steps:
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          dnf install -y --setopt=install_weak_deps=False \
-            ca-certificates cmake gcc-c++ git make python3
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Configure
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          cmake -S . -B build/distro \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DTINYRPC_BUILD_TESTS=ON \
-            -DTINYRPC_BUILD_IDLC=OFF
-
-      - name: Build
-        if: needs.changes.outputs.code == 'true'
-        run: cmake --build build/distro -j "$(nproc)"
-
-      - name: Test
-        if: needs.changes.outputs.code == 'true'
-        run: ctest --test-dir build/distro --output-on-failure --parallel "$(nproc)"
-
-  # The other delivery mode. TINYRPC_HEADER_ONLY inlines what libtinyrpc.a would define,
-  # from the same detail headers, so a change that only compiles one way breaks the other
-  # silently -- and the people who ask for the include tree are the ones who never run the
-  # archive build themselves.
-  #
-  # Only two targets are built, and both are why this is a job rather than a comment. The
-  # link test is two translation units on purpose: a definition that lost its `inline`
-  # links fine inside one unit and only collides in the second. The conformance target
-  # proves the public surface still stands on its own with no archive behind it, which is
-  # exactly the claim the header-only mode makes. Running the rest of the suite here would
-  # compile the same code a second time to test what the matrix already tests.
-  header-only:
-    name: header-only build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          packages: g++ cmake make
-
-      - name: Configure with the header-only switch on
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          cmake -S . -B build/header-only \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DTINYRPC_HEADER_ONLY=ON \
-            -DTINYRPC_BUILD_TESTS=ON \
-            -DTINYRPC_BUILD_IDLC=OFF
-
-      - name: Build the two targets that prove the mode
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          cmake --build build/header-only -j "$(nproc)" \
-            --target tinyrpc_header_only_link tinyrpc_conformance
-
-      - name: Test
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          ctest --test-dir build/header-only --output-on-failure -R 'HeaderOnlyLinkTest'
-          ./build/header-only/tests/tinyrpc_conformance
-
-      # Printed, not judged: a wall clock number that fails a build fails it for reasons
-      # that have nothing to do with the change. What the number is for is the pull request
-      # that moves a body out of a header -- it says whether the move bought anything.
-      - name: Report what each header costs to include
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/compile_cost.sh
-
-  # The entry points are declared in fuzz/CMakeLists.txt, so that is where this reads
-  # them: a new target reaches the matrix by being added to the file that builds it,
-  # with no second list to keep in step. A parse that yields nothing fails here
-  # instead of producing an empty matrix, because an empty matrix is a gate that
-  # quietly checks nothing.
-  fuzz-targets:
-    name: fuzz targets
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      names: ${{ steps.list.outputs.names }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Read the entry points the fuzz tree declares
-        id: list
-        run: |
-          mapfile -t names < <(bash scripts/fuzz.sh --list-targets)
-          if [ "${#names[@]}" -eq 0 ]; then
-            echo "::error::scripts/fuzz.sh --list-targets printed no target"
-            exit 1
-          fi
-          printf 'targets: %s\n' "${names[*]}"
-          joined=$(printf '"%s",' "${names[@]}")
-          echo "names=[${joined%,}]" >>"${GITHUB_OUTPUT}"
-
-  # The engine is honggfuzz, not libFuzzer (issue 39, item 2). libFuzzer lives
-  # inside the Clang runtime, so a libFuzzer job can only ever run under one
-  # compiler; honggfuzz drives an ordinary executable through its ___FILE___
-  # placeholder, which is what makes the fuzz gate part of the same matrix as the
-  # tests. A crash is a saved input, so the script fails on the workspace rather
-  # than on an exit status honggfuzz does not use for that.
-  #
-  # The engine is built from a pinned tag instead of installed from the
-  # distribution: what a finding is judged by should be a property of this
-  # repository, not of whatever the image's mirror happens to carry.
-  #
-  # One job per entry point rather than one job looping over them. Running the loop
-  # concurrently inside a single job would have been one line, but a target is given
-  # four engine threads today, and five targets sharing four cores would each get a
-  # fifth of that: the wall clock would drop while the fuzzing done for every target
-  # dropped with it. A job per target keeps the budget exactly as it was -- four
-  # threads, sixty seconds, one target's worth of CPU -- and pays for it in runner
-  # minutes instead.
-  fuzz:
-    name: fuzz (${{ matrix.toolchain }} / ${{ matrix.target }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    needs: [fuzz-targets, changes]
-    strategy:
-      fail-fast: false
-      matrix:
-        toolchain: [gcc, clang]
-        target: ${{ fromJSON(needs.fuzz-targets.outputs.names) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          # libunwind and bfd are what honggfuzz unwinds and resolves stacks with;
-          # clang is the other compiler it has to wrap.
-          packages: g++ clang cmake make libunwind-dev binutils-dev
-
-      # The same reasoning as the test jobs: the fetched dependency is small, but every
-      # run fetches it again, and the fuzz mode builds the same dependency tree the test
-      # modes do. The key carries the mode so a fuzz entry never restores a tree configured
-      # for something else.
-      - name: Cache fetched dependencies
-        if: needs.changes.outputs.code == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/${{ matrix.toolchain }}/fuzz/_deps
-          key: deps-${{ runner.os }}-${{ matrix.toolchain }}-fuzz-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
-          restore-keys: |
-            deps-${{ runner.os }}-${{ matrix.toolchain }}-fuzz-
-
-      # The engine is cloned from a pinned tag, so the tree is immutable: caching the
-      # clone together with the objects `make` produced for it turns "configure and
-      # compile the whole engine" into "walk an up-to-date tree". The key is the tag
-      # alone, not this repository's commit, because the engine does not change when the
-      # code does -- every branch and every run of it shares one entry.
-      - name: Restore honggfuzz
-        id: honggfuzz
-        if: needs.changes.outputs.code == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .fuzz/honggfuzz
-          key: honggfuzz-${{ runner.os }}-2.6
-
-      - name: Fetch honggfuzz
-        if: needs.changes.outputs.code == 'true' && steps.honggfuzz.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch 2.6 https://github.com/google/honggfuzz .fuzz/honggfuzz
-
-      - name: Build and install honggfuzz
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          # `make` still runs on a cache hit: over an up-to-date tree it is a no-op walk
-          # that costs a second, and skipping it would let a half-written cache stay wrong
-          # with nothing to notice. `install` is what puts the binary and the wrappers in
-          # /usr/local/bin, which is not cached because it is outside the workspace.
-          make -C .fuzz/honggfuzz -j "$(nproc)"
-          sudo make -C .fuzz/honggfuzz install
-          # The wrappers are the part the gate depends on: they add the coverage
-          # feedback, and the build picks one by toolchain.
-          command -v honggfuzz hfuzz-g++ hfuzz-clang++
-
-      - name: Fuzz ${{ matrix.target }}
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/fuzz.sh --toolchain "${{ matrix.toolchain }}" --seconds 60 "${{ matrix.target }}"
-
-  includes:
-    name: include-what-you-use
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          # Both come from the distribution, the way clang-format does: the gate is
-          # the 0.21 release Ubuntu packages, and clang provides the resource
-          # headers IWYU parses against. Nothing is downloaded by the build itself.
-          packages: g++ cmake make clang iwyu
-
-      - name: Check for unused includes
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/build.sh iwyu
-
-  headers:
-    name: standalone headers (${{ matrix.toolchain }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    needs: [changes]
-    strategy:
-      fail-fast: false
-      matrix:
-        # Syntax only on a handful of headers, so both compilers cost seconds
-        # here — and this is the gate where a compiler disagreement shows up
-        # first, because each header is the only include of its unit.
-        toolchain: [gcc, clang]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          # Both compilers: this is the gate where a header one of them refuses
-          # shows up first.
-          packages: g++ clang
-
-      # A consumer includes one header. The unit tests include several in an order
-      # that hides a missing include, so this compiles each public header as the
-      # only include of a translation unit, with the project's warning set.
-      - name: Compile every public header on its own
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/check_headers.sh --toolchain "${{ matrix.toolchain }}"
-
-  # The check set lives in .clang-tidy, next to the count each disabled family
-  # reported when it was excluded. A diagnostic is a failure there, so this job
-  # only has to run the script: no threshold or filter is restated here, and the
-  # rule for which translation units a pull request reaches lives in the script
-  # too, next to the include graph it walks.
-  tidy:
-    name: clang-tidy (${{ matrix.shard }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    needs: [changes]
-    strategy:
-      fail-fast: false
-      matrix:
-        # Two shards, not one: the analysis is most of this job's wall clock, and a
-        # shard is a stable partition of the units the pass would have covered
-        # (--shard keeps cksum(path) % 2 == i-1), so nothing is dropped or checked
-        # twice. Going further would mean a third configure-and-build for two more
-        # minutes saved, which is where the returns stop.
-        shard: ["1/2", "2/2"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The narrowed pass diffs against the base commit of the pull request,
-          # so that commit and the merge it is compared with both have to be here;
-          # the default single commit clone holds neither.
-          fetch-depth: 0
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          # clang-tidy 18, the same major as clang-format: a newer major carries
-          # checks this configuration has never been measured against.
-          packages: g++ cmake make clang-tidy-18
-
-      - name: Cache fetched dependencies
-        if: needs.changes.outputs.code == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/gcc/tidy/_deps
-          key: deps-${{ runner.os }}-tidy-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
-          restore-keys: |
-            deps-${{ runner.os }}-tidy-
-
-      # A pull request is checked on what it reaches: the base commit is in the
-      # clone, so the script picks every translation unit that includes a changed
-      # header, directly or through another header, and returns to the full pass by
-      # itself when the change is to the build definition, the check set or an IDL
-      # document. A push to main takes the full pass, and so does anything whose
-      # base commit is not here -- the narrowing can lose time, never coverage.
-      - name: Run clang-tidy over what this change reaches
-        if: needs.changes.outputs.code == 'true'
+      - name: Publish CI timing summary
+        if: always()
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            TIDY=clang-tidy-18 bash scripts/tidy.sh --changed --base "${BASE_SHA}" \
-              --shard "${{ matrix.shard }}"
-          else
-            TIDY=clang-tidy-18 bash scripts/tidy.sh --shard "${{ matrix.shard }}"
-          fi
+          python3 scripts/ci_metrics.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --report ci-metrics.json
 
-  # Coverage is a gate on the library, not a badge: the two floors in the script
-  # fail the job instead of uploading a number nobody acts on.
-  coverage:
-    name: coverage
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          packages: g++ cmake make gcovr python3
-
-      - name: Cache fetched dependencies
-        if: needs.changes.outputs.code == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/gcc/coverage/_deps
-          key: deps-${{ runner.os }}-coverage-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
-          restore-keys: |
-            deps-${{ runner.os }}-coverage-
-
-      - name: Measure coverage
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/coverage.sh
-
-      # The per-line detail is what makes the floor actionable: the job summary has
-      # the per-file totals, and the annotated report has the uncovered lines. It still
-      # uploads when the measurement failed, which is exactly when the report is wanted,
-      # but not on a change that never ran the measurement.
-      - name: Upload the coverage report
-        if: always() && needs.changes.outputs.code == 'true'
+      - name: Upload the CI timing report
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-report
-          path: |
-            build/gcc/coverage/coverage.txt
-            build/gcc/coverage/coverage.xml
-            build/gcc/coverage/coverage-summary.json
+          name: ci-metrics
+          path: ci-metrics.json
           if-no-files-found: warn
-
-  package:
-    name: installed package
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          packages: g++ cmake make
-
-      # Builds in-tree prove nothing about what gets installed: the export can be
-      # missing its config file, and an INSTALL_INTERFACE can expand to nothing.
-      # This installs into a throwaway prefix and consumes it from another project.
-      - name: Install and consume the package
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/check_package.sh
-
-  # The recipe is the one part of the release surface a consumer uses without ever
-  # reading this repository, so it is built and then consumed here instead of being
-  # trusted. `conan create` alone would only prove the recipe compiles something; the
-  # check script also builds a small consumer against the installed package, which is
-  # what a stranger with a conanfile.txt actually does.
-  #
-  # Conan goes into a throwaway virtualenv rather than the runner's system Python: the
-  # latter is externally managed on 24.04 (pip refuses to install into it), and a venv
-  # also proves the recipe needs nothing beyond `pip install conan`.
-  conan:
-    name: conan package
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          # python3-venv, because Conan goes into a throwaway virtualenv rather
-          # than the runner's externally managed Python.
-          packages: g++ cmake make python3-venv
-
-      - name: Install Conan
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/conan"
-          "$RUNNER_TEMP/conan/bin/pip" install --quiet --upgrade pip
-          # A floor rather than a pin: the recipe is checked against the current 2.x so
-          # that a release does not depend on a Conan version from years ago, and the
-          # major is capped because 3.x is a different client.
-          "$RUNNER_TEMP/conan/bin/pip" install --quiet "conan>=2.4,<3"
-          "$RUNNER_TEMP/conan/bin/conan" --version
-
-      - name: Create the package and consume it
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/check_conan.sh "$RUNNER_TEMP/conan/bin/conan"
-
-  # The vcpkg overlay port is the other packaging recipe a stranger can consume without
-  # reading this repository. It resolves zlib/zstd/lz4/OpenSSL/mbedTLS through vcpkg's
-  # toolchain with TINYRPC_DEPS_USE_SYSTEM=ON, so installing it with both features
-  # exercises the packager shape and the component exports together.
-  #
-  # vcpkg is bootstrapped from a pinned release tag: the tool is part of the gate, not
-  # a property of the runner image, and the commit assertion prevents a moved tag from
-  # silently changing what the job measured.
-  vcpkg:
-    name: vcpkg package
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          # vcpkg's bootstrap and its OpenSSL/mbedTLS ports need the archive tools and
-          # perl; cmake/make plus the compiler are the same toolchain the other package
-          # jobs use.
-          packages: g++ cmake make curl zip unzip tar pkg-config perl
-
-      - name: Install vcpkg
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          git clone --depth 1 --branch 2026.10.16 \
-            https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
-          test "$(git -C "$RUNNER_TEMP/vcpkg" rev-parse HEAD)" = \
-            "9eec002df1cd109f8f104cd966a763daf9751489"
-          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
-          "$RUNNER_TEMP/vcpkg/vcpkg" version
-
-      - name: Create the package and consume it
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/check_vcpkg.sh "$RUNNER_TEMP/vcpkg"
-
-  # TLS is an optional component, and the default matrix builds with it off. That
-  # leaves the whole record layer, the provider registry and the two seams it plugs
-  # into untested on every other job, which is exactly how an optional feature rots.
-  #
-  # Both backends are built here, always: the promise is that turning the switch on
-  # makes every backend available at run time and lets the configuration pick, so a
-  # job carrying only one of them would test a configuration nobody ships. OpenSSL is
-  # built from source into libssl.a (no libssl.so on the host) and mbedTLS is fetched
-  # at a pinned tag; the tests then drive a real unary call through each.
-  # `TINYRPC_DEPS_USE_SYSTEM=ON` produces a different package: nothing is vendored, so the
-  # installed config resolves zlib/zstd/lz4/OpenSSL/mbedTLS through find_dependency. That is
-  # the shape every packager needs — distro packages, Conan ports, vcpkg overlays — and it
-  # cannot be reached by the bundled gate, so it gets its own job rather than a comment
-  # saying it probably works.
-  packaging-system:
-    name: packaging (system deps)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain and libraries
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          # The development packages are the whole point: this job proves the package
-          # consumes libraries the distribution owns instead of fetching its own.
-          # libmbedtls-dev is here for the opposite reason: Ubuntu ships mbedTLS 2.28, which
-          # this backend cannot use (it needs 3.x for TLS 1.3), and the gate asserts that
-          # configure refuses it by name rather than failing later on a missing header.
-          packages: g++ cmake make zlib1g-dev libzstd-dev liblz4-dev libssl-dev libmbedtls-dev
-
-      - name: Build, install and consume against the system libraries
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/check_system_deps.sh
-
-  tls:
-    name: tls (both backends)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    needs: [changes]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: ./.github/actions/setup
-        with:
-          # perl is not decoration here: OpenSSL has no CMake build of its own, so it
-          # is configured through a perl script.
-          packages: g++ cmake make perl util-linux
-
-      # A whole OpenSSL and a whole mbedTLS are the expensive part of this job, so a
-      # re-run should not pay for both again.
-      - name: Cache fetched dependencies
-        if: needs.changes.outputs.code == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/tls/_deps
-          key: deps-${{ runner.os }}-tls-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
-          restore-keys: |
-            deps-${{ runner.os }}-tls-
-
-      - name: Configure
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          cmake -S . -B build/tls \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DTINYRPC_ENABLE_TLS=ON \
-            -DTINYRPC_TLS_BACKENDS=both \
-            -DTINYRPC_BUILD_TESTS=ON \
-            -DTINYRPC_BUILD_BENCHMARK=OFF \
-            -DTINYRPC_BUILD_FUZZ=OFF
-
-      # The default target, not just the test binary: the idl codegen registers its
-      # generated test binaries at configure time, and a build that skips them leaves
-      # placeholder entries ctest counts as failures.
-      - name: Build
-        if: needs.changes.outputs.code == 'true'
-        run: cmake --build build/tls -j "$(nproc)"
-
-      # The full suite, not a filter: a record layer that breaks an unrelated test is a
-      # defect in the record layer, and the plain tests are the cheapest way to notice.
-      - name: Test
-        if: needs.changes.outputs.code == 'true'
-        run: ctest --test-dir build/tls --output-on-failure -j "$(nproc)"
-
-      # A provider that quietly failed to link would turn the end to end test into one
-      # that runs once instead of twice, and nothing else would say so.
-      # The package, not the binary: what a consumer gets is an installed prefix, and the
-      # components only exist there if the export carries them. This runs against the tree
-      # this job already built — OpenSSL is the expensive part and it is not built twice.
-      - name: Install the package and consume both components
-        if: needs.changes.outputs.code == 'true'
-        run: bash scripts/check_components.sh build/tls
-
-      - name: Check both providers are in the binary
-        if: needs.changes.outputs.code == 'true'
-        run: |
-          output=$(./build/tls/tests/tinyrpc_tests \
-            --gtest_filter='TlsRegistryTest.ListsTheProvidersTheBinaryCarries' 2>&1)
-          echo "$output"
-          for provider in openssl mbedtls; do
-            if ! echo "$output" | grep -q "$provider"; then
-              echo "::error::$provider is not linked into the test binary"
-              exit 1
-            fi
-          done

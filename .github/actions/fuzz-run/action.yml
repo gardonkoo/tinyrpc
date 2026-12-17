@@ -1,0 +1,48 @@
+name: Fuzz one target
+description: Restore caches, build honggfuzz and run one fuzz target for a bounded budget.
+
+inputs:
+  toolchain:
+    description: gcc or clang
+    required: true
+  target:
+    description: Fuzz target declared in fuzz/CMakeLists.txt
+    required: true
+  seconds:
+    description: Fuzzing budget in seconds
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Cache fetched dependencies
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build/${{ inputs.toolchain }}/fuzz/_deps
+        key: deps-${{ runner.os }}-${{ inputs.toolchain }}-fuzz-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+        restore-keys: |
+          deps-${{ runner.os }}-${{ inputs.toolchain }}-fuzz-
+
+    - name: Restore honggfuzz
+      id: honggfuzz
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .fuzz/honggfuzz
+        key: honggfuzz-${{ runner.os }}-2.6
+
+    - name: Fetch honggfuzz
+      if: steps.honggfuzz.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        git clone --depth 1 --branch 2.6 https://github.com/google/honggfuzz .fuzz/honggfuzz
+
+    - name: Build and install honggfuzz
+      shell: bash
+      run: |
+        make -C .fuzz/honggfuzz -j "$(nproc)"
+        sudo make -C .fuzz/honggfuzz install
+        command -v honggfuzz hfuzz-g++ hfuzz-clang++
+
+    - name: Fuzz ${{ inputs.target }}
+      shell: bash
+      run: bash scripts/fuzz.sh --toolchain "${{ inputs.toolchain }}" --seconds "${{ inputs.seconds }}" "${{ inputs.target }}"

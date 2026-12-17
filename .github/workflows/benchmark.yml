@@ -5,34 +5,18 @@
 # judged, which is how a new one is added in the same change that measures it, and a
 # benchmark that is no longer measured only shows up in the report.
 #
-# They live in their own workflow because a path filter can only be expressed per
-# workflow, and this is the one job whose input is the library itself: a
-# documentation or CI-only change has nothing to measure, while a change to the
-# headers, the implementation, the benchmark sources or the build files does.
+# They live in their own reusable workflow because the full measurement belongs to
+# the full/nightly CI tier rather than every pull request; ci.yml calls this
+# workflow on full runs, and it remains dispatchable on its own.
 
 name: Benchmark
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    paths:
-      - 'include/**'
-      - 'src/**'
-      - 'bench/**'
-      - 'tests/**'
-      - 'cmake/**'
-      - 'CMakeLists.txt'
-      - 'scripts/build.sh'
-      - '.github/workflows/benchmark.yml'
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   benchmark:

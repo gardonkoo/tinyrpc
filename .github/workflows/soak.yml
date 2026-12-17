@@ -13,10 +13,13 @@
 name: Soak
 
 on:
-  schedule:
-    # 03:17 rather than 03:00: a round number is what every other project picks, and the
-    # queue at :00 is what that costs.
-    - cron: '17 3 * * *'
+  workflow_call:
+    inputs:
+      minutes:
+        description: 'How long to run the suite'
+        required: false
+        type: string
+        default: '10'
   workflow_dispatch:
     inputs:
       minutes:
@@ -26,10 +29,6 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   soak:
@@ -50,17 +49,17 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/gcc/release/_deps
-          key: deps-${{ runner.os }}-gcc-release-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          key: deps-${{ runner.os }}-x86-64-gcc-release-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
           restore-keys: |
-            deps-${{ runner.os }}-gcc-release-
+            deps-${{ runner.os }}-x86-64-gcc-release-
 
       - name: Restore the compiler cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-gcc-release-v1-${{ github.sha }}
+          key: ccache-${{ runner.os }}-x86-64-gcc-release-v1-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-gcc-release-v1-
+            ccache-${{ runner.os }}-x86-64-gcc-release-v1-
 
       - name: Build and run one pass
         env:
@@ -77,7 +76,7 @@ jobs:
       - name: Soak
         run: |
           bash scripts/soak.sh \
-            --minutes "${{ github.event.inputs.minutes || '10' }}" \
+            --minutes "${{ inputs.minutes || github.event.inputs.minutes || '10' }}" \
             --out soak-report
 
       - name: Publish the growth table

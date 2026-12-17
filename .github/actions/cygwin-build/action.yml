@@ -1,0 +1,59 @@
+name: Cygwin build and test
+description: Build the compiled core and run the full Cygwin test suite for one I/O backend, with dependency and ccache caching.
+
+inputs:
+  backend:
+    description: I/O backend to compile in (poll or iocp)
+    required: true
+  build-dir:
+    description: Build directory relative to the workspace
+    required: true
+  ccache-key:
+    description: Stable suffix that keeps one compiler cache per backend
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
+      with:
+        packages: cmake make gcc-g++ git python3 ccache
+        site: https://cygwin.mirror.constant.com/
+
+    - name: Cache fetched dependencies
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.build-dir }}/_deps
+        key: deps-${{ runner.os }}-cygwin-${{ inputs.backend }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+        restore-keys: |
+          deps-${{ runner.os }}-cygwin-${{ inputs.backend }}-
+
+    - name: Restore the compiler cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .ccache
+        key: ccache-${{ runner.os }}-cygwin-${{ inputs.ccache-key }}-v1-${{ github.sha }}
+        restore-keys: |
+          ccache-${{ runner.os }}-cygwin-${{ inputs.ccache-key }}-v1-
+
+    - name: Configure, build and test
+      shell: pwsh
+      run: |
+        $ws = & cygpath.exe -u $env:GITHUB_WORKSPACE
+        $cmd = "set -e; cd '$ws'; export CCACHE_DIR='$ws/.ccache' CCACHE_BASEDIR='$ws' CCACHE_NOHASHDIR=1 CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=include_file_mtime,include_file_ctime CCACHE_MAXSIZE=500M; bash scripts/ci_cygwin.sh --backend '${{ inputs.backend }}' --build-dir '${{ inputs.build-dir }}' --header-only OFF"
+        & bash.exe -lc $cmd
+
+    - name: Save the compiler cache
+      if: github.event_name == 'push'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .ccache
+        key: ccache-${{ runner.os }}-cygwin-${{ inputs.ccache-key }}-v1-${{ github.sha }}
+
+    - name: Report the compiler cache
+      if: always()
+      shell: pwsh
+      run: |
+        $ws = & cygpath.exe -u $env:GITHUB_WORKSPACE
+        & bash.exe -lc "cd '$ws'; ccache --show-stats || true"
