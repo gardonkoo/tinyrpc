@@ -61,7 +61,8 @@ Public, and covered by the versioning rules:
   header-only mode need them and are not stable API.
 - Extension SPI interfaces only when they are explicitly designated as SPI and documented
   with their lifecycle, threading and capability rules; an abstract class or virtual
-  method is not an SPI commitment by itself.
+  method is not an SPI commitment by itself. The supported SPIs and protocol-adapter
+  boundary are listed in [extensibility.md](extensibility.md).
 - The `idlc` command line flags, and the shape of what it generates (header path
   arguments, the names `<Service>Client`, `<Service>`, `<Service>Dispatcher`).
 - Configuration keys documented in [`config_spec.md`](config_spec.md), including their
