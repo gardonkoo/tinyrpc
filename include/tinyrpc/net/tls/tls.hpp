@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "tinyrpc/constants.hpp"
+#include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
@@ -85,7 +86,7 @@ public:
     virtual ~Session() = default;
 
     // The descriptor the reactor watches. Always the socket underneath, never a pipe.
-    virtual int fd() const noexcept = 0;
+    virtual NativeSocket fd() const noexcept = 0;
 
     // Advances the handshake as far as the socket allows. Idempotent once Done or Failed.
     // A backend that needs to write during the handshake leaves those bytes in

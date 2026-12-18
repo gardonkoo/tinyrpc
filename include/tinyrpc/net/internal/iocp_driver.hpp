@@ -186,6 +186,11 @@ inline Expected<void> IocpCompletionDriver::attach(NativeSocket socket,
         ::CreateIoCompletionPort(reinterpret_cast<HANDLE>(socket), loop_->native_handle(),
                                  static_cast<ULONG_PTR>(completion_key), 0);
     if (result == nullptr) {
+        // ERROR_INVALID_PARAMETER means the socket is already associated with a
+        // completion port; CreateIoCompletionPort never moves an existing association.
+        if (::GetLastError() == ERROR_INVALID_PARAMETER) {
+            return ErrorCode::ALREADY_EXISTS;
+        }
         return ErrorCode::SOCKET_IO_ERROR;
     }
     return make_ok();

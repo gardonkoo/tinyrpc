@@ -82,6 +82,12 @@ public:
     // is empty — a partially written record, for instance.
     virtual std::size_t pending_output() const noexcept { return 0; }
 
+    // Whether socket bytes move through a platform I/O hook owned by the driver.
+    // A TLS transport returns true on a completion backend so its provider takes
+    // ciphertext from the driver's completed reads and feeds the driver's write
+    // queue instead of calling Winsock directly.
+    virtual bool uses_driver_socket_io() const noexcept { return false; }
+
     // The application protocol this stream negotiated, or empty when it negotiated none.
     virtual std::string_view negotiated_protocol() const noexcept { return {}; }
 

@@ -64,6 +64,14 @@ public:
 
     virtual IoResult read(Transport& transport, MutableBufferView destination) = 0;
 
+    // Drains bytes the backend has already buffered without starting a new wait. A
+    // connection handed from one handler to another uses this so bytes the kernel already
+    // delivered are not dropped with the old registration. Readiness backends have no
+    // internal read buffer and can reuse the ordinary non-blocking read.
+    virtual IoResult read_buffered(Transport& transport, MutableBufferView destination) {
+        return read(transport, destination);
+    }
+
     virtual IoResult write(Transport& transport, BufferView source) = 0;
 
     virtual IoResult write_scatter(Transport& transport, const BufferView* parts,

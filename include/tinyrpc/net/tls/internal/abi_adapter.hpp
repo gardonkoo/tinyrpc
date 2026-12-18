@@ -2,6 +2,7 @@
 #define TINYRPC_NET_TLS_ABI_ADAPTER_HPP
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -9,6 +10,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/net/tls/internal/provider_abi.h"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -24,7 +26,7 @@ namespace tinyrpc::tls::internal {
 // is a different descriptor in the registry, not a different compile.
 class AbiSession final : public Session {
 public:
-    AbiSession(const tinyrpc_tls_provider_v1* provider, void* handle, int fd)
+    AbiSession(const tinyrpc_tls_provider_v1* provider, void* handle, NativeSocket fd)
         : provider_(provider), handle_(handle), fd_(fd) {}
 
     ~AbiSession() override {
@@ -36,7 +38,7 @@ public:
     AbiSession(const AbiSession&) = delete;
     AbiSession& operator=(const AbiSession&) = delete;
 
-    int fd() const noexcept override { return fd_; }
+    NativeSocket fd() const noexcept override { return fd_; }
 
     HandshakeStatus handshake() override {
         switch (provider_->handshake(handle_)) {
@@ -70,11 +72,8 @@ public:
         return std::string(buffer, written);
     }
 
-    // The one call that depends on the descriptor being newer than v1. A provider built
-    // against the older struct has no field to call, and reading one anyway would be a wild
-    // function pointer, so the version is what decides rather than the pointer being trusted.
     std::string negotiated_alpn() const override {
-        if (provider_->abi_version < 2U || provider_->negotiated_alpn == nullptr) {
+        if (provider_->negotiated_alpn == nullptr) {
             return {};
         }
         char buffer[RPC_TLS_MAX_PROTOCOL_NAME + 1] = {0};
@@ -91,7 +90,7 @@ public:
 private:
     const tinyrpc_tls_provider_v1* provider_;
     void* handle_;
-    int fd_;
+    NativeSocket fd_;
 };
 
 class AbiContext final : public Context {
@@ -117,8 +116,9 @@ public:
         char error[256] = {0};
         // Remembered before the descriptor is handed over: the ABI keeps it inside the
         // session, and `Transport::fd()` has to answer without a call into the backend.
-        const int fd = socket.get();
-        void* session = provider_->session_new(handle_, socket.release(), error, sizeof(error));
+        const NativeSocket fd = socket.get();
+        void* session = provider_->session_new(
+            handle_, static_cast<std::uintptr_t>(socket.release()), error, sizeof(error));
         if (session == nullptr) {
             return nullptr;
         }

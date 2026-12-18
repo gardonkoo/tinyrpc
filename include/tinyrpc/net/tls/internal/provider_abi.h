@@ -20,22 +20,18 @@
  */
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /*
- * ABI versions, and why there are two numbers.
- *
- * Version 2 appended `negotiated_alpn` to the descriptor. Appending is the only shape of
- * change that is safe here: a struct that grew a field at the end reads correctly through a
- * v1 descriptor as long as nobody reads past the fields v1 had, which is why a reader checks
- * `abi_version` before touching anything newer than v1. A build therefore accepts
- * TINYRPC_TLS_ABI_VERSION_MIN .. TINYRPC_TLS_ABI_VERSION and refuses anything outside it,
- * instead of insisting on exact equality and dropping a provider that still works.
+ * ABI version. The provider struct has not been released yet, so it carries a
+ * single schema: version 1. The registry refuses any descriptor with a
+ * different version rather than reading it through a different layout.
  */
-#define TINYRPC_TLS_ABI_VERSION 2u
+#define TINYRPC_TLS_ABI_VERSION 1u
 #define TINYRPC_TLS_ABI_VERSION_MIN 1u
 
 /* Roles and protocol floors as integers, so the ABI does not inherit an enum layout. */
@@ -50,6 +46,7 @@ extern "C" {
 #define TINYRPC_TLS_HANDSHAKE_DONE 1
 #define TINYRPC_TLS_HANDSHAKE_FAILED (-1)
 
+// NOLINTNEXTLINE(modernize-use-using)
 typedef struct tinyrpc_tls_caps_v1 {
     unsigned int tls12;
     unsigned int tls13;
@@ -59,6 +56,7 @@ typedef struct tinyrpc_tls_caps_v1 {
     unsigned int session_reuse;
 } tinyrpc_tls_caps_v1;
 
+// NOLINTNEXTLINE(modernize-use-using)
 typedef struct tinyrpc_tls_config_v1 {
     int role;
     /* PEM paths; NULL or "" means "not configured". */
@@ -86,6 +84,7 @@ typedef struct tinyrpc_tls_config_v1 {
  * the peer closed cleanly, and -1 with errno EAGAIN when there is nothing to hand over yet;
  * write returns >= 0 bytes accepted.
  */
+// NOLINTNEXTLINE(modernize-use-using)
 typedef struct tinyrpc_tls_provider_v1 {
     unsigned int abi_version;
     const char* name;
@@ -94,7 +93,7 @@ typedef struct tinyrpc_tls_provider_v1 {
     void* (*context_new)(const tinyrpc_tls_config_v1* config, char* error, size_t error_len);
     void (*context_free)(void* context);
 
-    void* (*session_new)(void* context, int fd, char* error, size_t error_len);
+    void* (*session_new)(void* context, uintptr_t socket_handle, char* error, size_t error_len);
     void (*session_free)(void* session);
 
     int (*handshake)(void* session);
@@ -106,12 +105,10 @@ typedef struct tinyrpc_tls_provider_v1 {
     size_t (*peer_identity)(void* session, char* out, size_t length);
     void (*shutdown)(void* session);
     /*
-     * ABI version 2. The application protocol ALPN settled on, written into `out` and
+     * The application protocol ALPN settled on, written into `out` and
      * returned as its length; 0 when the handshake is not finished, the peer offered no ALPN,
      * or the two ends agreed on nothing. Empty is a real answer, not an error: a port that
      * serves one protocol does not need the negotiation to have happened.
-     *
-     * NULL on a v1 descriptor. Read it only after checking abi_version.
      */
     size_t (*negotiated_alpn)(void* session, char* out, size_t length);
 } tinyrpc_tls_provider_v1;
@@ -135,6 +132,7 @@ typedef struct tinyrpc_tls_provider_v1 {
  * whose `abi_version` must equal TINYRPC_TLS_ABI_VERSION; a mismatch is refused instead of
  * being read through a struct that may have grown a field.
  */
+// NOLINTNEXTLINE(modernize-use-using, modernize-redundant-void-arg)
 typedef const tinyrpc_tls_provider_v1* (*tinyrpc_tls_entry_v1)(void);
 
 #ifdef __cplusplus

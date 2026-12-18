@@ -64,7 +64,7 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_mbedtls_v1_stub(v
 #error "TLS provider discovery requires GNU weak symbols or MSVC alternatename support"
 #endif
 
-using Entry = const tinyrpc_tls_provider_v1* (*)(void);
+using Entry = const tinyrpc_tls_provider_v1* (*)();
 
 // The only place that knows backend names, and it holds symbols rather than headers: a
 // build that links no TLS archive still compiles this file.

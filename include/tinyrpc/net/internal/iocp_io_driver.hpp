@@ -6,6 +6,7 @@
 #if defined(TINYRPC_IO_IOCP)
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cstddef>
@@ -15,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,7 @@
 #include "tinyrpc/net/internal/iocp_driver.hpp"
 #include "tinyrpc/net/internal/iocp_event_loop.hpp"
 #include "tinyrpc/net/internal/socket_error.hpp"
+#include "tinyrpc/net/internal/tls_socket_io_hook.hpp"
 #include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -77,40 +80,21 @@ public:
     IocpIoDriver& operator=(const IocpIoDriver&) = delete;
 
     IoResult read(Transport& transport, MutableBufferView destination) override {
-        const std::shared_ptr<SocketState> state = find_state(transport.fd());
-        if (!state || !state->registered || state->listener) {
-            return IoResult::status_only(IoStatus::FAILED);
-        }
-        if (state->read_status == ReadStatus::DATA) {
-            const std::size_t available = state->read_bytes - state->read_offset;
-            if (destination.empty()) {
-                return IoResult::success(0);
-            }
-            const std::size_t copied = std::min(available, destination.size());
-            if (copied > 0 && state->read_buffer != nullptr) {
-                std::memcpy(destination.data(),
-                            state->read_buffer->bytes.data() + state->read_offset, copied);
-                state->read_offset += copied;
-            }
-            if (state->read_offset == state->read_bytes) {
-                state->read_status = ReadStatus::NONE;
-                state->read_bytes = 0;
-                state->read_offset = 0;
-                (void)arm_read(state);
-            }
-            return IoResult::success(static_cast<std::ptrdiff_t>(copied));
-        }
-        if (state->read_status == ReadStatus::PEER_CLOSED) {
-            return IoResult::status_only(IoStatus::PEER_CLOSED);
-        }
-        if (state->read_status == ReadStatus::FAILED) {
-            return IoResult::status_only(IoStatus::FAILED);
-        }
-        (void)arm_read(state);
-        return IoResult::status_only(IoStatus::WOULD_BLOCK);
+        return read_impl(transport, destination, true);
+    }
+
+    // A handler that receives a socket another handler registered (ProtocolMux -> HttpServer
+    // or Http2Server) can be dispatched for a completion whose bytes are already in the old
+    // SocketState. Drain those bytes without arming a fresh WSARecv: remove() is about to
+    // cancel pending requests, and starting one here would risk losing its completion.
+    IoResult read_buffered(Transport& transport, MutableBufferView destination) override {
+        return read_impl(transport, destination, false);
     }
 
     IoResult write(Transport& transport, BufferView source) override {
+        if (transport.uses_driver_socket_io()) {
+            return write_tls_transport(transport, source);
+        }
         if (source.empty()) {
             return IoResult::success(0);
         }
@@ -121,6 +105,9 @@ public:
                            std::size_t count) override {
         if (parts == nullptr && count != 0) {
             return IoResult::status_only(IoStatus::FAILED);
+        }
+        if (transport.uses_driver_socket_io()) {
+            return write_scatter_tls_transport(transport, parts, count);
         }
         std::size_t total = 0;
         for (std::size_t index = 0; index < count; ++index) {
@@ -160,7 +147,18 @@ public:
         }
         const Expected<void> attached = completion_.attach(fd, IOCP_SOCKET_COMPLETION_KEY);
         if (!attached.has_value()) {
-            return attached;
+            // A descriptor handed over between handlers (ProtocolMux -> HttpServer or
+            // Http2Server) is removed and re-added while the socket stays open. Its
+            // completion-port association survives remove(), and CreateIoCompletionPort
+            // refuses to attach the same socket twice. Re-registering it under a fresh
+            // state is enough: completions still arrive on this port.
+            const bool already_attached = attached.error() == ErrorCode::ALREADY_EXISTS &&
+                                          attached_sockets_.find(fd) != attached_sockets_.end();
+            if (!already_attached) {
+                return attached;
+            }
+        } else {
+            attached_sockets_.insert(fd);
         }
         auto state = std::make_shared<SocketState>();
         state->fd = fd;
@@ -357,6 +355,186 @@ private:
             return nullptr;
         }
         return iterator->second;
+    }
+
+    struct TlsHookContext {
+        IocpIoDriver* driver = nullptr;
+        SocketState* state = nullptr;
+    };
+
+    static std::ptrdiff_t tls_hook_recv(void* context, std::uint8_t* destination,
+                                        std::size_t capacity) noexcept {
+        auto* hook = static_cast<TlsHookContext*>(context);
+        SocketState& state = *hook->state;
+        if (state.read_status == ReadStatus::DATA) {
+            const std::size_t available = state.read_bytes - state.read_offset;
+            const std::size_t copied = std::min(available, capacity);
+            if (copied > 0 && state.read_buffer != nullptr) {
+                std::memcpy(destination, state.read_buffer->bytes.data() + state.read_offset,
+                            copied);
+                state.read_offset += copied;
+            }
+            if (state.read_offset == state.read_bytes) {
+                state.read_status = ReadStatus::NONE;
+                state.read_bytes = 0;
+                state.read_offset = 0;
+            }
+            return static_cast<std::ptrdiff_t>(copied);
+        }
+        if (state.read_status == ReadStatus::PEER_CLOSED) {
+            return 0;
+        }
+        if (state.read_status == ReadStatus::FAILED) {
+            errno = ECONNRESET;
+            return -1;
+        }
+        errno = EAGAIN;
+        return -1;
+    }
+
+    static std::ptrdiff_t tls_hook_send(void* context, const std::uint8_t* source,
+                                        std::size_t length) noexcept {
+        auto* hook = static_cast<TlsHookContext*>(context);
+        if (length == 0) {
+            return 0;
+        }
+        const BufferView view(source, length);
+        const IoResult sent = hook->driver->append_write(hook->state->fd, &view, 1, length);
+        if (sent.ok()) {
+            return sent.bytes;
+        }
+        if (sent.would_block()) {
+            errno = EAGAIN;
+            return -1;
+        }
+        errno = EIO;
+        return -1;
+    }
+
+    static IoResult classify_transport_errno() noexcept {
+        const int code = errno;
+        if (code == EINTR) {
+            return IoResult::status_only(IoStatus::INTERRUPTED);
+        }
+        if (code == EAGAIN || code == EWOULDBLOCK || code == EINPROGRESS) {
+            return IoResult::status_only(IoStatus::WOULD_BLOCK);
+        }
+        if (code == ECONNRESET || code == ECONNABORTED || code == EPIPE || code == ENOTCONN) {
+            return IoResult::status_only(IoStatus::PEER_CLOSED);
+        }
+        return IoResult::status_only(IoStatus::FAILED);
+    }
+
+    static IoResult classify_transport_write(std::ptrdiff_t accepted) noexcept {
+        if (accepted > 0) {
+            return IoResult::success(accepted);
+        }
+        if (accepted == 0) {
+            if (errno == EINTR) {
+                return IoResult::status_only(IoStatus::INTERRUPTED);
+            }
+            return IoResult::success(0);
+        }
+        return classify_transport_errno();
+    }
+
+    IoResult read_tls_transport(Transport& transport, const std::shared_ptr<SocketState>& state,
+                                MutableBufferView destination, bool arm_when_empty) {
+        if (arm_when_empty && state->read_status == ReadStatus::NONE && !state->read_pending) {
+            const Expected<void> armed = arm_read(state);
+            if (!armed.has_value()) {
+                return IoResult::status_only(IoStatus::FAILED);
+            }
+        }
+        TlsHookContext context{this, state.get()};
+        const TlsSocketIoHook hook{static_cast<std::uintptr_t>(state->fd), &tls_hook_recv,
+                                   &tls_hook_send, &context};
+        const TlsSocketIoHookScope scope(hook);
+        errno = 0;
+        const std::ptrdiff_t received = transport.read(destination);
+        if (received > 0) {
+            return IoResult::success(received);
+        }
+        if (received == 0) {
+            return IoResult::status_only(IoStatus::PEER_CLOSED);
+        }
+        return classify_transport_errno();
+    }
+
+    IoResult read_impl(Transport& transport, MutableBufferView destination, bool arm_when_empty) {
+        const std::shared_ptr<SocketState> state = find_state(transport.fd());
+        if (!state || !state->registered || state->listener) {
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        if (transport.uses_driver_socket_io()) {
+            return read_tls_transport(transport, state, destination, arm_when_empty);
+        }
+        if (state->read_status == ReadStatus::DATA) {
+            const std::size_t available = state->read_bytes - state->read_offset;
+            if (destination.empty()) {
+                return IoResult::success(0);
+            }
+            const std::size_t copied = std::min(available, destination.size());
+            if (copied > 0 && state->read_buffer != nullptr) {
+                std::memcpy(destination.data(),
+                            state->read_buffer->bytes.data() + state->read_offset, copied);
+                state->read_offset += copied;
+            }
+            if (state->read_offset == state->read_bytes) {
+                state->read_status = ReadStatus::NONE;
+                state->read_bytes = 0;
+                state->read_offset = 0;
+                if (arm_when_empty) {
+                    (void)arm_read(state);
+                }
+            }
+            return IoResult::success(static_cast<std::ptrdiff_t>(copied));
+        }
+        if (state->read_status == ReadStatus::PEER_CLOSED) {
+            return IoResult::status_only(IoStatus::PEER_CLOSED);
+        }
+        if (state->read_status == ReadStatus::FAILED) {
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        if (arm_when_empty) {
+            (void)arm_read(state);
+        }
+        return IoResult::status_only(IoStatus::WOULD_BLOCK);
+    }
+
+    IoResult write_tls_transport(Transport& transport, BufferView source) {
+        const std::shared_ptr<SocketState> state = find_state(transport.fd());
+        if (!state || !state->registered || state->listener) {
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        if (state->write_error) {
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        TlsHookContext context{this, state.get()};
+        const TlsSocketIoHook hook{static_cast<std::uintptr_t>(state->fd), &tls_hook_recv,
+                                   &tls_hook_send, &context};
+        const TlsSocketIoHookScope scope(hook);
+        errno = 0;
+        const std::ptrdiff_t accepted = transport.write(source);
+        return classify_transport_write(accepted);
+    }
+
+    IoResult write_scatter_tls_transport(Transport& transport, const BufferView* parts,
+                                         std::size_t count) {
+        const std::shared_ptr<SocketState> state = find_state(transport.fd());
+        if (!state || !state->registered || state->listener) {
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        if (state->write_error) {
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        TlsHookContext context{this, state.get()};
+        const TlsSocketIoHook hook{static_cast<std::uintptr_t>(state->fd), &tls_hook_recv,
+                                   &tls_hook_send, &context};
+        const TlsSocketIoHookScope scope(hook);
+        errno = 0;
+        const std::ptrdiff_t accepted = transport.write_scatter(parts, count);
+        return classify_transport_write(accepted);
     }
 
     static std::size_t queued_write_bytes(const SocketState& state) noexcept {
@@ -728,6 +906,10 @@ private:
     IocpEventLoop* loop_ = nullptr;
     IocpCompletionDriver completion_;
     std::unordered_map<NativeSocket, std::shared_ptr<SocketState>> sockets_;
+    // Descriptors this driver has associated with its completion port. Entries stay
+    // after remove() because the socket may still be open and handed to another handler;
+    // a descriptor reused by a new socket is attached again successfully and overwrites it.
+    std::unordered_set<NativeSocket> attached_sockets_;
     std::unordered_map<EventHandler*, TimerState> timers_;
 };
 
