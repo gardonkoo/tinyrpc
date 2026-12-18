@@ -17,7 +17,7 @@ runs:
   steps:
     - uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
       with:
-        packages: cmake make gcc-g++ git python3 ccache
+        packages: cmake make gcc-g++ git python3 ccache perl
         site: https://cygwin.mirror.constant.com/
 
     - name: Cache fetched dependencies

@@ -28,27 +28,39 @@ jobs:
     name: installed package
     if: inputs.code
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make
+          packages: g++ cmake make perl
       - name: Install and consume the package
         run: bash scripts/check_package.sh
 
   conan:
-    name: conan package
+    name: conan (${{ matrix.header-only }}, ${{ matrix.compression }}, ${{ matrix.tls }})
     if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { header-only: "False", compression: "False", tls: "False" }
+          - { header-only: "False", compression: "False", tls: "True" }
+          - { header-only: "False", compression: "True", tls: "False" }
+          - { header-only: "False", compression: "True", tls: "True" }
+          - { header-only: "True", compression: "False", tls: "False" }
+          - { header-only: "True", compression: "False", tls: "True" }
+          - { header-only: "True", compression: "True", tls: "False" }
+          - { header-only: "True", compression: "True", tls: "True" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make python3-venv
+          packages: g++ cmake make python3-venv perl
       - name: Install Conan
         run: |
           python3 -m venv "$RUNNER_TEMP/conan"
@@ -56,13 +68,68 @@ jobs:
           "$RUNNER_TEMP/conan/bin/pip" install --quiet "conan>=2.4,<3"
           "$RUNNER_TEMP/conan/bin/conan" --version
       - name: Create the package and consume it
-        run: bash scripts/check_conan.sh "$RUNNER_TEMP/conan/bin/conan"
+        run: |
+          bash scripts/check_conan.sh "$RUNNER_TEMP/conan/bin/conan" \
+            --header-only "${{ matrix.header-only }}" \
+            --compression "${{ matrix.compression }}" \
+            --tls "${{ matrix.tls }}"
+
+  conan-windows:
+    name: windows conan (${{ matrix.header-only }}, ${{ matrix.compression }}, ${{ matrix.tls }})
+    if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
+    runs-on: windows-2022
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { header-only: "False", compression: "False", tls: "False" }
+          - { header-only: "False", compression: "False", tls: "True" }
+          - { header-only: "False", compression: "True", tls: "False" }
+          - { header-only: "False", compression: "True", tls: "True" }
+          - { header-only: "True", compression: "False", tls: "False" }
+          - { header-only: "True", compression: "False", tls: "True" }
+          - { header-only: "True", compression: "True", tls: "False" }
+          - { header-only: "True", compression: "True", tls: "True" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check Perl for building OpenSSL
+        shell: pwsh
+        run: perl --version
+      - name: Install Conan
+        shell: bash
+        run: |
+          temp_dir="$(cygpath -u "$RUNNER_TEMP")"
+          python -m venv "${temp_dir}/conan"
+          "${temp_dir}/conan/Scripts/python.exe" -m pip install --quiet --upgrade pip
+          "${temp_dir}/conan/Scripts/python.exe" -m pip install --quiet "conan>=2.4,<3"
+          "${temp_dir}/conan/Scripts/conan.exe" --version
+      - name: Create the package and consume it
+        shell: bash
+        run: |
+          temp_dir="$(cygpath -u "$RUNNER_TEMP")"
+          bash scripts/check_conan.sh "${temp_dir}/conan/Scripts/conan.exe" \
+            --header-only "${{ matrix.header-only }}" \
+            --compression "${{ matrix.compression }}" \
+            --tls "${{ matrix.tls }}"
 
   vcpkg:
-    name: vcpkg package
+    name: vcpkg (${{ matrix.name }})
     if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: default, kind: default, header-only: "False", compression: "True", tls: "True" }
+          - { name: "False/False/False", kind: explicit, header-only: "False", compression: "False", tls: "False" }
+          - { name: "False/False/True", kind: explicit, header-only: "False", compression: "False", tls: "True" }
+          - { name: "False/True/False", kind: explicit, header-only: "False", compression: "True", tls: "False" }
+          - { name: "True/False/False", kind: explicit, header-only: "True", compression: "False", tls: "False" }
+          - { name: "True/False/True", kind: explicit, header-only: "True", compression: "False", tls: "True" }
+          - { name: "True/True/False", kind: explicit, header-only: "True", compression: "True", tls: "False" }
+          - { name: "True/True/True", kind: explicit, header-only: "True", compression: "True", tls: "True" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
@@ -78,7 +145,60 @@ jobs:
           "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
           "$RUNNER_TEMP/vcpkg/vcpkg" version
       - name: Create the package and consume it
-        run: bash scripts/check_vcpkg.sh "$RUNNER_TEMP/vcpkg"
+        run: |
+          if [ "${{ matrix.kind }}" = "default" ]; then
+            bash scripts/check_vcpkg.sh "$RUNNER_TEMP/vcpkg" --default-features
+          else
+            bash scripts/check_vcpkg.sh "$RUNNER_TEMP/vcpkg" \
+              --header-only "${{ matrix.header-only }}" \
+              --compression "${{ matrix.compression }}" \
+              --tls "${{ matrix.tls }}"
+          fi
+
+  vcpkg-windows:
+    name: windows vcpkg (${{ matrix.name }})
+    if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      VCPKG_TARGET_TRIPLET: x64-windows
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: default, kind: default, header-only: "False", compression: "True", tls: "True" }
+          - { name: "False/False/False", kind: explicit, header-only: "False", compression: "False", tls: "False" }
+          - { name: "False/False/True", kind: explicit, header-only: "False", compression: "False", tls: "True" }
+          - { name: "False/True/False", kind: explicit, header-only: "False", compression: "True", tls: "False" }
+          - { name: "True/False/False", kind: explicit, header-only: "True", compression: "False", tls: "False" }
+          - { name: "True/False/True", kind: explicit, header-only: "True", compression: "False", tls: "True" }
+          - { name: "True/True/False", kind: explicit, header-only: "True", compression: "True", tls: "False" }
+          - { name: "True/True/True", kind: explicit, header-only: "True", compression: "True", tls: "True" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install vcpkg
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch 2026.10.16 `
+            https://github.com/microsoft/vcpkg.git "$env:RUNNER_TEMP/vcpkg"
+          if ((git -C "$env:RUNNER_TEMP/vcpkg" rev-parse HEAD) -ne "9eec002df1cd109f8f104cd966a763daf9751489") {
+            throw "unexpected vcpkg checkout"
+          }
+          & "$env:RUNNER_TEMP/vcpkg/bootstrap-vcpkg.bat" -disableMetrics
+          & "$env:RUNNER_TEMP/vcpkg/vcpkg.exe" version
+      - name: Create the package and consume it
+        shell: bash
+        run: |
+          temp_dir="$(cygpath -u "$RUNNER_TEMP")"
+          vcpkg_root="${temp_dir}/vcpkg"
+          if [ "${{ matrix.kind }}" = "default" ]; then
+            bash scripts/check_vcpkg.sh "${vcpkg_root}" --default-features
+          else
+            bash scripts/check_vcpkg.sh "${vcpkg_root}" \
+              --header-only "${{ matrix.header-only }}" \
+              --compression "${{ matrix.compression }}" \
+              --tls "${{ matrix.tls }}"
+          fi
 
   packaging-system:
     name: packaging (system deps)
@@ -90,15 +210,33 @@ jobs:
       - name: Install toolchain and libraries
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make zlib1g-dev libzstd-dev liblz4-dev libssl-dev libmbedtls-dev
+          packages: g++ cmake make zlib1g-dev libzstd-dev liblz4-dev libssl-dev
+      - name: Install mbedTLS 3 for the system-dependency build
+        run: |
+          version=3.5.2
+          archive="/tmp/mbedtls-${version}.tar.gz"
+          curl -fsSL -o "${archive}" \
+            "https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/v${version}"
+          echo "35890edf1a2c7a7e29eac3118d43302c3e1173e0df0ebaf5db56126dabe5bb05  ${archive}" |
+            sha256sum -c -
+          tar -xzf "${archive}" -C /tmp
+          cmake -S "/tmp/mbedtls-${version}" -B /tmp/mbedtls-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF \
+            -DUSE_SHARED_MBEDTLS_LIBRARY=ON -DUSE_STATIC_MBEDTLS_LIBRARY=OFF
+          cmake --build /tmp/mbedtls-build -j "$(nproc)"
+          sudo cmake --install /tmp/mbedtls-build
+          sudo ldconfig
       - name: Build, install and consume against the system libraries
         run: bash scripts/check_system_deps.sh
 
   tls:
-    name: tls (both backends)
+    name: tls and compression (all providers)
     if: inputs.code && (inputs.tier == 'full' || inputs.tls_compress)
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
@@ -116,8 +254,8 @@ jobs:
         run: |
           cmake -S . -B build/tls \
             -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_ENABLE_COMPRESSION=ON \
             -DTINYRPC_ENABLE_TLS=ON \
-            -DTINYRPC_TLS_BACKENDS=both \
             -DTINYRPC_BUILD_TESTS=ON \
             -DTINYRPC_BUILD_BENCHMARK=OFF \
             -DTINYRPC_BUILD_FUZZ=OFF
@@ -127,14 +265,5 @@ jobs:
         run: ctest --test-dir build/tls --output-on-failure -j "$(nproc)"
       - name: Install the package and consume both components
         run: bash scripts/check_components.sh build/tls
-      - name: Check both providers are in the binary
-        run: |
-          output=$(./build/tls/tests/tinyrpc_tests \
-            --gtest_filter='TlsRegistryTest.ListsTheProvidersTheBinaryCarries' 2>&1)
-          echo "$output"
-          for provider in openssl mbedtls; do
-            if ! echo "$output" | grep -q "$provider"; then
-              echo "::error::$provider is not linked into the test binary"
-              exit 1
-            fi
-          done
+      - name: Check compression and TLS providers are in the binary
+        run: bash scripts/check_providers.sh ./build/tls/tests/tinyrpc_tests

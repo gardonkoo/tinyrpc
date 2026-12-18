@@ -149,6 +149,7 @@ if [ "${MODE}" = "release" ] || [ "${MODE}" = "asan" ] || [ "${MODE}" = "san" ] 
     # failing test's output whole even when the run is concurrent — so every mode
     # takes all cores instead of leaving the slowest ones serial.
     ctest --test-dir "${BUILD_DIR}" --output-on-failure --parallel "${cpu_count}"
+    bash "${PROJECT_DIR}/scripts/check_providers.sh" "${BUILD_DIR}/tests/tinyrpc_tests"
 fi
 
 # The bench mode runs its binaries by default so a developer gets numbers from one command.
