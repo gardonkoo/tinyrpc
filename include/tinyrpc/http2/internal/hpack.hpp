@@ -371,9 +371,14 @@ public:
                 }
                 continue;
             }
-            if ((first & 0x20U) != 0) {
+            if ((first & 0xE0U) == 0x20U) {
                 // Dynamic table size update: the peer is telling us how much of the table
-                // it will use from here on.
+                // it will use from here on. RFC 7541 section 6.3 gives this representation
+                // the `001xxxxx` prefix, so the whole top three bits have to be compared:
+                // testing bit 5 alone also matches `01xxxxxx`, which is a literal with
+                // incremental indexing whose six bit name index happens to be 32 or more.
+                // grpc-go sends `user-agent` (static index 58) as 0x7a and used to be
+                // decoded as a resize, after which the rest of the block fell out of sync.
                 const auto size = detail::decode_integer(block, offset, 5);
                 if (!size.has_value()) {
                     return size.error();

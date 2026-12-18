@@ -449,6 +449,13 @@ numbers themselves are written down once, in
 
 ### Fixed
 
+- HTTP/2 header blocks from real gRPC clients decode again. The HPACK decoder treated any
+  byte with bit 5 set as a dynamic table size update, so a literal field that indexed a name
+  above 31 -- grpc-go sends `user-agent` as `0x7a` -- was read as a resize and the rest of
+  the block fell out of sync, ending in `GOAWAY COMPRESSION_ERROR`. Only the `001xxxxx`
+  prefix counts as a size update now, with fixtures covering all four representations on
+  both sides of index 32.
+
 - Windows and Cygwin TLS/compression packaging now works end to end: TLS sockets use
   `NativeSocket`/Winsock error mapping and `ProtocolMux` drains driver-buffered bytes
   before switching protocols so ALPN h2 survives the handoff on IOCP. CI covers
