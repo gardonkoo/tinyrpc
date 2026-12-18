@@ -72,6 +72,15 @@ public:
         // them open until the peer closes them, which is what a test wants and a deployment
         // behind a load balancer with its own idle timeout can afford.
         std::uint32_t idle_timeout_ms = HTTP2_IDLE_TIMEOUT_SECONDS * 1000U;
+        // The flow-control windows this endpoint grants its peer: what one stream may have
+        // in flight, which SETTINGS advertises as SETTINGS_INITIAL_WINDOW_SIZE, and the
+        // window of the connection as a whole, for which SETTINGS has no field. Both are
+        // 65535 unless changed here. A test shrinks one of them so a single DATA frame is
+        // already past what was granted, whatever a read happens to return at once.
+        std::uint32_t initial_stream_window_size =
+            ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::uint32_t connection_window_size =
+            ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
     };
 
     explicit Http2Server(Reactor& reactor) : Http2Server(reactor, Options{}) {}
@@ -369,6 +378,8 @@ private:
         std::vector<std::pair<std::string, std::string>> metadata;
         std::vector<std::pair<std::string, std::string>> trailers;
         std::int64_t send_window = ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::int64_t recv_window = ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::uint32_t pending_recv_credit = 0;
         bool headers_done = false;
         bool remote_closed = false;
         bool trailers_sent = false;
@@ -380,11 +391,16 @@ private:
     class H2Connection : public EventHandler {
     public:
         H2Connection(Http2Server& server, std::uint64_t id, std::unique_ptr<Transport> transport)
-            : server_(server), id_(id), transport_(std::move(transport)) {
+            : server_(server),
+              id_(id),
+              transport_(std::move(transport)),
+              connection_recv_window_(
+                  static_cast<std::int64_t>(server.options_.connection_window_size)) {
             TINYRPC_LOG_DEBUG("http2 connection id=%llu accepted",
                               static_cast<unsigned long long>(id_));
             // Sent before the preface arrives: a server may, and it saves a round trip.
-            outgoing_ = ::tinyrpc::http2::internal::make_server_settings_frame();
+            outgoing_ = ::tinyrpc::http2::internal::make_server_settings_frame(
+                server_.options_.initial_stream_window_size);
             last_activity_ms_ = steady_now_ms();
         }
 
@@ -446,6 +462,7 @@ private:
             if (!process_frames()) {
                 return false;
             }
+            return_receive_credit();
             if (!flush()) {
                 close();
                 return false;
@@ -483,6 +500,7 @@ private:
             if (!process_frames()) {
                 return false;
             }
+            return_receive_credit();
             if (!flush()) {
                 close();
                 return false;
@@ -565,6 +583,19 @@ private:
             if (!server_.driver_.modify(fd(), EventMask::READABLE | EventMask::EDGE).has_value()) {
                 close();
             }
+        }
+
+        // Adds a signed window delta, refusing to grow a window past 2^31-1. A negative
+        // window is legal after SETTINGS_INITIAL_WINDOW_SIZE drops, so only the upper
+        // protocol bound is rejected here.
+        static bool add_window(std::int64_t& window, std::int64_t delta) {
+            const auto maximum =
+                static_cast<std::int64_t>(::tinyrpc::http2::internal::MAX_WINDOW_SIZE);
+            if (delta > 0 && window > maximum - delta) {
+                return false;
+            }
+            window += delta;
+            return true;
         }
 
         // GOAWAY then close: the peer learns why instead of seeing a bare EOF.
@@ -693,11 +724,16 @@ private:
                                        "invalid SETTINGS");
             }
             if (peer_.initial_window_size != previous) {
-                // RFC 9113 section 6.9.2: the change applies to every open stream.
+                // RFC 9113 section 6.9.2: the change applies to every open stream. A
+                // decreased initial window may leave a stream window negative, but a
+                // window pushed above 2^31-1 is a connection flow-control error.
                 const auto delta = static_cast<std::int64_t>(peer_.initial_window_size) -
                                    static_cast<std::int64_t>(previous);
                 for (auto& entry : streams_) {
-                    entry.second.send_window += delta;
+                    if (!add_window(entry.second.send_window, delta)) {
+                        return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
+                                               "SETTINGS initial window exceeds the maximum");
+                    }
                 }
             }
             // The peer's HEADER_TABLE_SIZE bounds the encoder, and this encoder keeps no
@@ -731,7 +767,10 @@ private:
             }
             const std::int64_t delta = increment.value();
             if (frame.stream_id == 0) {
-                connection_window_ += delta;
+                if (!add_window(connection_window_, delta)) {
+                    return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
+                                           "connection window exceeds the maximum");
+                }
                 // Collect first: a stream that finishes here is erased, and erasing while
                 // iterating the map would invalidate the loop.
                 std::vector<std::uint32_t> waiting;
@@ -749,7 +788,13 @@ private:
             }
             const auto found = streams_.find(frame.stream_id);
             if (found != streams_.end()) {
-                found->second.send_window += delta;
+                if (!add_window(found->second.send_window, delta)) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
+                        frame.stream_id, ::tinyrpc::http2::internal::FrameError::FlowControl);
+                    erase_stream(frame.stream_id);
+                    return true;
+                }
                 flush_stream(found->first, found->second);
                 return true;
             }
@@ -889,6 +934,7 @@ private:
             Stream& stream = streams_[stream_id];
             if (created) {
                 server_.open_streams_.fetch_add(1, std::memory_order_acq_rel);
+                stream.recv_window = server_.options_.initial_stream_window_size;
             }
             stream.path = head.value().path;
             stream.metadata = head.value().metadata;
@@ -944,6 +990,20 @@ private:
                 erase_stream(frame.stream_id);
                 return true;
             }
+            const auto data_size = static_cast<std::int64_t>(payload.size());
+            if (data_size > stream.recv_window) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
+                                       "DATA exceeds the stream receive window");
+            }
+            if (data_size > connection_recv_window_) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
+                                       "DATA exceeds the connection receive window");
+            }
+            stream.recv_window -= data_size;
+            connection_recv_window_ -= data_size;
+            const auto credit = static_cast<std::uint32_t>(payload.size());
+            stream.pending_recv_credit += credit;
+            pending_connection_credit_ += credit;
             if (stream.body.size() + payload.size() > HTTP2_MAX_STREAM_BODY_SIZE) {
                 server_.errors_.fetch_add(1, std::memory_order_relaxed);
                 outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
@@ -952,14 +1012,6 @@ private:
                 return true;
             }
             stream.body.append(payload.as_string_view());
-            // Return the window we just consumed on both levels, so a peer can send a body
-            // larger than the 64 KiB it starts with.
-            if (!payload.empty()) {
-                outgoing_ += ::tinyrpc::http2::internal::make_window_update(
-                    frame.stream_id, static_cast<std::uint32_t>(payload.size()));
-                outgoing_ += ::tinyrpc::http2::internal::make_window_update(
-                    0, static_cast<std::uint32_t>(payload.size()));
-            }
             // Once the five byte prefix is in, the message's size is known. A message above the
             // limit is refused here with a gRPC status rather than reset, and rather than after
             // the stream has buffered the extra bytes its own, larger, budget allows: the peer
@@ -1103,6 +1155,29 @@ private:
             erase_stream(stream_id);
         }
 
+        // DATA consumes the receive window as it arrives. Credit is handed back only after
+        // the current input batch has been parsed, so a burst cannot spend credit it has
+        // not been granted yet; after acceptance, returning the credit lets a body larger
+        // than the initial window continue across reads.
+        void return_receive_credit() {
+            if (pending_connection_credit_ > 0) {
+                outgoing_ +=
+                    ::tinyrpc::http2::internal::make_window_update(0, pending_connection_credit_);
+                connection_recv_window_ += pending_connection_credit_;
+                pending_connection_credit_ = 0;
+            }
+            for (auto& entry : streams_) {
+                Stream& stream = entry.second;
+                if (stream.pending_recv_credit == 0) {
+                    continue;
+                }
+                outgoing_ += ::tinyrpc::http2::internal::make_window_update(
+                    entry.first, stream.pending_recv_credit);
+                stream.recv_window += stream.pending_recv_credit;
+                stream.pending_recv_credit = 0;
+            }
+        }
+
         // Sends as much of a stream's pending DATA as both windows allow, then the trailers
         // once it is all out. Called when a reply is produced and again on every
         // WINDOW_UPDATE that could unblock it.
@@ -1123,7 +1198,7 @@ private:
                 stream.send_window -= allowed;
                 connection_window_ -= allowed;
             }
-            if (stream.trailers_sent) {
+            if (stream.trailers_sent || stream.trailers.empty()) {
                 return;
             }
             stream.trailers_sent = true;
@@ -1149,6 +1224,9 @@ private:
         std::uint32_t last_peer_stream_ = 0;
         std::uint64_t last_activity_ms_ = 0;
         std::int64_t connection_window_ = ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::int64_t connection_recv_window_ =
+            ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::uint32_t pending_connection_credit_ = 0;
         ::tinyrpc::http2::internal::PeerSettings peer_;
         ::tinyrpc::http2::internal::HpackDecoder decoder_;
         ::tinyrpc::http2::internal::HpackEncoder encoder_;

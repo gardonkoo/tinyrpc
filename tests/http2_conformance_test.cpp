@@ -198,6 +198,64 @@ public:
         return write_raw(frame);
     }
 
+    // Sends a request body inside the server's flow-control window, reading its
+    // WINDOW_UPDATE frames between batches like a compliant client.
+    bool send_body_with_credit(std::uint32_t stream, std::string_view body) {
+        std::int64_t stream_credit = ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::int64_t connection_credit = ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::size_t offset = 0;
+        while (offset < body.size()) {
+            while (stream_credit <= 0 || connection_credit <= 0) {
+                ::tinyrpc::http2::internal::FrameHeader header;
+                std::string payload;
+                if (!read_frame(header, payload)) {
+                    return false;
+                }
+                if (header.type == ::tinyrpc::http2::internal::FrameType::Settings) {
+                    continue;
+                }
+                if (header.type != ::tinyrpc::http2::internal::FrameType::WindowUpdate) {
+                    if (header.type == ::tinyrpc::http2::internal::FrameType::RstStream ||
+                        header.type == ::tinyrpc::http2::internal::FrameType::GoAway) {
+                        return false;
+                    }
+                    continue;
+                }
+                const auto increment =
+                    ::tinyrpc::http2::internal::parse_window_update(BufferView(payload));
+                if (!increment.has_value()) {
+                    return false;
+                }
+                if (header.stream_id == 0) {
+                    connection_credit += static_cast<std::int64_t>(increment.value());
+                } else if (header.stream_id == stream) {
+                    stream_credit += static_cast<std::int64_t>(increment.value());
+                }
+            }
+            const std::int64_t credit =
+                stream_credit < connection_credit ? stream_credit : connection_credit;
+            std::size_t chunk = static_cast<std::size_t>(credit);
+            const std::size_t remaining = body.size() - offset;
+            if (chunk > remaining) {
+                chunk = remaining;
+            }
+            if (chunk > ::tinyrpc::http2::internal::DEFAULT_MAX_FRAME_SIZE) {
+                chunk = ::tinyrpc::http2::internal::DEFAULT_MAX_FRAME_SIZE;
+            }
+            std::string frame;
+            ::tinyrpc::http2::internal::append_frame(frame,
+                                                     ::tinyrpc::http2::internal::FrameType::Data, 0,
+                                                     stream, body.substr(offset, chunk));
+            if (!write_raw(frame)) {
+                return false;
+            }
+            offset += chunk;
+            stream_credit -= static_cast<std::int64_t>(chunk);
+            connection_credit -= static_cast<std::int64_t>(chunk);
+        }
+        return true;
+    }
+
     // Reads until the peer hangs up, and reports the GOAWAY that came first: a server that
     // drops the connection without one leaves the peer guessing, which is the finding.
     std::optional<::tinyrpc::http2::internal::GoAway> wait_for_goaway() {
@@ -563,21 +621,13 @@ TEST_F(StreamRulesTest, ResetsAStreamWhoseBodyExceedsTheStreamBudget) {
     ASSERT_TRUE(client.handshake());
     ASSERT_TRUE(client.send_headers(1, request_fields()));
     // The prefix declares a two byte message and the stream then keeps going: the message bound
-    // is satisfied, so what has to stop this body is the stream's own budget. Sent in frame
-    // sized chunks so the server reads them as DATA.
-    std::string frames;
-    ::tinyrpc::http2::internal::append_frame(frames, ::tinyrpc::http2::internal::FrameType::Data, 0,
-                                             1, tinyrpc::http2::encode_grpc_message("go"));
-    const std::string chunk(tinyrpc::HTTP2_MAX_FRAME_SIZE, 'x');
-    std::size_t sent = tinyrpc::http2::GRPC_PREFIX_SIZE + 2;
-    while (sent <= tinyrpc::HTTP2_MAX_STREAM_BODY_SIZE) {
-        ::tinyrpc::http2::internal::append_frame(
-            frames, ::tinyrpc::http2::internal::FrameType::Data, 0, 1, chunk);
-        sent += chunk.size();
-    }
-    ASSERT_TRUE(client.write_raw(frames));
-    // The server answers every DATA with credit, so the reset arrives among those frames and
-    // wait_for skips them; that is the real cost of this test.
+    // is satisfied, so what has to stop this body is the stream's own budget. The body travels
+    // inside the server's receive window, reading its credit between batches.
+    std::string body = ::tinyrpc::http2::encode_grpc_message("go");
+    body.append(tinyrpc::HTTP2_MAX_STREAM_BODY_SIZE - body.size() + 1, 'x');
+    ASSERT_EQ(body.size(), tinyrpc::HTTP2_MAX_STREAM_BODY_SIZE + 1);
+    ASSERT_TRUE(client.send_body_with_credit(1, body));
+    // wait_for skips any remaining window-update frames and returns the reset.
     const auto reset = require_frame(client, ::tinyrpc::http2::internal::FrameType::RstStream,
                                      "a body past the stream budget ends the stream");
     const auto code = ::tinyrpc::http2::internal::parse_rst_stream(BufferView(reset.second));

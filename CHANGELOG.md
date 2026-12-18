@@ -459,6 +459,14 @@ numbers themselves are written down once, in
   instead of unwinding through the connection loop and terminating the server. The
   exception is logged and counted in `error_count()`, while the HTTP/2 connection
   remains usable for subsequent calls.
+- HTTP/2 flow control now enforces the peer-visible receive windows on DATA and checks
+  every window update for overflow. DATA beyond the connection or stream window ends
+  the connection with `FLOW_CONTROL_ERROR`; a connection-level window overflow sends
+  `GOAWAY`, while a stream-level overflow resets only that stream. `SETTINGS`
+  `INITIAL_WINDOW_SIZE` changes may drive a stream window negative but cannot grow it
+  past `2^31-1`, and accepted DATA returns receive credit so bodies larger than the
+  initial window keep flowing across batches. A `WINDOW_UPDATE` for an open stream
+  before its response is ready no longer flushes empty trailers and closes the stream.
 
 - Windows and Cygwin TLS/compression packaging now works end to end: TLS sockets use
   `NativeSocket`/Winsock error mapping and `ProtocolMux` drains driver-buffered bytes

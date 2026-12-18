@@ -229,14 +229,21 @@ inline std::string make_settings_frame(const std::vector<Setting>& settings, std
 }
 
 // The SETTINGS a server opens with: what this endpoint accepts, before the peer has
-// said anything.
-inline std::string make_server_settings_frame() {
+// said anything. The per-stream receive window is the protocol's own 65535 unless it is
+// configured otherwise, and then it is sent so the peer sizes our send window to match.
+inline std::string make_server_settings_frame(
+    std::uint32_t initial_window_size = DEFAULT_INITIAL_WINDOW_SIZE) {
     std::string payload;
-    payload.reserve(SERVER_SETTINGS.size() * 6);
+    payload.reserve((SERVER_SETTINGS.size() + 1U) * 6U);
     for (const auto& [id, value] : SERVER_SETTINGS) {
         payload.push_back(static_cast<char>((id >> 8U) & 0xFFU));
         payload.push_back(static_cast<char>(id & 0xFFU));
         append_uint32(payload, value);
+    }
+    if (initial_window_size != DEFAULT_INITIAL_WINDOW_SIZE) {
+        payload.push_back(static_cast<char>((SETTING_INITIAL_WINDOW_SIZE >> 8U) & 0xFFU));
+        payload.push_back(static_cast<char>(SETTING_INITIAL_WINDOW_SIZE & 0xFFU));
+        append_uint32(payload, initial_window_size);
     }
     std::string out;
     append_frame(out, FrameType::Settings, 0, 0, payload);
