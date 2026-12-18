@@ -2433,7 +2433,7 @@ private:
             return false;
         }
         const Expected<void> queued =
-            pool->submit([handler, state, queue_micros, dispatched,
+            pool->submit([handler, state, queue_micros, dispatched, trace_fields,
                           request = payload_source.pin(frame.payload)]() mutable {
                 const auto picked = Clock::now();
                 queue_micros->store(
@@ -2441,7 +2441,19 @@ private:
                         std::chrono::duration_cast<std::chrono::microseconds>(picked - dispatched)
                             .count()),
                     std::memory_order_relaxed);
-                (*handler)(RequestContext(state), std::move(request));
+                except_guard(
+                    [&]() { (*handler)(RequestContext(state), std::move(request)); },
+                    [&](const char* what) {
+                        TINYRPC_LOG_ERROR("request id=%llu %.*s.%.*s threw: %s%s",
+                                          state->request_id,
+                                          static_cast<int>(state->service.size()),
+                                          state->service.data(),
+                                          static_cast<int>(state->method.size()),
+                                          state->method.data(),
+                                          what != nullptr ? what : "unknown exception",
+                                          trace_fields.c_str());
+                    },
+                    [&]() { RequestContext(state).reply(ErrorCode::INTERNAL_ERROR); });
             });
         if (!queued) {
             drop_inflight(connection_id, state->request_id);

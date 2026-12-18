@@ -498,6 +498,94 @@ TEST_F(RpcServerAsyncTest, PropagatesHandlerErrors) {
     EXPECT_EQ(server_->failure_count(), 1U);
 }
 
+TEST_F(RpcServerAsyncTest, ThrowingAsyncHandlerRepliesInternalError) {
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Boom",
+                        [](RpcServer::RequestContext, Buffer) {
+                            throw std::runtime_error("async handler boom");
+                        })
+                    .has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    const Buffer request;
+    const auto response = channel.call("Boom", "Any", request.view());
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server_->request_count(), 1U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+    for (int spin = 0; spin < 200 && server_->inflight_requests() != 0; ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+}
+
+TEST_F(RpcServerAsyncTest, UnknownExceptionFromAsyncHandlerRepliesInternalError) {
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Boom",
+                        [](RpcServer::RequestContext, Buffer) { throw 42; })
+                    .has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    const Buffer request;
+    const auto response = channel.call("Boom", "Any", request.view());
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server_->failure_count(), 1U);
+    for (int spin = 0; spin < 200 && server_->inflight_requests() != 0; ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+}
+
+TEST_F(RpcServerAsyncTest, AsyncHandlerReplyThenThrowSendsOneFrame) {
+    const auto replied = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "After",
+                        [replied](RpcServer::RequestContext context, Buffer) {
+                            Buffer response;
+                            response.append(std::string_view("first"));
+                            context.reply(std::move(response));
+                            replied->store(true, std::memory_order_release);
+                            throw std::runtime_error("after reply");
+                        })
+                    .has_value());
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Follow",
+                        [](RpcServer::RequestContext context, Buffer) {
+                            Buffer response;
+                            response.append(std::string_view("second"));
+                            context.reply(std::move(response));
+                        })
+                    .has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    const Buffer request;
+    const auto first = channel.call("After", "Any", request.view());
+    ASSERT_TRUE(first.has_value()) << std::string(tinyrpc::to_string(first.error()));
+    EXPECT_EQ(first.value().to_string(), "first");
+    for (int spin = 0; spin < 2000 && !replied->load(std::memory_order_acquire); ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(replied->load(std::memory_order_acquire));
+
+    const auto second = channel.call("Follow", "Any", request.view());
+    ASSERT_TRUE(second.has_value()) << std::string(tinyrpc::to_string(second.error()));
+    EXPECT_EQ(second.value().to_string(), "second");
+    EXPECT_EQ(server_->request_count(), 2U);
+    EXPECT_EQ(server_->failure_count(), 0U);
+    for (int spin = 0; spin < 200 && server_->inflight_requests() != 0; ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+}
+
 // Graceful shutdown waits for the request that is inside a handler, so the reply
 // still leaves through a reactor that has not been torn down yet.
 TEST_F(RpcServerAsyncTest, ShutdownWaitsForAnAsyncReply) {
