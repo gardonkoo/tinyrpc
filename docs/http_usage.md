@@ -1,0 +1,636 @@
+# HTTP usage
+
+Using the HTTP data plane: the admin server and its metrics, the HTTP/1.x
+client, and the HTTP/2 and gRPC interop layer. Protocol semantics and the
+conformance gap matrix stay in [http_protocol.md](http_protocol.md) and the
+route contract in [http_admin_api.md](http_admin_api.md).
+
+## HTTP admin server and metrics
+
+`include/tinyrpc/metrics/registry.hpp` is a process wide registry with
+counters, gauges and histograms. `render()` produces Prometheus text exposition
+(`# HELP`, `# TYPE`), names and label names are validated and truncated to the
+documented limits, and access is serialized by a mutex so scrape and update can
+run on different threads.
+
+Every metric can carry labels, and histograms emit cumulative `_bucket`, `_sum`
+and `_count` series:
+
+```cpp
+registry.add_counter("tinyrpc_rpc_method_requests_total", "requests by method",
+                     {{"service", "EchoSvc"}, {"method", "Echo"}});
+registry.observe_histogram("tinyrpc_rpc_handler_seconds", "handler latency",
+                           {{"service", "EchoSvc"}, {"method", "Echo"}}, 0.0032);
+```
+
+Label values are escaped in the exposition text, label sets are sorted so the
+same logical series always maps to one entry, and the default histogram bounds
+(`kDefaultHistogramBounds`) span one microsecond to five seconds.
+
+`RpcServer` exports these families once `set_metrics()` is called, and every one
+of them that can be sliced by listener carries the bound address as an `endpoint`
+label:
+
+| Family | Labels | Meaning |
+| --- | --- | --- |
+| `tinyrpc_rpc_requests_total` | `endpoint` | requests received |
+| `tinyrpc_rpc_failures_total` | `endpoint` | requests that produced an error |
+| `tinyrpc_rpc_status_total` | `endpoint`, `status` | responses by outcome |
+| `tinyrpc_rpc_endpoint_handler_seconds` | `endpoint` | handler latency histogram per listener |
+| `tinyrpc_rpc_queue_seconds` | `endpoint` | async wait for a worker thread |
+| `tinyrpc_rpc_method_requests_total` | `service`, `method` | requests by method |
+| `tinyrpc_rpc_handler_seconds` | `service`, `method` | handler latency histogram by method |
+
+The per method families deliberately omit `endpoint`: multiplying them by the
+number of listeners would put `endpoints * methods` series in the registry, which
+is why the latency slice per listener is its own histogram instead. The endpoint
+label is `host:port` of the listener the reactor serves, assigned when `start()`
+binds it; a restart on a different port re-resolves the series rather than
+recording into the old address.
+
+`tinyrpc_rpc_queue_seconds` covers the async handler path only: it times the gap
+between a frame being handed to the worker pool and a worker picking it up, while
+`tinyrpc_rpc_endpoint_handler_seconds` for that path starts when the worker
+picked it up and ends when the reply is written. A pool that is too small shows
+up as a growing queue histogram, not as slow handlers; synchronous handlers have
+no queueing and are not sampled in it.
+
+The string based helpers are for call sites that touch a metric once. A path
+that records on every request resolves the series first and keeps the handle,
+because updating one is lock free and allocates nothing:
+
+```cpp
+// Resolved once per service method, then used on every call.
+tinyrpc::metrics::Registry::Series* series =
+    registry.series("tinyrpc_rpc_method_requests_total", "requests by method",
+                    tinyrpc::metrics::Registry::Type::Counter,
+                    {{"service", "EchoSvc"}, {"method", "Echo"}})
+        .value();
+series->add();
+```
+
+`RpcServer` does exactly that: one handle table per reactor, resolved on the
+first request a method sees, so the request path only performs atomic updates.
+Series are counted against `METRICS_MAX_METRIC_COUNT` (4096, sized for the worst
+case of a fully labeled server plus room for application metrics), and `size()`
+reports series rather than families.
+
+`include/tinyrpc/http/http_server.hpp` is a deliberately small HTTP/1.x server
+on top of the same reactor: incremental reads, bounded request line (1 KiB),
+headers (8 KiB / 64 fields) and body (64 KiB), optional keep-alive reuse per
+the negotiation rules below, and `TRUNCATED` returned to the caller when more
+bytes are needed. `include/tinyrpc/http/admin_server.hpp` adds the fixed
+routes:
+
+```cpp
+tinyrpc::metrics::Registry registry;
+tinyrpc::http::AdminServer admin(reactor, registry);
+admin.set_metrics_refresher([&server](tinyrpc::metrics::Registry& target) {
+    server.publish_metrics(target);  // gauges from live state
+});
+server.set_metrics(&registry);                 // request / failure counters
+admin.set_change_callback([](std::uint64_t version, const auto& snapshot) {
+    // re-apply governed limits after a config change
+});
+admin.start("127.0.0.1", 9100);
+```
+
+| Route | Behaviour |
+| --- | --- |
+| `GET /health` | `200 ok`, plain text; liveness, answers while draining |
+| `GET /ready` | `200 ready`, or `503 draining` once the plane drains or the readiness callback returns false |
+| `GET /metrics` | Prometheus text, refresher runs before rendering |
+| `GET /admin/config` | `{
+    "version" : n, "config" : {
+        ...
+    }}` |
+| `POST /admin/config` | validates the whole JSON object, then applies it, bumps the version and calls the change callback |
+| `GET /admin/status` | build, uptime, config version, the plane's own counters and drain state, plus whatever `set_status_source` reports under `extra` |
+| `POST /admin/drain` | `202`; leaves the rotation on purpose -- `/ready` answers `503` from here on while the socket stays open |
+
+`/health` and `/ready` split the two questions a supervisor asks: `liveness`
+is "is this process alive" and stays `200` even while draining, `readiness` is
+"should traffic go here" and turns `503` the moment `drain()` begins. A
+deployment therefore wires `/ready` into the load balancer and `/health` into
+the restart policy, and a rolling restart stops new traffic before the last
+request finishes:
+
+```cpp
+admin.set_readiness([&server] {
+    return !server.draining(); });  // any own gate
+admin.drain(std::chrono::seconds(5));      // /ready answers 503 from here on
+```
+
+A signal is not the only way to leave the rotation: `POST /admin/drain` is the same step
+asked for over HTTP, and it exists so the two halves of a rolling restart can happen apart --
+stop being sent work first, die later. The plane answers `202`, `/ready` starts answering
+`503`, and the process keeps serving whoever is still connected until the application decides
+to stop. `set_drain_handler` is where that decision lives:
+
+```cpp
+admin.set_drain_handler([&](std::chrono::milliseconds grace) {
+    std::thread([&server, &reactor, grace] {
+        server.shutdown(grace);
+        reactor.stop();
+    }).detach();
+});
+```
+
+While the plane is up, `GET /admin/status` says what the process is in one answer -- build,
+uptime, the configuration version it serves, its own request and error counters, the audit
+ring depth -- with `set_status_source` adding the facts only the application knows
+(`{"rpc_inflight":"2","peer":"10.0.0.7"}`).
+
+The plane mutates live traffic settings, so it is closed by default: `start()`
+refuses an address outside the loopback interface unless `allow_remote` is set,
+and refuses any such address without a credential. A remote bind also needs
+encryption: pass a TLS context, or set `allow_plaintext_remote` and accept the
+logged warning when the network is already trusted. With a credential configured,
+`/metrics` and `/admin/*` require `Authorization: Bearer <token>` and answer
+`401` with `WWW-Authenticate: Bearer` otherwise; `/health` and `/ready` stay
+open so probes need no secret (set `protect_health` to change that).
+
+```cpp
+tinyrpc::http::AdminServerOptions admin_options;
+admin_options.identities = {
+    {"dashboard", {"read-only-token"}, tinyrpc::http::AdminRole::Viewer},
+    {"deployer",  {"deploy-token"},    tinyrpc::http::AdminRole::Operator},
+    {"oncall",    {"pager-token"},     tinyrpc::http::AdminRole::Admin},
+};
+admin_options.allow_remote = true;               // bind beyond 127.0.0.1
+admin_options.tls = tinyrpc::tls::make_context(server_settings).value();
+tinyrpc::http::AdminServer admin(reactor, registry, admin_options);
+```
+
+With a TLS context the admin plane speaks the record layer through the same
+transport seam the RPC server uses, so plaintext on that port is refused at the
+handshake and a probe has to speak TLS too.
+
+Hot reload is allowlisted: `log.level`, `circuit_breaker.failure_threshold`,
+`circuit_breaker.open_window_ms`, `rate_limiter.rate_per_second`,
+`rate_limiter.burst`, `rate_limiter.identity_rate_per_second`,
+`rate_limiter.identity_burst`, `rate_limiter.identity_max_keys`,
+`load_balancer.failure_threshold` and `load_balancer.isolation_window_ms`. Keys
+that would move the listener or change
+frame sizing (`server.listen_port`, `server.max_frame_size`,
+`server.endpoint`, `rpc.frame_max_size`) are read only and answer `400`, and an
+invalid value rejects the entire request instead of applying half of it. The
+full contract is in `docs/http_admin_api.md`.
+
+### Who may call the admin plane
+
+One shared secret answers "may anyone call this", not "who called it". The plane
+therefore takes a table of identities instead, each with a name, a role and a set
+of tokens:
+
+| Role | May do |
+| --- | --- |
+| `viewer` | `GET /metrics`, `GET /admin/config`, `GET /admin/status`, `GET /admin/audit` |
+| `operator` | everything a viewer may, plus `POST /admin/config` |
+| `admin` | everything an operator may, plus `POST /admin/drain` |
+
+The split follows the blast radius: reading a latency histogram is not the same
+decision as changing a rate limit, and neither is the same decision as taking the
+instance out of rotation. A credential that is recognised but too weak answers
+`403` with `{"error":"forbidden","identity":…,"role":…,"required":…}` -- a `401`
+would suggest rotating a token that is in fact fine.
+
+`AdminServerOptions::auth_token` still works and becomes one identity named
+`default` with the `admin` role, so a single-secret deployment reads exactly as it
+did. Setting both it and `identities` makes `start()` refuse: one of them would
+silently win, and the losing secret would keep working in the operator's head
+after it stopped working on the wire.
+
+A rotation is two calls, and never a restart:
+
+```cpp
+std::vector<tinyrpc::http::AdminIdentity> table = admin.identities();
+table[0].tokens.push_back(new_read_token);   // 1. add, old and new both answer
+admin.set_identities(table);
+// ... move the clients over ...
+table[0].tokens = {new_read_token};          // 2. drop the retired secret
+admin.set_identities(table);
+```
+
+`set_identities` validates before it publishes: a table with a nameless identity,
+an identity with no token, a duplicate name or -- the one that matters -- a token
+shared by two identities is rejected with `INVALID_ARGUMENT` and the previous
+table keeps serving. `GET /admin/status` lists the names and roles in force and
+never the secrets, and an audit record names the identity that acted instead of
+the plane.
+
+### Pushing metrics to a collector
+
+Prometheus scrapes, which means the collector has to reach the process: a batch
+job, a server behind a NAT and a short lived worker cannot arrange that.
+`include/tinyrpc/metrics/otlp_pusher.hpp` dials the collector instead:
+
+```cpp
+tinyrpc::metrics::OtlpMetricsOptions push;
+push.path = "/v1/metrics";
+push.service_name = "checkout";
+auto exporter = std::make_shared<tinyrpc::metrics::OtlpMetricsExporter>(
+    "127.0.0.1", 4318, registry, push);
+tinyrpc::metrics::OtlpMetricsPusher pusher(exporter);   // one push a minute
+pusher.start();
+```
+
+The body is an OTLP/JSON `ExportMetricsServiceRequest`, hand written the way the
+trace exporter is: counters become a monotonic `Sum` and histograms a `Histogram`,
+both with cumulative temporality, and every data point carries the series' labels
+as attributes -- so the same registry feeds both the scrape and the push, and the
+two agree because they are the same table.
+
+What the encoding does with the awkward parts:
+
+- A counter goes out as `asInt`, a gauge as `asDouble`. A counter converted
+  through a double would start rounding at 2^53, and staying exact is free.
+- `bucketCounts` is one longer than `explicitBounds` and holds non-cumulative
+  counts, which is exactly how the registry stores them; Prometheus wants them
+  cumulative and its renderer adds them up.
+- int64 fields -- timestamps, counts, sums of counts -- are strings, because a
+  JSON number is a double in most parsers and an epoch nanosecond does not survive
+  that.
+- `startTimeUnixNano` is the moment the exporter started, not the moment the
+  series was created: the registry does not track that, and cumulative totals only
+  need a start that does not move.
+- A measurement can carry the trace that produced it, and then its data point goes
+  out with an `exemplars` entry: the trace and span ids as lowercase hex, next to
+  the value on the same arm the point uses (`asInt` for a counter's increment,
+  `asDouble` otherwise). That is what turns a spike in a latency chart into a
+  request you can open.
+
+  ```cpp
+  const tinyrpc::metrics::TraceContext context{span.trace_id(), span.span_id()};
+  series->observe(handler_seconds, context);   // or add(delta, context), set(v, context)
+  ```
+
+  A histogram keeps one exemplar per bucket rather than one for the series, so a
+  burst of fast requests cannot evict the slow one an operator would want to open.
+  The exemplar carries the measurement, not the series state after it: the seconds
+  of one observation, the new value of a gauge, the increment a counter moved by.
+  The data point already publishes the running total, and a total on a chart whose
+  subject is a rate per second lands nowhere near the line.
+  Storage for them is allocated on the first traced measurement, a registry that
+  never sees a trace context pays one pointer per series, and an all-zero context
+  is refused so nothing links to a trace that was never exported. `RpcServer` does
+  this by itself for its latency and queue-time histograms, for the spans its
+  sampler kept. Prometheus scrapes are unaffected: exemplars are an OpenMetrics
+  feature and the renderer emits Prometheus text.
+
+A failed push is counted and never retried. The next interval carries the next
+snapshot, and a cumulative encoding means that snapshot is a complete answer;
+retrying would only queue bodies behind a collector that is already not reading.
+`pushed_snapshot_count()`, `pushed_sample_count()`, `failed_push_count()` and
+`last_status()` are the four numbers an operator alerts on, and the loop's
+`stop()` waits for one request in flight rather than abandoning it.
+
+`OtlpMetricsPusher` owns one thread and an interval (`METRICS_PUSH_INTERVAL_MS`,
+60 seconds by default). It is not a reactor task and must not be started on one:
+the push is a blocking `http::HttpClient` round trip, which is the whole reason
+it sits on its own thread.
+
+### HTTP keep-alive
+
+The HTTP server can reuse one TCP connection for several requests: after a
+response is written, any remaining bytes in the connection buffer are parsed
+for the next request, and incomplete bytes stay buffered until the rest
+arrives.
+
+**Negotiation.** Reuse is decided per request, following HTTP/1.x semantics:
+
+- HTTP/1.1 keeps the connection alive by default; a request with
+  `Connection: close` closes it after the response.
+- HTTP/1.0 closes by default; a request with `Connection: keep-alive` reuses
+  the connection.
+- The response `Connection` header matches the actual behaviour exactly:
+  `keep-alive` when the socket stays open, `close` when it will be shut.
+
+**Idle timeout.** An idle reused connection is closed by a `TimerWheel`
+deadline (it is not discovered lazily on the next request). The default is
+`HTTP_KEEP_ALIVE_TIMEOUT_SECONDS` (10 s); configure it through
+`HttpServer::set_keep_alive_idle_timeout_ms` or
+`Options::keep_alive_idle_timeout_ms`.
+
+**Maximum requests per connection.** A connection serves at most
+`HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION` requests (default 1000); the
+response that reaches the limit carries `Connection: close` and the socket
+shuts down afterward. Adjust it with
+`HttpServer::set_max_requests_per_connection`.
+
+**Legacy one-shot mode.** `HttpServer::set_keep_alive_enabled(false)` (or
+`Options::keep_alive_enabled = false`) restores the previous
+one-request-per-connection behaviour: every response carries
+`Connection: close` and the socket closes as soon as the response is out.
+
+## HTTP client
+
+`include/tinyrpc/http/http_client.hpp` is a synchronous, blocking HTTP/1.x
+client that mirrors the server's transport style: one request owns one
+connection, the socket stays non-blocking and every wait is bounded by an
+explicit deadline. All failures travel through `Expected<T, ErrorCode>`; the
+client never throws.
+
+```cpp
+#include <tinyrpc/tinyrpc.hpp>
+
+tinyrpc::http::HttpClient client("127.0.0.1", 9100);
+
+auto health = client.get("/health");
+if (!health) {
+    // health.error() classifies the failure; see the tables below.
+}
+
+const std::string body = R"({"rate_limiter.burst":16})";
+auto posted = client.post("/admin/config", body, "application/json");
+
+client.set_header("Authorization", "Bearer token");  // overrides defaults
+```
+
+### Supported request and response shapes
+
+- Methods: `GET` and `POST`. A POST body writes `Content-Length`
+  automatically; an optional `Content-Type` can be supplied.
+- Headers: caller supplied entries are sent with the request; a custom
+  `Host`, `User-Agent` or `Connection` entry overrides the matching default.
+- Response: the status line, headers and the body are parsed into
+  `HttpResponseMessage` (`status`, `reason_phrase`, `headers`, `body`), with a
+  case-insensitive `header(name)` accessor.
+- Framing: `Content-Length` and `Transfer-Encoding: chunked` are both decoded,
+  chunk extensions are tolerated and the trailer section is discarded. A
+  `204`/`304` answer carries no body by definition.
+- A transfer coding other than `chunked`/`identity` (for example
+  `gzip, chunked`) is refused with `HTTP_PROTOCOL_UNSUPPORTED`: decoding it is
+  the caller's job, not the framing layer's.
+
+### Connection reuse
+
+The client keeps one socket alive between requests when the peer agrees, so a
+poll loop against an admin plane costs one handshake instead of one per tick.
+Reuse is granted only when the response framing is self delimiting and the
+peer did not ask to close (`HTTP/1.1` without `Connection: close`, or
+`HTTP/1.0` with `Connection: keep-alive`). `reused_request_count()` reports how
+many requests skipped the dial, which is what makes a keep-alive test
+assertable rather than timing dependent.
+
+`HttpClientOptions::keep_alive_enabled` (default `true`) turns the reuse off
+when a caller wants the old one-request-one-connection behaviour.
+
+### Names and addresses
+
+The host may be a name: it is resolved through the shared `Resolver`, every
+candidate that `can_dial` accepts is tried in order, and the last error is
+returned when all of them fail. An IPv4 literal skips resolution entirely, so
+a literal target behaves exactly as before.
+
+### TLS
+
+A fourth constructor argument takes a `std::shared_ptr<tls::Context>`; when it
+is non-null the dialled socket is wrapped in a `TlsTransport` and the handshake
+runs inside the first write. The HTTP code above the transport is unchanged,
+so chunked framing, keep-alive and status handling behave identically over
+plaintext and over the record layer.
+
+```cpp
+tinyrpc::http::HttpClient client("gateway.internal", 443, HttpClientOptions{}, tls_context);
+```
+
+The RPC path takes the same factory rather than a context, so the channel keeps
+knowing nothing about certificates: `RpcChannel::set_transport_factory` on the
+client and `ConnectionManager::Options::transport_factory` on the server both
+accept `tinyrpc::tls::make_transport_factory(context)`. Server and client TLS are
+the same code path. `TINYRPC_ENABLE_TLS` is on by default and builds both the
+OpenSSL and mbedTLS adapters; `TINYRPC_TLS_PROVIDER` selects the runtime provider
+(`openssl` by default) instead of a build-time backend switch.
+
+```cpp
+tinyrpc::net::ConnectionManager::Options connections;
+connections.transport_factory = tinyrpc::tls::make_transport_factory(server_context);
+```
+
+### Timeouts
+
+`HttpClientOptions` keeps the connect, write and read budgets separate:
+
+| Field | Meaning |
+| --- | --- |
+| `connect_timeout_ms` | dial deadline; `CONNECTION_TIMEOUT` on expiry |
+| `write_timeout_ms` | deadline to send the whole request |
+| `read_timeout_ms` | deadline to receive the complete response |
+
+### Error classification
+
+| Error code | Meaning |
+| --- | --- |
+| `HTTP_CONNECTION_REFUSED` | peer rejected the dial (`ECONNREFUSED`) |
+| `CONNECTION_TIMEOUT` | connect or read wait expired |
+| `ADDRESS_INVALID` | no dialable address for the target |
+| `HTTP_PROTOCOL_UNSUPPORTED` | unknown transfer coding, or a `101` upgrade answer |
+| `HTTP_PARTIAL_RESPONSE` | peer closed before the declared body arrived |
+| `HTTP_MALFORMED_RESPONSE` | status line, headers, `Content-Length` or chunk framing invalid |
+| `IO_ERROR` / `SOCKET_IO_ERROR` | other socket or OS failure |
+
+### Not supported
+
+- HTTP/1.1 upgrades: a `101 Switching Protocols` answer is refused with
+  `HTTP_PROTOCOL_UNSUPPORTED`; the client has no handshake to continue with.
+- Streaming request bodies and response bodies with no known framing: the
+  response still has to be complete before it is handed back.
+
+## HTTP/2 and gRPC interop
+
+`include/tinyrpc/http2/server.hpp` serves gRPC over HTTP/2, so the services an
+application already implements are reachable from something that speaks gRPC:
+`grpcurl` for a look at what is on a port, Envoy or a service mesh for traffic
+management, or any of the language SDKs for a client the native protocol does
+not cover.
+
+```cpp
+#include <tinyrpc/tinyrpc.hpp>
+
+tinyrpc::DefaultReactor reactor;
+tinyrpc::http2::Http2Server grpc(reactor);
+grpc.route("/tinyrpc.Echo/Once", [](const tinyrpc::http2::GrpcRequest& request) {
+    tinyrpc::http2::GrpcReply reply;
+    reply.message = request.message;  // a proto payload travels as opaque bytes
+    return reply;
+});
+grpc.start("0.0.0.0", 9100);
+```
+
+The layers are separate files, because each one is worth reading on its own:
+
+- `http2/frame.hpp` -- the nine byte frame header, and the frames the endpoint
+  builds or reads: SETTINGS, WINDOW_UPDATE, RST_STREAM, PING, GOAWAY, plus the
+  padding and priority prefixes a HEADERS fragment may carry. Pure functions
+  over bytes, so the tests drive them without a socket.
+- `http2/hpack.hpp` -- header compression, RFC 7541. The decoder is complete:
+  all four field representations, the dynamic table with eviction and the size
+  update, and Huffman coded strings, which is what makes it able to read a
+  grpcurl or Go client's headers. The encoder writes literals without indexing
+  and indexes only the static table, so nothing it sends can grow a peer's
+  table.
+- `http2/grpc.hpp` -- the five byte length prefix, the sixteen gRPC statuses,
+  the mapping from `ErrorCode` to one of them, and the `grpc-status` /
+  `grpc-message` trailer pair.
+
+A unary call arrives as HEADERS naming `:path` and `content-type:
+application/grpc`, one DATA frame with the length prefixed message, and then
+END_STREAM. The handler runs once the whole message is in, and the reply is
+HEADERS, one (or more) DATA with the length prefixed message, and a trailing
+HEADERS carrying `grpc-status`. A call refused before it produces a message
+answers Trailers-Only: a single HEADERS frame with both the HTTP status and the
+gRPC status and END_STREAM. A request that is not gRPC at all -- the wrong
+`content-type` -- gets `415`, because its sender is not reading gRPC statuses.
+
+Flow control is respected in both directions. Every DATA frame the endpoint
+consumes returns its window on the stream and on the connection, so a body
+larger than the 64 KiB a peer starts with still arrives; a reply larger than
+the peer's window is held per stream and released by WINDOW_UPDATE, chunked to
+the peer's `SETTINGS_MAX_FRAME_SIZE`. A header list is bounded by
+`HTTP2_MAX_HEADER_LIST_SIZE` after decoding rather than before -- the peer
+picks the compression ratio, so only the expanded size means anything.
+
+Two budgets, not one. `HTTP2_MAX_STREAM_BODY_SIZE` (6 MiB) is what one stream
+may accumulate in total; `GRPC_MAX_MESSAGE_SIZE` (4 MiB) is what one message may
+carry. They are deliberately different values: the stream budget keeps 50% of
+headroom over the message budget, so a message at the limit plus its framing
+always fits in the stream that carries it, and shrinking the message bound does
+not silently move the connection limit. The message bound is enforced twice --
+as soon as the five byte prefix declares a length the stream cannot complete,
+and again in `dispatch` over the assembled body -- so neither the prefix parser
+nor the framing is the only thing between a peer and the handler. A stream whose
+total body passes its budget is reset with `ENHANCE_YOUR_CALM`; a declared
+message past `GRPC_MAX_MESSAGE_SIZE` is answered Trailers-Only with
+`RESOURCE_EXHAUSTED`, and the handler never runs.
+
+The frames are held to RFC 7540 rather than to what a cooperative peer sends.
+Client stream ids must be odd and increase; a second HEADERS, a DATA or a
+WINDOW_UPDATE on an idle stream is `PROTOCOL_ERROR`; DATA after the peer's
+END_STREAM is a `STREAM_CLOSED` reset; and the request header list goes through
+`http2/headers.hpp`, which rejects a field name with an uppercase byte, a
+duplicate pseudo header, a pseudo header after a regular one, a connection
+specific header, and a `te` other than `trailers`. A malformed request is a
+protocol error rather than a `400`, because its sender is not a client that can
+read a status line.
+
+A connection that neither side says anything on for `Options::idle_timeout_ms`
+(60 seconds by default, zero to keep it open) is closed. The endpoint sweeps its
+connections once per `TIMER_WHEEL_TICK_MS` against the timestamp of the last byte
+it moved, which is what stops a client that vanished from holding a slot for the
+life of the process.
+
+Leaving is a frame, not a close. `Http2Server::drain(grace)` unregisters the
+listener and sends `GOAWAY` on every live connection naming the last stream this
+endpoint will answer, so a peer learns both that the endpoint is going and which
+of the calls it already sent may be moved elsewhere. The reply held by flow
+control and the body still arriving are then allowed to finish: `drain()` waits,
+up to `grace`, for `open_stream_count()` to reach zero and logs what it could
+not. A stream opened above the id the `GOAWAY` named is answered
+`RST_STREAM(REFUSED_STREAM)` -- the code that says the call never ran -- rather
+than half served, and the sockets themselves stay for `stop()`, the same
+division `HttpServer::drain()` makes.
+
+```cpp
+grpc.drain(std::chrono::seconds(5));   // GOAWAY, then wait for the calls in flight
+reactor.stop();
+grpc.stop();                           // the sockets
+```
+
+Handlers run on the reactor thread and must not block: the endpoint is a bridge
+onto work that is already in the process, not a queue. Three things it
+deliberately does not do, each of which would be its own piece of work:
+
+- Streaming RPCs. One message in, one message out. Server and bidi streaming
+  need the handler signature to be a stream, not a call.
+- gRPC-Web and the plain GET probe a `grpcurl -plaintext` sends, which is a
+  different framing in front of the same handlers.
+- Reflection. A `grpcurl` that is asked for a method list needs the descriptor
+  set; the IDL compiler has the information, the wiring is not there yet.
+
+### One port for both versions
+
+`include/tinyrpc/http/protocol_mux.hpp` answers HTTP/1 and HTTP/2 on the same
+listener, so an existing HTTP/1 port can gain a gRPC endpoint without a second
+port number, a second certificate or a proxy in between.
+
+```cpp
+#include <tinyrpc/tinyrpc.hpp>
+
+tinyrpc::http::ProtocolMux mux(reactor);
+mux.use_http1(http);   // an http::HttpServer
+mux.use_http2(grpc);   // an http2::Http2Server
+mux.start("0.0.0.0", 9100);
+```
+
+Behind TLS the decision is ALPN: the peer that offers `h2` gets HTTP/2, the one
+that offers `http/1.1` gets HTTP/1, and a peer that agrees on neither is closed
+before it can send anything. In plaintext there is nothing to negotiate, so the
+first four bytes decide: `PRI ` is the HTTP/2 connection preface, anything else
+is HTTP/1. A connection that has not decided within
+`Options::decision_timeout_ms` is dropped, which is what keeps a port that waits
+for a handshake from holding descriptors for a peer that never starts one.
+`http1_connection_count()`, `http2_connection_count()` and
+`refused_connection_count()` report how the split actually fell, in the same
+`..._count()` shape the two servers use.
+
+Neither server is constructed differently for this: `HttpServer::prepare()` and
+`Http2Server::prepare()` open the pieces a server needs before it owns a socket
+(timing wheel, idle clock), `adopt(transport, preloaded)` takes a connection
+whose first bytes are already read, and `feed()` pushes those bytes into the
+parser. That is the whole seam -- the mux reads four bytes, hands them back to
+whichever server owns the connection, and gets out of the way.
+
+ALPN had to become visible first. `tls::Session::negotiated_alpn()` reports what
+the handshake agreed on and `Transport::negotiated_protocol()` reports it for a
+connection. The unreleased TLS provider ABI remains a single-schema version 1
+with `negotiated_alpn` included; the loader requires exact `abi_version`
+equality and has no legacy descriptor fallback.
+
+### A gRPC client
+
+`include/tinyrpc/http2/client.hpp` is the other direction: a synchronous client
+for the same endpoint, for the tests and tooling that would otherwise need a
+`grpcurl` on the box.
+
+```cpp
+tinyrpc::http2::Client client;
+client.connect("127.0.0.1", 9100);
+const auto result = client.unary("/tinyrpc.Echo/Once", tinyrpc::BufferView(payload));
+if (result && result.value().status == tinyrpc::http2::GrpcStatus::Ok) {
+    consume(result.value().message);
+}
+```
+
+It exchanges the preface and SETTINGS itself, splits a request body to
+`min(stream window, connection window, peer max frame size)` and waits for
+WINDOW_UPDATE when a window is empty, returns the window for every DATA frame it
+consumes, and reads `grpc-status` / `grpc-message` from the trailers or from a
+Trailers-Only reply alike. `use_tls(context)` puts it behind a handshake and
+`negotiated_protocol()` says what ALPN agreed on. Two limits are deliberate:
+calls are made one at a time rather than multiplexed onto the connection, and
+there is no streaming -- both are the server side's gaps as well, and a client
+that pretended otherwise would only move them. A reply larger than
+`ClientOptions::max_message_size` fails the call with `LIMIT_EXCEEDED` instead of
+growing the buffer.
+
+### Reaching the services `RpcServer` already has
+
+The endpoint above takes explicit routes. `include/tinyrpc/rpc/grpc_bridge.hpp`
+instead attaches to an `RpcServer` and resolves `:path` to a registered service,
+so the gRPC surface is the same handler table as the native protocol:
+
+```cpp
+tinyrpc::rpc::GrpcBridge bridge(rpc_server);   // outlives the endpoint
+bridge.attach(grpc_endpoint);                 // one route, "/" prefix
+```
+
+`/pkg.Service/Method` is split at its last slash into the service name and the
+method, and the call enters `RpcServer::invoke_unary`, which runs the same
+interceptor chain as a native call -- `authorization: Bearer <token>` and
+`x-tinyrpc-token` land in `metadata.auth_token`, so an authorization interceptor
+does not need to know which protocol the request came in on. An `ErrorCode` from
+the chain is mapped to its gRPC status. A service whose handler completes on a
+worker thread cannot be waited for by a caller on the reactor, so the bridge
+answers `UNIMPLEMENTED` for async and stream-only services rather than blocking
+the reactor; that is a contract, not a fallback.

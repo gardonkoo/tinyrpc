@@ -1,11 +1,10 @@
 # Security posture and known gaps
 
 This document lists the boundary checkpoints, enforced upper bounds, DoS
-attack surface and existing mitigations for the base revision
-(`feature/core-idl-pipeline` @ 3e25418). Only mechanisms actually implemented
-in `include/tinyrpc/` are described as mitigations. Unimplemented or
-partial protections are collected in section 6, explicitly marked as
-**known gap**.
+attack surface and existing mitigations of this revision. Only mechanisms
+actually implemented in `include/tinyrpc/` are described as mitigations.
+Unimplemented or partial protections are collected in section 6, explicitly
+marked as **known gap**.
 
 ## 1. Scope
 
@@ -100,7 +99,8 @@ element count and string/bytes length limits during encode and decode.
 HTTP error mapping: `405` for unsupported methods, `413` for body above
 64 KiB, `431` for header block above 8 KiB or more than 64 headers, `400`
 for other malformed requests, `401` for a missing or wrong bearer token on a
-guarded route, `404` for unknown paths.
+guarded route, `403` for a recognised identity whose role is below what the
+route requires, `404` for unknown paths.
 
 ### 3.3 Config input
 
@@ -185,7 +185,7 @@ guarded route, `404` for unknown paths.
 - **Surface**: an attacker who can reach the admin endpoint tries to set
   unknown, dangerous or out-of-range parameters.
 - **Mitigation**:
-  - Only the seven allowlisted keys (see `docs/config_spec.md` section 3.1)
+  - Only the ten allowlisted keys (see `docs/config_spec.md` section 3.1)
     are accepted; unknown keys are rejected.
   - Every accepted value is range-checked before anything is applied; one
     bad key rejects the whole request, so no partial configuration lands.
@@ -193,9 +193,11 @@ guarded route, `404` for unknown paths.
     read-only and answered `400`.
   - The applied snapshot is versioned, and changes are delivered through a
     single change callback.
-  - The route is behind a shared bearer token whenever one is configured, and
-    `start()` refuses an address outside the loopback interface unless
-    `allow_remote` and a token are both set. A refused request applies nothing.
+  - The read routes need `viewer`, `POST /admin/config` needs `operator` and
+    `POST /admin/drain` needs `admin`, so the credential that reads the
+    configuration is not the one that writes it. `start()` refuses an address
+    outside the loopback interface unless `allow_remote` and at least one
+    identity are both set. A refused request applies nothing.
 
 ### 4.6 Log flooding
 
@@ -227,9 +229,10 @@ carrying them is rejected with `400` / `CONFIG_READ_ONLY`:
 | `server.endpoint` | Binds a different listen address/endpoint |
 | `rpc.frame_max_size` | Changes the wire per-frame size cap |
 
-Hot-updatable governance keys are limited to the circuit breaker threshold
-and open window, the token bucket rate and burst, and the load balancer
-failure threshold and isolation window (ranges in `docs/config_spec.md`).
+Hot-updatable governance keys are limited to the log level, the circuit
+breaker threshold and open window, the token bucket rate and burst, the three
+per-identity quota knobs and the load balancer failure threshold and isolation
+window (ranges in `docs/config_spec.md` section 3.1, ten keys in total).
 
 ## 6. Known gaps and what each one stops short of
 
@@ -250,22 +253,51 @@ tree and what it does not cover — so neither half is mistaken for the other:
    nothing ties the certificate subject to the credential a call carries, so an
    authenticated transport and an authenticated call are two independent facts;
    and there is no rotation or reload of trust material while the process runs.
-2. **The admin endpoint has a single shared bearer token and no identity.** The
-   token is checked on `/metrics` and both `/admin/config` routes, a request
-   without it is refused with `401`, and the plane refuses to bind beyond the
-   loopback interface unless `allow_remote` and a token are both configured.
-   What is still missing: no per-user identity, so the token grants every route
-   and no request is attributable to a principal; no rotation, expiry or
-   revocation (the token is fixed for the lifetime of the server); no
-   per-token or per-IP attempt accounting, so offline guessing of a short token
-   is not slowed down (use a long random secret); and `/health` is public unless
-   `protect_health` is set. There is also no CSRF defence, which matters only if
-   a browser can reach the port.
-3. **No per-IP or connection-rate limiting.** The 65536 cap is global;
-   there is no source-address quota, no accept throttle and no slow-connection
-   minimum read rate. (A client-side `ConnectionBudget` caps the summed
-   outbound channels across pools, which is a different concern: it protects
-   the local process's file descriptors, not the server from a peer.)
+2. **The admin endpoint authenticates a named identity; it never expires one.** A
+   credential is an identity table: each entry carries a name, a role and a list of
+   tokens, and the plain `auth_token` shortcut becomes one identity named `default`
+   with the `admin` role (setting both is refused at `start()`, because two answers
+   to "who is this" is a configuration mistake). Roles are ordered
+   `viewer` < `operator` < `admin`: `viewer` reads `/metrics`, `GET /admin/config`,
+   `/admin/audit` and `/admin/status`, `operator` may also `POST /admin/config`, and
+   only `admin` may `POST /admin/drain`. A missing or unrecognised token is `401`; a
+   recognised identity below the route's requirement is `403` naming the identity, the
+   role held and the role required. Every token of every identity is compared in
+   constant time and a match does not end the scan, so the timing reflects how many
+   secrets are configured rather than which one matched. `set_identities()` replaces
+   the table at runtime — that is how a token is rotated without a restart, and the
+   list of tokens per identity is what makes a rotation a two-step edit instead of a
+   coordinated one — and the audit record names the identity that acted instead of the
+   plane. `/admin/status` renders the names and roles in force; tokens are never
+   rendered anywhere. `/health` and `/ready` stay public unless `protect_health` is
+   set. What is still missing: no expiry, no issue time and no revocation list, so a
+   leaked token works until the table is replaced and every secret is static; no
+   per-token or per-IP attempt accounting, so offline guessing of a short token is not
+   slowed down (use a long random secret); no CSRF defence, which matters only if a
+   browser can reach the port; and admin identities are not connected to RPC call
+   identity, so a `viewer` token says nothing about which callers may call which
+   service.
+3. **Per-peer and per-identity quotas ship, and neither is installed for you.**
+   `governance::PeerRateLimiter` keys a bucket by network block — IPv4 reduced to its
+   /24 and IPv6 to its /64, so a client that opens a hundred sockets is still one
+   peer — with a 200/s refill, a burst of 400, an LRU bound of 4096 keys and 64 in
+   flight calls per connection. `governance::IdentityRateLimiter` keys a bucket by the
+   identity the auth link resolved (100/s, burst 200, 4096 keys), and charges a call
+   with no identity to its peer key instead, so a deployment without auth does not gain
+   a second unlimited path. Both are interceptors —
+   `make_peer_limit_interceptor`, `make_identity_limit_interceptor` — added to
+   `RpcServer::Options::interceptors`; a deployment that adds neither keeps the 65536
+   connection cap as its only global bound. The identity quota's three knobs are the
+   `rate_limiter.identity_*` keys; the peer limiter's are constructor options with no
+   config key, and the standalone token bucket behind `rate_limiter.rate_per_second` is
+   a third shed, per deployment rather than per peer. What is still missing: nothing
+   throttles `accept()` itself, so a SYN flood is answered by the kernel backlog and the
+   connection cap rather than by a rate; there is no minimum read rate for an
+   accepted-but-slow connection (the idle wheel reaps it, it does not accelerate it);
+   and the identity key is whatever the auth link wrote, so that quota is only as
+   trustworthy as the link. (A client-side `ConnectionBudget` caps the summed outbound
+   channels across pools, which is a different concern: it protects the local process's
+   file descriptors, not the server from a peer.)
 4. **Handler isolation is opt-in, and a deadline does not preempt a handler.**
    `RpcServer::Options::worker_count` (default `0`) moves async handlers to a
    bounded pool, and `service_workers` gives a named service a pool of its own,

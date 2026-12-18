@@ -27,6 +27,17 @@ jobs:
       - name: Check the header, the changelog and the tag agree
         run: bash scripts/check_version.sh
 
+  docs:
+    name: docs links and anchors
+    # Not gated on inputs.code: a documentation-only change skips the build jobs,
+    # and this is the only check that would notice a broken cross-page link.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check every relative link and anchor
+        run: python3 scripts/check_docs_links.py
+
   format:
     name: clang-format
     if: inputs.code

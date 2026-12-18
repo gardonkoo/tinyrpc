@@ -1,11 +1,13 @@
 # Discovery and reflection
 
-Item 4 of [issue 40](https://github.com/gardonkoo/tinyrpc/issues/40) is the one place
-where the framework has no seam at all: a call can only be aimed at an address literal
-that the caller already knows. Everything else on the list — multiplexing, streaming,
-compression, interceptors, retry, TLS — is in the tree. This document is the landing
-plan for what is not: hostname resolution, a registry a client can subscribe to, and a
-service that can describe what a server offers.
+Item 4 of [issue 40](https://github.com/gardonkoo/tinyrpc/issues/40) was the last place
+where the framework had no seam: a call could only be aimed at an address literal the
+caller already knew. The seam exists now — `net/resolver.hpp` and `net/async_resolver.hpp`
+resolve names away from the reactor, `registry/registry.hpp` gives a client something to
+subscribe to, and `rpc/reflection.hpp` publishes what a server offers. This document is
+therefore read two ways: sections 2 to 9 are the plan that was followed, section 10
+records where the tree deliberately departed from it, and section 11 is what is still
+missing.
 
 The order is forced by dependency, not by size. A registry hands out names, a name is
 not an address, and only a resolved address can become a `BackendNode`. Reflection is
@@ -24,7 +26,7 @@ Discovery sounds like a large feature until the existing pieces are counted:
 | One connection pool per node, found by node pointer | `rpc_client.hpp:371` |
 | Per-node health, isolation window and probe | `governance/load_balancer.hpp` |
 | An interceptor chain on both sides, already carrying identity | `rpc/interceptor.hpp` |
-| An admin HTTP plane with fixed routes | `http/admin_server.hpp:63-89` |
+| An admin HTTP plane with fixed routes and per-identity roles | `http/admin_server.hpp` |
 | A bounded INI parser and a restricted JSON parser | `config/` |
 
 Two conclusions follow, and they are the whole design:
@@ -32,12 +34,16 @@ Two conclusions follow, and they are the whole design:
 1. **Discovery is a client-side table refresh.** The balancer already accepts nodes one
    at a time and the pool already owns their connections; a registry only decides *when*
    `add_node` is called. No wire change, no server change.
-2. **Reflection is an ordinary service.** `RpcServer` registers methods in a map, so a
-   built-in service that reads that map needs no new dispatch path.
+2. **Reflection is an ordinary service.** A service is registered like any other, so a
+   built-in one needs no new dispatch path. The plan assumed the server kept a method map
+   for that service to read; section 10 records that it does not, and what replaced it.
 
-The one genuinely missing layer is below both: `net/socket.hpp:43` resolves with
-`inet_pton(AF_INET, ...)`, so a hostname is not merely undiscovered, it is unparseable,
-and IPv6 is unreachable.
+The layer that is still thin is the transport itself: the resolver returns both address
+families, but `net/socket.hpp` parses with `inet_pton(AF_INET, ...)`, so an IPv6 answer is
+one the socket layer cannot dial. `RpcClient::add_node` filters those out through
+`can_dial()` instead of letting a call fail later, which is why "register only what the
+transport can dial" is a rule and not a convenience. IPv6 becomes reachable on the day
+that parser does, and the filter follows it without another edit.
 
 ## 2. The three decisions this document settles
 
@@ -158,8 +164,10 @@ thing that has to say so.
 
 ## 6. Reflection service
 
-Registered like any service, named `tinyrpc.reflection`, disabled unless
-`REFLECTION_ENABLED` (build option, default off in the core target and on in the tests).
+Registered like any service, named `tinyrpc.reflection`, on by default:
+`TINYRPC_ENABLE_REFLECTION` is an `ON` build option, and `-DTINYRPC_ENABLE_REFLECTION=OFF`
+is the build that removes the handler entirely (section 10 records why it went from off
+to on).
 
 | Method | Answer |
 | --- | --- |
@@ -254,3 +262,21 @@ plan that is silently contradicted by the code is worse than no plan.
 
 The substantive decisions are unchanged: resolution at add and apply time only, removal as
 a drain rather than a drop, and a watch callback whose only job is to fill a bounded queue.
+
+## 11. What is still open
+
+- **There is no server-side registry protocol.** The three sources in the tree —
+  `StaticRegistry`, `FileRegistry` and `DnsRegistry` — all live in the client process:
+  a table, a file the client watches, and a poll that expands a source's hostnames into
+  replicas. A control plane that wants to push membership speaks a file or DNS today;
+  an RPC registry service is not in the tree, and the admin plane's "registry" is the
+  metrics registry, not service membership.
+- **`DnsRegistry` has no SRV support.** It resolves A/AAAA records for the host and port
+  the source entry already carries, so weights and ports come from the entry rather than
+  from the name.
+- **IPv6 is resolved and then filtered.** See the transport note above: the client knows
+  the address and refuses to dial it, which is honest, but it is still a missing
+  transport family rather than a missing discovery feature.
+- **Reflection enumerates what the application published, not what the server registered.**
+  `ReflectionCatalog` is filled by the application; a handler registered without a
+  catalogue entry is invisible to a reflection client, and nothing cross-checks the two.
