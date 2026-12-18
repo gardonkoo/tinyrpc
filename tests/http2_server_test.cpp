@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -506,6 +507,9 @@ protected:
             reply.metadata.emplace_back("x-trace-id", "abc123");
             return reply;
         });
+        server_->route("/echo/Throws",
+                       [](const GrpcRequest&) -> GrpcReply { throw std::runtime_error("boom"); });
+        server_->route("/echo/ThrowsUnknown", [](const GrpcRequest&) -> GrpcReply { throw 42; });
         ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }
@@ -568,6 +572,32 @@ TEST_F(Http2ServerTest, ReportsAFailingHandlerThroughItsStatus) {
         << "an empty message makes the reply Trailers-Only";
     EXPECT_EQ(field_or(result.headers, "grpc-message", ""), "not allowed");
     EXPECT_TRUE(result.data.empty());
+}
+
+TEST_F(Http2ServerTest, AnswersAThrowingHandlerWithInternalAndKeepsTheConnection) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult failed = client.call("/echo/Throws", grpc_body("ping"));
+    EXPECT_EQ(field_or(failed.headers, "grpc-status", ""), "13")
+        << "INTERNAL is the status a thrown handler maps to";
+    EXPECT_EQ(field_or(failed.headers, "grpc-message", ""), "handler threw an exception");
+    EXPECT_TRUE(failed.data.empty());
+    EXPECT_EQ(server_->error_count(), 1U);
+
+    const CallResult next = client.call("/echo/Echo", grpc_body("still here"));
+    EXPECT_EQ(field_or(next.trailers, "grpc-status", ""), "0");
+    ASSERT_GE(next.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(next.data.substr(GRPC_PREFIX_SIZE), "echo:still here");
+}
+
+TEST_F(Http2ServerTest, AnswersANonStandardThrowWithInternal) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult result = client.call("/echo/ThrowsUnknown", grpc_body("ping"));
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "13");
+    EXPECT_EQ(field_or(result.headers, "grpc-message", ""), "handler threw an exception");
+    EXPECT_TRUE(result.data.empty());
+    EXPECT_EQ(server_->error_count(), 1U);
 }
 
 TEST_F(Http2ServerTest, RejectsAMessageShorterThanItsPrefix) {

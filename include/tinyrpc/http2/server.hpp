@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -1021,7 +1022,21 @@ private:
             for (const auto& entry : found->second.metadata) {
                 request.metadata.push_back(HeaderField{entry.first, entry.second});
             }
-            const GrpcReply reply = (*handler)(request);
+            GrpcReply reply;
+            try {
+                reply = (*handler)(request);
+            } catch (const std::exception& error) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_ERROR("http2 handler %s threw: %s", request.path.c_str(), error.what());
+                write_trailers_only(stream_id, GrpcStatus::Internal, "handler threw an exception");
+                return;
+            } catch (...) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_ERROR("http2 handler %s threw an unknown exception",
+                                  request.path.c_str());
+                write_trailers_only(stream_id, GrpcStatus::Internal, "handler threw an exception");
+                return;
+            }
             write_reply(stream_id, reply);
         }
 

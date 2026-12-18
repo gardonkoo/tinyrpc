@@ -455,6 +455,10 @@ numbers themselves are written down once, in
   the block fell out of sync, ending in `GOAWAY COMPRESSION_ERROR`. Only the `001xxxxx`
   prefix counts as a size update now, with fixtures covering all four representations on
   both sides of index 32.
+- A gRPC handler that throws on the HTTP/2 endpoint now gets an `INTERNAL` reply
+  instead of unwinding through the connection loop and terminating the server. The
+  exception is logged and counted in `error_count()`, while the HTTP/2 connection
+  remains usable for subsequent calls.
 
 - Windows and Cygwin TLS/compression packaging now works end to end: TLS sockets use
   `NativeSocket`/Winsock error mapping and `ProtocolMux` drains driver-buffered bytes
