@@ -110,6 +110,7 @@ internal tinyrpc/net/internal/poll_reactor.hpp
 internal tinyrpc/net/internal/reactor_event_loop.hpp
 internal tinyrpc/net/internal/reactor_io_driver.hpp
 internal tinyrpc/net/internal/socket_error.hpp
+internal tinyrpc/net/internal/tls_socket_io_hook.hpp
 internal tinyrpc/net/tls/internal/abi_adapter.hpp
 internal tinyrpc/net/tls/internal/provider_abi.h
 internal tinyrpc/net/internal/wakeup.hpp

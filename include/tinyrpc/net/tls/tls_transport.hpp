@@ -42,7 +42,7 @@ public:
     TlsTransport(const TlsTransport&) = delete;
     TlsTransport& operator=(const TlsTransport&) = delete;
 
-    NativeSocket fd() const noexcept override { return static_cast<NativeSocket>(session_->fd()); }
+    NativeSocket fd() const noexcept override { return session_->fd(); }
 
     std::ptrdiff_t read(MutableBufferView destination) override {
         if (!advance_handshake()) {
@@ -130,6 +130,8 @@ public:
     }
 
     std::size_t pending_output() const noexcept override { return session_->pending_output(); }
+
+    bool uses_driver_socket_io() const noexcept override { return true; }
 
     // Read from the session once, when the handshake completes, and remembered: the answer
     // cannot change after the handshake, and a listener that demultiplexes asks on every

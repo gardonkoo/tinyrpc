@@ -13,18 +13,16 @@
 
 #include "tls_fixture.hpp"
 
-#include <unistd.h>
-#include <cerrno>
-#include <chrono>
+#include <cerrno>  // IWYU pragma: keep
 #include <cstdio>
 #include <deque>
 #include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 #include "tinyrpc/error_code.hpp"
+#include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_options.hpp"
@@ -208,7 +206,7 @@ TEST(TlsEndToEndTest, RefusesAPlaintextClient) {
 // this is the seam that decides how many records a frame costs.
 class RecordingSession final : public tinyrpc::tls::Session {
 public:
-    int fd() const noexcept override { return -1; }
+    tinyrpc::NativeSocket fd() const noexcept override { return tinyrpc::INVALID_NATIVE_SOCKET; }
 
     tinyrpc::tls::HandshakeStatus handshake() override {
         return tinyrpc::tls::HandshakeStatus::Done;

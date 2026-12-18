@@ -1,10 +1,16 @@
+#if defined(TINYRPC_IO_IOCP)
+// Parse the bundled Winsock headers before any POSIX system header. On Cygwin
+// OpenSSL's <sys/time.h> pulls in sys/select.h, whose select() prototype then
+// conflicts with the w32api Winsock declaration included later by socket.hpp.
+#include "tinyrpc/net/internal/winsock_headers.hpp"
+#endif
+
 #include <openssl/bio.h>
 #include <openssl/err.h>
-#include <openssl/ssl.h>
-#include <openssl/x509v3.h>
-#include <sys/socket.h>
+#include <openssl/ssl.h>     // IWYU pragma: keep
+#include <openssl/x509v3.h>  // IWYU pragma: keep
 
-#include <cerrno>
+#include <cerrno>  // IWYU pragma: keep
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -12,11 +18,13 @@
 #include <utility>
 #include <vector>
 
+#include "tls_socket_io.hpp"
+
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
-#include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/net/tls/internal/provider_abi.h"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -129,7 +137,7 @@ public:
 
     ~OpenSslSession() override = default;
 
-    int fd() const noexcept override { return socket_.get(); }
+    NativeSocket fd() const noexcept override { return socket_.get(); }
 
     HandshakeStatus handshake() override {
         if (failed_) {
@@ -264,10 +272,8 @@ public:
     std::size_t pending_output() const override {
         std::size_t pending = leftover_.size();
         if (write_bio_ != nullptr) {
-            const long queued = BIO_ctrl_pending(write_bio_);
-            if (queued > 0) {
-                pending += static_cast<std::size_t>(queued);
-            }
+            const std::size_t queued = static_cast<std::size_t>(BIO_ctrl_pending(write_bio_));
+            pending += queued;
         }
         return pending;
     }
@@ -344,7 +350,8 @@ private:
     int pump() {
         std::uint8_t chunk[RPC_TLS_MAX_PLAINTEXT_RECORD];
         for (;;) {
-            const ssize_t received = ::recv(socket_.get(), chunk, sizeof(chunk), 0);
+            const std::ptrdiff_t received =
+                internal::recv_socket_bytes(socket_.get(), chunk, sizeof(chunk));
             if (received > 0) {
                 const int written = BIO_write(read_bio_, chunk, static_cast<int>(received));
                 if (written <= 0) {
@@ -391,8 +398,8 @@ private:
             std::size_t offset = 0;
             const std::size_t total = static_cast<std::size_t>(read);
             while (offset < total) {
-                const ssize_t sent = ::send(socket_.get(), chunk + offset, total - offset,
-                                            tinyrpc::SEND_NO_SIGNAL_FLAGS);
+                const std::ptrdiff_t sent =
+                    internal::send_socket_bytes(socket_.get(), chunk + offset, total - offset);
                 if (sent > 0) {
                     offset += static_cast<std::size_t>(sent);
                     continue;
@@ -413,8 +420,8 @@ private:
     bool send_leftover() {
         std::size_t offset = 0;
         while (offset < leftover_.size()) {
-            const ssize_t sent = ::send(socket_.get(), leftover_.data() + offset,
-                                        leftover_.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
+            const std::ptrdiff_t sent = internal::send_socket_bytes(
+                socket_.get(), leftover_.data() + offset, leftover_.size() - offset);
             if (sent > 0) {
                 offset += static_cast<std::size_t>(sent);
                 continue;
@@ -626,12 +633,13 @@ void abi_context_free(void* context) {
     delete static_cast<ContextHandle*>(context);
 }
 
-void* abi_session_new(void* context, int fd, char* error, size_t error_len) {
+void* abi_session_new(void* context, uintptr_t socket_handle, char* error, size_t error_len) {
     if (context == nullptr) {
         set_error(error, error_len, "no TLS context");
         return nullptr;
     }
-    auto session = static_cast<ContextHandle*>(context)->get()->create(FdGuard(fd));
+    auto session = static_cast<ContextHandle*>(context)->get()->create(
+        FdGuard(static_cast<NativeSocket>(socket_handle)));
     if (session == nullptr) {
         set_error(error, error_len, "openssl could not create a session");
         return nullptr;

@@ -20,11 +20,17 @@
 
 #include <gtest/gtest.h>
 
+#include "tinyrpc/net/socket_handle.hpp"
+#include "tinyrpc/net/tls/internal/abi_adapter.hpp"
+#include "tinyrpc/net/tls/internal/provider_abi.h"
+
 namespace {
 
 using tinyrpc::BufferView;
 using tinyrpc::FdGuard;
+using tinyrpc::INVALID_NATIVE_SOCKET;
 using tinyrpc::MutableBufferView;
+using tinyrpc::NativeSocket;
 using tinyrpc::Transport;
 using tinyrpc::tls::Capabilities;
 using tinyrpc::tls::Context;
@@ -32,6 +38,7 @@ using tinyrpc::tls::HandshakeStatus;
 using tinyrpc::tls::make_transport_factory;
 using tinyrpc::tls::Session;
 using tinyrpc::tls::TlsTransport;
+using tinyrpc::tls::internal::AbiContext;
 
 // Counters live outside the session because the interesting ones are read after the transport
 // has destroyed it: a destructor that skipped shutdown() would be invisible otherwise.
@@ -55,12 +62,13 @@ struct FlushStep {
 // see -- handshake progress, plaintext, a partial write, a broken socket -- is a field here.
 class FakeSession final : public Session {
 public:
-    explicit FakeSession(SessionCounters& counters, int descriptor = 7)
+    explicit FakeSession(SessionCounters& counters,
+                         NativeSocket descriptor = static_cast<NativeSocket>(7))
         : counters_(counters), descriptor_(descriptor) {}
 
     ~FakeSession() override { ++counters_.destructions; }
 
-    int fd() const noexcept override { return descriptor_; }
+    NativeSocket fd() const noexcept override { return descriptor_; }
 
     HandshakeStatus handshake() override {
         ++counters_.handshake_calls;
@@ -118,7 +126,7 @@ public:
 
 private:
     SessionCounters& counters_;
-    int descriptor_ = 7;
+    NativeSocket descriptor_ = static_cast<NativeSocket>(7);
 };
 
 // A configuration that hands out the scripted sessions above and records what it was given.
@@ -126,14 +134,14 @@ class FakeContext final : public Context {
 public:
     std::unique_ptr<Session> create(FdGuard socket) override {
         accepted.push_back(socket.release());
-        return std::make_unique<FakeSession>(counters_, 9);
+        return std::make_unique<FakeSession>(counters_, static_cast<NativeSocket>(9));
     }
 
     const Capabilities& capabilities() const noexcept override { return capabilities_; }
 
     std::string_view provider() const noexcept override { return "fake"; }
 
-    std::vector<int> accepted;
+    std::vector<NativeSocket> accepted;
 
 private:
     Capabilities capabilities_{};
@@ -333,12 +341,12 @@ TEST(TlsTransportTest, ScatterWritingReportsTheFirstRefusal) {
 
 TEST(TlsTransportTest, DescriptorAndIdentityComeFromTheSession) {
     SessionCounters counters;
-    auto session = std::make_unique<FakeSession>(counters, 11);
+    auto session = std::make_unique<FakeSession>(counters, static_cast<NativeSocket>(11));
     session->owed = 5;
     session->identity = "service.internal";
     TlsTransport transport(std::move(session));
 
-    EXPECT_EQ(transport.fd(), 11);
+    EXPECT_EQ(transport.fd(), static_cast<NativeSocket>(11));
     EXPECT_EQ(transport.pending_output(), 5U);
     EXPECT_EQ(transport.peer_identity(), "service.internal");
 }
@@ -348,7 +356,7 @@ TEST(TlsTransportTest, TheDestructorClosesTheSession) {
     auto session = std::make_unique<FakeSession>(counters);
     {
         TlsTransport transport(std::move(session));
-        EXPECT_EQ(transport.fd(), 7);
+        EXPECT_EQ(transport.fd(), static_cast<NativeSocket>(7));
     }
     EXPECT_EQ(counters.shutdowns, 1) << "close_notify is best effort, once";
     EXPECT_EQ(counters.destructions, 1);
@@ -359,13 +367,53 @@ TEST(TlsTransportTest, TheFactoryBuildsOneTransportPerAcceptedSocket) {
     const auto factory = make_transport_factory(context);
     ASSERT_TRUE(static_cast<bool>(factory));
 
-    const std::unique_ptr<Transport> first = factory(FdGuard(-1));
-    const std::unique_ptr<Transport> second = factory(FdGuard(-1));
+    const std::unique_ptr<Transport> first = factory(FdGuard(INVALID_NATIVE_SOCKET));
+    const std::unique_ptr<Transport> second = factory(FdGuard(INVALID_NATIVE_SOCKET));
     ASSERT_NE(first, nullptr);
     ASSERT_NE(second, nullptr);
-    EXPECT_EQ(first->fd(), 9);
+    EXPECT_EQ(first->fd(), static_cast<NativeSocket>(9));
     EXPECT_NE(first.get(), second.get());
     EXPECT_EQ(context->accepted.size(), 2U);
+}
+
+struct FakeAbiState {
+    std::uintptr_t seen_socket = 0;
+    int context_frees = 0;
+    int session_frees = 0;
+};
+
+void fake_context_free(void* context) {
+    ++static_cast<FakeAbiState*>(context)->context_frees;
+}
+
+void* fake_session_new(void* context, uintptr_t socket_handle, char*, size_t) {
+    static_cast<FakeAbiState*>(context)->seen_socket = socket_handle;
+    return context;
+}
+
+void fake_session_free(void* session) {
+    ++static_cast<FakeAbiState*>(session)->session_frees;
+}
+
+TEST(TlsAbiAdapterTest, PreservesNativeSocketHandleAcrossProviderBoundary) {
+    FakeAbiState state;
+    tinyrpc_tls_provider_v1 provider{};
+    provider.abi_version = TINYRPC_TLS_ABI_VERSION;
+    provider.name = "fake";
+    provider.context_free = &fake_context_free;
+    provider.session_new = &fake_session_new;
+    provider.session_free = &fake_session_free;
+
+    const NativeSocket descriptor = static_cast<NativeSocket>(7);
+    {
+        AbiContext context(&provider, &state);
+        std::unique_ptr<Session> session = context.create(FdGuard(descriptor));
+        ASSERT_NE(session, nullptr);
+        EXPECT_EQ(state.seen_socket, static_cast<std::uintptr_t>(descriptor));
+        EXPECT_EQ(session->fd(), descriptor);
+    }
+    EXPECT_EQ(state.context_frees, 1);
+    EXPECT_EQ(state.session_frees, 1);
 }
 
 }  // namespace

@@ -1,3 +1,10 @@
+#if defined(TINYRPC_IO_IOCP)
+// Parse the bundled Winsock headers before any POSIX system header. On Cygwin
+// OpenSSL's <sys/time.h> pulls in sys/select.h, whose select() prototype then
+// conflicts with the w32api Winsock declaration included later by socket.hpp.
+#include "tinyrpc/net/internal/winsock_headers.hpp"
+#endif
+
 // The mbedTLS backend: the same seam as the OpenSSL one, over a different library.
 //
 // Nothing below `build_context` is mbedTLS specific — the ABI glue is a copy of the OpenSSL
@@ -14,7 +21,7 @@
 // that leaves goes through drain(), so the write interest the connection arms is the write
 // interest that actually makes progress.
 
-#include "mbedtls/build_info.h"
+#include "mbedtls/build_info.h"  // IWYU pragma: keep
 
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
@@ -23,9 +30,7 @@
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 
-#include <sys/socket.h>
-
-#include <cerrno>
+#include <cerrno>  // IWYU pragma: keep
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -34,11 +39,13 @@
 #include <utility>
 #include <vector>
 
+#include "tls_socket_io.hpp"
+
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
-#include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/net/tls/internal/provider_abi.h"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -133,7 +140,7 @@ public:
     MbedTlsSession(const MbedTlsSession&) = delete;
     MbedTlsSession& operator=(const MbedTlsSession&) = delete;
 
-    int fd() const noexcept override { return socket_.get(); }
+    NativeSocket fd() const noexcept override { return socket_.get(); }
 
     // A session whose setup failed is reported as Failed rather than built and handed out.
     bool ok() const noexcept { return !failed_; }
@@ -312,13 +319,14 @@ private:
     int pump() {
         std::uint8_t chunk[RPC_TLS_MAX_PLAINTEXT_RECORD];
         for (;;) {
-            const ssize_t received = ::recv(socket_.get(), chunk, sizeof(chunk), 0);
+            const std::ptrdiff_t received =
+                internal::recv_socket_bytes(socket_.get(), chunk, sizeof(chunk));
             if (received > 0) {
                 if (in_offset_ != 0) {
                     in_.erase(in_.begin(), in_.begin() + static_cast<std::ptrdiff_t>(in_offset_));
                     in_offset_ = 0;
                 }
-                in_.insert(in_.end(), chunk, chunk + received);
+                in_.insert(in_.end(), chunk, chunk + static_cast<std::size_t>(received));
                 return static_cast<int>(received);
             }
             if (received == 0) {
@@ -343,8 +351,8 @@ private:
         while (out_offset_ < out_.size()) {
             const char* data = out_.data() + out_offset_;
             const std::size_t remaining = out_.size() - out_offset_;
-            const ssize_t sent =
-                ::send(socket_.get(), data, remaining, tinyrpc::SEND_NO_SIGNAL_FLAGS);
+            const std::ptrdiff_t sent = internal::send_socket_bytes(
+                socket_.get(), reinterpret_cast<const std::uint8_t*>(data), remaining);
             if (sent > 0) {
                 out_offset_ += static_cast<std::size_t>(sent);
                 continue;
@@ -588,12 +596,13 @@ void abi_context_free(void* context) {
     delete static_cast<ContextHandle*>(context);
 }
 
-void* abi_session_new(void* context, int fd, char* error, size_t error_len) {
+void* abi_session_new(void* context, uintptr_t socket_handle, char* error, size_t error_len) {
     if (context == nullptr) {
         set_error(error, error_len, "no TLS context");
         return nullptr;
     }
-    auto session = static_cast<ContextHandle*>(context)->get()->create(FdGuard(fd));
+    auto session = static_cast<ContextHandle*>(context)->get()->create(
+        FdGuard(static_cast<NativeSocket>(socket_handle)));
     if (session == nullptr) {
         set_error(error, error_len, "mbedtls could not create a session");
         return nullptr;
