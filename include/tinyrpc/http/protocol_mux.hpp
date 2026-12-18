@@ -1,8 +1,6 @@
 #ifndef TINYRPC_HTTP_PROTOCOL_MUX_HPP
 #define TINYRPC_HTTP_PROTOCOL_MUX_HPP
 
-#include <unistd.h>
-
 #include <atomic>
 #include <cerrno>  // IWYU pragma: keep
 #include <chrono>
@@ -306,7 +304,28 @@ private:
             return Decision::Wait;
         }
 
+        // ALPN can decide before any application byte has been read, while the old
+        // registration already holds a completed read with the first client bytes. Drain
+        // that buffer before remove() discards the old SocketState; on a completion backend
+        // the bytes were already taken from the kernel and would otherwise be lost.
+        void drain_buffered() {
+            for (;;) {
+                std::uint8_t chunk[512];
+                const IoResult received = mux_.driver_.read_buffered(
+                    *transport_, MutableBufferView(chunk, sizeof(chunk)));
+                if (received.ok() && received.bytes > 0) {
+                    buffer_.append(chunk, static_cast<std::size_t>(received.bytes));
+                    continue;
+                }
+                if (received.interrupted()) {
+                    continue;
+                }
+                return;
+            }
+        }
+
         bool hand(Decision decision) {
+            drain_buffered();
             resolved_ = true;
             TINYRPC_LOG_DEBUG("http mux connection id=%llu decided %s",
                               static_cast<unsigned long long>(id_),
@@ -332,20 +351,34 @@ private:
     };
 
     bool hand_to_http1(std::unique_ptr<Transport> transport, std::string_view preloaded) {
-        if (http1_ == nullptr || !http1_->adopt(std::move(transport), preloaded)) {
+        if (http1_ == nullptr) {
             refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        // Count before adopt(): a preloaded request can be answered and closed inside adopt(),
+        // so a caller observing the response must already see the connection counted.
         http1_connection_count_.fetch_add(1, std::memory_order_relaxed);
+        if (!http1_->adopt(std::move(transport), preloaded)) {
+            http1_connection_count_.fetch_sub(1, std::memory_order_relaxed);
+            refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         return true;
     }
 
     bool hand_to_http2(std::unique_ptr<Transport> transport, std::string_view preloaded) {
-        if (http2_ == nullptr || !http2_->adopt(std::move(transport), preloaded)) {
+        if (http2_ == nullptr) {
             refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        // Same ordering as HTTP/1: adopt() may write SETTINGS or an early response before it
+        // returns, so the counter has to be visible first.
         http2_connection_count_.fetch_add(1, std::memory_order_relaxed);
+        if (!http2_->adopt(std::move(transport), preloaded)) {
+            http2_connection_count_.fetch_sub(1, std::memory_order_relaxed);
+            refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         return true;
     }
 

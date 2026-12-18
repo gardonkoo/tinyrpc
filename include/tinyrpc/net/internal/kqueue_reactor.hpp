@@ -283,6 +283,7 @@ private:
             }
             if ((event.flags & EV_ERROR) != 0) {
                 handler->handle_error();
+                (void)remove(fd);
                 continue;
             }
             bool keep = true;

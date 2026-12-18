@@ -17,9 +17,8 @@
 namespace {
 
 // How many TLS backends the package under test is supposed to carry. An argument rather than
-// a constant because the two shapes differ on purpose: a bundled build carries both, a
-// system-dependency build carries whichever the packaging system provides (OpenSSL on
-// Ubuntu, since mbedTLS there is 2.x and this backend needs 3.x).
+// a constant so a caller can pin the expectation explicitly: TLS enabled means both fixed
+// backends, and passing the count catches a package that accidentally dropped one of them.
 constexpr int kDefaultTlsProviders = 2;
 
 // Bytes that repeat themselves, so a compressor has something to find. Returns the size of

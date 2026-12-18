@@ -7,7 +7,6 @@
 // choice stays a run time one here too.
 #include <gtest/gtest.h>
 
-#include <chrono>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -25,8 +24,6 @@
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
-#include "tinyrpc/net/tls/tls.hpp"
-#include "tinyrpc/net/tls/tls_options.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 
 namespace {

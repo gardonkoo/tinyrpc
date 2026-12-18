@@ -11,11 +11,15 @@
 #
 # Requires the development packages: on Debian/Ubuntu
 #   zlib1g-dev libzstd-dev liblz4-dev libssl-dev
+# plus mbedTLS 3.x development files (3.5.2 pinned by the project; Ubuntu 24.04 only
+# ships 2.28, so CI builds and installs the pinned 3.x source first).
 #
-# The TLS backend is the openssl one, not both: distributions still ship mbedTLS 2.28, which
-# cannot do TLS 1.3, and the build refuses it by name (`mbedtls/build_info.h` is a 3.x file).
-# That refusal is asserted below rather than avoided, so the gate pins the behaviour instead
-# of quietly leaving the combination untested. libmbedtls-dev is installed for that check.
+# TLS is one capability with two fixed backends (OpenSSL + mbedTLS). Distributions that
+# still ship mbedTLS 2.28 cannot do TLS 1.3, and the build refuses it by name
+# (`mbedtls/build_info.h` is a 3.x file). That refusal is asserted below rather than
+# avoided, so the gate pins the behaviour instead of quietly leaving the combination
+# untested. Both development packages must be present; the configure-time guard names the
+# unsupported host version instead of failing later at the first include.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,7 +42,6 @@ cmake -S . -B "${build}" \
     -DTINYRPC_DEPS_USE_SYSTEM=ON \
     -DTINYRPC_ENABLE_COMPRESSION=ON \
     -DTINYRPC_ENABLE_TLS=ON \
-    -DTINYRPC_TLS_BACKENDS=openssl \
     -DTINYRPC_BUILD_TESTS=OFF \
     -DTINYRPC_BUILD_BENCHMARK=OFF \
     -DTINYRPC_BUILD_FUZZ=OFF \
@@ -52,7 +55,6 @@ if cmake -S . -B build/gcc/system-deps-mbedtls2 \
         -DTINYRPC_DEPS_USE_SYSTEM=ON \
         -DTINYRPC_ENABLE_COMPRESSION=OFF \
         -DTINYRPC_ENABLE_TLS=ON \
-        -DTINYRPC_TLS_BACKENDS=mbedtls \
         -DTINYRPC_BUILD_TESTS=OFF \
         -DTINYRPC_BUILD_BENCHMARK=OFF \
         -DTINYRPC_BUILD_FUZZ=OFF \
@@ -103,11 +105,11 @@ cmake -S "${root}/scripts/component-consumer" -B "${consumer_build}" \
     -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build "${consumer_build}" >/dev/null
 
-# One TLS provider, because this build asked for the openssl backend only.
-output="$("${consumer_build}/consumer" 1)"
+# Both TLS providers are always compiled when TLS is enabled.
+output="$("${consumer_build}/consumer" 2)"
 echo "check_system_deps: consumer says: ${output}"
 case "${output}" in
-    *"compression=3 tls=1"*) ;;
+    *"compression=3 tls=2"*) ;;
     *) fail "the consumer did not see every provider: ${output}" ;;
 esac
 

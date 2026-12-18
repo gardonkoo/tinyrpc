@@ -10,7 +10,7 @@
 // material: two copies of a certificate drift, and the day they do the failure looks like
 // a protocol bug.
 
-#include <unistd.h>
+#include "test_socket_compat.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -75,7 +75,7 @@ jsS1I4tWq78hHEuP3nJFaKML
 class CertificateFiles {
 public:
     CertificateFiles() {
-        const std::string stem = "/tmp/tinyrpc-tls-test-" + std::to_string(::getpid());
+        const std::string stem = "tinyrpc-tls-test-" + std::to_string(tinyrpc::test::process_id());
         certificate_path_ = stem + "-cert.pem";
         key_path_ = stem + "-key.pem";
         ok_ = write(certificate_path_, kCertificate) && write(key_path_, kPrivateKey);

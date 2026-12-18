@@ -122,9 +122,11 @@ keeps upstream's install rules out of the consumer's prefix.
 
 `openssl/openssl` 3.5.4, Apache-2.0, built from source by `cmake/Dependencies.cmake` through
 an ExternalProject (`perl Configure no-shared`) and linked **statically** as
-`libssl.a`/`libcrypto.a` by the optional `tinyrpc_tls_openssl` backend. Only obtained when
-`TINYRPC_ENABLE_TLS=ON`; `no-shared` is what keeps a host from needing `libssl.so`, and
-`TINYRPC_TLS_USE_SYSTEM` is the way to reuse archives a distribution already ships.
+`libssl.a`/`libcrypto.a` (or the platform's static library suffix) by the optional
+`tinyrpc_tls_openssl` backend. The bundled build is obtained only when
+`TINYRPC_ENABLE_TLS=ON`; `no-shared` is what keeps a host from needing `libssl.so`.
+`TINYRPC_DEPS_USE_SYSTEM=ON` is the packager mode that resolves a distribution-provided
+OpenSSL instead of fetching another copy.
 
 Nothing in the public include tree includes an OpenSSL header: the backend is reached
 through the C ABI in `include/tinyrpc/net/tls/internal/provider_abi.h`, and the library is a private

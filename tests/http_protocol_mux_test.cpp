@@ -3,8 +3,7 @@
 // behind TLS can answer both without guessing.
 #include "tinyrpc/http/protocol_mux.hpp"
 
-#include <poll.h>
-#include <sys/socket.h>
+#include "test_socket_compat.hpp"
 
 #include <cerrno>  // IWYU pragma: keep
 #include <cstdint>
@@ -62,8 +61,9 @@ std::string raw_exchange(std::uint16_t port, std::string_view request) {
     }
     std::size_t offset = 0;
     while (offset < request.size()) {
-        const ssize_t sent = ::send(socket->get(), request.data() + offset, request.size() - offset,
-                                    tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        const ssize_t sent =
+            tinyrpc::test::send_bytes(socket->get(), request.data() + offset,
+                                      request.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
         if (sent <= 0) {
             return {};
         }
@@ -72,7 +72,7 @@ std::string raw_exchange(std::uint16_t port, std::string_view request) {
     std::string response;
     for (;;) {
         char chunk[4096];
-        const ssize_t received = ::recv(socket->get(), chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(socket->get(), chunk, sizeof(chunk), 0);
         if (received > 0) {
             response.append(chunk, static_cast<std::size_t>(received));
             continue;
@@ -87,7 +87,7 @@ std::string raw_exchange(std::uint16_t port, std::string_view request) {
             pollfd pending{};
             pending.fd = socket->get();
             pending.events = POLLIN;
-            if (::poll(&pending, 1, 2000) <= 0) {
+            if (tinyrpc::test::poll(&pending, 1, 2000) <= 0) {
                 return response;
             }
             continue;
@@ -165,6 +165,66 @@ TEST_F(ProtocolMuxTest, AnswersAJunkLineAsABadHttp1Request) {
         << "the line was read as HTTP/1, which is what makes the mux a fallback and not a guess";
 }
 
+// A connection decided for a version whose server is absent is refused, and one whose server
+// refuses the handover does not stay counted as an open connection of that version.
+TEST(ProtocolMuxAttachTest, RefusesAVersionWithoutAServerAndRollsBackAFailedAdoption) {
+    {
+        DefaultReactor reactor;
+        ASSERT_TRUE(reactor.open().has_value());
+        HttpServer http1(reactor);
+        ProtocolMux mux(reactor);
+        mux.use_http1(http1);
+        ASSERT_TRUE(mux.start("127.0.0.1", 0).has_value());
+        tinyrpc::test::ReactorLoop loop(reactor);
+        const std::string response = raw_exchange(mux.port(), "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        EXPECT_TRUE(response.empty());
+        EXPECT_EQ(mux.http2_connection_count(), 0U);
+        EXPECT_EQ(mux.refused_connection_count(), 1U);
+        loop.stop();
+        mux.stop();
+        http1.stop();
+    }
+    {
+        DefaultReactor reactor;
+        ASSERT_TRUE(reactor.open().has_value());
+        Http2Server http2(reactor);
+        ProtocolMux mux(reactor);
+        mux.use_http2(http2);
+        ASSERT_TRUE(mux.start("127.0.0.1", 0).has_value());
+        tinyrpc::test::ReactorLoop loop(reactor);
+        const std::string response = raw_exchange(
+            mux.port(), "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        EXPECT_TRUE(response.empty());
+        EXPECT_EQ(mux.http1_connection_count(), 0U);
+        EXPECT_EQ(mux.refused_connection_count(), 1U);
+        loop.stop();
+        mux.stop();
+        http2.stop();
+    }
+    {
+        DefaultReactor reactor;
+        ASSERT_TRUE(reactor.open().has_value());
+        Http2Server http2(reactor);
+        ProtocolMux mux(reactor);
+        mux.use_http2(http2);
+        ASSERT_TRUE(mux.start("127.0.0.1", 0).has_value());
+        // Attached after start() without prepare(): adopt() refuses, and the mux must drop the
+        // count it raised before asking the server to take the connection.
+        HttpServer unprepared(reactor);
+        mux.use_http1(unprepared);
+        tinyrpc::test::ReactorLoop loop(reactor);
+        const std::string response = raw_exchange(
+            mux.port(), "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        EXPECT_TRUE(response.empty());
+        EXPECT_EQ(mux.http1_connection_count(), 0U);
+        EXPECT_EQ(mux.refused_connection_count(), 1U);
+        loop.stop();
+        mux.stop();
+        unprepared.stop();
+        http2.stop();
+    }
+}
+
 // The ALPN cases run once per provider this binary carries: the negotiation is the backend's,
 // and both have to answer the same way for the mux to be provider independent.
 TEST_F(ProtocolMuxTest, ChoosesByAlpnAcrossEveryProvider) {
@@ -215,7 +275,7 @@ TEST_F(ProtocolMuxTest, ChoosesByAlpnAcrossEveryProvider) {
         ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
         EXPECT_EQ(h2_client.negotiated_protocol(), "h2");
         const auto result = h2_client.unary("/echo/Echo", BufferView(std::string_view("hi")));
-        ASSERT_TRUE(result.has_value());
+        ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
         EXPECT_EQ(result.value().message, "http2:hi");
 
         auto http1_settings = tinyrpc::test::client_settings(provider, files);

@@ -386,10 +386,7 @@ set(TINYRPC_MBEDTLS_SHA256
     "35890edf1a2c7a7e29eac3118d43302c3e1173e0df0ebaf5db56126dabe5bb05"
     CACHE STRING "mbedTLS archive checksum")
 
-option(TINYRPC_TLS_USE_SYSTEM
-       "Link the distribution's static TLS archives instead of building them from source" OFF)
-
-#Builds OpenSSL into a static libssl.a/libcrypto.a and exposes tinyrpc::openssl_static.
+#Builds OpenSSL into a static libssl/libcrypto archive pair and exposes tinyrpc::openssl_static.
 #
 #OpenSSL has no CMake build of its own, so this is an ExternalProject around `perl Configure`
 #rather than a FetchContent_MakeAvailable: `no-shared` is the flag that decides the whole
@@ -401,46 +398,10 @@ function(tinyrpc_fetch_openssl)
     endif()
 
     if(TINYRPC_DEPS_USE_SYSTEM)
-        # A packager has already decided which OpenSSL the platform ships; second-guessing
-        # it with the archive-only rule below would make this switch useless on any
-        # distribution that builds OpenSSL as a shared object.
+        # Packager mode: the dependency manager or distribution already decided which
+        # OpenSSL to link, so use its imported target instead of fetching another copy.
         find_package(OpenSSL REQUIRED)
         tinyrpc_wrap_system_library(tinyrpc::openssl_static OpenSSL::SSL)
-        return()
-    endif()
-
-    if(TINYRPC_TLS_USE_SYSTEM)
-        # Escape hatch for a consumer that already has static archives. The .a is required,
-        # not preferred: linking the shared one would put libssl.so back on the host.
-        # find_package finds the shared object first on a normal Linux install, so the
-        # archive sitting next to it is the one to look for.
-        find_package(OpenSSL REQUIRED)
-        get_filename_component(_openssl_libdir "${OPENSSL_SSL_LIBRARY}" DIRECTORY)
-        set(_openssl_ssl "${_openssl_libdir}/libssl${CMAKE_STATIC_LIBRARY_SUFFIX}")
-        set(_openssl_crypto "${_openssl_libdir}/libcrypto${CMAKE_STATIC_LIBRARY_SUFFIX}")
-        if(OPENSSL_SSL_LIBRARY MATCHES "\\${CMAKE_STATIC_LIBRARY_SUFFIX}$")
-            set(_openssl_ssl "${OPENSSL_SSL_LIBRARY}")
-        endif()
-        if(OPENSSL_CRYPTO_LIBRARY MATCHES "\\${CMAKE_STATIC_LIBRARY_SUFFIX}$")
-            set(_openssl_crypto "${OPENSSL_CRYPTO_LIBRARY}")
-        endif()
-        if(NOT EXISTS "${_openssl_ssl}" OR NOT EXISTS "${_openssl_crypto}")
-            message(FATAL_ERROR
-                "TINYRPC_TLS_USE_SYSTEM needs static OpenSSL archives and found "
-                "${OPENSSL_SSL_LIBRARY}; looked for ${_openssl_ssl} and ${_openssl_crypto}.")
-        endif()
-        add_library(tinyrpc_openssl_static STATIC IMPORTED GLOBAL)
-        set(_openssl_system_link_libs "${_openssl_crypto}")
-        if(CMAKE_DL_LIBS)
-            list(APPEND _openssl_system_link_libs "${CMAKE_DL_LIBS}")
-        endif()
-        set_target_properties(tinyrpc_openssl_static PROPERTIES
-            IMPORTED_LOCATION "${_openssl_ssl}"
-            INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
-            INTERFACE_LINK_LIBRARIES "${_openssl_system_link_libs}")
-        add_library(tinyrpc::openssl_static ALIAS tinyrpc_openssl_static)
-        tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_SSL_ARCHIVE "${_openssl_ssl}")
-        tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_CRYPTO_ARCHIVE "${_openssl_crypto}")
         return()
     endif()
 
@@ -448,21 +409,64 @@ function(tinyrpc_fetch_openssl)
         message(FATAL_ERROR "TINYRPC_OPENSSL_SHA256 must be non-empty for reproducible builds")
     endif()
 
+    find_package(Perl REQUIRED)
+    find_package(Threads REQUIRED)
+
+    # OpenSSL's Configure script loads IPC::Cmd, which needs Locale::Maketext::Simple.
+    # Git for Windows puts a stripped Perl first on PATH; prefer a complete Windows Perl
+    # (Strawberry) when one is installed instead of failing configuration.
+    set(_openssl_perl "${PERL_EXECUTABLE}")
+    if(WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "CYGWIN")
+        set(_openssl_perl_candidates "${PERL_EXECUTABLE}")
+        list(APPEND _openssl_perl_candidates
+            "C:/Strawberry/perl/bin/perl.exe"
+            "C:/msys64/usr/bin/perl.exe"
+            "C:/msys64/ucrt64/bin/perl.exe")
+        foreach(_candidate IN LISTS _openssl_perl_candidates)
+            if(NOT _candidate OR NOT EXISTS "${_candidate}")
+                continue()
+            endif()
+            execute_process(
+                COMMAND "${_candidate}" -MLocale::Maketext::Simple -e 1
+                RESULT_VARIABLE _perl_probe_result
+                OUTPUT_QUIET ERROR_QUIET)
+            if(_perl_probe_result EQUAL 0)
+                set(_openssl_perl "${_candidate}")
+                break()
+            endif()
+        endforeach()
+        execute_process(
+            COMMAND "${_openssl_perl}" -MLocale::Maketext::Simple -e 1
+            RESULT_VARIABLE _perl_probe_result
+            OUTPUT_QUIET ERROR_QUIET)
+        if(NOT _perl_probe_result EQUAL 0)
+            message(FATAL_ERROR
+                "the bundled OpenSSL build needs a Perl with Locale::Maketext::Simple; "
+                "'${_openssl_perl}' cannot load it. Install Strawberry Perl, set "
+                "PERL_EXECUTABLE to a complete Perl, or use TINYRPC_DEPS_USE_SYSTEM=ON.")
+        endif()
+    endif()
+
     # OpenSSL's Configure takes its platform target explicitly instead of probing a host
-    # the way a build for a different architecture must not do. Map only the combinations
-    # declared in cmake/support_matrix.json; everything else fails here with the platform
-    # and processor that were rejected rather than half-way through an ExternalProject.
+    # the way a build for a different architecture must not do. Map every platform in
+    # cmake/support_matrix.json to the matching upstream target; an unknown combination
+    # fails here with the platform and processor that were rejected rather than half-way
+    # through an ExternalProject.
     set(_openssl_target "")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
             set(_openssl_target "linux-x86_64")
         elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
             set(_openssl_target "linux-aarch64")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(i386|i486|i586|i686|x86|X86)$")
+            set(_openssl_target "linux-x86")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64le|powerpc64le)$")
+            set(_openssl_target "linux-ppc64le")
         else()
             message(FATAL_ERROR
                 "the bundled OpenSSL build does not support Linux processor "
-                "'${CMAKE_SYSTEM_PROCESSOR}'; use TINYRPC_DEPS_USE_SYSTEM=ON or "
-                "TINYRPC_TLS_USE_SYSTEM=ON with a distribution OpenSSL")
+                "'${CMAKE_SYSTEM_PROCESSOR}'; use TINYRPC_DEPS_USE_SYSTEM=ON with a "
+                "distribution OpenSSL, or disable TLS with TINYRPC_ENABLE_TLS=OFF")
         endif()
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
@@ -474,57 +478,281 @@ function(tinyrpc_fetch_openssl)
                 "the bundled OpenSSL build does not support macOS processor "
                 "'${CMAKE_SYSTEM_PROCESSOR}'")
         endif()
-    elseif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    elseif(CMAKE_SYSTEM_NAME MATCHES "^(FreeBSD|NetBSD|OpenBSD|DragonFly)$")
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
             set(_openssl_target "BSD-x86_64")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|AARCH64|arm64|ARM64)$")
+            set(_openssl_target "BSD-aarch64")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(i386|i486|i586|i686|x86|X86)$")
+            set(_openssl_target "BSD-x86-elf")
         else()
             message(FATAL_ERROR
-                "the bundled OpenSSL build does not support FreeBSD processor "
+                "the bundled OpenSSL build does not support ${CMAKE_SYSTEM_NAME} processor "
                 "'${CMAKE_SYSTEM_PROCESSOR}'")
+        endif()
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "SunOS")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64|i86pc|I86PC)$")
+            if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                set(_openssl_target "solaris64-x86_64-gcc")
+            else()
+                set(_openssl_target "solaris64-x86_64-cc")
+            endif()
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(sparc64|sparcv9|sparc|sun4v|sun4u|SUNW,UltraSPARC)")
+            if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+                if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                    set(_openssl_target "solaris64-sparcv9-gcc")
+                else()
+                    set(_openssl_target "solaris64-sparcv9-cc")
+                endif()
+            else()
+                if(CMAKE_C_COMPILER_ID MATCHES "GNU")
+                    set(_openssl_target "solaris-sparcv9-gcc")
+                else()
+                    set(_openssl_target "solaris-sparcv9-cc")
+                endif()
+            endif()
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(i386|i486|i586|i686|x86|X86)$"
+               AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+            set(_openssl_target "solaris-x86-gcc")
+        else()
+            message(FATAL_ERROR
+                "the bundled OpenSSL build does not support Solaris processor/compiler "
+                "'${CMAKE_SYSTEM_PROCESSOR}' / '${CMAKE_C_COMPILER_ID}'")
+        endif()
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "AIX")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64|powerpc64|ppc|powerpc|POWER)")
+            set(_openssl_bits "64")
+            if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+                set(_openssl_bits "32")
+            endif()
+            if(CMAKE_C_COMPILER_ID MATCHES "GNU")
+                if(_openssl_bits STREQUAL "64")
+                    set(_openssl_target "aix64-gcc")
+                else()
+                    set(_openssl_target "aix-gcc")
+                endif()
+            elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
+                if(_openssl_bits STREQUAL "64")
+                    set(_openssl_target "aix64-clang")
+                else()
+                    set(_openssl_target "aix-clang")
+                endif()
+            else()
+                if(_openssl_bits STREQUAL "64")
+                    set(_openssl_target "aix64-cc")
+                else()
+                    set(_openssl_target "aix-cc")
+                endif()
+            endif()
+        else()
+            message(FATAL_ERROR
+                "the bundled OpenSSL build does not support AIX processor "
+                "'${CMAKE_SYSTEM_PROCESSOR}'")
+        endif()
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "CYGWIN")
+        if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+            set(_openssl_target "Cygwin-x86_64")
+        else()
+            set(_openssl_target "Cygwin-x86")
+        endif()
+    elseif(WIN32)
+        if(MSVC)
+            if(CMAKE_SIZEOF_VOID_P EQUAL 8
+               AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
+                set(_openssl_target "VC-WIN64A")
+            elseif(NOT CMAKE_SIZEOF_VOID_P EQUAL 8
+                   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(i386|i486|i586|i686|x86|X86)$")
+                set(_openssl_target "VC-WIN32")
+            else()
+                message(FATAL_ERROR
+                    "the bundled OpenSSL build does not support MSVC processor "
+                    "'${CMAKE_SYSTEM_PROCESSOR}'; use TINYRPC_DEPS_USE_SYSTEM=ON with a "
+                    "system OpenSSL, or disable TLS with TINYRPC_ENABLE_TLS=OFF")
+            endif()
+        elseif(MINGW)
+            if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+                set(_openssl_target "mingw64")
+            else()
+                set(_openssl_target "mingw")
+            endif()
+        else()
+            message(FATAL_ERROR
+                "the bundled OpenSSL build does not support the Windows compiler "
+                "'${CMAKE_C_COMPILER_ID}'; use TINYRPC_DEPS_USE_SYSTEM=ON with a system "
+                "OpenSSL, or disable TLS with TINYRPC_ENABLE_TLS=OFF")
         endif()
     else()
         message(FATAL_ERROR
             "the bundled OpenSSL build does not support platform '${CMAKE_SYSTEM_NAME}'; "
-            "use TINYRPC_DEPS_USE_SYSTEM=ON or TINYRPC_TLS_USE_SYSTEM=ON")
+            "use TINYRPC_DEPS_USE_SYSTEM=ON or disable TLS with TINYRPC_ENABLE_TLS=OFF")
+    endif()
+
+    # OpenSSL's generated build files are makefiles (or nmake makefiles on MSVC). Pick
+    # the make program explicitly: Windows/Cygwin hosts often carry both nmake and a
+    # GNU make under different names, and the wrong one fails with a syntax error.
+    if(MSVC)
+        # nmake and cl are only on PATH inside a developer prompt; the MSVC branch below
+        # runs every OpenSSL step through VsDevCmd.bat instead of searching PATH here.
+    elseif(MINGW AND CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        find_program(TINYRPC_OPENSSL_MAKE NAMES mingw32-make make REQUIRED)
+        set(_openssl_build_command ${TINYRPC_OPENSSL_MAKE} -j 8)
+        set(_openssl_install_command ${TINYRPC_OPENSSL_MAKE} install_sw)
+    else()
+        find_program(TINYRPC_OPENSSL_MAKE NAMES gmake make REQUIRED)
+        set(_openssl_build_command ${TINYRPC_OPENSSL_MAKE} -j 8)
+        set(_openssl_install_command ${TINYRPC_OPENSSL_MAKE} install_sw)
+        if(CMAKE_SYSTEM_NAME STREQUAL "CYGWIN")
+            # Cygwin's make cannot reopen the parent jobserver FIFO from an
+            # ExternalProject step; drop the inherited jobserver variables.
+            list(PREPEND _openssl_build_command
+                 ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS --unset=MAKELEVEL)
+            list(PREPEND _openssl_install_command
+                 ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS --unset=MAKELEVEL)
+        endif()
     endif()
 
     include(ExternalProject)
     set(_openssl_prefix "${CMAKE_CURRENT_BINARY_DIR}/openssl-install")
+    set(_openssl_source_dir "${CMAKE_CURRENT_BINARY_DIR}/openssl-src")
     # The include directory is declared on an imported target before it exists, which CMake
     # rejects at configure time; creating it now keeps the target honest.
     file(MAKE_DIRECTORY "${_openssl_prefix}/include")
+    set(_openssl_static_prefix "lib")
+    set(_openssl_ssl_archive
+        "${_openssl_prefix}/lib/${_openssl_static_prefix}ssl${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(_openssl_crypto_archive
+        "${_openssl_prefix}/lib/${_openssl_static_prefix}crypto${CMAKE_STATIC_LIBRARY_SUFFIX}")
 
-    set(_openssl_configure_command
-        ${CMAKE_COMMAND} -E chdir <SOURCE_DIR>
-        perl Configure no-shared no-tests no-docs no-apps no-legacy
-        --prefix=${_openssl_prefix} --libdir=lib ${_openssl_target})
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
-        list(APPEND _openssl_configure_command -fPIC)
+    set(_openssl_configure_args no-shared no-tests no-docs no-apps no-legacy)
+    if(MSVC OR MINGW OR CMAKE_SYSTEM_NAME STREQUAL "CYGWIN"
+       OR CMAKE_SYSTEM_NAME STREQUAL "SunOS")
+        # The assembler is optional for a static build; omitting it keeps Windows
+        # Configure usable on machines without NASM and avoids Solaris/x86 assembler
+        # dialect mismatches while still building all C sources.
+        list(APPEND _openssl_configure_args no-asm)
+    endif()
+    if(MSVC)
+        # CMake finds cl.exe through the Visual Studio generator, but does not put it on
+        # PATH. OpenSSL's generated makefile invokes cl and nmake by name, so every
+        # ExternalProject step has to run inside a developer command prompt.
+        set(_openssl_vswhere "")
+        foreach(_vswhere_base "${CMAKE_PROGRAM_FILES_X86}" "C:/Program Files (x86)")
+            if(_vswhere_base)
+                file(TO_CMAKE_PATH "${_vswhere_base}" _vswhere_base_cmake)
+                if(EXISTS "${_vswhere_base_cmake}/Microsoft Visual Studio/Installer/vswhere.exe")
+                    set(_openssl_vswhere
+                        "${_vswhere_base_cmake}/Microsoft Visual Studio/Installer/vswhere.exe")
+                    break()
+                endif()
+            endif()
+        endforeach()
+        set(_openssl_vs_install "")
+        if(_openssl_vswhere)
+            execute_process(
+                COMMAND "${_openssl_vswhere}" -latest -products * -requires
+                        Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property
+                        installationPath
+                OUTPUT_VARIABLE _openssl_vs_install
+                OUTPUT_STRIP_TRAILING_WHITESPACE)
+        endif()
+        if(NOT _openssl_vs_install AND CMAKE_GENERATOR_INSTANCE)
+            set(_openssl_vs_install "${CMAKE_GENERATOR_INSTANCE}")
+        endif()
+        if(_openssl_vs_install)
+            file(TO_CMAKE_PATH "${_openssl_vs_install}" _openssl_vs_install)
+        endif()
+        set(_openssl_vs_dev_cmd "${_openssl_vs_install}/Common7/Tools/VsDevCmd.bat")
+        if(NOT EXISTS "${_openssl_vs_dev_cmd}")
+            message(FATAL_ERROR
+                "the bundled OpenSSL build needs Visual Studio's VsDevCmd.bat; "
+                "looked in '${_openssl_vs_dev_cmd}'. Use TINYRPC_DEPS_USE_SYSTEM=ON "
+                "with a system OpenSSL, or disable TLS with TINYRPC_ENABLE_TLS=OFF")
+        endif()
+        set(_openssl_vs_arch "x86")
+        if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+            set(_openssl_vs_arch "amd64")
+        endif()
+        file(TO_NATIVE_PATH "${_openssl_vs_dev_cmd}" _openssl_vs_dev_cmd_native)
+        file(TO_NATIVE_PATH "${_openssl_source_dir}" _openssl_source_dir_native)
+        file(TO_NATIVE_PATH "${_openssl_perl}" _openssl_perl_native)
+        string(REPLACE ";" " " _openssl_configure_args_text "${_openssl_configure_args}")
+        set(_openssl_configure_script
+            "${CMAKE_CURRENT_BINARY_DIR}/tinyrpc-openssl-configure.cmd")
+        set(_openssl_build_script "${CMAKE_CURRENT_BINARY_DIR}/tinyrpc-openssl-build.cmd")
+        set(_openssl_install_script "${CMAKE_CURRENT_BINARY_DIR}/tinyrpc-openssl-install.cmd")
+        file(WRITE "${_openssl_configure_script}"
+            "@echo off\r\n"
+            "call \"${_openssl_vs_dev_cmd_native}\" -no_logo -arch=${_openssl_vs_arch} "
+            "|| exit /b 1\r\n"
+            "cd /d \"${_openssl_source_dir_native}\" || exit /b 1\r\n"
+            "\"${_openssl_perl_native}\" Configure ${_openssl_configure_args_text} "
+            "\"--prefix=${_openssl_prefix}\" --libdir=lib ${_openssl_target} || exit /b 1\r\n")
+        file(WRITE "${_openssl_build_script}"
+            "@echo off\r\n"
+            "call \"${_openssl_vs_dev_cmd_native}\" -no_logo -arch=${_openssl_vs_arch} "
+            "|| exit /b 1\r\n"
+            "cd /d \"${_openssl_source_dir_native}\" || exit /b 1\r\n"
+            "nmake || exit /b 1\r\n")
+        file(WRITE "${_openssl_install_script}"
+            "@echo off\r\n"
+            "call \"${_openssl_vs_dev_cmd_native}\" -no_logo -arch=${_openssl_vs_arch} "
+            "|| exit /b 1\r\n"
+            "cd /d \"${_openssl_source_dir_native}\" || exit /b 1\r\n"
+            "nmake install_sw || exit /b 1\r\n")
+        set(_openssl_configure_command cmd /c "${_openssl_configure_script}")
+        set(_openssl_build_command cmd /c "${_openssl_build_script}")
+        set(_openssl_install_command cmd /c "${_openssl_install_script}")
+    else()
+        set(_openssl_configure_command
+            ${CMAKE_COMMAND} -E chdir <SOURCE_DIR>
+            ${_openssl_perl} Configure ${_openssl_configure_args}
+            --prefix=${_openssl_prefix} --libdir=lib ${_openssl_target})
+        if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD|NetBSD|OpenBSD|DragonFly|CYGWIN)$"
+           OR (CMAKE_SYSTEM_NAME STREQUAL "SunOS" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+           OR (CMAKE_SYSTEM_NAME STREQUAL "AIX" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang"))
+            list(APPEND _openssl_configure_command -fPIC)
+        endif()
+        set(_openssl_build_command
+            ${CMAKE_COMMAND} -E chdir <SOURCE_DIR> ${_openssl_build_command})
+        set(_openssl_install_command
+            ${CMAKE_COMMAND} -E chdir <SOURCE_DIR> ${_openssl_install_command})
     endif()
 
+    set(_openssl_timestamp_args)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+        set(_openssl_timestamp_args DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    endif()
     ExternalProject_Add(tinyrpc_openssl_build
         URL "https://github.com/openssl/openssl/releases/download/openssl-${TINYRPC_OPENSSL_VERSION}/openssl-${TINYRPC_OPENSSL_VERSION}.tar.gz"
         URL_HASH SHA256=${TINYRPC_OPENSSL_SHA256}
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        ${_openssl_timestamp_args}
+        SOURCE_DIR "${_openssl_source_dir}"
         CONFIGURE_COMMAND ${_openssl_configure_command}
-        BUILD_COMMAND ${CMAKE_COMMAND} -E chdir <SOURCE_DIR> make -j 8
-        INSTALL_COMMAND ${CMAKE_COMMAND} -E chdir <SOURCE_DIR> make install_sw
-        BUILD_BYPRODUCTS "${_openssl_prefix}/lib/libssl.a" "${_openssl_prefix}/lib/libcrypto.a"
+        BUILD_COMMAND ${_openssl_build_command}
+        INSTALL_COMMAND ${_openssl_install_command}
+        BUILD_BYPRODUCTS "${_openssl_ssl_archive}" "${_openssl_crypto_archive}"
         UPDATE_COMMAND "")
 
     add_library(tinyrpc_openssl_static STATIC IMPORTED GLOBAL)
-    set(_openssl_vendor_link_libs "${_openssl_prefix}/lib/libcrypto.a")
+    set(_openssl_vendor_link_libs "${_openssl_crypto_archive}" Threads::Threads)
     if(CMAKE_DL_LIBS)
-        list(APPEND _openssl_vendor_link_libs "${CMAKE_DL_LIBS}")
+        list(APPEND _openssl_vendor_link_libs ${CMAKE_DL_LIBS})
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "CYGWIN")
+        list(APPEND _openssl_vendor_link_libs crypt32)
+    elseif(WIN32)
+        list(APPEND _openssl_vendor_link_libs ws2_32 crypt32 bcrypt advapi32 user32 gdi32)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "SunOS")
+        list(APPEND _openssl_vendor_link_libs socket nsl)
     endif()
     set_target_properties(tinyrpc_openssl_static PROPERTIES
-        IMPORTED_LOCATION "${_openssl_prefix}/lib/libssl.a"
+        IMPORTED_LOCATION "${_openssl_ssl_archive}"
         INTERFACE_INCLUDE_DIRECTORIES "${_openssl_prefix}/include"
         INTERFACE_LINK_LIBRARIES "${_openssl_vendor_link_libs}")
     add_dependencies(tinyrpc_openssl_static tinyrpc_openssl_build)
     add_library(tinyrpc::openssl_static ALIAS tinyrpc_openssl_static)
-    tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_SSL_ARCHIVE "${_openssl_prefix}/lib/libssl.a")
-    tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_CRYPTO_ARCHIVE "${_openssl_prefix}/lib/libcrypto.a")
+    tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_SSL_ARCHIVE "${_openssl_ssl_archive}")
+    tinyrpc_record_vendor_archive(TINYRPC_OPENSSL_CRYPTO_ARCHIVE "${_openssl_crypto_archive}")
 endfunction()
 
 #Fetches mbedTLS and exposes tinyrpc::mbedtls_static.
@@ -550,8 +778,7 @@ function(tinyrpc_fetch_mbedtls)
             message(FATAL_ERROR
                 "TINYRPC_DEPS_USE_SYSTEM=ON found no mbedTLS 3.x headers (mbedtls/"
                 "build_info.h). The backend needs 3.x for TLS 1.3; install a 3.x "
-                "development package, build with -DTINYRPC_TLS_BACKENDS=openssl, or turn "
-                "the switch off to fetch a pinned mbedTLS.")
+                "development package or turn the switch off to fetch a pinned mbedTLS.")
         endif()
 
         find_package(MbedTLS CONFIG QUIET)
