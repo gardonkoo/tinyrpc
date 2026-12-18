@@ -698,7 +698,7 @@ private:
                     return fail_connection(::tinyrpc::http2::internal::FrameError::Protocol,
                                            "PUSH_PROMISE from a client");
                 case ::tinyrpc::http2::internal::FrameType::Priority:
-                    return true;
+                    return handle_priority(frame, payload);
             }
             // A type this endpoint does not implement is ignored, as the protocol asks.
             return true;
@@ -745,6 +745,10 @@ private:
         }
 
         bool handle_ping(const ::tinyrpc::http2::internal::FrameHeader& frame, BufferView payload) {
+            if (frame.stream_id != 0) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::Protocol,
+                                       "PING on a stream");
+            }
             if (payload.size() != 8) {
                 return fail_connection(::tinyrpc::http2::internal::FrameError::FrameSize,
                                        "PING without eight bytes");
@@ -755,6 +759,42 @@ private:
             std::array<std::uint8_t, 8> echoed{};
             std::memcpy(echoed.data(), payload.data(), echoed.size());
             outgoing_ += ::tinyrpc::http2::internal::make_ping(true, echoed);
+            return true;
+        }
+
+        // RFC 9113 section 6.3: the frame is deprecated but still legal in any stream state,
+        // including idle and closed, so there is no stream to look up. What the protocol
+        // insists on is the shape: on a stream, never between the frames of one header block,
+        // five bytes long, and never making the stream depend on itself. Everything else
+        // about it is advice this endpoint does not act on.
+        bool handle_priority(const ::tinyrpc::http2::internal::FrameHeader& frame,
+                             BufferView payload) {
+            if (frame.stream_id == 0) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::Protocol,
+                                       "PRIORITY on stream 0");
+            }
+            if (header_block_open_) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::Protocol,
+                                       "PRIORITY inside a header block");
+            }
+            // A stream error, not a connection error: the frame describes one stream and
+            // nothing it says about it changes the rest of the connection.
+            const auto fields = ::tinyrpc::http2::internal::parse_priority_fields(payload);
+            if (payload.size() != 5 || !fields.has_value()) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
+                    frame.stream_id, ::tinyrpc::http2::internal::FrameError::FrameSize);
+                erase_stream(frame.stream_id);
+                return true;
+            }
+            if (fields.value().stream_dependency == frame.stream_id) {
+                // Section 5.3.1: a stream cannot depend on itself.
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
+                    frame.stream_id, ::tinyrpc::http2::internal::FrameError::Protocol);
+                erase_stream(frame.stream_id);
+                return true;
+            }
             return true;
         }
 
@@ -858,6 +898,12 @@ private:
             header_block_stream_ = frame.stream_id;
             header_block_end_stream_ = ::tinyrpc::http2::internal::has_flag(
                 frame, ::tinyrpc::http2::internal::FLAG_END_STREAM);
+            // A HEADERS frame may name a stream its own priority depends on. That is
+            // ruled on once the block has been decoded; until then the block is still a
+            // request in progress.
+            header_block_self_dependency_ =
+                fragment.value().has_priority &&
+                fragment.value().priority.stream_dependency == frame.stream_id;
             header_block_.assign(fragment.value().bytes.as_string_view());
             continuations_ = 0;
             if (!::tinyrpc::http2::internal::has_flag(
@@ -903,6 +949,16 @@ private:
             if (!decoded.has_value()) {
                 return fail_connection(::tinyrpc::http2::internal::FrameError::Compression,
                                        "HPACK block could not be decoded");
+            }
+            if (header_block_self_dependency_) {
+                // RFC 9113 section 5.3.1: a stream cannot depend on itself. The block is
+                // decoded first because the HPACK dynamic table is connection state, and
+                // a skipped block would desynchronize every request after it; then the
+                // stream alone is reset and the connection stays up.
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
+                    stream_id, ::tinyrpc::http2::internal::FrameError::Protocol);
+                return true;
             }
             if (streams_.size() >= server_.options_.max_concurrent_streams) {
                 server_.errors_.fetch_add(1, std::memory_order_relaxed);
@@ -990,6 +1046,15 @@ private:
                 erase_stream(frame.stream_id);
                 return true;
             }
+            // Padding is part of the frame for flow control but not part of the message
+            // (RFC 9113 section 6.9.1), so the windows see the whole payload and the body
+            // sees what lies between the pad length and the padding.
+            const auto stripped = ::tinyrpc::http2::internal::data_payload(frame, payload);
+            if (!stripped.has_value()) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::Protocol,
+                                       "DATA padding longer than the frame");
+            }
+            const BufferView data = stripped.value().data;
             const auto data_size = static_cast<std::int64_t>(payload.size());
             if (data_size > stream.recv_window) {
                 return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
@@ -1004,14 +1069,14 @@ private:
             const auto credit = static_cast<std::uint32_t>(payload.size());
             stream.pending_recv_credit += credit;
             pending_connection_credit_ += credit;
-            if (stream.body.size() + payload.size() > HTTP2_MAX_STREAM_BODY_SIZE) {
+            if (stream.body.size() + data.size() > HTTP2_MAX_STREAM_BODY_SIZE) {
                 server_.errors_.fetch_add(1, std::memory_order_relaxed);
                 outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
                     frame.stream_id, ::tinyrpc::http2::internal::FrameError::EnhanceYourCalm);
                 erase_stream(frame.stream_id);
                 return true;
             }
-            stream.body.append(payload.as_string_view());
+            stream.body.append(data.as_string_view());
             // Once the five byte prefix is in, the message's size is known. A message above the
             // limit is refused here with a gRPC status rather than reset, and rather than after
             // the stream has buffered the extra bytes its own, larger, budget allows: the peer
@@ -1236,6 +1301,7 @@ private:
         // The id announced in GOAWAY, above which this endpoint answers nothing.
         std::uint32_t goaway_last_stream_ = 0;
         bool header_block_end_stream_ = false;
+        bool header_block_self_dependency_ = false;
         bool header_block_open_ = false;
         bool preface_done_ = false;
         bool closed_ = false;

@@ -467,6 +467,16 @@ numbers themselves are written down once, in
   past `2^31-1`, and accepted DATA returns receive credit so bodies larger than the
   initial window keep flowing across batches. A `WINDOW_UPDATE` for an open stream
   before its response is ready no longer flushes empty trailers and closes the stream.
+- HTTP/2 frame validation now follows the frame definitions. `PADDED` is read only on
+  `HEADERS` and `DATA`: the same bit on a `CONTINUATION` frame is an undefined flag and
+  is ignored instead of eating HPACK bytes as a padding length. `DATA` padding is
+  stripped from the request body while still counting against both receive windows, and
+  padding longer than its frame ends the connection. `PRIORITY` frames are checked for a
+  stream identifier, a five byte length and a dependency that is not the stream itself;
+  a wrong length or a self dependency resets only that stream, and the header block of
+  a `HEADERS` frame that names itself as its own dependency is still decoded before the
+  reset, so the HPACK dynamic table stays in sync. A `PING` on a stream is a connection
+  error.
 
 - Windows and Cygwin TLS/compression packaging now works end to end: TLS sockets use
   `NativeSocket`/Winsock error mapping and `ProtocolMux` drains driver-buffered bytes
