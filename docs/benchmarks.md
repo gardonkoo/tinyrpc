@@ -51,67 +51,110 @@ same table is printed in the job log, and the machine-readable report is
 published as the `benchmark-report` artifact. Rows without a request rate (the
 codec primitives) show `-` in the QPS column.
 
-The numbers below are a snapshot of that job.
+The numbers below are a snapshot of the `benchmark` job at commit `170b648`
+(run [50273410492](https://github.com/gardonkoo/tinyrpc/actions/runs/50273410492)),
+rendered from that job's `benchmark-report` artifact.
+
+## Charts
+
+![Unary echo throughput against payload size](assets/bench/unary_qps_vs_payload.svg)
+
+Unary echo throughput against payload size. With one call in flight the curve
+tracks the two scheduler wakeups per call, not the bytes copied, which is why the
+256 B point sits below 4 KiB.
+
+![Pipelined throughput against in-flight depth](assets/bench/pipelined_qps_vs_depth.svg)
+
+Pipelined throughput against in-flight depth on a single client and a single
+reactor: aggregate QPS grows with depth until the server cores saturate.
+
+![Throughput against reactor count](assets/bench/reactor_pool_qps.svg)
+
+Throughput against server reactor count with four clients.
+
+Regenerate the charts from any report with:
+
+```bash
+python3 scripts/bench_gate.py chart --report bench-report.json \
+    --out-dir docs/assets/bench \
+    --label "ubuntu-24.04, 4 vCPU at 2600 MHz, gcc release, 0.2 s per case, median of 3; commit <sha>, run <id>"
+```
+
+The renderer takes every number from the report, so a chart can never disagree
+with the tables below; it writes deterministic SVG, so regenerating from the same
+report produces the same file.
+
+## Results
 
 Codec primitives, no socket involved:
 
-| Benchmark | Time | bytes_per_second |
+| Benchmark | CPU time | bytes_per_second |
 | --- | --- | --- |
-| `bm_varint_encode` | 2.17 ns | 2.15Gi/s |
-| `bm_varint_decode` | 1.80 ns | 2.58Gi/s |
-| `bm_frame_encode` | 6.92 ns | 40.1Gi/s |
-| `bm_frame_decode` | 21.9 ns | 12.7Gi/s |
+| `bm_varint_encode` | 1.34 ns | 3.7 Gi/s |
+| `bm_varint_decode` | 1.94 ns | 2.6 Gi/s |
+| `bm_frame_encode` | 25.37 ns | 11.7 Gi/s |
+| `bm_frame_decode` | 29.33 ns | 10.2 Gi/s |
 
 Synchronous unary echo, one call in flight per connection:
 
-| Benchmark | QPS | us_per_call |
+| Benchmark | QPS | us/call |
 | --- | --- | --- |
-| `bm_unary_echo/16 B` | 41.5k | 24.1 |
-| `bm_unary_echo/256 B` | 27.2k | 36.7 |
-| `bm_unary_echo/4 KiB` | 37.9k | 26.4 |
-| `bm_unary_echo/64 KiB` | 16.8k | 59.6 |
-| `bm_unary_echo/512 KiB` | 3.39k | 295 |
-| `bm_unary_echo/1 MiB` | 1.26k | 794 |
-| `bm_unary_echo_pooled/256 B` | 32.4k | 30.9 |
-| `bm_unary_echo_pooled/4 KiB` | 38.1k | 26.2 |
-| `bm_unary_echo_pooled/64 KiB` | 17.1k | 58.6 |
+| `bm_unary_echo/16 B` | 84.1k | 11.9 |
+| `bm_unary_echo/256 B` | 42.9k | 23.3 |
+| `bm_unary_echo/4 KiB` | 59.8k | 16.7 |
+| `bm_unary_echo/64 KiB` | 26.0k | 38.5 |
+| `bm_unary_echo/512 KiB` | 3.14k | 318.3 |
+| `bm_unary_echo/1 MiB` | 1.26k | 794.2 |
+
+| Benchmark | QPS | us/call |
+| --- | --- | --- |
+| `bm_unary_echo_pooled/256 B` | 43.8k | 22.8 |
+| `bm_unary_echo_pooled/4 KiB` | 54.0k | 18.5 |
+| `bm_unary_echo_pooled/64 KiB` | 16.3k | 61.3 |
 
 More client threads and more reactor threads, still one request in flight per
-connection — this is the ceiling for a request/response caller:
+connection:
 
-| Benchmark | QPS | Notes |
-| --- | --- | --- |
-| `bm_unary_echo_concurrent/1 thread` | 32.3k | |
-| `bm_unary_echo_concurrent/2 threads` | 66.3k | |
-| `bm_unary_echo_concurrent/4 threads` | 120.0k | |
-| `bm_unary_echo_concurrent/8 threads` | 120.1k | |
-| `bm_unary_echo_reactor_pool/1 reactor` | 121k | 4 clients |
-| `bm_unary_echo_reactor_pool/2 reactors` | 132k | 4 clients |
-| `bm_unary_echo_reactor_pool/4 reactors` | 211k | 4 clients |
-| `bm_unary_echo_reactor_pool/8 reactors` | 345k | 4 clients |
+| Benchmark | QPS |
+| --- | --- |
+| `bm_unary_echo_concurrent/1 thread` | 44.9k |
+| `bm_unary_echo_concurrent/2 threads` | 142.7k |
+| `bm_unary_echo_concurrent/4 threads` | 186.8k |
+| `bm_unary_echo_concurrent/8 threads` | 197.6k |
+| `bm_unary_echo_reactor_pool/1 reactor` | 184.8k |
+| `bm_unary_echo_reactor_pool/2 reactors` | 223.5k |
+| `bm_unary_echo_reactor_pool/4 reactors` | 340.4k |
+| `bm_unary_echo_reactor_pool/8 reactors` | 382.4k |
 
-Pipelined echo — the number worth quoting. Depth is per connection, QPS is the
-sum over all clients, payload is 256 B unless noted:
+Pipelined echo, depth is per connection and QPS is summed over clients:
 
-| Depth | Reactors | Clients | QPS | Payload |
+| Depth | Reactors | Threads | QPS | Bytes per call (measured) |
 | --- | --- | --- | --- | --- |
-| 1 | 1 | 1 | 33.2k | 256 B |
-| 8 | 1 | 1 | 269k | 256 B |
-| 32 | 1 | 1 | 847k | 256 B |
-| 128 | 1 | 1 | 2.00M | 256 B |
-| 512 | 1 | 1 | 3.64M | 256 B |
-| 1024 | 1 | 1 | 4.56M | 256 B |
-| 512 | 4 | 4 | 8.93M | 1 KiB |
-| 128 | 8 | 4 | 11.6M | 1 KiB |
-| 512 | 8 | 8 | 11.0M | 1 KiB |
-| 1024 | 8 | 16 | 10.8M | 4 KiB |
+| 1 | 1 | 1 | 85.2k | 969 B |
+| 8 | 1 | 1 | 513.3k | 1057 B |
+| 32 | 1 | 1 | 1.21M | 1186 B |
+| 128 | 1 | 1 | 2.07M | 1351 B |
+| 128 | 1 | 4 | 3.54M | 818 B |
+| 128 | 2 | 4 | 5.11M | 452 B |
+| 128 | 4 | 4 | 6.53M | 533 B |
+| 128 | 8 | 4 | 6.91M | 469 B |
+| 512 | 1 | 1 | 2.73M | 1118 B |
+| 512 | 1 | 4 | 4.04M | 995 B |
+| 512 | 2 | 4 | 7.48M | 524 B |
+| 512 | 4 | 4 | 8.03M | 555 B |
+| 512 | 4 | 8 | 7.24M | 528 B |
+| 512 | 8 | 4 | 8.34M | 550 B |
+| 512 | 8 | 8 | 8.17M | 506 B |
+| 1024 | 1 | 1 | 3.24M | 1192 B |
+| 1024 | 4 | 8 | 8.11M | 519 B |
+| 1024 | 8 | 8 | 7.97M | 558 B |
+| 1024 | 8 | 16 | 8.22M | 497 B |
 
-The peak of 11.6M requests/s comes from eight reactor threads and four client
-threads on four vCPUs: 512 requests in flight per client keeps the server busy
-without starving it. Sixteen client threads at 4 KiB still reach 10.8M, so
-throughput is bounded by in-flight depth and cores rather than by connections —
-but every one of these rows includes the loopback client's own cost, since it
-runs on the same four cores.
+The peak in this snapshot is 8.34M requests/s at depth 512, eight reactors and four
+client threads. The `Bytes per call` column is measured (`bytes_per_second` over
+`qps`) and counts request plus response, so rows that use a larger payload or a
+different client count are not comparable on that column alone; it is there to show
+what each row actually moved.
 
 Two caveats. CPU scaling is enabled on the runner, so absolute values move by a
 few percent between runs. And 256 B comes out slower than 4 KiB in the

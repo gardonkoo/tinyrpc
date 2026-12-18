@@ -136,8 +136,11 @@ report as the `benchmark-report` artifact. Numbers are loopback results on that
 runner — a baseline, not a hard target, and every synchronous call includes two
 syscall wakeups so absolute QPS depends on the box.
 
+![Unary echo throughput against payload size](docs/assets/bench/unary_qps_vs_payload.svg)
+
 Scenario tables, the pipelining discussion and the full provenance live in
-[docs/benchmarks.md](docs/benchmarks.md).
+[docs/benchmarks.md](docs/benchmarks.md); the charts there are rendered from the
+job's `benchmark-report` artifact by `scripts/bench_gate.py chart`.
 
 ## Documentation
 

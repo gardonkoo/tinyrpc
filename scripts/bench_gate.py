@@ -29,9 +29,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import subprocess
 import sys
+from xml.sax.saxutils import escape
 from typing import Any
 
 SCHEMA = 2
@@ -404,6 +407,231 @@ def command_record(args: argparse.Namespace) -> int:
     return 0
 
 
+
+# --- charts ---------------------------------------------------------------------------------
+#
+# The report is the only input: every number below comes from a benchmark run, so a chart can
+# never disagree with the table beside it. Rendering is deterministic -- fixed geometry, values
+# in sorted order, no timestamps -- so regenerating from the same report produces the same file
+# and a review diff only moves when the measurements move.
+
+CHART_WIDTH = 760
+CHART_HEIGHT = 420
+CHART_LEFT = 84
+CHART_TOP = 56
+CHART_RIGHT = 24
+CHART_BOTTOM = 84
+
+
+def human_rate(value: float) -> str:
+    for scale, suffix in ((1e9, "G"), (1e6, "M"), (1e3, "k")):
+        if value >= scale:
+            return f"{value / scale:.1f}{suffix}"
+    return f"{value:.0f}"
+
+
+def human_bytes(value: int) -> str:
+    if value >= 1024 * 1024 and value % (1024 * 1024) == 0:
+        return f"{value // (1024 * 1024)} MiB"
+    if value >= 1024 and value % 1024 == 0:
+        return f"{value // 1024} KiB"
+    return f"{value} B"
+
+
+def parse_suffix(name: str, prefix: str, suffix_pattern: str) -> list[int]:
+    """Pull the integer parameters out of a google-benchmark case name."""
+    if not name.startswith(prefix):
+        return []
+    rest = name[len(prefix):]
+    return [int(part) for part in re.findall(suffix_pattern, rest)]
+
+
+def ceiling(value: float) -> float:
+    """A round axis maximum at or above value."""
+    if value <= 0:
+        return 1.0
+    magnitude = 10.0 ** math.floor(math.log10(value))
+    for step in (1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0):
+        if value <= step * magnitude:
+            return step * magnitude
+    return 10.0 * magnitude
+
+
+def render_chart(
+    points: list[tuple[float, float]],
+    title: str,
+    x_label: str,
+    y_label: str,
+    provenance: str,
+    x_log: bool,
+    x_text,
+) -> str:
+    """One series, one axis pair, drawn as SVG text."""
+    plot_width = CHART_WIDTH - CHART_LEFT - CHART_RIGHT
+    plot_height = CHART_HEIGHT - CHART_TOP - CHART_BOTTOM
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+
+    if x_log:
+        lo, hi = math.log2(min(xs)), math.log2(max(xs))
+    else:
+        lo, hi = min(xs), max(xs)
+    if hi == lo:
+        hi = lo + 1
+    y_top = ceiling(max(ys))
+
+    def x_pos(value: float) -> float:
+        scaled = math.log2(value) if x_log else value
+        return CHART_LEFT + plot_width * (scaled - lo) / (hi - lo)
+
+    def y_pos(value: float) -> float:
+        return CHART_TOP + plot_height * (1.0 - value / y_top)
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{CHART_WIDTH}" height="{CHART_HEIGHT}"',
+        f' viewBox="0 0 {CHART_WIDTH} {CHART_HEIGHT}" role="img">',
+        f"<title>{escape(title)}</title>",
+        f'<rect width="{CHART_WIDTH}" height="{CHART_HEIGHT}" fill="#ffffff"/>',
+        f'<text x="{CHART_LEFT}" y="28" font-family="sans-serif" font-size="17"'
+        f' fill="#1a1a1a">{escape(title)}</text>',
+    ]
+
+    for step in range(5):
+        value = y_top * step / 4
+        y = y_pos(value)
+        parts.append(
+            f'<line x1="{CHART_LEFT}" y1="{y:.1f}" x2="{CHART_LEFT + plot_width}" y2="{y:.1f}"'
+            ' stroke="#e6e6e6" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{CHART_LEFT - 10}" y="{y + 4:.1f}" text-anchor="end"'
+            f' font-family="sans-serif" font-size="12" fill="#555555">{human_rate(value)}</text>'
+        )
+
+    parts.append(
+        f'<line x1="{CHART_LEFT}" y1="{CHART_TOP + plot_height}"'
+        f' x2="{CHART_LEFT + plot_width}" y2="{CHART_TOP + plot_height}"'
+        ' stroke="#333333" stroke-width="1.5"/>'
+    )
+    parts.append(
+        f'<line x1="{CHART_LEFT}" y1="{CHART_TOP}" x2="{CHART_LEFT}"'
+        f' y2="{CHART_TOP + plot_height}" stroke="#333333" stroke-width="1.5"/>'
+    )
+
+    coordinates = " ".join(f"{x_pos(x):.1f},{y_pos(y):.1f}" for x, y in points)
+    if len(points) > 1:
+        parts.append(
+            f'<polyline points="{coordinates}" fill="none" stroke="#c0392b" stroke-width="2.2"/>'
+        )
+    for x, y in points:
+        px, py = x_pos(x), y_pos(y)
+        parts.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="3.6" fill="#c0392b"/>')
+        parts.append(
+            f'<text x="{px:.1f}" y="{py - 10:.1f}" text-anchor="middle"'
+            f' font-family="sans-serif" font-size="11" fill="#1a1a1a">{human_rate(y)}</text>'
+        )
+        parts.append(
+            f'<text x="{px:.1f}" y="{CHART_TOP + plot_height + 22}" text-anchor="middle"'
+            f' font-family="sans-serif" font-size="12" fill="#555555">{escape(x_text(x))}</text>'
+        )
+
+    parts.append(
+        f'<text x="{CHART_LEFT + plot_width / 2:.1f}" y="{CHART_TOP + plot_height + 48}"'
+        ' text-anchor="middle" font-family="sans-serif" font-size="13"'
+        f' fill="#333333">{escape(x_label)}</text>'
+    )
+    parts.append(
+        f'<text transform="translate(22 {CHART_TOP + plot_height / 2:.1f}) rotate(-90)"'
+        ' text-anchor="middle" font-family="sans-serif" font-size="13"'
+        f' fill="#333333">{escape(y_label)}</text>'
+    )
+    parts.append(
+        f'<text x="{CHART_LEFT}" y="{CHART_HEIGHT - 20}" font-family="sans-serif"'
+        f' font-size="11" fill="#666666">{escape(provenance)}</text>'
+    )
+    parts.append("</svg>")
+    return "".join(parts) + "\n"
+
+
+def command_chart(args: argparse.Namespace) -> int:
+    report = load_report(args.report)
+    if report is None:
+        return 1
+
+    payload: list[tuple[float, float]] = []
+    depth: list[tuple[float, float]] = []
+    reactors: list[tuple[float, float]] = []
+
+    for name, metrics in report.items():
+        qps = qps_of(metrics)
+        if qps is None:
+            continue
+        case = parse_suffix(name, "bm_unary_echo/payload_bytes:", r"\d+")
+        if case:
+            payload.append((float(case[0]), qps))
+            continue
+        case = parse_suffix(name, "bm_unary_echo_pipelined/depth:", r"\d+")
+        if case:
+            rest = name[len("bm_unary_echo_pipelined/depth:"):]
+            fields = rest.split("/")
+            if len(fields) >= 2 and fields[1] == "0":
+                depth.append((float(case[0]), qps))
+            continue
+        case = parse_suffix(name, "bm_unary_echo_reactor_pool/reactors:", r"\d+")
+        if case:
+            reactors.append((float(case[0]), qps))
+
+    charts = (
+        (
+            "unary_qps_vs_payload.svg",
+            payload,
+            "Unary echo throughput against payload size",
+            "Payload size (log scale)",
+            "Requests per second",
+            True,
+            lambda value: human_bytes(int(value)),
+        ),
+        (
+            "pipelined_qps_vs_depth.svg",
+            depth,
+            "Pipelined throughput against in-flight depth",
+            "Requests in flight per connection (log scale)",
+            "Requests per second",
+            True,
+            lambda value: f"{int(value)}",
+        ),
+        (
+            "reactor_pool_qps.svg",
+            reactors,
+            "Throughput against reactor count",
+            "Reactor threads",
+            "Requests per second",
+            False,
+            lambda value: f"{int(value)}",
+        ),
+    )
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    written = 0
+    for filename, points, title, x_label, y_label, x_log, x_text in charts:
+        if len(points) < 2:
+            print(f"bench_gate: {filename}: not enough cases in the report, skipped")
+            continue
+        points.sort(key=lambda item: item[0])
+        document = render_chart(
+            points, title, x_label, y_label, args.label, x_log, x_text
+        )
+        destination = os.path.join(args.out_dir, filename)
+        with open(destination, "w", encoding="utf-8") as handle:
+            handle.write(document)
+        written += 1
+        print(f"bench_gate: wrote {destination} ({len(points)} points)")
+
+    if written == 0:
+        return fail("no chart could be rendered from this report")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -426,6 +654,14 @@ def main(argv: list[str]) -> int:
     record_parser.add_argument("--report", default="bench-report.json")
     record_parser.add_argument("--baseline", default=DEFAULT_BASELINE)
     record_parser.set_defaults(handler=command_record)
+
+    chart_parser = subparsers.add_parser("chart", help="render QPS charts from a report")
+    chart_parser.add_argument("--report", default="bench-report.json")
+    chart_parser.add_argument("--out-dir", default="docs/assets/bench")
+    chart_parser.add_argument(
+        "--label", default="", help="hardware/toolchain/commit line printed under each chart"
+    )
+    chart_parser.set_defaults(handler=command_chart)
 
     args = parser.parse_args(argv)
     return args.handler(args)
