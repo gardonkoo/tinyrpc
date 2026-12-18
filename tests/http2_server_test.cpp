@@ -538,9 +538,12 @@ bool send_data_with_credit(H2Client& client, std::uint32_t stream, std::string_v
 
 class Http2ServerTest : public ::testing::Test {
 protected:
+    // What a caller gets by default; a derived fixture overrides this to change one option.
+    virtual Http2Server::Options server_options() { return Http2Server::Options{}; }
+
     void SetUp() override {
         ASSERT_TRUE(reactor_.open().has_value());
-        server_ = std::make_unique<Http2Server>(reactor_);
+        server_ = std::make_unique<Http2Server>(reactor_, server_options());
         server_->route("/echo/Echo", [](const GrpcRequest& request) {
             GrpcReply reply;
             reply.message = "echo:" + request.message;
@@ -918,20 +921,22 @@ TEST_F(Http2ServerTest, ExemptsAckFramesFromTheFrameBudget) {
     EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
 }
 
+// A server whose frame budget window is short enough to roll over inside a test. It gets its
+// own fixture because the server is torn down after the reactor stops, in that order.
+class FrameBudgetWindowTest : public Http2ServerTest {
+protected:
+    Http2Server::Options server_options() override {
+        Http2Server::Options options;
+        options.frame_budget_window_ms = 200;
+        return options;
+    }
+};
+
 // The budget is per window, not per connection: once the window has rolled over the
 // counters start again, so a long lived connection is not closed for a lifetime of
 // legitimate keepalive traffic.
-TEST_F(Http2ServerTest, StartsTheFrameBudgetOverWhenTheWindowElapses) {
-    Http2Server::Options options;
-    options.frame_budget_window_ms = 200;
-    Http2Server budgeted(reactor_, options);
-    budgeted.route("/echo/Echo", [](const GrpcRequest& request) {
-        GrpcReply reply;
-        reply.message = request.message;
-        return reply;
-    });
-    ASSERT_TRUE(budgeted.start("127.0.0.1", 0).has_value());
-    H2Client client(budgeted.port());
+TEST_F(FrameBudgetWindowTest, StartsTheFrameBudgetOverWhenTheWindowElapses) {
+    H2Client client(port());
     ASSERT_TRUE(client.handshake());
     const std::string ping =
         frame_bytes(::tinyrpc::http2::internal::FrameType::Ping, 0, 0, "12345678");
@@ -942,7 +947,7 @@ TEST_F(Http2ServerTest, StartsTheFrameBudgetOverWhenTheWindowElapses) {
     // The frame that would have closed the connection a moment ago is answered now.
     ASSERT_TRUE(client.write_raw(ping));
     const CallResult result = client.call("/echo/Echo", grpc_body("still open"));
-    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "still open");
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:still open");
     EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
 }
 

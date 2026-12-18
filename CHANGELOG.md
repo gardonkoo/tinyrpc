@@ -494,6 +494,15 @@ numbers themselves are written down once, in
   with `GOAWAY ENHANCE_YOUR_CALM` and a log line naming the budget instead of being
   answered again. Acknowledgements are exempt, and `Http2Server::Options`
   `frame_budget_window_ms` sets the window length.
+- The HTTP/2 client reads the frames a gRPC server may legally send that the server in
+  this tree does not: a response header block split across `CONTINUATION` frames is
+  reassembled before it is decoded, with the same per block fragment bound as the server
+  and a refusal of anything but `CONTINUATION` inside an open block; `DATA` padding is
+  stripped from the reply body; `grpc-message` is decoded from its percent encoding so a
+  caller reads the text the handler wrote; a `WINDOW_UPDATE` that would grow a send
+  window past `2^31-1` and `DATA` on a stream the client did not open end the call
+  instead of being accepted. The checked window arithmetic now lives beside the frame
+  helpers and is shared by both ends.
 
 - Windows and Cygwin TLS/compression packaging now works end to end: TLS sockets use
   `NativeSocket`/Winsock error mapping and `ProtocolMux` drains driver-buffered bytes

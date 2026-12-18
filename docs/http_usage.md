@@ -606,7 +606,10 @@ It exchanges the preface and SETTINGS itself, splits a request body to
 `min(stream window, connection window, peer max frame size)` and waits for
 WINDOW_UPDATE when a window is empty, returns the window for every DATA frame it
 consumes, and reads `grpc-status` / `grpc-message` from the trailers or from a
-Trailers-Only reply alike. `use_tls(context)` puts it behind a handshake and
+Trailers-Only reply alike. A response header block split across CONTINUATION frames is
+reassembled before it is decoded, DATA padding is stripped from the reply body, and
+`grpc-message` is decoded from its percent encoding, so the client reads what a gRPC
+server sends the way grpc-go would. `use_tls(context)` puts it behind a handshake and
 `negotiated_protocol()` says what ALPN agreed on. Two limits are deliberate:
 calls are made one at a time rather than multiplexed onto the connection, and
 there is no streaming -- both are the server side's gaps as well, and a client

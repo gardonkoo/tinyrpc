@@ -442,6 +442,18 @@ inline Expected<DataPayload> data_payload(const FrameHeader& header, BufferView 
     return DataPayload{payload.subview(offset, length)};
 }
 
+// Adds a signed window delta, refusing to grow a window past 2^31-1. A negative window is
+// legal after SETTINGS_INITIAL_WINDOW_SIZE drops, so only the upper protocol bound is
+// rejected here. Both ends of a connection use this for the windows they send into.
+inline bool add_window(std::int64_t& window, std::int64_t delta) {
+    const auto maximum = static_cast<std::int64_t>(MAX_WINDOW_SIZE);
+    if (delta > 0 && window > maximum - delta) {
+        return false;
+    }
+    window += delta;
+    return true;
+}
+
 // What a peer told us it can take, and what we owe it. Only the three knobs this server
 // acts on are kept; the rest are read and discarded, which is what the protocol asks.
 struct PeerSettings {

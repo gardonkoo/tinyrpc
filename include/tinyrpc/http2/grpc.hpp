@@ -257,6 +257,40 @@ inline std::string encode_grpc_message_text(std::string_view message) {
     return out;
 }
 
+// The text a `grpc-message` trailer carried, with its percent escapes decoded. An escape
+// that is not two hex digits, or a percent sign with nothing after it, is left as written,
+// the way gRPC's own implementations read the field.
+inline std::string decode_grpc_message_text(std::string_view text) {
+    const auto digit = [](char character) -> int {
+        const auto byte = static_cast<unsigned char>(character);
+        if (byte >= '0' && byte <= '9') {
+            return byte - '0';
+        }
+        if (byte >= 'A' && byte <= 'F') {
+            return byte - 'A' + 10;
+        }
+        if (byte >= 'a' && byte <= 'f') {
+            return byte - 'a' + 10;
+        }
+        return -1;
+    };
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        if (text[index] == '%' && index + 2U < text.size()) {
+            const int high = digit(text[index + 1U]);
+            const int low = digit(text[index + 2U]);
+            if (high >= 0 && low >= 0) {
+                out.push_back(static_cast<char>(static_cast<unsigned char>((high << 4) | low)));
+                index += 2U;
+                continue;
+            }
+        }
+        out.push_back(text[index]);
+    }
+    return out;
+}
+
 // The two headers a Trailers-Only reply carries beyond `:status` and `content-type`.
 inline std::vector<std::pair<std::string, std::string>> grpc_trailers(GrpcStatus status,
                                                                       std::string_view message) {

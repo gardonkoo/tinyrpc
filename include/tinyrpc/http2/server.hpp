@@ -588,19 +588,6 @@ private:
             }
         }
 
-        // Adds a signed window delta, refusing to grow a window past 2^31-1. A negative
-        // window is legal after SETTINGS_INITIAL_WINDOW_SIZE drops, so only the upper
-        // protocol bound is rejected here.
-        static bool add_window(std::int64_t& window, std::int64_t delta) {
-            const auto maximum =
-                static_cast<std::int64_t>(::tinyrpc::http2::internal::MAX_WINDOW_SIZE);
-            if (delta > 0 && window > maximum - delta) {
-                return false;
-            }
-            window += delta;
-            return true;
-        }
-
         // GOAWAY then close: the peer learns why instead of seeing a bare EOF.
         bool fail_connection(::tinyrpc::http2::internal::FrameError error, std::string_view debug) {
             server_.errors_.fetch_add(1, std::memory_order_relaxed);
@@ -799,7 +786,7 @@ private:
                 const auto delta = static_cast<std::int64_t>(peer_.initial_window_size) -
                                    static_cast<std::int64_t>(previous);
                 for (auto& entry : streams_) {
-                    if (!add_window(entry.second.send_window, delta)) {
+                    if (!::tinyrpc::http2::internal::add_window(entry.second.send_window, delta)) {
                         return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
                                                "SETTINGS initial window exceeds the maximum");
                     }
@@ -876,7 +863,7 @@ private:
             }
             const std::int64_t delta = increment.value();
             if (frame.stream_id == 0) {
-                if (!add_window(connection_window_, delta)) {
+                if (!::tinyrpc::http2::internal::add_window(connection_window_, delta)) {
                     return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
                                            "connection window exceeds the maximum");
                 }
@@ -897,7 +884,7 @@ private:
             }
             const auto found = streams_.find(frame.stream_id);
             if (found != streams_.end()) {
-                if (!add_window(found->second.send_window, delta)) {
+                if (!::tinyrpc::http2::internal::add_window(found->second.send_window, delta)) {
                     server_.errors_.fetch_add(1, std::memory_order_relaxed);
                     outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
                         frame.stream_id, ::tinyrpc::http2::internal::FrameError::FlowControl);

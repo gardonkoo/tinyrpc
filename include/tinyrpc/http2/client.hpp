@@ -38,7 +38,8 @@ namespace tinyrpc::http2 {
 // exercise: the preface and SETTINGS exchange with its acknowledgement, HPACK on both sides
 // with a dynamic table that survives across calls, flow control in both directions (a request
 // larger than the peer's 64 KiB window is sent as the window opens, and a response is acked as
-// it is consumed), and the trailers that carry `grpc-status`.
+// it is consumed), the trailers that carry `grpc-status`, a response header block split across
+// CONTINUATION frames, DATA padding, and the percent encoding of `grpc-message`.
 //
 // What it deliberately leaves out: multiplexing several calls on one connection (the calls are
 // sequential, which is what makes the flow control above tractable), server push (a client
@@ -176,6 +177,8 @@ public:
         reply_body_.clear();
         reply_finished_ = false;
         reply_headers_seen_ = false;
+        header_block_open_ = false;
+        header_block_.clear();
         stream_send_window_ = peer_.initial_window_size;
         send_error_ = ErrorCode::OK;
 
@@ -417,6 +420,12 @@ private:
 
     Expected<void> handle_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
                                 BufferView payload, Clock::time_point deadline) {
+        if (header_block_open_ &&
+            frame.type != ::tinyrpc::http2::internal::FrameType::Continuation) {
+            // RFC 9113 section 6.2: a header block is CONTINUATION frames and nothing
+            // else until END_HEADERS.
+            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        }
         switch (frame.type) {
             case ::tinyrpc::http2::internal::FrameType::Settings:
                 return handle_settings(frame, payload);
@@ -425,10 +434,7 @@ private:
             case ::tinyrpc::http2::internal::FrameType::Headers:
                 return handle_headers_frame(frame, payload);
             case ::tinyrpc::http2::internal::FrameType::Continuation:
-                // This client never asks for a fragmented response header block: it sends no
-                // SETTINGS_MAX_FRAME_SIZE large enough to need one, and a server that splits
-                // anyway is answered by refusing the frame rather than by reassembling it.
-                return ErrorCode::HTTP2_PROTOCOL_ERROR;
+                return handle_continuation_frame(frame, payload);
             case ::tinyrpc::http2::internal::FrameType::Data:
                 return handle_data(frame, payload);
             case ::tinyrpc::http2::internal::FrameType::WindowUpdate: {
@@ -437,10 +443,16 @@ private:
                     return ErrorCode::HTTP2_PROTOCOL_ERROR;
                 }
                 const auto delta = static_cast<std::int64_t>(increment.value());
+                // A window may not grow past 2^31-1; a peer that pushes it there ends the
+                // call, which is the bound the server keeps on its own windows.
                 if (frame.stream_id == 0) {
-                    conn_send_window_ += delta;
+                    if (!::tinyrpc::http2::internal::add_window(conn_send_window_, delta)) {
+                        return ErrorCode::HTTP2_STREAM_ERROR;
+                    }
                 } else if (frame.stream_id == next_stream_id_ - 2) {
-                    stream_send_window_ += delta;
+                    if (!::tinyrpc::http2::internal::add_window(stream_send_window_, delta)) {
+                        return ErrorCode::HTTP2_STREAM_ERROR;
+                    }
                 }
                 return make_ok();
             }
@@ -500,21 +512,53 @@ private:
         return send_all(BufferView(ack), deadline);
     }
 
+    // A HEADERS frame that opens a response header block. Splitting the block across
+    // CONTINUATION frames is the sender's choice, so the fragments are collected and the
+    // block is decoded once END_HEADERS arrives, as the server does for a request.
     Expected<void> handle_headers_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
                                         BufferView payload) {
+        if (header_block_open_ || frame.stream_id != current_stream_id()) {
+            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        }
+        header_block_open_ = true;
+        header_block_.clear();
+        header_fragments_ = 0;
+        header_block_end_stream_ = ::tinyrpc::http2::internal::has_flag(
+            frame, ::tinyrpc::http2::internal::FLAG_END_STREAM);
+        return collect_header_fragment(frame, payload);
+    }
+
+    // A CONTINUATION frame of the open block, which belongs to the stream of the call.
+    Expected<void> handle_continuation_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
+                                             BufferView payload) {
+        if (frame.stream_id != current_stream_id()) {
+            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        }
+        return collect_header_fragment(frame, payload);
+    }
+
+    // Appends one fragment to the open block and decodes the whole block on END_HEADERS.
+    Expected<void> collect_header_fragment(const ::tinyrpc::http2::internal::FrameHeader& frame,
+                                           BufferView payload) {
         const auto fragment = ::tinyrpc::http2::internal::header_fragment(frame, payload);
         if (!fragment.has_value()) {
             return ErrorCode::HTTP2_MALFORMED_FRAME;
         }
-        const auto decoded = decoder_.decode(fragment.value().bytes);
-        if (!decoded.has_value()) {
-            return ErrorCode::HTTP2_COMPRESSION_ERROR;
+        const BufferView bytes = fragment.value().bytes;
+        header_block_.append(bytes.as_string_view());
+        if (++header_fragments_ > HTTP2_MAX_CONTINUATION_COUNT) {
+            // The bound the server holds a request to as well: a reply that needs more
+            // fragments is streaming a header set, not describing a response.
+            return ErrorCode::HTTP2_PROTOCOL_ERROR;
         }
-        // One HEADERS frame per block, because that is what a server that respects our
-        // SETTINGS_MAX_FRAME_SIZE sends: END_HEADERS is always set here.
         if (!::tinyrpc::http2::internal::has_flag(frame,
                                                   ::tinyrpc::http2::internal::FLAG_END_HEADERS)) {
-            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+            return make_ok();
+        }
+        header_block_open_ = false;
+        const auto decoded = decoder_.decode(BufferView(header_block_));
+        if (!decoded.has_value()) {
+            return ErrorCode::HTTP2_COMPRESSION_ERROR;
         }
         // The first block on a stream is the response head and has to carry `:status`; a block
         // after it is trailers, which by definition carries only regular fields. Treating the
@@ -540,7 +584,7 @@ private:
                 continue;
             }
             if (field.name == "grpc-message") {
-                reply_.status_message = field.value;
+                reply_.status_message = decode_grpc_message_text(field.value);
                 continue;
             }
             if (::tinyrpc::http2::internal::is_pseudo_header(field.name)) {
@@ -554,8 +598,7 @@ private:
         if (head_block && !saw_status) {
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
         }
-        if (::tinyrpc::http2::internal::has_flag(frame,
-                                                 ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
+        if (header_block_end_stream_) {
             reply_finished_ = true;
         }
         return make_ok();
@@ -563,21 +606,31 @@ private:
 
     Expected<void> handle_data(const ::tinyrpc::http2::internal::FrameHeader& frame,
                                BufferView payload) {
-        if (payload.empty()) {
+        if (frame.stream_id != current_stream_id()) {
+            // DATA on the connection, or on a stream this client never opened, is not a reply.
+            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        }
+        // Padding counts against flow control but is not part of the message.
+        const auto stripped = ::tinyrpc::http2::internal::data_payload(frame, payload);
+        if (!stripped.has_value()) {
+            return ErrorCode::HTTP2_MALFORMED_FRAME;
+        }
+        const BufferView body = stripped.value().data;
+        if (body.empty()) {
             if (::tinyrpc::http2::internal::has_flag(frame,
                                                      ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
                 reply_finished_ = true;
             }
             return make_ok();
         }
-        if (reply_body_.size() + payload.size() > options_.max_message_size + GRPC_PREFIX_SIZE) {
+        if (reply_body_.size() + body.size() > options_.max_message_size + GRPC_PREFIX_SIZE) {
             // The declared length is checked again after the stream ends; this is the bound that
             // keeps a peer from filling memory before it gets there.
             send_error_ = ErrorCode::LIMIT_EXCEEDED;
             reply_finished_ = true;
             return make_ok();
         }
-        reply_body_.append(payload.as_string_view());
+        reply_body_.append(body.as_string_view());
         // Return the window at once: this client hands every byte to the caller's message, so
         // there is nothing it could hold back.
         std::string credit;
@@ -596,6 +649,10 @@ private:
         }
         return make_ok();
     }
+
+    // The stream of the call in flight; the id is claimed before the request is written,
+    // which is why it is the last claimed id rather than the next one.
+    std::uint32_t current_stream_id() const noexcept { return next_stream_id_ - 2U; }
 
     static GrpcStatus status_from_text(std::string_view text) noexcept {
         std::uint32_t value = 0;
@@ -635,6 +692,12 @@ private:
     bool reply_finished_ = false;
     // The head block of the reply has arrived; the next HEADERS on this stream is trailers.
     bool reply_headers_seen_ = false;
+    // A response header block split across CONTINUATION frames is collected here and decoded
+    // once END_HEADERS arrives; `header_fragments_` bounds the fragments of one block.
+    std::string header_block_;
+    std::size_t header_fragments_ = 0;
+    bool header_block_open_ = false;
+    bool header_block_end_stream_ = false;
 };
 
 }  // namespace tinyrpc::http2
