@@ -10,6 +10,12 @@ set(SOURCE_PATH "${CURRENT_PORT_DIR}/../../..")
 # No VCPKG_BUILD_TYPE trimming and no dynamic/static split: the components are static
 # archives by design (each hides its library behind an internal C entry point), so the
 # triplet's linkage decides only what vcpkg expects to find, not what this builds.
+if("header-only" IN_LIST FEATURES)
+    set(TINYRPC_HEADER_ONLY ON)
+else()
+    set(TINYRPC_HEADER_ONLY OFF)
+endif()
+
 if("compression" IN_LIST FEATURES)
     set(TINYRPC_ENABLE_COMPRESSION ON)
 else()
@@ -33,9 +39,9 @@ vcpkg_cmake_configure(
         # features bring zlib/zstd/lz4/openssl/mbedtls as dependencies, and the project
         # links those instead of fetching its own copies.
         -DTINYRPC_DEPS_USE_SYSTEM=ON
+        -DTINYRPC_HEADER_ONLY=${TINYRPC_HEADER_ONLY}
         -DTINYRPC_ENABLE_COMPRESSION=${TINYRPC_ENABLE_COMPRESSION}
         -DTINYRPC_ENABLE_TLS=${TINYRPC_ENABLE_TLS}
-        -DTINYRPC_TLS_BACKENDS=both
     MAYBE_UNUSED_VARIABLES
         TINYRPC_BUILD_TESTS
 )
