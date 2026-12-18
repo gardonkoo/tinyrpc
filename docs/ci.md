@@ -14,8 +14,9 @@ called workflows stay visible for diagnosis.
 
 The full tier keeps every platform, backend, compiler, sanitizer, fuzz target, packaging
 channel and optional job that existed before, plus the fault-injection, benchmark and
-soak gates. A documentation-only PR runs only the cheap version check; an empty diff,
-a failed diff, or an unrecognized path selects the full tier, never a reduced one.
+soak gates. A documentation-only PR skips build/test jobs and runs only the
+changed-paths/version checks plus the aggregate `ci-required` gate; an empty diff, a
+failed diff, or an unrecognized path selects the full tier, never a reduced one.
 
 The classifier is `scripts/ci_classify.py`, called from the `changes` job. It emits
 `tier`, `code`, `docs`, `core_net`, `http_grpc`, `packaging`, `ci`, `tls_compress` and
@@ -69,7 +70,7 @@ Windows:
 cmake -S . -B build/msvc -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release `
   -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF `
   -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF `
-  -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
+  -DTINYRPC_ENABLE_COMPRESSION=ON -DTINYRPC_ENABLE_TLS=ON
 cmake --build build/msvc --config Release --parallel
 ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBER_OF_PROCESSORS
 ```

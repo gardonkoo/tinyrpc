@@ -18,33 +18,37 @@ fixup — stays as it is.
 
 ## Features
 
+The port accepts all eight combinations of three features:
+
 | feature | what it adds | dependencies |
 | --- | --- | --- |
-| *(none)* | the compiled core `tinyrpc::tinyrpc` (or the `TINYRPC_HEADER_ONLY` source build) | — |
+| `header-only` | inline core `tinyrpc::tinyrpc` as an INTERFACE target carrying `TINYRPC_HEADER_ONLY=1`; no `libtinyrpc.a` | — |
 | `compression` | `tinyrpc::compress` — zstd, gzip, lz4 | `zlib`, `zstd`, `lz4` |
-| `tls` | `tinyrpc::tls` — OpenSSL and mbedTLS backends | `openssl`, `mbedtls` |
+| `tls` | `tinyrpc::tls` — both OpenSSL and mbedTLS backends, selected at runtime | `openssl`, `mbedtls` |
 
-The port supports `linux | osx`, matching the platforms where the shared
-`cmake/support_matrix.json` enables the optional components. The package installs the
-manifest headers from `cmake/headers.txt` and exposes `<tinyrpc/tinyrpc.hpp>` as the
-single public include entry point.
+`compression` and `tls` are enabled by default, matching the CMake project; `header-only`
+is opt-in. For a pure header-only install with no component archives, disable default
+features and enable only `header-only`. The port supports
+`linux | osx | freebsd | netbsd | openbsd | windows`, matching the platforms vcpkg can
+represent from the shared `cmake/support_matrix.json`; all three capabilities are enabled
+on those platforms. The package installs the manifest headers from `cmake/headers.txt` and
+exposes `<tinyrpc/tinyrpc.hpp>` as the single public include entry point.
 
 ```sh
 vcpkg install "tinyrpc[compression,tls]" --overlay-ports=path/to/tinyrpc/vcpkg/ports
 ```
 
-Both features are off by default for the same reason they are off in the CMake project: the
-core (compiled archive or header-only switch) has no third-party dependency, and a consumer
-that never compresses or speaks TLS should not pay for either.
+A consumer that never compresses or speaks TLS can turn the default features off, leaving
+the compiled core (or the opt-in header-only switch) with no third-party dependency.
 
 ## What the port relies on
 
 `TINYRPC_DEPS_USE_SYSTEM=ON` is what makes this a vcpkg package rather than a source build:
 with it, the project resolves zlib, zstd, lz4, OpenSSL and mbedTLS through `find_package`
-instead of fetching pinned sources, so the vcpkg graph decides the versions. Both
+instead of fetching pinned sources, so the vcpkg graph decides the versions.
 `scripts/check_system_deps.sh` (the host-packager shape) and `scripts/check_vcpkg.sh` (this
-overlay port with `compression` and `tls` enabled) exercise the switch in CI, so the port is
-tested rather than an uncoupled recipe.
+overlay port across the default features and all eight combinations) exercise the switch
+in CI on Linux and Windows, so the port is tested rather than an uncoupled recipe.
 
 The port installs `LICENSE` and `THIRD_PARTY_NOTICES.md` together as
 `share/tinyrpc/copyright` through `vcpkg_install_copyright`, in addition to the copies

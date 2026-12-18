@@ -13,6 +13,15 @@ numbers themselves are written down once, in
 
 ### Added
 
+- Full-platform packaging matrix: `conanfile.py` and the vcpkg overlay port now expose
+  the unified `header-only` option/feature (Conan `header-only=False`, vcpkg opt-in)
+  alongside `compression` and `tls`, accept all eight combinations, and package a
+  header-only core without `libtinyrpc.a` as an INTERFACE `tinyrpc::tinyrpc` target
+  carrying `TINYRPC_HEADER_ONLY=1`. A pure header-only Conan package clears
+  compiler/build-type settings from `package_id()` while component archives keep ABI
+  settings. The vcpkg port supports `linux | osx | freebsd | netbsd | openbsd | windows`;
+  Conan accepts all ten platforms in `cmake/support_matrix.json`, including the
+  `Cygwin -> CYGWIN` mapping.
 - BSD and generic Unix support: `KqueueReactor` now covers FreeBSD, NetBSD,
   OpenBSD and DragonFlyBSD in addition to macOS; `PollReactor` provides the
   `poll(2)` fallback for other POSIX systems (e.g. SunOS, AIX), with
@@ -218,10 +227,11 @@ numbers themselves are written down once, in
   instead of failing at link time. `-DTINYRPC_DEPS_USE_SYSTEM=ON` produces the other
   package shape a packager needs: nothing vendored, dependencies resolved by
   `find_dependency` in the consumer's build.
-- `conanfile.py` gained `compression` and `tls` options (off by default) that package the
-  same components as Conan components, so a Conan consumer of `tinyrpc::compress` needs no
-  separate `zlib`/`zstd`/`lz4` requirement; `vcpkg/` carries an overlay port with the same
-  two features built against vcpkg's own copies.
+- `conanfile.py` gained `header-only`, `compression` and `tls` options (defaults
+  `False/True/True`) that package the same components as Conan components and all eight
+  combinations, so a Conan consumer of `tinyrpc::compress` needs no separate
+  `zlib`/`zstd`/`lz4` requirement; `vcpkg/` carries an overlay port with the same three
+  features built against vcpkg's own copies.
 - A `vcpkg package` CI job bootstraps a pinned vcpkg release and runs
   `scripts/check_vcpkg.sh`: the overlay port is installed with `compression` and `tls`, its
   headers/config/version are checked, and a separate CMake consumer links every exported
@@ -311,11 +321,19 @@ numbers themselves are written down once, in
   the same steps without handing each other object bytes.
 
 ### Changed
+- Compression and TLS are default capabilities on all ten platforms declared by
+  `cmake/support_matrix.json`: `TINYRPC_ENABLE_COMPRESSION` and `TINYRPC_ENABLE_TLS`
+  default to `ON` (including Windows and Cygwin), and TLS-enabled builds always bundle
+  both OpenSSL and mbedTLS with runtime provider selection through
+  `TINYRPC_TLS_PROVIDER`. `TINYRPC_DEPS_USE_SYSTEM=ON` remains the explicit
+  whole-package system-library packager mode; the old per-backend build selector and
+  TLS-only system-library escape hatch are removed.
 - The default delivery of the core is a static archive. A consumer that only links
   `tinyrpc::tinyrpc` no longer re-parses 32k lines of header per translation unit;
   `rpc_server.hpp` alone was 4.4 s to include. Nothing in the public API changed, and the
-  Conan package now carries `libtinyrpc.a` and no longer collapses its `package_id` to the
-  version — an archive is a binary a consumer must not mix across compilers or build types.
+  compiled-core Conan package now carries `libtinyrpc.a` and keeps compiler/build-type
+  settings in its `package_id` — an archive is a binary a consumer must not mix across
+  compilers or build types; only the pure header-only combination clears those settings.
 - `TINYRPC_LOG_DISABLE` and `TINYRPC_ENABLE_REFLECTION` are `PUBLIC` on the core target
   instead of `INTERFACE`. With the bodies inside the archive, an `INTERFACE`-only define
   would have compiled the archive with the switch off and the consumer's headers with it on.
@@ -346,10 +364,9 @@ numbers themselves are written down once, in
   `http2/{server,client}.hpp` and `http/protocol_mux.hpp`. A limit now reads the same
   wherever it is declared, whether it sits in `constants.hpp` or beside the code that
   spends it.
-- The TLS provider ABI is version 2 for the new `negotiated_alpn` entry;
-  `TINYRPC_TLS_ABI_VERSION_MIN` (1) is what a provider built against the previous header
-  still satisfies, so the loader accepts both and an old descriptor's null pointer is never
-  called.
+- The unreleased TLS provider ABI stays at version 1 with `negotiated_alpn` included
+  in the single v1 schema; the loader requires exact `abi_version` equality and has no
+  legacy descriptor fallback.
 - `HttpServer` and `Http2Server` expose `prepare()` and `adopt(transport, preloaded)` plus
   `feed()`, and the HTTP/2 endpoint gained `route_prefix()` with longest-prefix resolution.
   Together these let a listener that has already read a connection's first bytes hand it to
@@ -432,6 +449,10 @@ numbers themselves are written down once, in
 
 ### Fixed
 
+- Windows and Cygwin TLS/compression packaging now works end to end: TLS sockets use
+  `NativeSocket`/Winsock error mapping and `ProtocolMux` drains driver-buffered bytes
+  before switching protocols so ALPN h2 survives the handoff on IOCP. CI covers
+  compression and TLS on Windows MSVC/MinGW/Cygwin and all supported POSIX platforms.
 - `RpcChannel::close()` no longer races with the call that is still using the connection.
   The teardown reset the transport and the socket without a lock, while a sender held
   `send_mutex_` and dereferenced the same `unique_ptr` — a data race that ThreadSanitizer

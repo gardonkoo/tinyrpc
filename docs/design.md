@@ -50,20 +50,21 @@ The seam is deliberately one interface and one option:
 - Nothing in framing, the read buffer, the write backlog, backpressure or the
   timer wheel knows that transports exist.
 
-TLS is one adapter per provider behind that seam. `TINYRPC_ENABLE_TLS` is off
-by default; when it is on, `TINYRPC_TLS_BACKENDS` selects `openssl`, `mbedtls`
-or `both`, and each adapter is its own translation unit
-(`src/tls_openssl.cpp`, `src/tls_mbedtls.cpp`) picked at run time through
-`net/tls/registry.hpp`. `tls::make_context()` builds a `Context` from
-`TlsSettings`, `Context::create(fd)` returns a `Session`, and
+TLS is one adapter per provider behind that seam. `TINYRPC_ENABLE_TLS` is on
+by default; when it is on, both adapters are compiled and linked
+(`src/tls_openssl.cpp`, `src/tls_mbedtls.cpp`), and runtime configuration picks
+one through `net/tls/registry.hpp` (`TlsSettings::provider` or
+`TINYRPC_TLS_PROVIDER`, default `openssl`). `tls::make_context()` builds a
+`Context` from `TlsSettings`, `Context::create(fd)` returns a `Session`, and
 `tls::make_transport_factory()` turns a context into the
 `std::function<std::unique_ptr<Transport>(FdGuard)>` that
 `ConnectionManager::Options::transport_factory` and
 `RpcChannel::set_transport_factory()` both take. No header outside
 `net/tls/` names OpenSSL or mbedTLS: the adapters reach the libraries through
-`net/tls/provider_abi.h`, so a build without the option links neither. The
-record layer is therefore a transport, not a protocol feature — framing,
-backpressure, the write backlog and the timer wheel are untouched by it.
+`net/tls/internal/provider_abi.h`, and a build with `TINYRPC_ENABLE_TLS=OFF`
+links neither. The record layer is therefore a transport, not a protocol
+feature — framing, backpressure, the write backlog and the timer wheel are
+untouched by it.
 
 ### 1.2 Dependency rules
 
