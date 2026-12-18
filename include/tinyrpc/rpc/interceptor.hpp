@@ -47,6 +47,8 @@ inline void run_completion_hooks(std::vector<CompletionHook> hooks,
     }
 }
 
+class InterceptorChain;
+
 // Per call state a link may read and change. The same struct serves both sides of a
 // connection: a server fills in service, method, request and the peer's metadata, a
 // client fills in the first and last and lets its links add what they need. `metadata`
@@ -80,6 +82,12 @@ struct CallContext {
     // returns; deferred chains transfer it to the caller with take_completion_hooks().
     void on_complete(CompletionHook hook) { completion_hooks_.push_back(std::move(hook)); }
 
+    // True while InterceptorChain::invoke_deferred() is running links for a call whose
+    // completion hooks will run at the terminal state later. A link that takes a resource
+    // on admission must hold it until that hook runs instead of releasing it when next()
+    // returns.
+    bool deferred_completion() const noexcept { return deferred_completion_; }
+
     // Transfers ownership of the registered hooks and leaves the context empty, so a
     // terminal path can run them exactly once.
     std::vector<CompletionHook> take_completion_hooks() {
@@ -93,6 +101,11 @@ struct CallContext {
     }
 
 private:
+    friend class InterceptorChain;
+
+    void set_deferred_completion(bool deferred) noexcept { deferred_completion_ = deferred; }
+
+    bool deferred_completion_ = false;
     std::vector<CompletionHook> completion_hooks_;
 };
 
@@ -140,14 +153,26 @@ public:
     }
 
     // Runs the chain for admission and leaves completion hooks in the context for the
-    // caller to transfer and invoke at the real terminal state.
+    // caller to transfer and invoke at the real terminal state. Links see the deferred
+    // marker while the chain runs, and the marker is restored however the chain exits.
     template <typename Tail>
     Expected<Buffer> invoke_deferred(CallContext& context, Tail&& tail) const {
-        if (links_.empty()) {
-            return std::forward<Tail>(tail)();
+        const bool previous = context.deferred_completion();
+        context.set_deferred_completion(true);
+        try {
+            if (links_.empty()) {
+                Expected<Buffer> outcome = std::forward<Tail>(tail)();
+                context.set_deferred_completion(previous);
+                return outcome;
+            }
+            const Next terminal = std::forward<Tail>(tail);
+            Expected<Buffer> outcome = run(0, context, terminal);
+            context.set_deferred_completion(previous);
+            return outcome;
+        } catch (...) {
+            context.set_deferred_completion(previous);
+            throw;
         }
-        const Next terminal = std::forward<Tail>(tail);
-        return run(0, context, terminal);
     }
 
 private:
@@ -336,13 +361,26 @@ inline Interceptor make_limit_interceptor(std::shared_ptr<ConcurrencyLimiter> li
             if (!limiter->acquire(key)) {
                 return ErrorCode::OVERLOADED;
             }
-            // The slot returns however the next link exits, so a refusal further down cannot
-            // leak capacity and ratchet the limiter shut.
+            // In a sync chain the slot returns however the next link exits, so a refusal
+            // further down cannot leak capacity and ratchet the limiter shut. In a deferred
+            // chain the slot is held until the call's completion hook runs, because an
+            // async or streaming handler is still working after admission returns.
+            bool release_by_hook = false;
             struct Release {
                 ConcurrencyLimiter& limiter;
                 const std::string& key;
-                ~Release() { limiter.release(key); }
-            } release{*limiter, key};
+                const bool& release_by_hook;
+                ~Release() {
+                    if (!release_by_hook) {
+                        limiter.release(key);
+                    }
+                }
+            } release{*limiter, key, release_by_hook};
+            if (context.deferred_completion()) {
+                context.on_complete(
+                    [limiter, key](const Expected<Buffer>&) { limiter->release(key); });
+                release_by_hook = true;
+            }
             return next();
         };
 }

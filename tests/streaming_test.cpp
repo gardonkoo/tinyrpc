@@ -936,6 +936,70 @@ TEST_F(RpcStreamTest, OuterInterceptorThrowAfterNextSendsOneEnd) {
     EXPECT_EQ(outcome_of("Ok"), ErrorCode::OK);
 }
 
+TEST_F(RpcStreamTest, LimitLinkHoldsSlotUntilStreamEnds) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    auto limiter = std::make_shared<tinyrpc::rpc::ConcurrencyLimiter>(1);
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+
+    RpcServer::Options options;
+    options.worker_count = 2;
+    options.interceptors.add(tinyrpc::rpc::make_limit_interceptor(limiter));
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_stream_service(
+                        "Held",
+                        [started, release](RpcServer::ServerStream stream) {
+                            started->store(true, std::memory_order_release);
+                            while (!release->load(std::memory_order_acquire)) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            (void)stream.finish();
+                        })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Held", "Hold");
+    ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
+    RpcChannel::Stream held = std::move(opened.value());
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+    EXPECT_EQ(limiter->in_flight("Held.Hold"), 1U);
+
+    Expected<RpcChannel::Stream> refused_open = channel.open_stream("Held", "Hold");
+    ASSERT_TRUE(refused_open.has_value())
+        << std::string(tinyrpc::to_string(refused_open.error()));
+    RpcChannel::Stream refused_stream = std::move(refused_open.value());
+    Buffer answer;
+    const Expected<bool> refused = refused_stream.recv(answer);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(limiter->in_flight("Held.Hold"), 1U);
+
+    release->store(true, std::memory_order_release);
+    const Expected<bool> first_end = held.recv(answer);
+    ASSERT_TRUE(first_end.has_value()) << std::string(tinyrpc::to_string(first_end.error()));
+    EXPECT_FALSE(first_end.value());
+    EXPECT_EQ(limiter->in_flight("Held.Hold"), 0U);
+
+    Expected<RpcChannel::Stream> reopened = channel.open_stream("Held", "Hold");
+    ASSERT_TRUE(reopened.has_value()) << std::string(tinyrpc::to_string(reopened.error()));
+    RpcChannel::Stream second = std::move(reopened.value());
+    const Expected<bool> second_end = second.recv(answer);
+    ASSERT_TRUE(second_end.has_value()) << std::string(tinyrpc::to_string(second_end.error()));
+    EXPECT_FALSE(second_end.value());
+    EXPECT_EQ(limiter->in_flight("Held.Hold"), 0U);
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
 TEST_F(RpcStreamTest, ThrowingStreamHandlerStillPublishesMetricsAndForgetsStream) {
     tinyrpc::metrics::Registry registry;
     std::mutex records_mutex;

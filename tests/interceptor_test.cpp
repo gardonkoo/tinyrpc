@@ -358,4 +358,43 @@ TEST(InterceptorLimitTest, RefusesEverythingWhenTheCapacityIsZero) {
     EXPECT_FALSE(tail_ran);
 }
 
+TEST(InterceptorLimitTest, CompletionHookHoldsSlotUntilOutcome) {
+    auto limiter = std::make_shared<ConcurrencyLimiter>(1);
+    InterceptorChain chain;
+    chain.add(make_limit_interceptor(limiter));
+
+    Scope first;
+    bool tail_ran = false;
+    const auto admitted = chain.invoke_deferred(first.context, [&tail_ran] {
+        tail_ran = true;
+        return answer("ok");
+    });
+    ASSERT_TRUE(admitted.has_value());
+    EXPECT_TRUE(tail_ran);
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+
+    Scope second;
+    const auto refused = chain.invoke_deferred(second.context, [] { return answer("later"); });
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+
+    first.context.run_completion(admitted);
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
+
+    Scope third;
+    const auto third_admitted =
+        chain.invoke_deferred(third.context, [] { return answer("third"); });
+    ASSERT_TRUE(third_admitted.has_value());
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+    third.context.run_completion(third_admitted);
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
+
+    // A later sync call still releases its slot on return rather than waiting for a hook.
+    Scope sync;
+    const auto served = chain.invoke(sync.context, [] { return answer("sync"); });
+    ASSERT_TRUE(served.has_value());
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
+}
+
 }  // namespace
