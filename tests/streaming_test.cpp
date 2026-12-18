@@ -8,6 +8,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -620,12 +622,199 @@ TEST_F(RpcStreamTest, RefusesMessagesOnceTheStreamIsOver) {
     EXPECT_EQ(sent.error(), ErrorCode::INVALID_ARGUMENT);
 }
 
+
+class ThrowingAdmissionServer {
+public:
+    ThrowingAdmissionServer() {
+        RpcServer::Options options;
+        options.worker_count = 2;
+        options.interceptors.add(
+            [](tinyrpc::rpc::CallContext&, const tinyrpc::rpc::Next&) -> Expected<Buffer> {
+                throw std::runtime_error("stream admission boom");
+            });
+        server_ = std::make_unique<RpcServer>(reactor_, options);
+        registered_ = server_
+                          ->register_stream_service("Echo",
+                                                    [this](RpcServer::ServerStream stream) {
+                                                        handled_.store(
+                                                            true, std::memory_order_relaxed);
+                                                        (void)stream.finish();
+                                                    })
+                          .has_value();
+        opened_ = reactor_.open().has_value();
+        started_ = opened_ && server_->start("127.0.0.1", 0).has_value();
+        if (started_) {
+            loop_ = std::thread([this] { (void)reactor_.run(); });
+        }
+    }
+
+    ~ThrowingAdmissionServer() {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_->stop();
+    }
+
+    ThrowingAdmissionServer(const ThrowingAdmissionServer&) = delete;
+    ThrowingAdmissionServer& operator=(const ThrowingAdmissionServer&) = delete;
+
+    bool ready() const { return registered_ && started_; }
+
+    std::uint16_t port() const { return server_->port(); }
+
+    bool handled() const { return handled_.load(std::memory_order_relaxed); }
+
+private:
+    std::atomic<bool> handled_{false};
+    DefaultReactor reactor_;
+    std::unique_ptr<RpcServer> server_;
+    std::thread loop_;
+    bool registered_ = false;
+    bool opened_ = false;
+    bool started_ = false;
+};
+
 TEST_F(RpcStreamTest, RefusesAStreamServiceOnAServerWithoutWorkers) {
     RpcServer single(reactor_);
     const Expected<void> registered = single.register_stream_service(
         "Echo", [](RpcServer::ServerStream stream) { (void)stream.finish(); });
     ASSERT_FALSE(registered.has_value());
     EXPECT_EQ(registered.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST_F(RpcStreamTest, ThrowingStreamHandlerBeforeFinishSendsOneInternalErrorEnd) {
+    const Expected<void> registered = server_->register_stream_service(
+        "Boom", [](RpcServer::ServerStream) { throw std::runtime_error("stream handler boom"); });
+    ASSERT_TRUE(registered.has_value());
+
+    RpcChannel channel("127.0.0.1", port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Boom", "Chat");
+    ASSERT_TRUE(opened.has_value());
+    RpcChannel::Stream stream = std::move(opened.value());
+
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_FALSE(next.has_value());
+    EXPECT_EQ(next.error(), ErrorCode::INTERNAL_ERROR);
+}
+
+TEST_F(RpcStreamTest, ThrowingStreamHandlerAfterFinishSendsNoSecondEnd) {
+    const Expected<void> registered = server_->register_stream_service(
+        "Done", [](RpcServer::ServerStream stream) {
+            (void)stream.finish();
+            throw std::runtime_error("after finish");
+        });
+    ASSERT_TRUE(registered.has_value());
+
+    RpcChannel channel("127.0.0.1", port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Done", "Chat");
+    ASSERT_TRUE(opened.has_value());
+    RpcChannel::Stream stream = std::move(opened.value());
+
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_TRUE(next.has_value()) << std::string(tinyrpc::to_string(next.error()));
+    EXPECT_FALSE(next.value());
+
+    Expected<RpcChannel::Stream> opened_again = channel.open_stream("Echo", "Chat");
+    ASSERT_TRUE(opened_again.has_value());
+    RpcChannel::Stream echo = std::move(opened_again.value());
+    ASSERT_TRUE(echo.finish().has_value());
+    const Expected<bool> echo_end = echo.recv(answer);
+    ASSERT_TRUE(echo_end.has_value());
+    EXPECT_FALSE(echo_end.value());
+}
+
+TEST_F(RpcStreamTest, ThrowingStreamAdmissionInterceptorEndsWithInternalError) {
+    ThrowingAdmissionServer admission_server;
+    ASSERT_TRUE(admission_server.ready());
+
+    RpcChannel channel("127.0.0.1", admission_server.port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Echo", "Chat");
+    ASSERT_TRUE(opened.has_value());
+    RpcChannel::Stream stream = std::move(opened.value());
+
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_FALSE(next.has_value());
+    EXPECT_EQ(next.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_FALSE(admission_server.handled());
+}
+
+TEST_F(RpcStreamTest, ThrowingStreamHandlerStillPublishesMetricsAndForgetsStream) {
+    tinyrpc::metrics::Registry registry;
+    std::mutex records_mutex;
+    std::vector<tinyrpc::audit::Record> records;
+    server_->set_metrics(&registry);
+    server_->set_stream_audit_sink(
+        [&records, &records_mutex](const tinyrpc::audit::Record& record) {
+            std::lock_guard<std::mutex> lock(records_mutex);
+            records.push_back(record);
+        });
+    const Expected<void> registered = server_->register_stream_service(
+        "Boom", [](RpcServer::ServerStream stream) {
+            Buffer payload;
+            payload.append(std::string_view("partial"));
+            (void)stream.send(payload.view());
+            throw std::runtime_error("stream handler boom");
+        });
+    ASSERT_TRUE(registered.has_value());
+
+    RpcChannel channel("127.0.0.1", port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Boom", "Chat");
+    ASSERT_TRUE(opened.has_value());
+    RpcChannel::Stream stream = std::move(opened.value());
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_TRUE(next.has_value()) << std::string(tinyrpc::to_string(next.error()));
+    ASSERT_TRUE(next.value());
+    EXPECT_EQ(view_of(answer), "partial");
+    answer.clear();
+    const Expected<bool> end = stream.recv(answer);
+    ASSERT_FALSE(end.has_value());
+    EXPECT_EQ(end.error(), ErrorCode::INTERNAL_ERROR);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        bool recorded = false;
+        {
+            std::lock_guard<std::mutex> lock(records_mutex);
+            recorded = !records.empty();
+        }
+        if (recorded) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    server_->set_metrics(nullptr);
+    const std::string rendered = registry.render();
+    std::vector<tinyrpc::audit::Record> observed;
+    {
+        std::lock_guard<std::mutex> lock(records_mutex);
+        observed = records;
+    }
+    server_->set_stream_audit_sink(tinyrpc::audit::Sink{});
+    ASSERT_EQ(observed.size(), 1U);
+    EXPECT_EQ(observed[0].service, "Boom");
+    EXPECT_EQ(observed[0].method, "Chat");
+    const std::string endpoint = "127.0.0.1:" + std::to_string(port());
+    EXPECT_NE(rendered.find("tinyrpc_rpc_active_streams{endpoint=\"" + endpoint + "\"} 0"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_stream_seconds_count{endpoint=\"" + endpoint + "\"} 1"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_stream_messages_total{direction=\"out\",method=\"Chat\","
+                            "service=\"Boom\"} 1"),
+              std::string::npos);
+
+    Expected<RpcChannel::Stream> opened_again = channel.open_stream("Echo", "Chat");
+    ASSERT_TRUE(opened_again.has_value());
+    RpcChannel::Stream another = std::move(opened_again.value());
+    ASSERT_TRUE(another.finish().has_value());
+    answer.clear();
+    const Expected<bool> another_end = another.recv(answer);
+    ASSERT_TRUE(another_end.has_value());
+    EXPECT_FALSE(another_end.value());
 }
 
 }  // namespace

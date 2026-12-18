@@ -72,6 +72,7 @@ struct RpcServer::ServerStream::State {
     std::deque<Buffer> incoming;
     std::string service;
     std::string method;
+    std::string trace_fields;
     std::uint64_t request_id = 0;
     std::uint64_t connection_id = 0;
     std::weak_ptr<ConnectionManager> manager;
@@ -349,6 +350,24 @@ auto except_guard(Callable&& callable, OnError&& on_error) -> std::invoke_result
     return except_guard(std::forward<Callable>(callable), std::forward<OnError>(on_error),
                         []() -> ErrorCode { return ErrorCode::INTERNAL_ERROR; });
 }
+
+// Runs a cleanup callback when the owning scope exits, including early returns. Cleanup
+// code used with this guard must not throw.
+template <typename Callback>
+class ScopeExit {
+public:
+    explicit ScopeExit(Callback callback) : callback_(std::move(callback)) {}
+
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+    ScopeExit(ScopeExit&&) = delete;
+    ScopeExit& operator=(ScopeExit&&) = delete;
+
+    ~ScopeExit() { callback_(); }
+
+private:
+    Callback callback_;
+};
 
 class RpcServerCore {
 public:
@@ -1648,11 +1667,23 @@ private:
         call.connection_id = connection.id();
         call.request_id = request_id;
         call.peer = connection.peer_address();
-        const Expected<Buffer> admitted = interceptors_.invoke(call, [&]() -> Expected<Buffer> {
-            // Nothing to do here: the handler is what reads the messages, and a link that
-            // needs the outcome of a conversation has no business holding it open.
-            return Buffer{};
-        });
+        const Expected<Buffer> admitted = except_guard(
+            [&]() {
+                return interceptors_.invoke(call, [&]() -> Expected<Buffer> {
+                    // Nothing to do here: the handler is what reads the messages, and a link
+                    // that needs the outcome of a conversation has no business holding it
+                    // open.
+                    return Buffer{};
+                });
+            },
+            [&](const char* what) {
+                TINYRPC_LOG_ERROR("stream id=%llu %.*s.%.*s threw: %s%s", request_id,
+                                  static_cast<int>(service_name.size()), service_name.data(),
+                                  static_cast<int>(frame.method_name.size()),
+                                  frame.method_name.data(),
+                                  what != nullptr ? what : "unknown exception",
+                                  codec::trace_log_fields(frame.metadata).c_str());
+            });
         if (!admitted) {
             note_failure(counters);
             TINYRPC_LOG_WARN("stream id=%llu %.*s.%.*s refused: %s", request_id,
@@ -1665,6 +1696,7 @@ private:
         auto state = std::make_shared<ServerStream::State>();
         state->service.assign(service_name);
         state->method.assign(frame.method_name.as_string_view());
+        state->trace_fields = codec::trace_log_fields(frame.metadata);
         state->request_id = request_id;
         state->connection_id = connection.id();
         state->manager = endpoint.manager;
@@ -1984,18 +2016,35 @@ private:
             return;
         }
         const Expected<void> queued = pool->submit([this, handler, state, counters]() {
+            auto finalize = [this, state, counters]() {
+                // Reported after the handle is gone, so the numbers a stream publishes cover
+                // every write it made: the automatic END included.
+                if (counters != nullptr) {
+                    note_stream_end(*counters, *state);
+                }
+                note_stream_audit(*state);
+                forget_stream(state->connection_id, state->request_id);
+            };
+            ScopeExit<decltype(finalize)> finalize_guard(std::move(finalize));
             {
                 ServerStream stream(state);
-                (*handler)(stream);
-                (void)stream.finish();
+                except_guard(
+                    [&]() {
+                        (*handler)(stream);
+                        (void)stream.finish();
+                    },
+                    [&](const char* what) {
+                        TINYRPC_LOG_ERROR("stream id=%llu %.*s.%.*s threw: %s%s",
+                                          state->request_id,
+                                          static_cast<int>(state->service.size()),
+                                          state->service.data(),
+                                          static_cast<int>(state->method.size()),
+                                          state->method.data(),
+                                          what != nullptr ? what : "unknown exception",
+                                          state->trace_fields.c_str());
+                    },
+                    [&]() { (void)stream.fail(ErrorCode::INTERNAL_ERROR); });
             }
-            // Reported after the handle is gone, so the numbers a stream publishes cover
-            // every write it made: the automatic END included.
-            if (counters != nullptr) {
-                note_stream_end(*counters, *state);
-            }
-            note_stream_audit(*state);
-            forget_stream(state->connection_id, state->request_id);
         });
         if (!queued) {
             TINYRPC_LOG_WARN("worker pool rejected stream id=%llu", request_id);
