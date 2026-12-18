@@ -61,6 +61,8 @@ struct RpcServer::RequestContext::State {
     std::string method;
     std::uint64_t request_id = 0;
     codec::FrameMetadata metadata;
+    // Invoked once by the reply-once gate with the final call outcome.
+    std::vector<CompletionHook> completion_hooks;
     std::atomic<bool> replied{false};
     // Set by a cancel frame on the reactor thread and read by the handler on a
     // worker thread, which is the only pair that can race here.
@@ -108,6 +110,8 @@ struct RpcServer::ServerStream::State {
     // written when it ends runs long after that context is gone.
     std::string caller;
     std::string scope;
+    // Invoked once when the stream reaches its terminal state.
+    std::vector<CompletionHook> completion_hooks;
     // Messages each way, counted here rather than at the metrics call so a stream
     // that ends while its handler is parked still reports what it carried.
     std::size_t messages_in = 0;
@@ -136,6 +140,7 @@ TINYRPC_CORE_INLINE void RpcServer::RequestContext::reply(Expected<Buffer> respo
     if (state_ == nullptr || state_->replied.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    run_completion_hooks(std::move(state_->completion_hooks), response);
     state_->complete(std::move(response));
 }
 TINYRPC_CORE_INLINE bool RpcServer::RequestContext::cancelled() const noexcept {
@@ -272,10 +277,10 @@ TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::send(BufferView payl
     return make_ok();
 }
 TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::finish() {
-    return end(codec::RpcStatus::OK);
+    return end(ErrorCode::OK);
 }
 TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::fail(ErrorCode error) {
-    return end(codec::to_rpc_status(error));
+    return end(error);
 }
 TINYRPC_CORE_INLINE bool RpcServer::ServerStream::cancelled() const {
     std::lock_guard<std::mutex> lock(state_->mutex);
@@ -292,25 +297,31 @@ TINYRPC_CORE_INLINE std::uint64_t RpcServer::ServerStream::request_id() const no
 }
 TINYRPC_CORE_INLINE RpcServer::ServerStream::ServerStream(std::shared_ptr<State> state)
     : state_(std::move(state)) {}
-TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::end(codec::RpcStatus status) {
+TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::end(ErrorCode error) {
     codec::FrameHeader header;
     header.type = codec::MessageType::STREAM_END;
-    header.status = status;
+    header.status = codec::to_rpc_status(error);
     std::shared_ptr<ConnectionManager> manager;
     Reactor* reactor = nullptr;
     std::uint64_t connection_id = 0;
+    std::vector<CompletionHook> completion_hooks;
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->finished) {
             return make_ok();
         }
         state_->finished = true;
+        state_->failure = error;
+        completion_hooks = std::move(state_->completion_hooks);
         manager = state_->manager.lock();
         reactor = state_->reactor;
         connection_id = state_->connection_id;
         header.request_id = state_->request_id;
     }
     state_->ready.notify_all();
+    const Expected<Buffer> outcome =
+        error == ErrorCode::OK ? Expected<Buffer>(Buffer{}) : Expected<Buffer>(error);
+    run_completion_hooks(std::move(completion_hooks), outcome);
     if (manager == nullptr || reactor == nullptr) {
         return ErrorCode::CONNECTION_CLOSED;
     }
@@ -1669,10 +1680,9 @@ private:
         call.peer = connection.peer_address();
         const Expected<Buffer> admitted = except_guard(
             [&]() {
-                return interceptors_.invoke(call, [&]() -> Expected<Buffer> {
-                    // Nothing to do here: the handler is what reads the messages, and a link
-                    // that needs the outcome of a conversation has no business holding it
-                    // open.
+                return interceptors_.invoke_deferred(call, [&]() -> Expected<Buffer> {
+                    // Admission only: the stream is registered and dispatched after the chain
+                    // has decided, and the completion hooks travel with the stream state.
                     return Buffer{};
                 });
             },
@@ -1685,6 +1695,7 @@ private:
                                   codec::trace_log_fields(frame.metadata).c_str());
             });
         if (!admitted) {
+            run_completion_hooks(call.take_completion_hooks(), admitted);
             note_failure(counters);
             TINYRPC_LOG_WARN("stream id=%llu %.*s.%.*s refused: %s", request_id,
                              static_cast<int>(service_name.size()), service_name.data(),
@@ -1728,20 +1739,27 @@ private:
         switch (register_stream(state)) {
             case StreamRegistration::admitted:
                 break;
-            case StreamRegistration::duplicate:
+            case StreamRegistration::duplicate: {
                 note_failure(counters);
+                const Expected<Buffer> refused(ErrorCode::ALREADY_EXISTS);
+                run_completion_hooks(call.take_completion_hooks(), refused);
                 TINYRPC_LOG_WARN("connection id=%llu opened stream id=%llu, which is already open",
                                  connection.id(), request_id);
                 // Nothing is answered: an END would name an id that still has a live
                 // stream on it, and a peer that crossed a retry with its own START is
                 // better served by the stream that is already running.
                 return true;
-            case StreamRegistration::over_limit:
+            }
+            case StreamRegistration::over_limit: {
                 note_failure(counters);
+                const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+                run_completion_hooks(call.take_completion_hooks(), refused);
                 TINYRPC_LOG_WARN("connection id=%llu is at its stream limit of %zu",
                                  connection.id(), RPC_STREAM_MAX_PER_CONNECTION);
                 return send_stream_end(connection, request_id, codec::RpcStatus::OVERLOADED);
+            }
         }
+        state->completion_hooks = call.take_completion_hooks();
         note_request(counters);
         note_stream_start(counters);
         const std::uint32_t delay_ms = frame.metadata.deadline_unix_ms.has_value()
@@ -2266,27 +2284,43 @@ private:
         call.peer = connection.peer_address();
 
         if (entry->async_handler != nullptr) {
-            // The links run here, on the reactor, so auth and capacity decide before a
-            // worker slot is spent. Their view of the outcome is therefore admission,
-            // not completion: the answer itself leaves from the worker through reply().
-            const Expected<Buffer> admitted = interceptors_.invoke(call, [&]() -> Expected<Buffer> {
-                if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame,
-                                    metadata, connection.peer_features(), span, payload_source)) {
-                    // The queue is full. The request never reached a handler, so the
-                    // caller is told so right away instead of waiting for the pool.
-                    return ErrorCode::OVERLOADED;
-                }
-                // Fills one slot of the per connection window. The decode loop stops
-                // reading once it is full; the answering completion reopens it.
-                connection.note_request_started();
-                return Buffer{};
-            });
+            // The links run here, on the reactor, and only decide admission. The handler is
+            // enqueued after the chain has unwound, so an outer link that refuses or throws
+            // after next() cannot race a handler that is already running. The answer leaves
+            // from the worker through reply(), where the completion hooks run.
+            const Expected<Buffer> admitted = except_guard(
+                [&]() {
+                    return interceptors_.invoke_deferred(call, [&]() -> Expected<Buffer> {
+                        return Buffer{};
+                    });
+                },
+                [&](const char* what) {
+                    TINYRPC_LOG_ERROR("request id=%llu %.*s.%.*s threw: %s%s",
+                                      frame.header.request_id,
+                                      static_cast<int>(service_name.size()), service_name.data(),
+                                      static_cast<int>(method_name.size()), method_name.data(),
+                                      what != nullptr ? what : "unknown exception",
+                                      codec::trace_log_fields(metadata).c_str());
+                });
             if (!admitted) {
+                run_completion_hooks(call.take_completion_hooks(), admitted);
                 note_failure(counters);
                 return send_reply(connection, endpoint, frame,
                                   codec::to_rpc_status(admitted.error()), BufferView{}, false, 0.0,
                                   span);
             }
+            if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame, metadata,
+                                connection.peer_features(), span, payload_source,
+                                call.take_completion_hooks())) {
+                // The queue is full. The request never reached a handler, so the
+                // caller is told so right away instead of waiting for the pool.
+                note_failure(counters);
+                return send_reply(connection, endpoint, frame, codec::RpcStatus::OVERLOADED,
+                                  BufferView{}, false, 0.0, span);
+            }
+            // Fills one slot of the per connection window. The decode loop stops
+            // reading once it is full; the answering completion reopens it.
+            connection.note_request_started();
             return true;
         }
 
@@ -2399,7 +2433,8 @@ private:
     bool dispatch_async(Endpoint& endpoint, const std::shared_ptr<AsyncHandler>& handler,
                         std::uint64_t connection_id, const codec::Frame& frame,
                         const codec::FrameMetadata& metadata, std::uint32_t peer_features,
-                        const trace::Span& span, const Buffer& payload_source) {
+                        const trace::Span& span, const Buffer& payload_source,
+                        std::vector<CompletionHook> completion_hooks) {
         auto state = std::make_shared<RequestContext::State>();
         state->service = std::string(frame.service_name.as_string_view());
         state->method = std::string(frame.method_name.as_string_view());
@@ -2409,6 +2444,7 @@ private:
         // it are the ones the span was started with, minted ones included, so a
         // handler that forwards this context continues the same trace.
         state->metadata = metadata;
+        state->completion_hooks = std::move(completion_hooks);
 
         const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
         const auto dispatched = Clock::now();

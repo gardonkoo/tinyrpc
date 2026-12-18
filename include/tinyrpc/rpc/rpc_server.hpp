@@ -134,7 +134,7 @@ public:
         explicit ServerStream(std::shared_ptr<State> state);
 
         // Sends the END frame and closes the stream. The first caller wins.
-        Expected<void> end(codec::RpcStatus status);
+        Expected<void> end(ErrorCode error);
 
         std::shared_ptr<State> state_;
     };
