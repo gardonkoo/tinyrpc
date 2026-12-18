@@ -20,9 +20,12 @@ jobs:
     name: windows / msvc (Release)
     if: inputs.code
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check Perl for building OpenSSL
+        shell: pwsh
+        run: perl --version
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/msvc/_deps
@@ -36,7 +39,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF `
             -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF `
-            -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
+            -DTINYRPC_ENABLE_COMPRESSION=ON -DTINYRPC_ENABLE_TLS=ON
       - name: Build core and tests
         shell: pwsh
         run: cmake --build build/msvc --config Release --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke tinyrpc_umbrella_consumer --parallel
@@ -45,12 +48,18 @@ jobs:
         run: |
           $jobs = [Environment]::ProcessorCount
           ctest --test-dir build/msvc -C Release --output-on-failure --parallel $jobs -E "_NOT_BUILT$"
+      - name: Check compression and TLS providers are linked
+        shell: bash
+        run: |
+          test_binary="$(find build/msvc -type f -name 'tinyrpc_tests.exe' -print -quit)"
+          [ -n "${test_binary}" ] || { echo "::error::tinyrpc_tests.exe not found"; exit 1; }
+          bash scripts/check_providers.sh "${test_binary}"
 
   windows-mingw:
     name: windows / mingw (ucrt64)
     if: inputs.code && inputs.tier == 'full'
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 60
     defaults:
       run:
         shell: msys2 {0}
@@ -64,6 +73,8 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            make
+            perl
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/mingw/_deps
@@ -76,17 +87,22 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DTINYRPC_BUILD_TESTS=ON -DTINYRPC_BUILD_IDLC=OFF \
             -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF \
-            -DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF
+            -DTINYRPC_ENABLE_COMPRESSION=ON -DTINYRPC_ENABLE_TLS=ON
       - name: Build core and tests
         run: cmake --build build/mingw --target tinyrpc tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke tinyrpc_umbrella_consumer --parallel
       - name: Test full gtest suite, platform layer and Windows smoke
         run: ctest --test-dir build/mingw --output-on-failure --parallel "$(nproc 2>/dev/null || echo 2)" -E "_NOT_BUILT$"
+      - name: Check compression and TLS providers are linked
+        run: |
+          test_binary="$(find build/mingw -type f -name 'tinyrpc_tests.exe' -print -quit)"
+          [ -n "${test_binary}" ] || { echo "::error::tinyrpc_tests.exe not found"; exit 1; }
+          bash scripts/check_providers.sh "${test_binary}"
 
   windows-cygwin:
     name: windows / cygwin (poll reactor)
     if: inputs.code
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/cygwin-build
@@ -99,7 +115,7 @@ jobs:
     name: windows / cygwin (iocp backend)
     if: inputs.code && inputs.tier == 'full'
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/cygwin-build

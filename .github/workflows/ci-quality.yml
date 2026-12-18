@@ -66,13 +66,13 @@ jobs:
     name: include-what-you-use
     if: inputs.code
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make clang iwyu
+          packages: g++ cmake make clang iwyu perl
       - name: Check for unused includes
         run: bash scripts/build.sh iwyu
 
@@ -80,7 +80,7 @@ jobs:
     name: clang-tidy (${{ matrix.shard }})
     if: inputs.code
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -92,7 +92,7 @@ jobs:
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make clang-tidy-18
+          packages: g++ cmake make clang-tidy-18 perl
       - name: Cache fetched dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -115,13 +115,13 @@ jobs:
     name: coverage
     if: inputs.code && inputs.tier == 'full'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make gcovr python3
+          packages: g++ cmake make gcovr python3 perl
       - name: Cache fetched dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -184,7 +184,7 @@ jobs:
     if: inputs.code
     needs: [fuzz-targets]
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -194,7 +194,7 @@ jobs:
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ clang cmake make libunwind-dev binutils-dev
+          packages: g++ clang cmake make libunwind-dev binutils-dev perl
       - uses: ./.github/actions/fuzz-run
         with:
           toolchain: ${{ matrix.toolchain }}
@@ -205,13 +205,13 @@ jobs:
     name: fault injection
     if: inputs.code && inputs.tier == 'full'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make ccache
+          packages: g++ cmake make ccache perl
       - name: Cache fetched dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

@@ -75,6 +75,13 @@ grep -q '"header-only"[[:space:]]*:' "${port_manifest}" ||
 if grep -q 'TINYRPC_TLS_BACKENDS' "${root}/vcpkg/ports/tinyrpc/portfile.cmake"; then
     fail "vcpkg portfile.cmake still passes the removed TINYRPC_TLS_BACKENDS selector"
 fi
+for removed in TINYRPC_TLS_BACKENDS TINYRPC_TLS_USE_SYSTEM tls_backends; do
+    if grep -R -n --exclude='check_packaging_metadata.sh' "${removed}" \
+        "${root}/.github/workflows" "${root}/scripts" "${root}/vcpkg/ports" \
+        "${root}/cmake" "${root}/CMakeLists.txt" "${root}/conanfile.py" 2>/dev/null | grep -q .; then
+        fail "removed TLS selector ${removed} is still referenced by active build/CI files"
+    fi
+done
 
 grep -q 'cmake/support_matrix.json' "${conan_recipe}" ||
     fail "conanfile.py no longer reads the shared support matrix"

@@ -70,7 +70,7 @@ jobs:
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ clang cmake make util-linux ccache
+          packages: g++ clang cmake make util-linux ccache perl
       - uses: ./.github/actions/linux-build-test
         with:
           toolchain: ${{ matrix.toolchain }}
@@ -81,7 +81,7 @@ jobs:
     name: macos / clang
     if: inputs.code
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build and test
@@ -91,7 +91,7 @@ jobs:
     name: freebsd / clang
     if: inputs.code
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build and test in FreeBSD
@@ -99,20 +99,24 @@ jobs:
         with:
           usesh: true
           prepare: |
-            pkg install -y cmake ninja
+            pkg install -y cmake ninja perl5 gmake
           run: |
             cmake -S . -B build/freebsd -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
+              -DTINYRPC_ENABLE_COMPRESSION=ON \
+              -DTINYRPC_ENABLE_TLS=ON \
               -DTINYRPC_BUILD_TESTS=ON \
               -DTINYRPC_BUILD_IDLC=OFF
             cmake --build build/freebsd -j "$(sysctl -n hw.ncpu)"
             ctest --test-dir build/freebsd --output-on-failure --parallel "$(sysctl -n hw.ncpu)"
+            test_binary="$(find build/freebsd -type f -name tinyrpc_tests -print -quit)"
+            sh scripts/check_providers.sh "${test_binary}"
 
   solaris:
     name: solaris / gcc
     if: inputs.code
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build and test in Solaris
@@ -122,10 +126,14 @@ jobs:
           run: |
             cmake -S . -B build/solaris -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
+              -DTINYRPC_ENABLE_COMPRESSION=ON \
+              -DTINYRPC_ENABLE_TLS=ON \
               -DTINYRPC_BUILD_TESTS=ON \
               -DTINYRPC_BUILD_IDLC=OFF
             cmake --build build/solaris --target tinyrpc_tests tinyrpc_conformance tinyrpc_umbrella_consumer
             ctest --test-dir build/solaris --output-on-failure --parallel "$(psrinfo | wc -l)"
+            test_binary="$(find build/solaris -type f -name tinyrpc_tests | sed -n '1p')"
+            sh scripts/check_providers.sh "${test_binary}"
 
   ubuntu-22-04:
     name: ubuntu-22.04 / gcc
@@ -138,7 +146,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates cmake g++ git make python3
+            ca-certificates cmake g++ git make perl python3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure
         run: |
@@ -161,7 +169,7 @@ jobs:
       - name: Install toolchain
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            ca-certificates cmake gcc-c++ git make python3
+            ca-certificates cmake gcc-c++ git make perl python3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure
         run: |
@@ -184,7 +192,7 @@ jobs:
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make
+          packages: g++ cmake make perl
       - name: Configure with the header-only switch on
         run: |
           cmake -S . -B build/header-only \

@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
 #
-# Builds the Conan package and consumes it, the way a stranger with a `conanfile.txt`
-# would. `conan create` alone only proves the recipe can be built; a package is worth
-# what `find_package` can do with it, so this script also builds a small consumer
-# against the installed CMake config and runs it.
+# Build Conan packages for every supported feature combination and consume each one the
+# way a stranger with a `conanfile.txt` would. `conan create` alone only proves the
+# recipe can be built; a package is worth what `find_package` can do with it, so this
+# script also builds a small consumer against each package (both through Conan's
+# CMakeDeps/CMakeToolchain generators and from a relocated install prefix) and runs it.
 #
 # Usage:
-#   scripts/check_conan.sh [/path/to/conan]
+#   scripts/check_conan.sh [/path/to/conan] [--header-only True|False --compression True|False --tls True|False]
 #
-# The Conan binary is an argument rather than an assumption because CI installs it into
-# a throwaway virtualenv; nothing in this repository depends on Conan being on PATH.
+# With no selection arguments all 8 combinations of header-only x compression x tls are
+# checked. With all three selection arguments only that combination is checked; CI uses
+# that form to fan the combinations out over parallel jobs.
 #
-# Requires: conan >= 2, cmake, a C++17 compiler, python3 (Conan needs one).
+# Requires: conan >= 2, cmake, a C++17 compiler, python3 (Conan needs one), perl (to
+# build the bundled OpenSSL sources).
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-conan="${1:-conan}"
 consumer_src="${root}/scripts/conan-consumer"
 header="${root}/include/tinyrpc/version.hpp"
 
@@ -24,13 +26,97 @@ fail() {
     exit 1
 }
 
-command -v "${conan}" >/dev/null 2>&1 || fail "${conan} is not on PATH; pass the binary as the first argument"
+usage() {
+    echo "usage: scripts/check_conan.sh [/path/to/conan] [--header-only True|False --compression True|False --tls True|False]" >&2
+}
+
+conan="conan"
+header_only_arg=""
+compression_arg=""
+tls_arg=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --header-only)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            header_only_arg="$2"
+            shift 2
+            ;;
+        --compression)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            compression_arg="$2"
+            shift 2
+            ;;
+        --tls)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            tls_arg="$2"
+            shift 2
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        -*)
+            usage
+            fail "unknown option: $1"
+            ;;
+        *)
+            conan="$1"
+            shift
+            ;;
+    esac
+done
+
+command -v "${conan}" >/dev/null 2>&1 || [ -x "${conan}" ] ||
+    fail "${conan} is not on PATH; pass the binary as the first argument"
 [ -f "${header}" ] || fail "missing ${header}"
 [ -f "${consumer_src}/CMakeLists.txt" ] || fail "missing the consumer project"
 
+normalize_bool() {
+    local value
+    value="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "${value}" in
+        true|on|1|yes) printf 'True' ;;
+        false|off|0|no) printf 'False' ;;
+        *) fail "expected a boolean, got: $1" ;;
+    esac
+}
+
+combos=()
+if [ -n "${header_only_arg}${compression_arg}${tls_arg}" ]; then
+    [ -n "${header_only_arg}" ] && [ -n "${compression_arg}" ] && [ -n "${tls_arg}" ] ||
+        fail "--header-only, --compression and --tls must be supplied together"
+    combos+=("$(normalize_bool "${header_only_arg}") $(normalize_bool "${compression_arg}") $(normalize_bool "${tls_arg}")")
+else
+    for header_only in False True; do
+        for compression in False True; do
+            for tls in False True; do
+                combos+=("${header_only} ${compression} ${tls}")
+            done
+        done
+    done
+fi
+
+is_windows() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+native_path() {
+    if is_windows && command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
+root_native="$(native_path "${root}")"
+
 # The version is read from the header rather than kept here: this script must not become
 # a second place that knows the release number.
-version="$(sed -n 's/^#define TINYRPC_VERSION_MAJOR \([0-9][0-9]*\)$/\1/p' "${header}").$(sed -n 's/^#define TINYRPC_VERSION_MINOR \([0-9][0-9]*\)$/\1/p' "${header}").$(sed -n 's/^#define TINYRPC_VERSION_PATCH \([0-9][0-9]*\)$/\1/p' "${header}")"
+version="$(tr -d '\r' < "${header}" | sed -n 's/^#define TINYRPC_VERSION_MAJOR \([0-9][0-9]*\)$/\1/p').$(tr -d '\r' < "${header}" | sed -n 's/^#define TINYRPC_VERSION_MINOR \([0-9][0-9]*\)$/\1/p').$(tr -d '\r' < "${header}" | sed -n 's/^#define TINYRPC_VERSION_PATCH \([0-9][0-9]*\)$/\1/p')"
 case "${version}" in
     [0-9]*.[0-9]*.[0-9]*) ;;
     *) fail "could not read a version out of ${header}" ;;
@@ -50,10 +136,7 @@ if ! "${conan}" profile path default >/dev/null 2>&1; then
     "${conan}" profile detect --force
 fi
 
-# The defaults are the CMake defaults: a compiled core with compression and TLS on. The
-# recipe itself is cheap to inspect; building the full default package is covered by the
-# combination matrix in CI.
-defaults="$("${conan}" inspect "${root}")"
+defaults="$("${conan}" inspect "${root_native}")"
 printf '%s\n' "${defaults}" | grep -q 'header-only: False' ||
     fail "default header-only option is not False"
 printf '%s\n' "${defaults}" | grep -q 'compression: True' ||
@@ -63,16 +146,24 @@ printf '%s\n' "${defaults}" | grep -q 'tls: True' ||
 
 prepare_consumer() {
     local consumer="$1"
-    shift
+    local header_only="$2"
+    local compression="$3"
+    local tls="$4"
     mkdir -p "${consumer}"
     cp "${consumer_src}/CMakeLists.txt" "${consumer_src}/main.cpp" "${consumer}/"
-    {
-        printf '[requires]\ntinyrpc/%s\n\n[options]\n' "${version}"
-        for option in "$@"; do
-            printf '%s\n' "${option}"
-        done
-        printf '\n[generators]\nCMakeDeps\nCMakeToolchain\n'
-    } > "${consumer}/conanfile.txt"
+    cat > "${consumer}/conanfile.txt" <<EOF
+[requires]
+tinyrpc/${version}
+
+[options]
+tinyrpc/*:header-only=${header_only}
+tinyrpc/*:compression=${compression}
+tinyrpc/*:tls=${tls}
+
+[generators]
+CMakeDeps
+CMakeToolchain
+EOF
 }
 
 package_root_for_build() {
@@ -88,44 +179,99 @@ package_root_for_build() {
     sed -n 's/^set(tinyrpc_PACKAGE_FOLDER_[A-Z]* "\(.*\)")$/\1/p' "${data_file}" | head -n 1
 }
 
+find_consumer_binary() {
+    local build_dir="$1"
+    find "${build_dir}" -maxdepth 4 -type f \( -name 'consumer' -o -name 'consumer.exe' \) -print -quit
+}
+
 run_consumer() {
     local consumer="$1"
     local build_dir="$2"
-    local expect_header_only="$3"
-    local use_conan_toolchain="$4"
-    local prefix_value="$5"
-    local output
+    local header_only="$3"
+    local compression="$4"
+    local tls="$5"
+    local use_conan_toolchain="$6"
+    local prefix_value="$7"
+    local binary output
+    local consumer_native build_native
+    consumer_native="$(native_path "${consumer}")"
+    build_native="$(native_path "${build_dir}")"
 
     if [ "${use_conan_toolchain}" = "1" ]; then
         echo "check_conan: building the consumer at ${build_dir}"
-        cmake -S "${consumer}" -B "${build_dir}" \
-            -DCMAKE_TOOLCHAIN_FILE="${build_dir}/conan_toolchain.cmake" \
-            -DCMAKE_PREFIX_PATH="${build_dir}" \
+        cmake -S "${consumer_native}" -B "${build_native}" \
+            -DCMAKE_TOOLCHAIN_FILE="${build_native}/conan_toolchain.cmake" \
+            -DCMAKE_PREFIX_PATH="${build_native}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DTINYRPC_EXPECTED_VERSION="${version}" \
-            -DTINYRPC_EXPECT_HEADER_ONLY="${expect_header_only}" >/dev/null
+            -DTINYRPC_EXPECT_HEADER_ONLY="${header_only}" \
+            -DTINYRPC_EXPECT_COMPRESSION="${compression}" \
+            -DTINYRPC_EXPECT_TLS="${tls}" >/dev/null
     else
         echo "check_conan: consuming the relocated package at ${build_dir}"
-        cmake -S "${consumer}" -B "${build_dir}" \
-            -DCMAKE_PREFIX_PATH="${prefix_value}" \
+        cmake -S "${consumer_native}" -B "${build_native}" \
+            -DCMAKE_PREFIX_PATH="$(native_path "${prefix_value}")" \
             -DCMAKE_BUILD_TYPE=Release \
             -DTINYRPC_EXPECTED_VERSION="${version}" \
-            -DTINYRPC_EXPECT_HEADER_ONLY="${expect_header_only}" >/dev/null
+            -DTINYRPC_EXPECT_HEADER_ONLY="${header_only}" \
+            -DTINYRPC_EXPECT_COMPRESSION="${compression}" \
+            -DTINYRPC_EXPECT_TLS="${tls}" >/dev/null
     fi
-    cmake --build "${build_dir}" -j "$(nproc 2>/dev/null || echo 2)" >/dev/null
-    output="$("${build_dir}/consumer")"
+    cmake --build "${build_native}" --config Release -j "${jobs}" >/dev/null
+    binary="$(find_consumer_binary "${build_dir}")"
+    [ -n "${binary}" ] || fail "consumer binary not found under ${build_dir}"
+    output="$("${binary}")"
     echo "check_conan: consumer says: ${output}"
+    local expect_header_only=0 expect_compression=0 expect_tls=0
+    [ "${header_only}" = "True" ] && expect_header_only=1
+    [ "${compression}" = "True" ] && expect_compression=3
+    [ "${tls}" = "True" ] && expect_tls=2
     case "${output}" in
-        *"${version}"*) ;;
-        *) fail "the consumer reports a version other than ${version}" ;;
+        *"tinyrpc ${version} (expected ${version}) header-only=${expect_header_only} compression=${expect_compression} tls=${expect_tls}"*) ;;
+        *) fail "unexpected consumer output: ${output}" ;;
     esac
+}
+
+check_config_flag() {
+    local package_root="$1"
+    local name="$2"
+    local expected="$3"
+    grep -q "^set(tinyrpc_${name}_FOUND ${expected})$" \
+        "${package_root}/lib/cmake/tinyrpc/tinyrpcConfig.cmake" ||
+        fail "package config ${name} flag is not ${expected}"
+}
+
+assert_archive_present() {
+    local package_root="$1"
+    local base="$2"
+    if [ -f "${package_root}/lib/lib${base}.a" ] || [ -f "${package_root}/lib/${base}.lib" ] ||
+        [ -f "${package_root}/lib/lib${base}.lib" ]; then
+        return 0
+    fi
+    fail "missing expected archive for ${base} under ${package_root}/lib"
+}
+
+assert_archive_absent() {
+    local package_root="$1"
+    local base="$2"
+    if [ -f "${package_root}/lib/lib${base}.a" ] || [ -f "${package_root}/lib/${base}.lib" ] ||
+        [ -f "${package_root}/lib/lib${base}.lib" ]; then
+        fail "unexpected archive for ${base} under ${package_root}/lib"
+    fi
 }
 
 check_package_common() {
     local package_root="$1"
+    local header_only="$2"
+    local compression="$3"
+    local tls="$4"
+    local expected_archives=0 actual_archives=0
+
     [ -f "${package_root}/include/tinyrpc/version.hpp" ] || fail "no headers in ${package_root}"
     [ -f "${package_root}/include/tinyrpc/tinyrpc.hpp" ] || fail "no public umbrella header in ${package_root}"
     [ -f "${package_root}/lib/cmake/tinyrpc/tinyrpcConfig.cmake" ] || fail "no CMake config in ${package_root}"
+    [ -f "${package_root}/lib/cmake/tinyrpc/tinyrpcConfigVersion.cmake" ] ||
+        fail "no CMake config version in ${package_root}"
     [ -f "${package_root}/licenses/LICENSE" ] || fail "no license in ${package_root}"
     [ -f "${package_root}/licenses/THIRD_PARTY_NOTICES.md" ] ||
         fail "no third-party notices under licenses/ in ${package_root}"
@@ -139,171 +285,113 @@ check_package_common() {
         fail "the packaged license is not the MIT license"
     grep -q "PACKAGE_VERSION \"${version}\"" "${package_root}/lib/cmake/tinyrpc/tinyrpcConfigVersion.cmake" ||
         fail "tinyrpcConfigVersion.cmake does not report ${version}"
-}
 
-package_libraries() {
-    local package_root="$1"
-    find "${package_root}" \( -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.dylib' -o -name '*.lib' \) -print |
-        sed "s|^${package_root}/||" | sort
-}
+    if [ "${compression}" = "True" ]; then
+        check_config_flag "${package_root}" compression TRUE
+        assert_archive_present "${package_root}" tinyrpc_compress
+        expected_archives=$((expected_archives + 1))
+    else
+        check_config_flag "${package_root}" compression FALSE
+        assert_archive_absent "${package_root}" tinyrpc_compress
+    fi
+    if [ "${tls}" = "True" ]; then
+        check_config_flag "${package_root}" tls TRUE
+        check_config_flag "${package_root}" tls_openssl TRUE
+        check_config_flag "${package_root}" tls_mbedtls TRUE
+        for base in tinyrpc_tls tinyrpc_tls_openssl tinyrpc_tls_mbedtls; do
+            assert_archive_present "${package_root}" "${base}"
+            expected_archives=$((expected_archives + 1))
+        done
+    else
+        check_config_flag "${package_root}" tls FALSE
+        check_config_flag "${package_root}" tls_openssl FALSE
+        check_config_flag "${package_root}" tls_mbedtls FALSE
+        for base in tinyrpc_tls tinyrpc_tls_openssl tinyrpc_tls_mbedtls; do
+            assert_archive_absent "${package_root}" "${base}"
+        done
+    fi
 
-assert_libraries() {
-    local package_root="$1"
-    local expected="$2"
-    local libraries
-    libraries="$(package_libraries "${package_root}")"
-    if [ "${libraries}" != "${expected}" ]; then
-        fail "unexpected package archives, expected:"$'\n'"${expected:-<none>}"$'\n'"found:"$'\n'"${libraries:-<none>}"
+    if [ "${header_only}" = "True" ]; then
+        assert_archive_absent "${package_root}" tinyrpc
+        grep -q "TINYRPC_HEADER_ONLY=1" "${package_root}/lib/cmake/tinyrpc/tinyrpcTargets.cmake" ||
+            fail "header-only CMake target does not carry TINYRPC_HEADER_ONLY=1"
+    else
+        assert_archive_present "${package_root}" tinyrpc
+        expected_archives=$((expected_archives + 1))
+        if grep -q "TINYRPC_HEADER_ONLY=1" "${package_root}/lib/cmake/tinyrpc/tinyrpcTargets.cmake"; then
+            fail "compiled-core package target unexpectedly carries TINYRPC_HEADER_ONLY=1"
+        fi
+    fi
+
+    if [ -d "${package_root}/lib" ]; then
+        actual_archives="$(find "${package_root}/lib" -maxdepth 1 -type f \
+            \( -name '*.a' -o -name '*.lib' \) -print | wc -l | tr -d ' ')"
+    fi
+    if [ "${actual_archives}" -ne "${expected_archives}" ]; then
+        fail "unexpected archive set under ${package_root}/lib: expected ${expected_archives}, found ${actual_archives}"
+    fi
+
+    if [ "${compression}" = "True" ] || [ "${tls}" = "True" ]; then
+        if ! find "${package_root}/lib/tinyrpc/vendor" -type f \
+            \( -name '*.a' -o -name '*.lib' \) -print -quit 2>/dev/null | grep -q .; then
+            fail "component package has no vendored libraries under ${package_root}/lib/tinyrpc/vendor"
+        fi
+    else
+        if [ -d "${package_root}/lib/tinyrpc/vendor" ] && find "${package_root}/lib/tinyrpc/vendor" -type f \
+            \( -name '*.a' -o -name '*.lib' \) -print -quit | grep -q .; then
+            fail "core-only package unexpectedly ships vendored libraries"
+        fi
     fi
 }
 
-# 1. Core-only compiled package: one archive and no components.
-echo "check_conan: creating tinyrpc/${version} core-only"
-"${conan}" create "${root}" --build=missing \
-    -o "tinyrpc/*:header-only=False" \
-    -o "tinyrpc/*:compression=False" \
-    -o "tinyrpc/*:tls=False"
+run_combination() {
+    local header_only="$1"
+    local compression="$2"
+    local tls="$3"
+    local label="header-only=${header_only}, compression=${compression}, tls=${tls}"
+    local consumer package_root relocated
 
-consumer="${work}/consumer-core"
-prepare_consumer "${consumer}" \
-    "tinyrpc/*:header-only=False" \
-    "tinyrpc/*:compression=False" \
-    "tinyrpc/*:tls=False"
-"${conan}" install "${consumer}" --output-folder="${consumer}/build" --build=missing
-run_consumer "${consumer}" "${consumer}/build" OFF 1 ""
-package_root="$(package_root_for_build "${consumer}/build")"
-[ -n "${package_root}" ] || fail "could not locate the core package folder"
-check_package_common "${package_root}"
-assert_libraries "${package_root}" "lib/libtinyrpc.a"
+    echo "check_conan: creating tinyrpc/${version} (${label})"
+    "${conan}" create "${root_native}" --build=missing \
+        -o "tinyrpc/*:header-only=${header_only}" \
+        -o "tinyrpc/*:compression=${compression}" \
+        -o "tinyrpc/*:tls=${tls}"
 
-relocated="${work}/tinyrpc-core-relocated"
-cp -a "${package_root}" "${relocated}"
-run_consumer "${consumer}" "${work}/consumer-core-relocated" OFF 0 "${relocated}"
+    if [ "${header_only}" = "True" ] && [ "${compression}" = "False" ] && [ "${tls}" = "False" ]; then
+        # The settings are cleared for a pure header-only binary, so the Debug configure
+        # below resolves to the same package id and reuses the package just created.
+        local debug_output
+        debug_output="$("${conan}" create "${root_native}" --build=missing -s build_type=Debug \
+            -o "tinyrpc/*:header-only=True" \
+            -o "tinyrpc/*:compression=False" \
+            -o "tinyrpc/*:tls=False" 2>&1)"
+        case "${debug_output}" in
+            *"Already installed"*) ;;
+            *) fail "pure header-only package id changed across build_type" ;;
+        esac
+    fi
 
-echo "check_conan: tinyrpc/${version} core-only packages and installs"
+    consumer="${work}/consumer-${header_only}-${compression}-${tls}"
+    prepare_consumer "${consumer}" "${header_only}" "${compression}" "${tls}"
+    "${conan}" install "${consumer}" \
+        --output-folder="$(native_path "${consumer}/build")" \
+        --build=missing
+    run_consumer "${consumer}" "${consumer}/build" "${header_only}" "${compression}" "${tls}" 1 ""
+    package_root="$(package_root_for_build "${consumer}/build")"
+    [ -n "${package_root}" ] || fail "could not locate the package folder for (${label})"
+    check_package_common "${package_root}" "${header_only}" "${compression}" "${tls}"
 
-# 2. Pure header-only package: no archive, but the INTERFACE target propagates the
-# inline-core definition through both CMakeDeps and the installed CMake config.
-echo "check_conan: creating tinyrpc/${version} header-only"
-"${conan}" create "${root}" --build=missing \
-    -o "tinyrpc/*:header-only=True" \
-    -o "tinyrpc/*:compression=False" \
-    -o "tinyrpc/*:tls=False"
+    relocated="${work}/relocated-${header_only}-${compression}-${tls}"
+    cp -a "${package_root}" "${relocated}"
+    run_consumer "${consumer}" "${work}/consumer-relocated-${header_only}-${compression}-${tls}" \
+        "${header_only}" "${compression}" "${tls}" 0 "${relocated}"
 
-# The settings are cleared for a pure header-only binary, so the Debug configure below
-# resolves to the same package id and reuses the package that was just created.
-debug_output="$("${conan}" create "${root}" --build=missing -s build_type=Debug \
-    -o "tinyrpc/*:header-only=True" \
-    -o "tinyrpc/*:compression=False" \
-    -o "tinyrpc/*:tls=False" 2>&1)"
-case "${debug_output}" in
-    *"Already installed"*) ;;
-    *) fail "pure header-only package id changed across build_type" ;;
-esac
-
-consumer="${work}/consumer-header-only"
-prepare_consumer "${consumer}" \
-    "tinyrpc/*:header-only=True" \
-    "tinyrpc/*:compression=False" \
-    "tinyrpc/*:tls=False"
-"${conan}" install "${consumer}" --output-folder="${consumer}/build" --build=missing
-run_consumer "${consumer}" "${consumer}/build" ON 1 ""
-package_root="$(package_root_for_build "${consumer}/build")"
-[ -n "${package_root}" ] || fail "could not locate the header-only package folder"
-check_package_common "${package_root}"
-assert_libraries "${package_root}" ""
-grep -q "TINYRPC_HEADER_ONLY=1" "${package_root}/lib/cmake/tinyrpc/tinyrpcTargets.cmake" ||
-    fail "header-only CMake target does not carry TINYRPC_HEADER_ONLY=1"
-
-relocated="${work}/tinyrpc-header-only-relocated"
-cp -a "${package_root}" "${relocated}"
-run_consumer "${consumer}" "${work}/consumer-header-only-relocated" ON 0 "${relocated}"
-
-echo "check_conan: tinyrpc/${version} header-only packages and installs"
-
-# 3. Component package. Compression is the cheap path that still exercises the component
-# target shape; TLS uses the same recipe path and is covered by the CI combination matrix.
-echo "check_conan: creating tinyrpc/${version} with compression=True, tls=False"
-"${conan}" create "${root}" --build=missing \
-    -o "tinyrpc/*:header-only=False" \
-    -o "tinyrpc/*:compression=True" \
-    -o "tinyrpc/*:tls=False"
-
-component_consumer="${work}/consumer-components"
-prepare_consumer "${component_consumer}" \
-    "tinyrpc/*:header-only=False" \
-    "tinyrpc/*:compression=True" \
-    "tinyrpc/*:tls=False"
-
-cat > "${component_consumer}/CMakeLists.txt" <<'CMAKE'
-cmake_minimum_required(VERSION 3.20)
-project(component_consumer LANGUAGES CXX)
-
-# The component target, not just the archive: a package that carries `libtinyrpc_compress.a`
-# but never names `tinyrpc::compress` is one a consumer cannot link what it asked for. The
-# CMake gates ask for it through `COMPONENTS`, which is the project's own config file; here
-# the target name is the assertion, because Conan generates the config file and the question
-# this check answers is whether the recipe describes the same components.
-find_package(tinyrpc CONFIG REQUIRED)
-if(NOT TARGET tinyrpc::compress)
-    message(FATAL_ERROR "the Conan package does not offer tinyrpc::compress")
-endif()
-
-add_executable(consumer main.cpp)
-target_compile_features(consumer PRIVATE cxx_std_17)
-target_compile_definitions(consumer PRIVATE TINYRPC_EXPECTED_VERSION="${TINYRPC_EXPECTED_VERSION}")
-target_link_libraries(consumer PRIVATE tinyrpc::tinyrpc tinyrpc::compress)
-CMAKE
-
-cat > "${component_consumer}/main.cpp" <<'CPP'
-#include <tinyrpc/tinyrpc.hpp>
-
-#include <cstddef>
-#include <cstdio>
-#include <string>
-
-int main() {
-    std::string payload(4096, 'x');
-    for (std::size_t i = 0; i < payload.size(); ++i) {
-        payload[i] = static_cast<char>('a' + (i % 26));
-    }
-    const tinyrpc::BufferView view(payload.data(), payload.size());
-    for (const auto& provider : tinyrpc::compress::providers()) {
-        auto compressor = tinyrpc::compress::make_compressor(provider.name, provider.level_min);
-        if (!compressor) {
-            std::fprintf(stderr, "%s missing\n", std::string(provider.name).c_str());
-            return 1;
-        }
-        tinyrpc::Buffer packed;
-        if (!compressor->compress(view, packed)) {
-            return 2;
-        }
-        tinyrpc::Buffer restored;
-        if (!compressor->decompress(packed.view(), payload.size(), restored)) {
-            return 3;
-        }
-        if (restored.size() != payload.size()) {
-            return 4;
-        }
-    }
-    std::printf("tinyrpc %s with %zu compressors\n", TINYRPC_VERSION_STRING,
-                tinyrpc::compress::providers().size());
-    return 0;
+    echo "check_conan: tinyrpc/${version} (${label}) packages and consumes"
 }
-CPP
 
-"${conan}" install "${component_consumer}" --output-folder="${component_consumer}/build" --build=missing
-cmake -S "${component_consumer}" -B "${component_consumer}/build" \
-    -DCMAKE_TOOLCHAIN_FILE="${component_consumer}/build/conan_toolchain.cmake" \
-    -DCMAKE_PREFIX_PATH="${component_consumer}/build" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DTINYRPC_EXPECTED_VERSION="${version}" >/dev/null
-cmake --build "${component_consumer}/build" -j "$(nproc 2>/dev/null || echo 2)" >/dev/null
-component_output="$("${component_consumer}/build/consumer")"
-echo "check_conan: component consumer says: ${component_output}"
-case "${component_output}" in
-    *"3 compressors"*) ;;
-    *) fail "the component consumer did not see every compressor: ${component_output}" ;;
-esac
+for combo in "${combos[@]}"; do
+    read -r header_only compression tls <<<"${combo}"
+    run_combination "${header_only}" "${compression}" "${tls}"
+done
 
-echo "check_conan: tinyrpc/${version} carries its components when asked"
+echo "check_conan: tinyrpc/${version} checked ${#combos[@]} feature combination(s)"

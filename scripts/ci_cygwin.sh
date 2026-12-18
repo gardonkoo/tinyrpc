@@ -71,8 +71,8 @@ cmake -S . -B "${build_dir}" \
     -DTINYRPC_BUILD_IDLC=OFF \
     -DTINYRPC_BUILD_BENCHMARK=OFF \
     -DTINYRPC_BUILD_FUZZ=OFF \
-    -DTINYRPC_ENABLE_COMPRESSION=OFF \
-    -DTINYRPC_ENABLE_TLS=OFF \
+    -DTINYRPC_ENABLE_COMPRESSION=ON \
+    -DTINYRPC_ENABLE_TLS=ON \
     "${launcher_args[@]}"
 
 targets=(tinyrpc_tests tinyrpc_platform_tests tinyrpc_windows_smoke tinyrpc_umbrella_consumer)
@@ -83,3 +83,7 @@ fi
 cmake --build "${build_dir}" --target "${targets[@]}" --parallel "${jobs}"
 ctest --test-dir "${build_dir}" --output-on-failure --timeout 300 \
     --parallel "${jobs}" -E "_NOT_BUILT$"
+
+test_binary="$(find "${build_dir}" -type f \( -name 'tinyrpc_tests' -o -name 'tinyrpc_tests.exe' \) -print -quit)"
+[ -n "${test_binary}" ] || { echo "cygwin: tinyrpc_tests binary not found under ${build_dir}" >&2; exit 1; }
+bash scripts/check_providers.sh "${test_binary}"
