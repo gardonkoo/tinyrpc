@@ -55,6 +55,7 @@ bash scripts/fault_injection.sh build/gcc/release
 bash scripts/tidy.sh --changed --base origin/main --shard 1/2
 bash scripts/check_headers.sh --toolchain gcc
 bash scripts/check_package.sh
+python3 scripts/check_docs_links.py
 ```
 
 Cygwin (inside Cygwin bash):
@@ -77,6 +78,11 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
 
 ## Quality gates and tolerances
 
+- **Docs links**: `scripts/check_docs_links.py` resolves every relative link and
+  image target across the tracked markdown and checks each `#fragment` against the
+  destination page's headings. It runs on every pull request, including a
+  documentation-only one, because a page nobody builds is a page nobody validates.
+  Text inside fenced blocks and inline code is skipped.
 - **Coverage**: `scripts/coverage.sh` runs the full suite and enforces the 90% library
   line floor. It runs in the full tier; run it locally before opening a PR.
 - **Fuzz**: PR tier runs the first declared target for 30 seconds as a smoke; full tier
