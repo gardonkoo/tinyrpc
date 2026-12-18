@@ -427,6 +427,27 @@ inline constexpr std::size_t HTTP2_HEADER_TABLE_SIZE = 4U * 1024U;
 // CONTINUATION frames as it needs; a client that needs more than this is streaming a
 // header set, not naming a method.
 inline constexpr std::size_t HTTP2_MAX_CONTINUATION_COUNT = 16;
+// How long one frame budget window lasts. RFC 9113 section 10.5 asks an endpoint to track
+// the frames that cost more to answer than to send -- PING, SETTINGS, zero length frames,
+// CONTINUATION and PRIORITY -- and to set limits on them; a spent budget closes the
+// connection with ENHANCE_YOUR_CALM. The counters start over each window, so a long
+// lived connection is not closed for a lifetime of legitimate keepalive traffic.
+inline constexpr std::uint32_t HTTP2_FRAME_BUDGET_WINDOW_MS = 60'000;
+// PING frames one connection may receive per window. A keepalive PING every few seconds
+// stays well under this.
+inline constexpr std::uint32_t HTTP2_MAX_PINGS_PER_WINDOW = 100;
+// SETTINGS frames one connection may receive per window, not counting acknowledgements.
+inline constexpr std::uint32_t HTTP2_MAX_SETTINGS_PER_WINDOW = 100;
+// Zero length frames one connection may receive per window, for the frame types without a
+// budget of their own. An empty DATA frame that ends a stream is legitimate; a stream of
+// them costs the receiver a frame header each and nothing else.
+inline constexpr std::uint32_t HTTP2_MAX_EMPTY_FRAMES_PER_WINDOW = 500;
+// CONTINUATION frames one connection may receive per window across every stream; the per
+// block limit above still applies.
+inline constexpr std::uint32_t HTTP2_MAX_CONTINUATIONS_PER_WINDOW = 1000;
+// PRIORITY frames one connection may receive per window. This endpoint ignores them, so
+// only the cost of reading them is what has to be bounded.
+inline constexpr std::uint32_t HTTP2_MAX_PRIORITY_PER_WINDOW = 200;
 // Streams one connection may have open at a time, advertised in SETTINGS. gRPC clients
 // multiplex per connection, and 64 concurrent calls is what the RPC server already
 // allows in flight on one connection.

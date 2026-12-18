@@ -72,6 +72,9 @@ public:
         // them open until the peer closes them, which is what a test wants and a deployment
         // behind a load balancer with its own idle timeout can afford.
         std::uint32_t idle_timeout_ms = HTTP2_IDLE_TIMEOUT_SECONDS * 1000U;
+        // Length of one frame budget window (HTTP2_FRAME_BUDGET_WINDOW_MS). A test
+        // shortens it to watch a window roll over.
+        std::uint32_t frame_budget_window_ms = HTTP2_FRAME_BUDGET_WINDOW_MS;
         // The flow-control windows this endpoint grants its peer: what one stream may have
         // in flight, which SETTINGS advertises as SETTINGS_INITIAL_WINDOW_SIZE, and the
         // window of the connection as a whole, for which SETTINGS has no field. Both are
@@ -671,8 +674,74 @@ private:
             }
         }
 
+        // RFC 9113 section 10.5: the frames that cost more to answer than to send are
+        // counted per window, and a spent budget closes the connection with
+        // ENHANCE_YOUR_CALM instead of another answer. Acknowledgements are exempt, since
+        // they answer frames this endpoint sent. Returns whether the frame may be processed.
+        bool charge_frame_budget(const ::tinyrpc::http2::internal::FrameHeader& frame) {
+            const std::uint64_t now = steady_now_ms();
+            if (now - budget_window_start_ms_ >= server_.options_.frame_budget_window_ms) {
+                budget_window_start_ms_ = now;
+                pings_in_window_ = 0;
+                settings_in_window_ = 0;
+                empty_frames_in_window_ = 0;
+                continuations_in_window_ = 0;
+                priority_in_window_ = 0;
+            }
+            std::uint32_t* counter = nullptr;
+            std::uint32_t limit = 0;
+            const char* reason = nullptr;
+            switch (frame.type) {
+                case ::tinyrpc::http2::internal::FrameType::Ping:
+                    if (!::tinyrpc::http2::internal::has_flag(
+                            frame, ::tinyrpc::http2::internal::FLAG_ACK)) {
+                        counter = &pings_in_window_;
+                        limit = HTTP2_MAX_PINGS_PER_WINDOW;
+                        reason = "PING budget spent";
+                    }
+                    break;
+                case ::tinyrpc::http2::internal::FrameType::Settings:
+                    if (!::tinyrpc::http2::internal::has_flag(
+                            frame, ::tinyrpc::http2::internal::FLAG_ACK)) {
+                        counter = &settings_in_window_;
+                        limit = HTTP2_MAX_SETTINGS_PER_WINDOW;
+                        reason = "SETTINGS budget spent";
+                    }
+                    break;
+                case ::tinyrpc::http2::internal::FrameType::Continuation:
+                    counter = &continuations_in_window_;
+                    limit = HTTP2_MAX_CONTINUATIONS_PER_WINDOW;
+                    reason = "CONTINUATION budget spent";
+                    break;
+                case ::tinyrpc::http2::internal::FrameType::Priority:
+                    counter = &priority_in_window_;
+                    limit = HTTP2_MAX_PRIORITY_PER_WINDOW;
+                    reason = "PRIORITY budget spent";
+                    break;
+                default:
+                    if (frame.length == 0) {
+                        counter = &empty_frames_in_window_;
+                        limit = HTTP2_MAX_EMPTY_FRAMES_PER_WINDOW;
+                        reason = "empty frame budget spent";
+                    }
+                    break;
+            }
+            if (counter == nullptr) {
+                return true;
+            }
+            ++*counter;
+            if (*counter <= limit) {
+                return true;
+            }
+            TINYRPC_LOG_WARN("http2 %s: closing the connection", reason);
+            return fail_connection(::tinyrpc::http2::internal::FrameError::EnhanceYourCalm, reason);
+        }
+
         bool handle_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
                           BufferView payload) {
+            if (!charge_frame_budget(frame)) {
+                return false;
+            }
             switch (frame.type) {
                 case ::tinyrpc::http2::internal::FrameType::Data:
                     return handle_data(frame, payload);
@@ -1346,6 +1415,14 @@ private:
         bool header_block_open_ = false;
         bool preface_done_ = false;
         bool closed_ = false;
+        // The frame budget of RFC 9113 section 10.5: counters for the frames that cost
+        // more to answer than to send, restarted every frame_budget_window_ms.
+        std::uint64_t budget_window_start_ms_ = steady_now_ms();
+        std::uint32_t pings_in_window_ = 0;
+        std::uint32_t settings_in_window_ = 0;
+        std::uint32_t empty_frames_in_window_ = 0;
+        std::uint32_t continuations_in_window_ = 0;
+        std::uint32_t priority_in_window_ = 0;
     };
 
     bool accept_pending() {

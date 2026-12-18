@@ -488,6 +488,12 @@ numbers themselves are written down once, in
   (`\n` as `%0A`, `%` as `%25`), so a client that decodes it reads the text the
   handler wrote instead of a `?` placeholder; the trailer stays capped at 128 bytes
   on the wire.
+- HTTP/2 connections now carry a frame budget per RFC 9113 section 10.5. PING, SETTINGS,
+  zero length frames, CONTINUATION and PRIORITY frames are counted per connection and
+  per window (60 seconds by default); a peer that spends one of these budgets is closed
+  with `GOAWAY ENHANCE_YOUR_CALM` and a log line naming the budget instead of being
+  answered again. Acknowledgements are exempt, and `Http2Server::Options`
+  `frame_budget_window_ms` sets the window length.
 
 - Windows and Cygwin TLS/compression packaging now works end to end: TLS sockets use
   `NativeSocket`/Winsock error mapping and `ProtocolMux` drains driver-buffered bytes

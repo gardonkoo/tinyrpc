@@ -377,6 +377,13 @@ rewrite; a server must not automatically turn non-redirect statuses into redirec
 - SETTINGS are validated and bounded (`HTTP2_MAX_SETTINGS_COUNT`), unknown settings are
   ignored as RFC requires, and changes take effect as specified. Concurrent streams are
   bounded by `HTTP2_MAX_CONCURRENT_STREAMS` and the server's in-flight limits.
+- The frames that cost more to answer than to send are budgeted per RFC 9113 section
+  10.5: PING, SETTINGS, zero length frames, CONTINUATION and PRIORITY are counted per
+  connection and per window (`HTTP2_FRAME_BUDGET_WINDOW_MS`, limits
+  `HTTP2_MAX_PINGS_PER_WINDOW`, `HTTP2_MAX_SETTINGS_PER_WINDOW`,
+  `HTTP2_MAX_EMPTY_FRAMES_PER_WINDOW`, `HTTP2_MAX_CONTINUATIONS_PER_WINDOW` and
+  `HTTP2_MAX_PRIORITY_PER_WINDOW`), and a spent budget closes the connection with
+  `ENHANCE_YOUR_CALM`. Acknowledgements are exempt.
 - Graceful shutdown sends GOAWAY with the last accepted stream id, stops accepting new
   streams, lets accepted streams finish within a bounded grace period, then closes.
   Cancellation is RST_STREAM with the appropriate error code; handlers/sessions observe

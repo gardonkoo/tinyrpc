@@ -7,6 +7,7 @@
 #include <cerrno>  // IWYU pragma: keep
 
 #include <algorithm>
+#include <chrono>  // IWYU pragma: keep
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -847,6 +848,102 @@ TEST_F(Http2ServerTest, AnswersAPingWithAnAck) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     EXPECT_TRUE(client.ping_round_trip());
+}
+
+// RFC 9113 section 10.5: frames that cost more to answer than to send are budgeted per
+// window, and a peer that spends a budget is closed with ENHANCE_YOUR_CALM rather than
+// answered once more.
+TEST_F(Http2ServerTest, ClosesTheConnectionWhenPingsSpendTheBudget) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::string ping =
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Ping, 0, 0, "12345678");
+    for (std::uint32_t count = 0; count < tinyrpc::HTTP2_MAX_PINGS_PER_WINDOW; ++count) {
+        ASSERT_TRUE(client.write_raw(ping));
+    }
+    const std::uint64_t errors_before = server_->error_count();
+    ASSERT_TRUE(client.write_raw(ping));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::EnhanceYourCalm);
+    EXPECT_EQ(server_->error_count(), errors_before + 1U);
+}
+
+TEST_F(Http2ServerTest, ClosesTheConnectionWhenSettingsSpendTheBudget) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::string settings =
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Settings, 0, 0, "");
+    // The handshake already carried one SETTINGS frame, so the limit is reached within
+    // these writes; a write past the close is allowed to fail.
+    for (std::uint32_t count = 0; count <= tinyrpc::HTTP2_MAX_SETTINGS_PER_WINDOW; ++count) {
+        if (!client.write_raw(settings)) {
+            break;
+        }
+    }
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::EnhanceYourCalm);
+}
+
+// An empty DATA frame at the end of a stream is legitimate; a stream of them only costs
+// the receiver a frame header each, so they are budgeted like the frames above.
+TEST_F(Http2ServerTest, ClosesTheConnectionWhenEmptyFramesSpendTheBudget) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             client.header_block("/echo/Echo"))));
+    const std::string empty =
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Data, 0, stream, "");
+    for (std::uint32_t count = 0; count < tinyrpc::HTTP2_MAX_EMPTY_FRAMES_PER_WINDOW; ++count) {
+        ASSERT_TRUE(client.write_raw(empty));
+    }
+    ASSERT_TRUE(client.write_raw(empty));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::EnhanceYourCalm);
+}
+
+// Acknowledgements answer frames this endpoint sent, so they are not charged to a budget:
+// twice the PING limit in acks leaves the connection usable.
+TEST_F(Http2ServerTest, ExemptsAckFramesFromTheFrameBudget) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::string ping_ack = frame_bytes(::tinyrpc::http2::internal::FrameType::Ping,
+                                             ::tinyrpc::http2::internal::FLAG_ACK, 0, "12345678");
+    const std::string settings_ack = frame_bytes(::tinyrpc::http2::internal::FrameType::Settings,
+                                                 ::tinyrpc::http2::internal::FLAG_ACK, 0, "");
+    for (std::uint32_t count = 0; count < tinyrpc::HTTP2_MAX_PINGS_PER_WINDOW * 2U; ++count) {
+        ASSERT_TRUE(client.write_raw(ping_ack));
+        ASSERT_TRUE(client.write_raw(settings_ack));
+    }
+    const CallResult result = client.call("/echo/Echo", grpc_body("still open"));
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:still open");
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+// The budget is per window, not per connection: once the window has rolled over the
+// counters start again, so a long lived connection is not closed for a lifetime of
+// legitimate keepalive traffic.
+TEST_F(Http2ServerTest, StartsTheFrameBudgetOverWhenTheWindowElapses) {
+    Http2Server::Options options;
+    options.frame_budget_window_ms = 200;
+    Http2Server budgeted(reactor_, options);
+    budgeted.route("/echo/Echo", [](const GrpcRequest& request) {
+        GrpcReply reply;
+        reply.message = request.message;
+        return reply;
+    });
+    ASSERT_TRUE(budgeted.start("127.0.0.1", 0).has_value());
+    H2Client client(budgeted.port());
+    ASSERT_TRUE(client.handshake());
+    const std::string ping =
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Ping, 0, 0, "12345678");
+    for (std::uint32_t count = 0; count < tinyrpc::HTTP2_MAX_PINGS_PER_WINDOW; ++count) {
+        ASSERT_TRUE(client.write_raw(ping));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    // The frame that would have closed the connection a moment ago is answered now.
+    ASSERT_TRUE(client.write_raw(ping));
+    const CallResult result = client.call("/echo/Echo", grpc_body("still open"));
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "still open");
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
 }
 
 TEST_F(Http2ServerTest, SendsGoAwayWhenThePrefaceIsWrong) {
