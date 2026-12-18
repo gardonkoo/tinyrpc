@@ -229,14 +229,21 @@ inline std::string make_settings_frame(const std::vector<Setting>& settings, std
 }
 
 // The SETTINGS a server opens with: what this endpoint accepts, before the peer has
-// said anything.
-inline std::string make_server_settings_frame() {
+// said anything. The per-stream receive window is the protocol's own 65535 unless it is
+// configured otherwise, and then it is sent so the peer sizes our send window to match.
+inline std::string make_server_settings_frame(
+    std::uint32_t initial_window_size = DEFAULT_INITIAL_WINDOW_SIZE) {
     std::string payload;
-    payload.reserve(SERVER_SETTINGS.size() * 6);
+    payload.reserve((SERVER_SETTINGS.size() + 1U) * 6U);
     for (const auto& [id, value] : SERVER_SETTINGS) {
         payload.push_back(static_cast<char>((id >> 8U) & 0xFFU));
         payload.push_back(static_cast<char>(id & 0xFFU));
         append_uint32(payload, value);
+    }
+    if (initial_window_size != DEFAULT_INITIAL_WINDOW_SIZE) {
+        payload.push_back(static_cast<char>((SETTING_INITIAL_WINDOW_SIZE >> 8U) & 0xFFU));
+        payload.push_back(static_cast<char>(SETTING_INITIAL_WINDOW_SIZE & 0xFFU));
+        append_uint32(payload, initial_window_size);
     }
     std::string out;
     append_frame(out, FrameType::Settings, 0, 0, payload);
@@ -343,14 +350,81 @@ inline Expected<GoAway> parse_goaway(BufferView payload) {
     return result;
 }
 
-// A HEADERS or CONTINUATION fragment with the two optional prefixes removed. Both frame
-// types may carry padding, and HEADERS may additionally carry the five byte priority
-// block; what remains is the HPACK fragment, which is what the decoder concatenates.
+// The priority fields a HEADERS frame carries when its PRIORITY flag is set, and the
+// whole payload of a PRIORITY frame: one exclusive bit, a 31-bit dependency and a weight.
+struct PriorityFields {
+    bool exclusive = false;
+    std::uint32_t stream_dependency = 0;
+    std::uint8_t weight = 0;
+};
+
+inline Expected<PriorityFields> parse_priority_fields(BufferView bytes) {
+    if (bytes.size() < 5) {
+        return ErrorCode::HTTP2_MALFORMED_FRAME;
+    }
+    const std::uint8_t* data = bytes.data();
+    PriorityFields fields;
+    fields.exclusive = (data[0] & 0x80U) != 0;
+    fields.stream_dependency =
+        ((static_cast<std::uint32_t>(data[0] & 0x7FU) << 24U) |
+         (static_cast<std::uint32_t>(data[1]) << 16U) |
+         (static_cast<std::uint32_t>(data[2]) << 8U) | static_cast<std::uint32_t>(data[3]));
+    fields.weight = data[4];
+    return fields;
+}
+
+// A HEADERS or CONTINUATION fragment with the optional prefixes removed. Only HEADERS
+// defines the PADDED and PRIORITY flags (RFC 9113 sections 6.2 and 6.10); the same bits
+// on a CONTINUATION frame are undefined flags, which section 4.1 says to ignore rather
+// than read as a padding length that would eat the fragment. What remains is the HPACK
+// fragment, which is what the decoder concatenates. The priority block, when the frame
+// carried one, is reported so the caller can rule on it.
 struct HeaderFragment {
     BufferView bytes;
+    bool has_priority = false;
+    PriorityFields priority{};
 };
 
 inline Expected<HeaderFragment> header_fragment(const FrameHeader& header, BufferView payload) {
+    const bool headers_frame = header.type == FrameType::Headers;
+    std::size_t offset = 0;
+    std::size_t length = payload.size();
+    if (headers_frame && has_flag(header, FLAG_PADDED)) {
+        if (length < 1) {
+            return ErrorCode::HTTP2_MALFORMED_FRAME;
+        }
+        const std::size_t padding = payload.data()[0];
+        offset += 1;
+        length -= 1;
+        if (padding > length) {
+            return ErrorCode::HTTP2_MALFORMED_FRAME;
+        }
+        length -= padding;
+    }
+    HeaderFragment fragment;
+    if (headers_frame && has_flag(header, FLAG_PRIORITY)) {
+        const auto fields = parse_priority_fields(payload.subview(offset, length));
+        if (!fields.has_value()) {
+            return fields.error();
+        }
+        fragment.has_priority = true;
+        fragment.priority = fields.value();
+        offset += 5;
+        length -= 5;
+    }
+    fragment.bytes = payload.subview(offset, length);
+    return fragment;
+}
+
+// The body of a DATA frame with its padding removed. DATA is the other frame type that
+// defines PADDED: the pad length is the first payload byte and must leave room for the
+// padding it announces. Flow control still counts the whole payload, padding included
+// (RFC 9113 section 6.9.1), which is why the caller keeps the original size.
+struct DataPayload {
+    BufferView data;
+};
+
+inline Expected<DataPayload> data_payload(const FrameHeader& header, BufferView payload) {
     std::size_t offset = 0;
     std::size_t length = payload.size();
     if (has_flag(header, FLAG_PADDED)) {
@@ -365,14 +439,19 @@ inline Expected<HeaderFragment> header_fragment(const FrameHeader& header, Buffe
         }
         length -= padding;
     }
-    if (header.type == FrameType::Headers && has_flag(header, FLAG_PRIORITY)) {
-        if (length < 5) {
-            return ErrorCode::HTTP2_MALFORMED_FRAME;
-        }
-        offset += 5;
-        length -= 5;
+    return DataPayload{payload.subview(offset, length)};
+}
+
+// Adds a signed window delta, refusing to grow a window past 2^31-1. A negative window is
+// legal after SETTINGS_INITIAL_WINDOW_SIZE drops, so only the upper protocol bound is
+// rejected here. Both ends of a connection use this for the windows they send into.
+inline bool add_window(std::int64_t& window, std::int64_t delta) {
+    const auto maximum = static_cast<std::int64_t>(MAX_WINDOW_SIZE);
+    if (delta > 0 && window > maximum - delta) {
+        return false;
     }
-    return HeaderFragment{payload.subview(offset, length)};
+    window += delta;
+    return true;
 }
 
 // What a peer told us it can take, and what we owe it. Only the three knobs this server

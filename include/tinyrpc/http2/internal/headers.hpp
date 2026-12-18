@@ -85,6 +85,26 @@ inline bool is_valid_field_name(std::string_view name) noexcept {
     return true;
 }
 
+// RFC 9113 section 8.2.1: a field value must not contain NUL, LF or CR, and must not
+// start or end with a space or tab -- a peer strips those, so a value that relies on
+// them is not the value that would arrive.
+inline bool is_valid_field_value(std::string_view value) noexcept {
+    if (!value.empty()) {
+        const bool leading = value.front() == ' ' || value.front() == '\t';
+        const bool trailing = value.back() == ' ' || value.back() == '\t';
+        if (leading || trailing) {
+            return false;
+        }
+    }
+    for (const char character : value) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (byte == 0x00U || byte == '\n' || byte == '\r') {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The fields a connection owns rather than a request: RFC 9113 section 8.2.2 says a request
 // that carries one is malformed. `te` is the one that survives, and only as `trailers`.
 constexpr bool is_connection_specific(std::string_view name) noexcept {

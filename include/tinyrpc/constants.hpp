@@ -427,6 +427,27 @@ inline constexpr std::size_t HTTP2_HEADER_TABLE_SIZE = 4U * 1024U;
 // CONTINUATION frames as it needs; a client that needs more than this is streaming a
 // header set, not naming a method.
 inline constexpr std::size_t HTTP2_MAX_CONTINUATION_COUNT = 16;
+// How long one frame budget window lasts. RFC 9113 section 10.5 asks an endpoint to track
+// the frames that cost more to answer than to send -- PING, SETTINGS, zero length frames,
+// CONTINUATION and PRIORITY -- and to set limits on them; a spent budget closes the
+// connection with ENHANCE_YOUR_CALM. The counters start over each window, so a long
+// lived connection is not closed for a lifetime of legitimate keepalive traffic.
+inline constexpr std::uint32_t HTTP2_FRAME_BUDGET_WINDOW_MS = 60'000;
+// PING frames one connection may receive per window. A keepalive PING every few seconds
+// stays well under this.
+inline constexpr std::uint32_t HTTP2_MAX_PINGS_PER_WINDOW = 100;
+// SETTINGS frames one connection may receive per window, not counting acknowledgements.
+inline constexpr std::uint32_t HTTP2_MAX_SETTINGS_PER_WINDOW = 100;
+// Zero length frames one connection may receive per window, for the frame types without a
+// budget of their own. An empty DATA frame that ends a stream is legitimate; a stream of
+// them costs the receiver a frame header each and nothing else.
+inline constexpr std::uint32_t HTTP2_MAX_EMPTY_FRAMES_PER_WINDOW = 500;
+// CONTINUATION frames one connection may receive per window across every stream; the per
+// block limit above still applies.
+inline constexpr std::uint32_t HTTP2_MAX_CONTINUATIONS_PER_WINDOW = 1000;
+// PRIORITY frames one connection may receive per window. This endpoint ignores them, so
+// only the cost of reading them is what has to be bounded.
+inline constexpr std::uint32_t HTTP2_MAX_PRIORITY_PER_WINDOW = 200;
 // Streams one connection may have open at a time, advertised in SETTINGS. gRPC clients
 // multiplex per connection, and 64 concurrent calls is what the RPC server already
 // allows in flight on one connection.
@@ -436,8 +457,9 @@ inline constexpr std::size_t HTTP2_MAX_CONCURRENT_STREAMS = 64;
 // bytes that never add up to one message, and it is deliberately larger than
 // GRPC_MAX_MESSAGE_SIZE so that the message limit is the one a well formed peer meets and
 // the two failures stay distinguishable in a log. The 50% of headroom covers the five
-// byte prefix and the harmless case of a client that starts the next message in the same
-// stream.
+// byte prefix and the bytes a peer may keep sending after the message it declared; those
+// are refused at dispatch as a body longer than its prefix declares, and this budget is
+// what bounds them on the stream before that point.
 inline constexpr std::size_t HTTP2_MAX_STREAM_BODY_SIZE = 6U * 1024U * 1024U;
 // Largest gRPC message, the payload behind the five byte prefix. Kept under the stream
 // budget so a message that fits the prefix always fits the stream.

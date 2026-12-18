@@ -449,6 +449,61 @@ numbers themselves are written down once, in
 
 ### Fixed
 
+- HTTP/2 header blocks from real gRPC clients decode again. The HPACK decoder treated any
+  byte with bit 5 set as a dynamic table size update, so a literal field that indexed a name
+  above 31 -- grpc-go sends `user-agent` as `0x7a` -- was read as a resize and the rest of
+  the block fell out of sync, ending in `GOAWAY COMPRESSION_ERROR`. Only the `001xxxxx`
+  prefix counts as a size update now, with fixtures covering all four representations on
+  both sides of index 32.
+- A gRPC handler that throws on the HTTP/2 endpoint now gets an `INTERNAL` reply
+  instead of unwinding through the connection loop and terminating the server. The
+  exception is logged and counted in `error_count()`, while the HTTP/2 connection
+  remains usable for subsequent calls.
+- HTTP/2 flow control now enforces the peer-visible receive windows on DATA and checks
+  every window update for overflow. DATA beyond the connection or stream window ends
+  the connection with `FLOW_CONTROL_ERROR`; a connection-level window overflow sends
+  `GOAWAY`, while a stream-level overflow resets only that stream. `SETTINGS`
+  `INITIAL_WINDOW_SIZE` changes may drive a stream window negative but cannot grow it
+  past `2^31-1`, and accepted DATA returns receive credit so bodies larger than the
+  initial window keep flowing across batches. A `WINDOW_UPDATE` for an open stream
+  before its response is ready no longer flushes empty trailers and closes the stream.
+- HTTP/2 frame validation now follows the frame definitions. `PADDED` is read only on
+  `HEADERS` and `DATA`: the same bit on a `CONTINUATION` frame is an undefined flag and
+  is ignored instead of eating HPACK bytes as a padding length. `DATA` padding is
+  stripped from the request body while still counting against both receive windows, and
+  padding longer than its frame ends the connection. `PRIORITY` frames are checked for a
+  stream identifier, a five byte length and a dependency that is not the stream itself;
+  a wrong length or a self dependency resets only that stream, and the header block of
+  a `HEADERS` frame that names itself as its own dependency is still decoded before the
+  reset, so the HPACK dynamic table stays in sync. A `PING` on a stream is a connection
+  error.
+- A gRPC unary call now has to carry exactly one message. Bytes after the one the
+  five byte prefix describes used to be ignored; they are now refused with
+  `INVALID_ARGUMENT` before the handler runs. Reply metadata that is not a valid
+  header field -- an uppercase or empty name, a pseudo-header, a connection-specific
+  field, a value with a line break or padded with spaces -- is dropped with a log
+  line and a count in `error_count()` instead of putting a malformed header on the
+  wire, and the endpoint's own `content-type` and status fields cannot be overridden
+  from metadata. `grpc-message` is percent-encoded as the gRPC wire format asks
+  (`\n` as `%0A`, `%` as `%25`), so a client that decodes it reads the text the
+  handler wrote instead of a `?` placeholder; the trailer stays capped at 128 bytes
+  on the wire.
+- HTTP/2 connections now carry a frame budget per RFC 9113 section 10.5. PING, SETTINGS,
+  zero length frames, CONTINUATION and PRIORITY frames are counted per connection and
+  per window (60 seconds by default); a peer that spends one of these budgets is closed
+  with `GOAWAY ENHANCE_YOUR_CALM` and a log line naming the budget instead of being
+  answered again. Acknowledgements are exempt, and `Http2Server::Options`
+  `frame_budget_window_ms` sets the window length.
+- The HTTP/2 client reads the frames a gRPC server may legally send that the server in
+  this tree does not: a response header block split across `CONTINUATION` frames is
+  reassembled before it is decoded, with the same per block fragment bound as the server
+  and a refusal of anything but `CONTINUATION` inside an open block; `DATA` padding is
+  stripped from the reply body; `grpc-message` is decoded from its percent encoding so a
+  caller reads the text the handler wrote; a `WINDOW_UPDATE` that would grow a send
+  window past `2^31-1` and `DATA` on a stream the client did not open end the call
+  instead of being accepted. The checked window arithmetic now lives beside the frame
+  helpers and is shared by both ends.
+
 - Windows and Cygwin TLS/compression packaging now works end to end: TLS sockets use
   `NativeSocket`/Winsock error mapping and `ProtocolMux` drains driver-buffered bytes
   before switching protocols so ALPN h2 survives the handoff on IOCP. CI covers

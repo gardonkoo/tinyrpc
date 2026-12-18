@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -71,6 +72,18 @@ public:
         // them open until the peer closes them, which is what a test wants and a deployment
         // behind a load balancer with its own idle timeout can afford.
         std::uint32_t idle_timeout_ms = HTTP2_IDLE_TIMEOUT_SECONDS * 1000U;
+        // Length of one frame budget window (HTTP2_FRAME_BUDGET_WINDOW_MS). A test
+        // shortens it to watch a window roll over.
+        std::uint32_t frame_budget_window_ms = HTTP2_FRAME_BUDGET_WINDOW_MS;
+        // The flow-control windows this endpoint grants its peer: what one stream may have
+        // in flight, which SETTINGS advertises as SETTINGS_INITIAL_WINDOW_SIZE, and the
+        // window of the connection as a whole, for which SETTINGS has no field. Both are
+        // 65535 unless changed here. A test shrinks one of them so a single DATA frame is
+        // already past what was granted, whatever a read happens to return at once.
+        std::uint32_t initial_stream_window_size =
+            ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::uint32_t connection_window_size =
+            ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
     };
 
     explicit Http2Server(Reactor& reactor) : Http2Server(reactor, Options{}) {}
@@ -368,6 +381,8 @@ private:
         std::vector<std::pair<std::string, std::string>> metadata;
         std::vector<std::pair<std::string, std::string>> trailers;
         std::int64_t send_window = ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::int64_t recv_window = ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::uint32_t pending_recv_credit = 0;
         bool headers_done = false;
         bool remote_closed = false;
         bool trailers_sent = false;
@@ -379,11 +394,16 @@ private:
     class H2Connection : public EventHandler {
     public:
         H2Connection(Http2Server& server, std::uint64_t id, std::unique_ptr<Transport> transport)
-            : server_(server), id_(id), transport_(std::move(transport)) {
+            : server_(server),
+              id_(id),
+              transport_(std::move(transport)),
+              connection_recv_window_(
+                  static_cast<std::int64_t>(server.options_.connection_window_size)) {
             TINYRPC_LOG_DEBUG("http2 connection id=%llu accepted",
                               static_cast<unsigned long long>(id_));
             // Sent before the preface arrives: a server may, and it saves a round trip.
-            outgoing_ = ::tinyrpc::http2::internal::make_server_settings_frame();
+            outgoing_ = ::tinyrpc::http2::internal::make_server_settings_frame(
+                server_.options_.initial_stream_window_size);
             last_activity_ms_ = steady_now_ms();
         }
 
@@ -445,6 +465,7 @@ private:
             if (!process_frames()) {
                 return false;
             }
+            return_receive_credit();
             if (!flush()) {
                 close();
                 return false;
@@ -482,6 +503,7 @@ private:
             if (!process_frames()) {
                 return false;
             }
+            return_receive_credit();
             if (!flush()) {
                 close();
                 return false;
@@ -639,8 +661,74 @@ private:
             }
         }
 
+        // RFC 9113 section 10.5: the frames that cost more to answer than to send are
+        // counted per window, and a spent budget closes the connection with
+        // ENHANCE_YOUR_CALM instead of another answer. Acknowledgements are exempt, since
+        // they answer frames this endpoint sent. Returns whether the frame may be processed.
+        bool charge_frame_budget(const ::tinyrpc::http2::internal::FrameHeader& frame) {
+            const std::uint64_t now = steady_now_ms();
+            if (now - budget_window_start_ms_ >= server_.options_.frame_budget_window_ms) {
+                budget_window_start_ms_ = now;
+                pings_in_window_ = 0;
+                settings_in_window_ = 0;
+                empty_frames_in_window_ = 0;
+                continuations_in_window_ = 0;
+                priority_in_window_ = 0;
+            }
+            std::uint32_t* counter = nullptr;
+            std::uint32_t limit = 0;
+            const char* reason = nullptr;
+            switch (frame.type) {
+                case ::tinyrpc::http2::internal::FrameType::Ping:
+                    if (!::tinyrpc::http2::internal::has_flag(
+                            frame, ::tinyrpc::http2::internal::FLAG_ACK)) {
+                        counter = &pings_in_window_;
+                        limit = HTTP2_MAX_PINGS_PER_WINDOW;
+                        reason = "PING budget spent";
+                    }
+                    break;
+                case ::tinyrpc::http2::internal::FrameType::Settings:
+                    if (!::tinyrpc::http2::internal::has_flag(
+                            frame, ::tinyrpc::http2::internal::FLAG_ACK)) {
+                        counter = &settings_in_window_;
+                        limit = HTTP2_MAX_SETTINGS_PER_WINDOW;
+                        reason = "SETTINGS budget spent";
+                    }
+                    break;
+                case ::tinyrpc::http2::internal::FrameType::Continuation:
+                    counter = &continuations_in_window_;
+                    limit = HTTP2_MAX_CONTINUATIONS_PER_WINDOW;
+                    reason = "CONTINUATION budget spent";
+                    break;
+                case ::tinyrpc::http2::internal::FrameType::Priority:
+                    counter = &priority_in_window_;
+                    limit = HTTP2_MAX_PRIORITY_PER_WINDOW;
+                    reason = "PRIORITY budget spent";
+                    break;
+                default:
+                    if (frame.length == 0) {
+                        counter = &empty_frames_in_window_;
+                        limit = HTTP2_MAX_EMPTY_FRAMES_PER_WINDOW;
+                        reason = "empty frame budget spent";
+                    }
+                    break;
+            }
+            if (counter == nullptr) {
+                return true;
+            }
+            ++*counter;
+            if (*counter <= limit) {
+                return true;
+            }
+            TINYRPC_LOG_WARN("http2 %s: closing the connection", reason);
+            return fail_connection(::tinyrpc::http2::internal::FrameError::EnhanceYourCalm, reason);
+        }
+
         bool handle_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
                           BufferView payload) {
+            if (!charge_frame_budget(frame)) {
+                return false;
+            }
             switch (frame.type) {
                 case ::tinyrpc::http2::internal::FrameType::Data:
                     return handle_data(frame, payload);
@@ -666,7 +754,7 @@ private:
                     return fail_connection(::tinyrpc::http2::internal::FrameError::Protocol,
                                            "PUSH_PROMISE from a client");
                 case ::tinyrpc::http2::internal::FrameType::Priority:
-                    return true;
+                    return handle_priority(frame, payload);
             }
             // A type this endpoint does not implement is ignored, as the protocol asks.
             return true;
@@ -692,11 +780,16 @@ private:
                                        "invalid SETTINGS");
             }
             if (peer_.initial_window_size != previous) {
-                // RFC 9113 section 6.9.2: the change applies to every open stream.
+                // RFC 9113 section 6.9.2: the change applies to every open stream. A
+                // decreased initial window may leave a stream window negative, but a
+                // window pushed above 2^31-1 is a connection flow-control error.
                 const auto delta = static_cast<std::int64_t>(peer_.initial_window_size) -
                                    static_cast<std::int64_t>(previous);
                 for (auto& entry : streams_) {
-                    entry.second.send_window += delta;
+                    if (!::tinyrpc::http2::internal::add_window(entry.second.send_window, delta)) {
+                        return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
+                                               "SETTINGS initial window exceeds the maximum");
+                    }
                 }
             }
             // The peer's HEADER_TABLE_SIZE bounds the encoder, and this encoder keeps no
@@ -708,6 +801,10 @@ private:
         }
 
         bool handle_ping(const ::tinyrpc::http2::internal::FrameHeader& frame, BufferView payload) {
+            if (frame.stream_id != 0) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::Protocol,
+                                       "PING on a stream");
+            }
             if (payload.size() != 8) {
                 return fail_connection(::tinyrpc::http2::internal::FrameError::FrameSize,
                                        "PING without eight bytes");
@@ -721,6 +818,42 @@ private:
             return true;
         }
 
+        // RFC 9113 section 6.3: the frame is deprecated but still legal in any stream state,
+        // including idle and closed, so there is no stream to look up. What the protocol
+        // insists on is the shape: on a stream, never between the frames of one header block,
+        // five bytes long, and never making the stream depend on itself. Everything else
+        // about it is advice this endpoint does not act on.
+        bool handle_priority(const ::tinyrpc::http2::internal::FrameHeader& frame,
+                             BufferView payload) {
+            if (frame.stream_id == 0) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::Protocol,
+                                       "PRIORITY on stream 0");
+            }
+            if (header_block_open_) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::Protocol,
+                                       "PRIORITY inside a header block");
+            }
+            // A stream error, not a connection error: the frame describes one stream and
+            // nothing it says about it changes the rest of the connection.
+            const auto fields = ::tinyrpc::http2::internal::parse_priority_fields(payload);
+            if (payload.size() != 5 || !fields.has_value()) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
+                    frame.stream_id, ::tinyrpc::http2::internal::FrameError::FrameSize);
+                erase_stream(frame.stream_id);
+                return true;
+            }
+            if (fields.value().stream_dependency == frame.stream_id) {
+                // Section 5.3.1: a stream cannot depend on itself.
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
+                    frame.stream_id, ::tinyrpc::http2::internal::FrameError::Protocol);
+                erase_stream(frame.stream_id);
+                return true;
+            }
+            return true;
+        }
+
         bool handle_window_update(const ::tinyrpc::http2::internal::FrameHeader& frame,
                                   BufferView payload) {
             const auto increment = ::tinyrpc::http2::internal::parse_window_update(payload);
@@ -730,7 +863,10 @@ private:
             }
             const std::int64_t delta = increment.value();
             if (frame.stream_id == 0) {
-                connection_window_ += delta;
+                if (!::tinyrpc::http2::internal::add_window(connection_window_, delta)) {
+                    return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
+                                           "connection window exceeds the maximum");
+                }
                 // Collect first: a stream that finishes here is erased, and erasing while
                 // iterating the map would invalidate the loop.
                 std::vector<std::uint32_t> waiting;
@@ -748,7 +884,13 @@ private:
             }
             const auto found = streams_.find(frame.stream_id);
             if (found != streams_.end()) {
-                found->second.send_window += delta;
+                if (!::tinyrpc::http2::internal::add_window(found->second.send_window, delta)) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
+                        frame.stream_id, ::tinyrpc::http2::internal::FrameError::FlowControl);
+                    erase_stream(frame.stream_id);
+                    return true;
+                }
                 flush_stream(found->first, found->second);
                 return true;
             }
@@ -812,6 +954,12 @@ private:
             header_block_stream_ = frame.stream_id;
             header_block_end_stream_ = ::tinyrpc::http2::internal::has_flag(
                 frame, ::tinyrpc::http2::internal::FLAG_END_STREAM);
+            // A HEADERS frame may name a stream its own priority depends on. That is
+            // ruled on once the block has been decoded; until then the block is still a
+            // request in progress.
+            header_block_self_dependency_ =
+                fragment.value().has_priority &&
+                fragment.value().priority.stream_dependency == frame.stream_id;
             header_block_.assign(fragment.value().bytes.as_string_view());
             continuations_ = 0;
             if (!::tinyrpc::http2::internal::has_flag(
@@ -858,6 +1006,16 @@ private:
                 return fail_connection(::tinyrpc::http2::internal::FrameError::Compression,
                                        "HPACK block could not be decoded");
             }
+            if (header_block_self_dependency_) {
+                // RFC 9113 section 5.3.1: a stream cannot depend on itself. The block is
+                // decoded first because the HPACK dynamic table is connection state, and
+                // a skipped block would desynchronize every request after it; then the
+                // stream alone is reset and the connection stays up.
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
+                    stream_id, ::tinyrpc::http2::internal::FrameError::Protocol);
+                return true;
+            }
             if (streams_.size() >= server_.options_.max_concurrent_streams) {
                 server_.errors_.fetch_add(1, std::memory_order_relaxed);
                 erase_stream(stream_id);
@@ -888,6 +1046,7 @@ private:
             Stream& stream = streams_[stream_id];
             if (created) {
                 server_.open_streams_.fetch_add(1, std::memory_order_acq_rel);
+                stream.recv_window = server_.options_.initial_stream_window_size;
             }
             stream.path = head.value().path;
             stream.metadata = head.value().metadata;
@@ -943,22 +1102,37 @@ private:
                 erase_stream(frame.stream_id);
                 return true;
             }
-            if (stream.body.size() + payload.size() > HTTP2_MAX_STREAM_BODY_SIZE) {
+            // Padding is part of the frame for flow control but not part of the message
+            // (RFC 9113 section 6.9.1), so the windows see the whole payload and the body
+            // sees what lies between the pad length and the padding.
+            const auto stripped = ::tinyrpc::http2::internal::data_payload(frame, payload);
+            if (!stripped.has_value()) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::Protocol,
+                                       "DATA padding longer than the frame");
+            }
+            const BufferView data = stripped.value().data;
+            const auto data_size = static_cast<std::int64_t>(payload.size());
+            if (data_size > stream.recv_window) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
+                                       "DATA exceeds the stream receive window");
+            }
+            if (data_size > connection_recv_window_) {
+                return fail_connection(::tinyrpc::http2::internal::FrameError::FlowControl,
+                                       "DATA exceeds the connection receive window");
+            }
+            stream.recv_window -= data_size;
+            connection_recv_window_ -= data_size;
+            const auto credit = static_cast<std::uint32_t>(payload.size());
+            stream.pending_recv_credit += credit;
+            pending_connection_credit_ += credit;
+            if (stream.body.size() + data.size() > HTTP2_MAX_STREAM_BODY_SIZE) {
                 server_.errors_.fetch_add(1, std::memory_order_relaxed);
                 outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
                     frame.stream_id, ::tinyrpc::http2::internal::FrameError::EnhanceYourCalm);
                 erase_stream(frame.stream_id);
                 return true;
             }
-            stream.body.append(payload.as_string_view());
-            // Return the window we just consumed on both levels, so a peer can send a body
-            // larger than the 64 KiB it starts with.
-            if (!payload.empty()) {
-                outgoing_ += ::tinyrpc::http2::internal::make_window_update(
-                    frame.stream_id, static_cast<std::uint32_t>(payload.size()));
-                outgoing_ += ::tinyrpc::http2::internal::make_window_update(
-                    0, static_cast<std::uint32_t>(payload.size()));
-            }
+            stream.body.append(data.as_string_view());
             // Once the five byte prefix is in, the message's size is known. A message above the
             // limit is refused here with a gRPC status rather than reset, and rather than after
             // the stream has buffered the extra bytes its own, larger, budget allows: the peer
@@ -1009,6 +1183,15 @@ private:
                                     "message shorter than its prefix claims");
                 return;
             }
+            // A unary call carries exactly one message. Bytes after the one the prefix
+            // describes are a second message or garbage, and either way the body is not
+            // the request this endpoint reads; answering as if it were would tell the
+            // peer that a concatenated body was understood.
+            if (found->second.body.size() != GRPC_PREFIX_SIZE + prefix.value().length) {
+                write_trailers_only(stream_id, GrpcStatus::InvalidArgument,
+                                    "message longer than its prefix declares");
+                return;
+            }
             const auto handler = server_.resolve(found->second.path);
             if (handler == nullptr) {
                 write_trailers_only(stream_id, GrpcStatus::Unimplemented,
@@ -1021,8 +1204,56 @@ private:
             for (const auto& entry : found->second.metadata) {
                 request.metadata.push_back(HeaderField{entry.first, entry.second});
             }
-            const GrpcReply reply = (*handler)(request);
+            GrpcReply reply;
+            try {
+                reply = (*handler)(request);
+            } catch (const std::exception& error) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_ERROR("http2 handler %s threw: %s", request.path.c_str(), error.what());
+                write_trailers_only(stream_id, GrpcStatus::Internal, "handler threw an exception");
+                return;
+            } catch (...) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_ERROR("http2 handler %s threw an unknown exception",
+                                  request.path.c_str());
+                write_trailers_only(stream_id, GrpcStatus::Internal, "handler threw an exception");
+                return;
+            }
             write_reply(stream_id, reply);
+        }
+
+        // Reply metadata is a handler's claim that each entry is a valid header field. One
+        // that is not -- an empty or uppercase name, a pseudo-header, a field the connection
+        // owns, a value with a line break -- would put a malformed header on the wire, and
+        // a real client treats the whole response as broken because of it. The endpoint
+        // also owns `content-type` and the status fields: a second one from the handler
+        // would contradict the reply it describes. Such an entry is dropped and counted;
+        // the call's own answer is not withheld for it.
+        static bool is_sendable_metadata(const std::pair<std::string, std::string>& entry) {
+            const std::string& name = entry.first;
+            if (!::tinyrpc::http2::internal::is_valid_field_name(name) ||
+                ::tinyrpc::http2::internal::is_connection_specific(name)) {
+                return false;
+            }
+            if (name == "content-type" || name == "content-length" || name == "grpc-encoding" ||
+                name == "grpc-status" || name == "grpc-message") {
+                return false;
+            }
+            return ::tinyrpc::http2::internal::is_valid_field_value(entry.second);
+        }
+
+        void append_reply_metadata(
+            std::vector<std::pair<std::string, std::string>>& headers,
+            const std::vector<std::pair<std::string, std::string>>& metadata) {
+            for (const auto& entry : metadata) {
+                if (is_sendable_metadata(entry)) {
+                    headers.push_back(entry);
+                    continue;
+                }
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_WARN("http2 reply metadata entry %s is not a valid header; dropped",
+                                 entry.first.c_str());
+            }
         }
 
         void write_reply(std::uint32_t stream_id, const GrpcReply& reply) {
@@ -1035,9 +1266,7 @@ private:
                 {"content-type", std::string(GRPC_CONTENT_TYPE)},
                 {"grpc-encoding", "identity"},
             };
-            for (const auto& entry : reply.metadata) {
-                headers.push_back(entry);
-            }
+            append_reply_metadata(headers, reply.metadata);
             const std::string block = encoder_.encode(headers);
             ::tinyrpc::http2::internal::append_frame(
                 outgoing_, ::tinyrpc::http2::internal::FrameType::Headers,
@@ -1088,6 +1317,29 @@ private:
             erase_stream(stream_id);
         }
 
+        // DATA consumes the receive window as it arrives. Credit is handed back only after
+        // the current input batch has been parsed, so a burst cannot spend credit it has
+        // not been granted yet; after acceptance, returning the credit lets a body larger
+        // than the initial window continue across reads.
+        void return_receive_credit() {
+            if (pending_connection_credit_ > 0) {
+                outgoing_ +=
+                    ::tinyrpc::http2::internal::make_window_update(0, pending_connection_credit_);
+                connection_recv_window_ += pending_connection_credit_;
+                pending_connection_credit_ = 0;
+            }
+            for (auto& entry : streams_) {
+                Stream& stream = entry.second;
+                if (stream.pending_recv_credit == 0) {
+                    continue;
+                }
+                outgoing_ += ::tinyrpc::http2::internal::make_window_update(
+                    entry.first, stream.pending_recv_credit);
+                stream.recv_window += stream.pending_recv_credit;
+                stream.pending_recv_credit = 0;
+            }
+        }
+
         // Sends as much of a stream's pending DATA as both windows allow, then the trailers
         // once it is all out. Called when a reply is produced and again on every
         // WINDOW_UPDATE that could unblock it.
@@ -1108,7 +1360,7 @@ private:
                 stream.send_window -= allowed;
                 connection_window_ -= allowed;
             }
-            if (stream.trailers_sent) {
+            if (stream.trailers_sent || stream.trailers.empty()) {
                 return;
             }
             stream.trailers_sent = true;
@@ -1134,6 +1386,9 @@ private:
         std::uint32_t last_peer_stream_ = 0;
         std::uint64_t last_activity_ms_ = 0;
         std::int64_t connection_window_ = ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::int64_t connection_recv_window_ =
+            ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        std::uint32_t pending_connection_credit_ = 0;
         ::tinyrpc::http2::internal::PeerSettings peer_;
         ::tinyrpc::http2::internal::HpackDecoder decoder_;
         ::tinyrpc::http2::internal::HpackEncoder encoder_;
@@ -1143,9 +1398,18 @@ private:
         // The id announced in GOAWAY, above which this endpoint answers nothing.
         std::uint32_t goaway_last_stream_ = 0;
         bool header_block_end_stream_ = false;
+        bool header_block_self_dependency_ = false;
         bool header_block_open_ = false;
         bool preface_done_ = false;
         bool closed_ = false;
+        // The frame budget of RFC 9113 section 10.5: counters for the frames that cost
+        // more to answer than to send, restarted every frame_budget_window_ms.
+        std::uint64_t budget_window_start_ms_ = steady_now_ms();
+        std::uint32_t pings_in_window_ = 0;
+        std::uint32_t settings_in_window_ = 0;
+        std::uint32_t empty_frames_in_window_ = 0;
+        std::uint32_t continuations_in_window_ = 0;
+        std::uint32_t priority_in_window_ = 0;
     };
 
     bool accept_pending() {

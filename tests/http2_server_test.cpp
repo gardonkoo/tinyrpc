@@ -7,9 +7,11 @@
 #include <cerrno>  // IWYU pragma: keep
 
 #include <algorithm>
+#include <chrono>  // IWYU pragma: keep
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -38,7 +40,10 @@ using tinyrpc::http2::GrpcStatus;
 using tinyrpc::http2::Http2Server;
 using tinyrpc::http2::Setting;
 using ::tinyrpc::http2::internal::append_frame;
+using ::tinyrpc::http2::internal::append_uint32;
 using ::tinyrpc::http2::internal::CLIENT_PREFACE;
+using ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+using ::tinyrpc::http2::internal::DEFAULT_MAX_FRAME_SIZE;
 using ::tinyrpc::http2::internal::FLAG_ACK;
 using ::tinyrpc::http2::internal::FLAG_END_HEADERS;
 using ::tinyrpc::http2::internal::FLAG_END_STREAM;
@@ -58,9 +63,11 @@ using ::tinyrpc::http2::internal::make_rst_stream;
 using ::tinyrpc::http2::internal::make_settings_ack;
 using ::tinyrpc::http2::internal::make_settings_frame;
 using ::tinyrpc::http2::internal::make_window_update;
+using ::tinyrpc::http2::internal::MAX_WINDOW_SIZE;
 using ::tinyrpc::http2::internal::parse_frame_header;
 using ::tinyrpc::http2::internal::parse_goaway;
 using ::tinyrpc::http2::internal::parse_rst_stream;
+using ::tinyrpc::http2::internal::parse_window_update;
 using ::tinyrpc::http2::internal::SETTING_INITIAL_WINDOW_SIZE;
 using ::tinyrpc::http2::internal::SETTING_MAX_FRAME_SIZE;
 
@@ -479,11 +486,64 @@ std::string grpc_body(std::string_view message) {
     return encode_grpc_message(BufferView(message));
 }
 
+// Sends a request body in frames inside the peer's 64 KiB flow-control window, reading
+// the server's WINDOW_UPDATE frames between batches like a compliant client.
+bool send_data_with_credit(H2Client& client, std::uint32_t stream, std::string_view body,
+                           bool end_stream) {
+    std::int64_t stream_credit = DEFAULT_INITIAL_WINDOW_SIZE;
+    std::int64_t connection_credit = DEFAULT_INITIAL_WINDOW_SIZE;
+    std::size_t offset = 0;
+    while (offset < body.size()) {
+        while (stream_credit <= 0 || connection_credit <= 0) {
+            FrameHeader header;
+            std::string payload;
+            if (!client.read_frame(header, payload)) {
+                return false;
+            }
+            if (header.type == FrameType::Settings) {
+                continue;
+            }
+            if (header.type != FrameType::WindowUpdate) {
+                if (header.type == FrameType::RstStream || header.type == FrameType::GoAway) {
+                    return false;
+                }
+                continue;
+            }
+            const auto increment = parse_window_update(BufferView(payload));
+            if (!increment.has_value()) {
+                return false;
+            }
+            if (header.stream_id == 0) {
+                connection_credit += static_cast<std::int64_t>(increment.value());
+            } else if (header.stream_id == stream) {
+                stream_credit += static_cast<std::int64_t>(increment.value());
+            }
+        }
+        const auto capacity = static_cast<std::size_t>(std::min(stream_credit, connection_credit));
+        const std::size_t chunk = std::min(
+            {body.size() - offset, capacity, static_cast<std::size_t>(DEFAULT_MAX_FRAME_SIZE)});
+        const bool last = end_stream && offset + chunk == body.size();
+        std::string frame;
+        append_frame(frame, FrameType::Data, last ? FLAG_END_STREAM : 0, stream,
+                     body.substr(offset, chunk));
+        if (!client.write_raw(frame)) {
+            return false;
+        }
+        offset += chunk;
+        stream_credit -= static_cast<std::int64_t>(chunk);
+        connection_credit -= static_cast<std::int64_t>(chunk);
+    }
+    return true;
+}
+
 class Http2ServerTest : public ::testing::Test {
 protected:
+    // What a caller gets by default; a derived fixture overrides this to change one option.
+    virtual Http2Server::Options server_options() { return Http2Server::Options{}; }
+
     void SetUp() override {
         ASSERT_TRUE(reactor_.open().has_value());
-        server_ = std::make_unique<Http2Server>(reactor_);
+        server_ = std::make_unique<Http2Server>(reactor_, server_options());
         server_->route("/echo/Echo", [](const GrpcRequest& request) {
             GrpcReply reply;
             reply.message = "echo:" + request.message;
@@ -506,6 +566,9 @@ protected:
             reply.metadata.emplace_back("x-trace-id", "abc123");
             return reply;
         });
+        server_->route("/echo/Throws",
+                       [](const GrpcRequest&) -> GrpcReply { throw std::runtime_error("boom"); });
+        server_->route("/echo/ThrowsUnknown", [](const GrpcRequest&) -> GrpcReply { throw 42; });
         ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }
@@ -570,6 +633,191 @@ TEST_F(Http2ServerTest, ReportsAFailingHandlerThroughItsStatus) {
     EXPECT_TRUE(result.data.empty());
 }
 
+TEST_F(Http2ServerTest, AnswersAThrowingHandlerWithInternalAndKeepsTheConnection) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult failed = client.call("/echo/Throws", grpc_body("ping"));
+    EXPECT_EQ(field_or(failed.headers, "grpc-status", ""), "13")
+        << "INTERNAL is the status a thrown handler maps to";
+    EXPECT_EQ(field_or(failed.headers, "grpc-message", ""), "handler threw an exception");
+    EXPECT_TRUE(failed.data.empty());
+    EXPECT_EQ(server_->error_count(), 1U);
+
+    const CallResult next = client.call("/echo/Echo", grpc_body("still here"));
+    EXPECT_EQ(field_or(next.trailers, "grpc-status", ""), "0");
+    ASSERT_GE(next.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(next.data.substr(GRPC_PREFIX_SIZE), "echo:still here");
+}
+
+TEST_F(Http2ServerTest, AnswersANonStandardThrowWithInternal) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult result = client.call("/echo/ThrowsUnknown", grpc_body("ping"));
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "13");
+    EXPECT_EQ(field_or(result.headers, "grpc-message", ""), "handler threw an exception");
+    EXPECT_TRUE(result.data.empty());
+    EXPECT_EQ(server_->error_count(), 1U);
+}
+
+// Flow control is judged frame by frame: a DATA frame is measured against its stream's
+// receive window and against the connection's. The default 65535-byte windows only close
+// on a burst of frames, and how much of a burst one read returns is up to the I/O backend
+// (an IOCP completion holds at most 64 KiB); so both windows are configured per server
+// here and a single frame is enough to exceed them.
+TEST(Http2ServerReceiveWindowTest, RejectsDataBeyondTheConnectionReceiveWindow) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    Http2Server::Options options;
+    // A full-size frame fits the stream's own window; the connection runs out first.
+    options.initial_stream_window_size = ::tinyrpc::http2::internal::DEFAULT_MAX_FRAME_SIZE;
+    options.connection_window_size = 4096U;
+    Http2Server server(reactor, options);
+    server.route("/echo/Echo", [](const GrpcRequest& request) {
+        GrpcReply reply;
+        reply.message = request.message;
+        return reply;
+    });
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    H2Client client(server.port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    std::string bytes;
+    ::tinyrpc::http2::internal::append_frame(bytes, ::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             client.header_block("/echo/Echo"));
+    ::tinyrpc::http2::internal::append_frame(
+        bytes, ::tinyrpc::http2::internal::FrameType::Data, 0, stream,
+        std::string(::tinyrpc::http2::internal::DEFAULT_MAX_FRAME_SIZE, 'y'));
+    ASSERT_TRUE(client.write_raw(bytes));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::FlowControl);
+    EXPECT_EQ(server.request_count(), 0U);
+
+    reactor.stop();
+    if (loop.joinable()) {
+        loop.join();
+    }
+    server.stop();
+}
+
+TEST(Http2ServerReceiveWindowTest, RejectsDataBeyondTheStreamReceiveWindow) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    Http2Server::Options options;
+    options.initial_stream_window_size = 4096U;
+    Http2Server server(reactor, options);
+    server.route("/echo/Echo", [](const GrpcRequest& request) {
+        GrpcReply reply;
+        reply.message = request.message;
+        return reply;
+    });
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    H2Client client(server.port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    std::string bytes;
+    ::tinyrpc::http2::internal::append_frame(bytes, ::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             client.header_block("/echo/Echo"));
+    ::tinyrpc::http2::internal::append_frame(bytes, ::tinyrpc::http2::internal::FrameType::Data, 0,
+                                             stream, std::string(8192U, 'y'));
+    ASSERT_TRUE(client.write_raw(bytes));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::FlowControl);
+    EXPECT_EQ(server.request_count(), 0U);
+
+    reactor.stop();
+    if (loop.joinable()) {
+        loop.join();
+    }
+    server.stop();
+}
+
+TEST_F(Http2ServerTest, AcceptsALargeRequestBodyAcrossFlowControlBatches) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             client.header_block("/echo/Echo"))));
+    const std::string message(100U * 1024U - GRPC_PREFIX_SIZE, 'q');
+    const std::string body = grpc_body(message);
+    ASSERT_TRUE(send_data_with_credit(client, stream, body, true));
+
+    const CallResult result = client.await_reply(stream);
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+    ASSERT_GE(result.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:" + message);
+}
+
+TEST_F(Http2ServerTest, RejectsConnectionWindowUpdateOverflow) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(
+        client.write_raw(::tinyrpc::http2::internal::make_window_update(0, MAX_WINDOW_SIZE)));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::FlowControl);
+}
+
+TEST_F(Http2ServerTest, RejectsAStreamWindowUpdateOverflowWithoutClosingTheConnection) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             client.header_block("/echo/Echo"))));
+    ASSERT_TRUE(
+        client.write_raw(::tinyrpc::http2::internal::make_window_update(stream, MAX_WINDOW_SIZE)));
+    const CallResult reset = client.await_reply(stream);
+    EXPECT_TRUE(reset.reset);
+    EXPECT_EQ(reset.reset_code,
+              static_cast<int>(::tinyrpc::http2::internal::FrameError::FlowControl));
+
+    const CallResult next = client.call("/echo/Echo", grpc_body("ok"));
+    EXPECT_EQ(field_or(next.trailers, "grpc-status", ""), "0");
+    ASSERT_GE(next.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(next.data.substr(GRPC_PREFIX_SIZE), "echo:ok");
+}
+
+TEST_F(Http2ServerTest, RejectsInitialWindowSettingsThatPushAStreamOverflow) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             client.header_block("/echo/Echo"))));
+    ASSERT_TRUE(client.write_raw(::tinyrpc::http2::internal::make_window_update(
+        stream, MAX_WINDOW_SIZE - DEFAULT_INITIAL_WINDOW_SIZE)));
+    ASSERT_TRUE(client.write_raw(::tinyrpc::http2::internal::make_settings_frame(
+        {{::tinyrpc::http2::internal::SETTING_INITIAL_WINDOW_SIZE, 131072}}, 0)));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::FlowControl);
+}
+
+TEST_F(Http2ServerTest, AllowsAStreamWindowToGoNegativeWhenInitialWindowDrops) {
+    H2Client client(port());
+    ASSERT_TRUE(
+        client.handshake({{::tinyrpc::http2::internal::SETTING_INITIAL_WINDOW_SIZE, 1000}}));
+    const std::uint32_t stream = client.next_stream();
+    std::string request;
+    ::tinyrpc::http2::internal::append_frame(
+        request, ::tinyrpc::http2::internal::FrameType::Headers,
+        ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream, client.header_block("/echo/Large"));
+    ::tinyrpc::http2::internal::append_frame(request, ::tinyrpc::http2::internal::FrameType::Data,
+                                             ::tinyrpc::http2::internal::FLAG_END_STREAM, stream,
+                                             grpc_body("x"));
+    ASSERT_TRUE(client.write_raw(request));
+    ASSERT_TRUE(client.write_raw(::tinyrpc::http2::internal::make_settings_frame(
+        {{::tinyrpc::http2::internal::SETTING_INITIAL_WINDOW_SIZE, 0}}, 0)));
+    ASSERT_TRUE(
+        client.write_raw(::tinyrpc::http2::internal::make_window_update(stream, 200U * 1024U)));
+
+    const CallResult result = client.await_reply(stream);
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+    ASSERT_GE(result.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), std::string(100U * 1024U, 'z'));
+}
+
 TEST_F(Http2ServerTest, RejectsAMessageShorterThanItsPrefix) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
@@ -603,6 +851,104 @@ TEST_F(Http2ServerTest, AnswersAPingWithAnAck) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     EXPECT_TRUE(client.ping_round_trip());
+}
+
+// RFC 9113 section 10.5: frames that cost more to answer than to send are budgeted per
+// window, and a peer that spends a budget is closed with ENHANCE_YOUR_CALM rather than
+// answered once more.
+TEST_F(Http2ServerTest, ClosesTheConnectionWhenPingsSpendTheBudget) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::string ping =
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Ping, 0, 0, "12345678");
+    for (std::uint32_t count = 0; count < tinyrpc::HTTP2_MAX_PINGS_PER_WINDOW; ++count) {
+        ASSERT_TRUE(client.write_raw(ping));
+    }
+    const std::uint64_t errors_before = server_->error_count();
+    ASSERT_TRUE(client.write_raw(ping));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::EnhanceYourCalm);
+    EXPECT_EQ(server_->error_count(), errors_before + 1U);
+}
+
+TEST_F(Http2ServerTest, ClosesTheConnectionWhenSettingsSpendTheBudget) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::string settings =
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Settings, 0, 0, "");
+    // The handshake already carried one SETTINGS frame, so the limit is reached within
+    // these writes; a write past the close is allowed to fail.
+    for (std::uint32_t count = 0; count <= tinyrpc::HTTP2_MAX_SETTINGS_PER_WINDOW; ++count) {
+        if (!client.write_raw(settings)) {
+            break;
+        }
+    }
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::EnhanceYourCalm);
+}
+
+// An empty DATA frame at the end of a stream is legitimate; a stream of them only costs
+// the receiver a frame header each, so they are budgeted like the frames above.
+TEST_F(Http2ServerTest, ClosesTheConnectionWhenEmptyFramesSpendTheBudget) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             client.header_block("/echo/Echo"))));
+    const std::string empty =
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Data, 0, stream, "");
+    for (std::uint32_t count = 0; count < tinyrpc::HTTP2_MAX_EMPTY_FRAMES_PER_WINDOW; ++count) {
+        ASSERT_TRUE(client.write_raw(empty));
+    }
+    ASSERT_TRUE(client.write_raw(empty));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::EnhanceYourCalm);
+}
+
+// Acknowledgements answer frames this endpoint sent, so they are not charged to a budget:
+// twice the PING limit in acks leaves the connection usable.
+TEST_F(Http2ServerTest, ExemptsAckFramesFromTheFrameBudget) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::string ping_ack = frame_bytes(::tinyrpc::http2::internal::FrameType::Ping,
+                                             ::tinyrpc::http2::internal::FLAG_ACK, 0, "12345678");
+    const std::string settings_ack = frame_bytes(::tinyrpc::http2::internal::FrameType::Settings,
+                                                 ::tinyrpc::http2::internal::FLAG_ACK, 0, "");
+    for (std::uint32_t count = 0; count < tinyrpc::HTTP2_MAX_PINGS_PER_WINDOW * 2U; ++count) {
+        ASSERT_TRUE(client.write_raw(ping_ack));
+        ASSERT_TRUE(client.write_raw(settings_ack));
+    }
+    const CallResult result = client.call("/echo/Echo", grpc_body("still open"));
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:still open");
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+// A server whose frame budget window is short enough to roll over inside a test. It gets its
+// own fixture because the server is torn down after the reactor stops, in that order.
+class FrameBudgetWindowTest : public Http2ServerTest {
+protected:
+    Http2Server::Options server_options() override {
+        Http2Server::Options options;
+        options.frame_budget_window_ms = 200;
+        return options;
+    }
+};
+
+// The budget is per window, not per connection: once the window has rolled over the
+// counters start again, so a long lived connection is not closed for a lifetime of
+// legitimate keepalive traffic.
+TEST_F(FrameBudgetWindowTest, StartsTheFrameBudgetOverWhenTheWindowElapses) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::string ping =
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Ping, 0, 0, "12345678");
+    for (std::uint32_t count = 0; count < tinyrpc::HTTP2_MAX_PINGS_PER_WINDOW; ++count) {
+        ASSERT_TRUE(client.write_raw(ping));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    // The frame that would have closed the connection a moment ago is answered now.
+    ASSERT_TRUE(client.write_raw(ping));
+    const CallResult result = client.call("/echo/Echo", grpc_body("still open"));
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:still open");
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
 }
 
 TEST_F(Http2ServerTest, SendsGoAwayWhenThePrefaceIsWrong) {
@@ -665,6 +1011,79 @@ TEST_F(Http2ServerTest, PassesHandlerMetadataIntoTheReplyHeaders) {
     EXPECT_EQ(field_or(result.headers, "x-trace-id", ""), "abc123");
     EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "payload");
     EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+// A unary call carries one message, no more. Bytes after the one the prefix describes are
+// a second message or garbage, and the call is refused before the handler sees anything:
+// answering as if the body were the request would tell the peer a concatenated body was
+// understood.
+TEST_F(Http2ServerTest, RejectsAUnaryBodyWithBytesAfterItsMessage) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    std::string body = grpc_body("exactly");
+    body.append("extra", 5U);
+    const CallResult result = client.call("/echo/Echo", body);
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "3");
+    EXPECT_EQ(field_or(result.headers, "grpc-message", ""),
+              "message longer than its prefix declares");
+    EXPECT_EQ(field_or(result.headers, ":status", ""), "200");
+    EXPECT_TRUE(result.data.empty());
+}
+
+// Reply metadata is a handler's promise that the entries are valid header fields. One that
+// is not -- an uppercase name, a pseudo-header, a field the connection owns, a value with a
+// line break -- is dropped with a log line and a count rather than sent, and the rest of
+// the reply still reaches the peer.
+TEST_F(Http2ServerTest, DropsReplyMetadataThatIsNotAValidHeader) {
+    server_->route("/echo/BadMeta", [](const GrpcRequest&) {
+        GrpcReply reply;
+        reply.message = "kept";
+        reply.metadata.emplace_back("X-Upper", "1");
+        reply.metadata.emplace_back(":status", "500");
+        reply.metadata.emplace_back("connection", "close");
+        reply.metadata.emplace_back("content-type", "text/plain");
+        reply.metadata.emplace_back("grpc-status", "7");
+        reply.metadata.emplace_back("x-line-break", "a\nb");
+        reply.metadata.emplace_back("x-padded", " value");
+        reply.metadata.emplace_back("", "nameless");
+        reply.metadata.emplace_back("x-good", "kept");
+        return reply;
+    });
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult baseline = client.call("/echo/Echo", grpc_body("payload"));
+    EXPECT_EQ(field_or(baseline.trailers, "grpc-status", ""), "0");
+    const std::uint64_t errors_before = server_->error_count();
+
+    const CallResult result = client.call("/echo/BadMeta", grpc_body("payload"));
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "kept");
+    EXPECT_EQ(field_or(result.headers, "x-good", ""), "kept");
+    EXPECT_EQ(field_or(result.headers, ":status", ""), "200") << "the endpoint's own status wins";
+    EXPECT_EQ(field_or(result.headers, "content-type", ""), "application/grpc");
+    for (const char* dropped : {"x-upper", "connection", "x-line-break", "x-padded"}) {
+        EXPECT_EQ(field_or(result.headers, dropped, "<absent>"), "<absent>") << dropped;
+    }
+    EXPECT_EQ(result.headers.size(), baseline.headers.size() + 1U)
+        << "only the one valid entry reaches the peer";
+    EXPECT_EQ(server_->error_count(), errors_before + 8U);
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+// The status message is percent-encoded on the wire the way the gRPC wire format asks, so
+// a client that decodes the field reads the text the handler wrote.
+TEST_F(Http2ServerTest, PercentEncodesTheStatusMessageItSends) {
+    server_->route("/echo/Encoded", [](const GrpcRequest&) {
+        GrpcReply reply;
+        reply.status = GrpcStatus::InvalidArgument;
+        reply.status_message = std::string("two\nlines 100% \xC3\xA9");
+        return reply;
+    });
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult result = client.call("/echo/Encoded", grpc_body("payload"));
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "3");
+    EXPECT_EQ(field_or(result.headers, "grpc-message", ""), "two%0Alines 100%25 %C3%A9");
+    EXPECT_TRUE(result.data.empty());
 }
 
 // From here down: frames that are legal HTTP/2 but wrong for this endpoint. Each one is
@@ -880,16 +1299,10 @@ TEST_F(Http2ServerTest, RefusesABodyLargerThanAStreamMayCarry) {
                                              ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
                                              client.header_block("/echo/Echo"))));
 
-    std::string body;
-    ::tinyrpc::http2::internal::append_frame(body, ::tinyrpc::http2::internal::FrameType::Data, 0,
-                                             stream, grpc_body("go"));
-    const std::string chunk(16384, 'x');
-    for (std::size_t sent = GRPC_PREFIX_SIZE + 2; sent <= tinyrpc::HTTP2_MAX_STREAM_BODY_SIZE;
-         sent += chunk.size()) {
-        ::tinyrpc::http2::internal::append_frame(body, ::tinyrpc::http2::internal::FrameType::Data,
-                                                 0, stream, chunk);
-    }
-    ASSERT_TRUE(client.write_raw(body));
+    std::string body = grpc_body("go");
+    body.append(tinyrpc::HTTP2_MAX_STREAM_BODY_SIZE + 1U - body.size(), 'x');
+    ASSERT_EQ(body.size(), tinyrpc::HTTP2_MAX_STREAM_BODY_SIZE + 1U);
+    ASSERT_TRUE(send_data_with_credit(client, stream, body, false));
 
     const CallResult result = client.await_reply(stream);
     EXPECT_TRUE(result.reset) << "the stream is dropped rather than buffered without a ceiling";
@@ -920,18 +1333,164 @@ TEST_F(Http2ServerTest, AppliesAnInitialWindowSizeChangeToOpenStreams) {
     EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
 }
 
-TEST_F(Http2ServerTest, RefusesAContinuationWhosePaddingEatsTheBlock) {
+// PADDED is not defined for CONTINUATION (RFC 9113 section 6.10): the bit is an undefined
+// flag the endpoint ignores rather than reads as a padding length that would eat the block.
+TEST_F(Http2ServerTest, IgnoresThePaddedFlagOnAContinuation) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    const std::string block = client.header_block("/echo/Echo");
+    const std::size_t half = block.size() / 2;
+    std::string request;
+    ::tinyrpc::http2::internal::append_frame(
+        request, ::tinyrpc::http2::internal::FrameType::Headers, 0, stream, block.substr(0, half));
+    ::tinyrpc::http2::internal::append_frame(
+        request, ::tinyrpc::http2::internal::FrameType::Continuation,
+        ::tinyrpc::http2::internal::FLAG_END_HEADERS | ::tinyrpc::http2::internal::FLAG_PADDED,
+        stream, block.substr(half));
+    ::tinyrpc::http2::internal::append_frame(request, ::tinyrpc::http2::internal::FrameType::Data,
+                                             ::tinyrpc::http2::internal::FLAG_END_STREAM, stream,
+                                             grpc_body("padded flag"));
+    ASSERT_TRUE(client.write_raw(request));
+
+    const CallResult result = client.await_reply(stream);
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:padded flag")
+        << "the whole CONTINUATION payload is HPACK, whatever flags it carries";
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+// DATA padding counts against flow control but is not request body (RFC 9113 section 6.9.1).
+TEST_F(Http2ServerTest, AnswersARequestWhoseDataCarriesPadding) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    std::string request;
+    ::tinyrpc::http2::internal::append_frame(
+        request, ::tinyrpc::http2::internal::FrameType::Headers,
+        ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream, client.header_block("/echo/Echo"));
+    std::string payload(1, '\x04');
+    payload += grpc_body("padded body");
+    payload.append(4, '\0');
+    ::tinyrpc::http2::internal::append_frame(
+        request, ::tinyrpc::http2::internal::FrameType::Data,
+        ::tinyrpc::http2::internal::FLAG_END_STREAM | ::tinyrpc::http2::internal::FLAG_PADDED,
+        stream, payload);
+    ASSERT_TRUE(client.write_raw(request));
+
+    const CallResult result = client.await_reply(stream);
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:padded body")
+        << "only the bytes between the pad length and the padding are the message";
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+TEST_F(Http2ServerTest, RefusesDataWhosePaddingEatsTheBody) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             client.header_block("/echo/Echo"))));
+    // The padding length byte announces nine bytes of padding behind a one byte payload.
+    ASSERT_TRUE(client.write_raw(frame_bytes(
+        ::tinyrpc::http2::internal::FrameType::Data,
+        ::tinyrpc::http2::internal::FLAG_END_STREAM | ::tinyrpc::http2::internal::FLAG_PADDED,
+        stream, std::string("\x09x", 2))));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, RefusesAPingOnAStream) {
     H2Client client(port());
     ASSERT_TRUE(client.handshake());
     const std::uint32_t stream = client.next_stream();
     ASSERT_TRUE(client.write_raw(
-        frame_bytes(::tinyrpc::http2::internal::FrameType::Headers, 0, stream, "")));
-    // The padding length byte says nine, with no block bytes left behind it.
-    ASSERT_TRUE(client.write_raw(frame_bytes(
-        ::tinyrpc::http2::internal::FrameType::Continuation,
-        ::tinyrpc::http2::internal::FLAG_END_HEADERS | ::tinyrpc::http2::internal::FLAG_PADDED,
-        stream, "\x09")));
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Ping, 0, stream, std::string(8, '\0'))));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol)
+        << "a PING belongs to the connection, never to one stream";
+}
+
+TEST_F(Http2ServerTest, RefusesAPriorityFrameOnStreamZero) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Priority, 0, 0, std::string(5, '\0'))));
     EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol);
+}
+
+TEST_F(Http2ServerTest, RefusesAPriorityFrameInsideAHeaderBlock) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    const std::string block = client.header_block("/echo/Echo");
+    const std::size_t half = block.size() / 2;
+    std::string request;
+    ::tinyrpc::http2::internal::append_frame(
+        request, ::tinyrpc::http2::internal::FrameType::Headers, 0, stream, block.substr(0, half));
+    ::tinyrpc::http2::internal::append_frame(
+        request, ::tinyrpc::http2::internal::FrameType::Priority, 0, stream, std::string(5, '\0'));
+    ASSERT_TRUE(client.write_raw(request));
+    EXPECT_EQ(goaway_error(client), ::tinyrpc::http2::internal::FrameError::Protocol)
+        << "nothing may interleave with the frames of one header block";
+}
+
+// A PRIORITY frame of another length is a stream error: the connection stays up.
+TEST_F(Http2ServerTest, ResetsAStreamForAPriorityFrameWithoutFiveBytes) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Priority, 0,
+                                             stream, std::string(4, '\0'))));
+    const CallResult reset = client.await_reply(stream);
+    EXPECT_TRUE(reset.reset) << "a PRIORITY frame with another length ends its stream";
+    EXPECT_EQ(reset.reset_code,
+              static_cast<int>(::tinyrpc::http2::internal::FrameError::FrameSize));
+
+    const CallResult after = client.call("/echo/Echo", grpc_body("still here"));
+    EXPECT_EQ(after.data.substr(GRPC_PREFIX_SIZE), "echo:still here")
+        << "the frame described one stream, so only that stream is reset";
+}
+
+TEST_F(Http2ServerTest, ResetsAStreamWhosePriorityDependsOnItself) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    // Dependency on the stream's own identifier, which RFC 9113 section 5.3.1 forbids.
+    std::string dependency;
+    ::tinyrpc::http2::internal::append_uint32(dependency, stream);
+    dependency.push_back('\x10');
+    ASSERT_TRUE(client.write_raw(
+        frame_bytes(::tinyrpc::http2::internal::FrameType::Priority, 0, stream, dependency)));
+    const CallResult reset = client.await_reply(stream);
+    EXPECT_TRUE(reset.reset);
+    EXPECT_EQ(reset.reset_code, static_cast<int>(::tinyrpc::http2::internal::FrameError::Protocol));
+
+    const CallResult after = client.call("/echo/Echo", grpc_body("still here"));
+    EXPECT_EQ(after.data.substr(GRPC_PREFIX_SIZE), "echo:still here")
+        << "a self dependency is the stream's own fault, not the connection's";
+}
+
+// A HEADERS frame whose priority block names its own stream: the block is still decoded
+// so the HPACK state stays in sync, and then the stream alone is reset.
+TEST_F(Http2ServerTest, ResetsAStreamWhoseHeadersDependOnThemselves) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    std::string payload;
+    ::tinyrpc::http2::internal::append_uint32(payload, stream);
+    payload.push_back('\x10');
+    payload += client.header_block("/echo/Echo");
+    ASSERT_TRUE(client.write_raw(frame_bytes(::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS |
+                                                 ::tinyrpc::http2::internal::FLAG_END_STREAM |
+                                                 ::tinyrpc::http2::internal::FLAG_PRIORITY,
+                                             stream, payload)));
+    const CallResult reset = client.await_reply(stream);
+    EXPECT_TRUE(reset.reset);
+    EXPECT_EQ(reset.reset_code, static_cast<int>(::tinyrpc::http2::internal::FrameError::Protocol));
+    EXPECT_EQ(server_->request_count(), 0U) << "the reset stream never reached a handler";
+
+    const CallResult after = client.call("/echo/Echo", grpc_body("still here"));
+    EXPECT_EQ(after.data.substr(GRPC_PREFIX_SIZE), "echo:still here")
+        << "the block was decoded before the reset, so the next request is still in sync";
 }
 
 TEST_F(Http2ServerTest, AnswersARequestThatNeverSendsABody) {

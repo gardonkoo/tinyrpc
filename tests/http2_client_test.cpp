@@ -4,8 +4,10 @@
 // The last three cases are the ones that matter to an operator: a bridge that reaches the same
 // handler table as the native protocol, one that refuses a service it cannot serve
 // synchronously, and one that carries the credential the interceptor chain was configured with.
+#include "test_socket_compat.hpp"
 #include "tinyrpc/http2/client.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -15,18 +17,23 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <cerrno>  // IWYU pragma: keep
 
 #include "reactor_loop.hpp"
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/internal/frame.hpp"
+#include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/rpc/grpc_bridge.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/util/fd_guard.hpp"
 
 namespace {
 
@@ -39,7 +46,164 @@ using tinyrpc::http2::GrpcReply;
 using tinyrpc::http2::GrpcRequest;
 using tinyrpc::http2::GrpcStatus;
 using tinyrpc::http2::Http2Server;
+using tinyrpc::http2::internal::FLAG_ACK;
+using tinyrpc::http2::internal::FLAG_END_HEADERS;
+using tinyrpc::http2::internal::FLAG_END_STREAM;
+using tinyrpc::http2::internal::FLAG_PADDED;
+using tinyrpc::http2::internal::FrameType;
 using tinyrpc::rpc::RpcServer;
+
+std::string frame_bytes(FrameType type, std::uint8_t flags, std::uint32_t stream,
+                        std::string_view payload) {
+    std::string out;
+    tinyrpc::http2::internal::append_frame(out, type, flags, stream, payload);
+    return out;
+}
+
+// The header fields a gRPC server sends ahead of a reply body, HPACK encoded.
+std::string response_head_block() {
+    tinyrpc::http2::internal::HpackEncoder encoder;
+    return encoder.encode({{":status", "200"}, {"content-type", "application/grpc"}});
+}
+
+// A server small enough to script: one accepted connection, the preface exchange, then the
+// frames it was given -- written once the client has acknowledged our SETTINGS, so the call
+// reads them rather than the connection setup -- and finally a read loop that keeps the
+// client's acknowledgements and credit from backing up until the client hangs up.
+class ScriptedServer {
+public:
+    explicit ScriptedServer(std::vector<std::string> frames) : frames_(std::move(frames)) {
+        auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
+        if (!listener.has_value()) {
+            return;
+        }
+        listener_ = std::move(listener.value());
+        const auto port = tinyrpc::bound_port(listener_.get());
+        if (!port.has_value()) {
+            return;
+        }
+        port_ = port.value();
+        thread_ = std::thread([this] { serve(); });
+    }
+
+    ~ScriptedServer() {
+        stopping_ = true;
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    ScriptedServer(const ScriptedServer&) = delete;
+    ScriptedServer& operator=(const ScriptedServer&) = delete;
+
+    std::uint16_t port() const noexcept { return port_; }
+
+private:
+    static bool wait_ready(tinyrpc::NativeSocket fd, bool write, int timeout_ms) {
+        tinyrpc::test::PollFd pending{};
+        pending.fd = fd;
+        pending.events = static_cast<short>(write ? POLLOUT : POLLIN);
+        return tinyrpc::test::poll(&pending, 1, timeout_ms) > 0;
+    }
+
+    static bool write_all(tinyrpc::NativeSocket fd, std::string_view bytes) {
+        std::size_t offset = 0;
+        while (offset < bytes.size()) {
+            const ssize_t sent = tinyrpc::test::send_bytes(
+                fd, bytes.data() + offset, bytes.size() - offset, tinyrpc::SEND_NO_SIGNAL_FLAGS);
+            if (sent > 0) {
+                offset += static_cast<std::size_t>(sent);
+                continue;
+            }
+            if (sent < 0 && errno == EINTR) {
+                continue;
+            }
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                wait_ready(fd, true, 2000)) {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    // Reads whatever has arrived; false means the client hung up or nothing came in time.
+    bool read_once(tinyrpc::NativeSocket fd, int timeout_ms) {
+        if (!wait_ready(fd, false, timeout_ms)) {
+            return false;
+        }
+        std::uint8_t chunk[4096];
+        const std::ptrdiff_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk));
+        return received > 0;
+    }
+
+    // Reads past the client's preface until it has acknowledged our SETTINGS, which it does
+    // only once its connection setup has read ours. A frame written before that would be read
+    // by the setup rather than by the call.
+    static bool wait_for_settings_ack(tinyrpc::NativeSocket fd) {
+        std::string bytes;
+        const std::size_t preface = tinyrpc::http2::internal::CLIENT_PREFACE.size();
+        const std::size_t header_size = tinyrpc::http2::internal::FRAME_HEADER_SIZE;
+        for (;;) {
+            const BufferView view(bytes);
+            std::size_t offset = preface;
+            while (offset + header_size <= view.size()) {
+                const auto header = tinyrpc::http2::internal::parse_frame_header(view.drop(offset));
+                if (!header.has_value()) {
+                    return false;
+                }
+                const std::size_t total = header_size + header.value().length;
+                if (offset + total > view.size()) {
+                    break;
+                }
+                if (header.value().type == FrameType::Settings &&
+                    tinyrpc::http2::internal::has_flag(header.value(), FLAG_ACK)) {
+                    return true;
+                }
+                offset += total;
+            }
+            if (!wait_ready(fd, false, 2000)) {
+                return false;
+            }
+            std::uint8_t chunk[4096];
+            const std::ptrdiff_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk));
+            if (received <= 0) {
+                return false;
+            }
+            bytes.append(reinterpret_cast<const char*>(chunk), static_cast<std::size_t>(received));
+        }
+    }
+
+    void serve() {
+        // The listener is non blocking like every socket in this tree, so a connection
+        // that has not arrived yet is waited for rather than reported as a failure.
+        if (!wait_ready(listener_.get(), false, 2000)) {
+            return;
+        }
+        auto peer = tinyrpc::accept_connection(listener_.get());
+        if (!peer.has_value()) {
+            return;
+        }
+        const tinyrpc::NativeSocket fd = peer->get();
+        if (!write_all(fd, tinyrpc::http2::internal::make_settings_frame({}, 0)) ||
+            !wait_for_settings_ack(fd)) {
+            return;
+        }
+        for (const std::string& frame : frames_) {
+            if (!write_all(fd, frame)) {
+                return;
+            }
+        }
+        while (!stopping_ && read_once(fd, 100)) {
+        }
+    }
+
+    tinyrpc::FdGuard listener_;
+    std::vector<std::string> frames_;
+    std::thread thread_;
+    std::atomic<bool> stopping_{false};
+    std::uint16_t port_ = 0;
+};
 
 class ClientTest : public ::testing::Test {
 protected:
@@ -106,6 +270,23 @@ TEST_F(ClientTest, ReportsAnUnknownMethodAsUnimplemented) {
     const auto result = client.unary("/echo/Missing", BufferView(std::string_view("x")));
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result.value().status, GrpcStatus::Unimplemented);
+}
+
+// The server percent-encodes `grpc-message` on the wire and the client decodes it again, so
+// a caller reads the text the handler wrote.
+TEST_F(ClientTest, DecodesTheStatusMessageTheServerPercentEncodes) {
+    server_->route("/echo/Encoded", [](const GrpcRequest&) {
+        GrpcReply reply;
+        reply.status = GrpcStatus::InvalidArgument;
+        reply.status_message = std::string("two\nlines 100% \xC3\xA9");
+        return reply;
+    });
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", port()).has_value());
+    const auto result = client.unary("/echo/Encoded", BufferView(std::string_view("x")));
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(result.value().status, GrpcStatus::InvalidArgument);
+    EXPECT_EQ(result.value().status_message, std::string("two\nlines 100% \xC3\xA9"));
 }
 
 // Larger than the 64 KiB a stream starts with, in both directions: the request has to wait for
@@ -241,6 +422,170 @@ TEST(GrpcBridgeTest, CarriesTheBearerTokenIntoTheInterceptorChain) {
     const tinyrpc::http2::GrpcReply reply = bridge.call(request);
     EXPECT_EQ(reply.status, GrpcStatus::Ok);
     EXPECT_EQ(reply.message, "x");
+}
+
+// From here down: the frames a gRPC server may legally send that the server in this tree
+// does not, read by the client through a scripted peer.
+
+TEST(Http2ClientWireTest, ReassemblesAResponseHeaderBlockSplitAcrossContinuationFrames) {
+    const std::string block = response_head_block();
+    const std::size_t third = block.size() / 3U;
+    std::vector<std::string> frames;
+    frames.push_back(
+        frame_bytes(FrameType::Headers, 0, 1, std::string_view(block).substr(0, third)));
+    frames.push_back(
+        frame_bytes(FrameType::Continuation, 0, 1, std::string_view(block).substr(third, third)));
+    frames.push_back(frame_bytes(FrameType::Continuation, FLAG_END_HEADERS, 1,
+                                 std::string_view(block).substr(2U * third)));
+    frames.push_back(frame_bytes(
+        FrameType::Data, FLAG_END_STREAM, 1,
+        tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("reassembled")))));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(result.value().status, GrpcStatus::Ok);
+    EXPECT_EQ(result.value().message, "reassembled");
+}
+
+// RFC 9113 section 6.2: a CONTINUATION frame belongs to the stream that opened the block.
+TEST(Http2ClientWireTest, RefusesAContinuationThatBelongsToAnotherStream) {
+    const std::string block = response_head_block();
+    const std::size_t half = block.size() / 2U;
+    std::vector<std::string> frames;
+    frames.push_back(
+        frame_bytes(FrameType::Headers, 0, 1, std::string_view(block).substr(0, half)));
+    frames.push_back(frame_bytes(FrameType::Continuation, FLAG_END_HEADERS, 3,
+                                 std::string_view(block).substr(half)));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
+}
+
+// RFC 9113 section 6.2: nothing but CONTINUATION may arrive inside an open header block.
+TEST(Http2ClientWireTest, RefusesAFrameInsideAnOpenHeaderBlock) {
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, 0, 1, response_head_block()));
+    frames.push_back(
+        frame_bytes(FrameType::Data, FLAG_END_STREAM, 1,
+                    tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("early")))));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
+}
+
+// The per block bound the server holds a request to is kept on a reply as well.
+TEST(Http2ClientWireTest, RefusesAResponseHeaderBlockSplitIntoTooManyFragments) {
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, 0, 1, response_head_block()));
+    for (std::size_t count = 1U; count < tinyrpc::HTTP2_MAX_CONTINUATION_COUNT; ++count) {
+        frames.push_back(frame_bytes(FrameType::Continuation, 0, 1, ""));
+    }
+    // The fragment past the bound ends the block; it is the one that is refused.
+    frames.push_back(frame_bytes(FrameType::Continuation, FLAG_END_HEADERS, 1, ""));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
+}
+
+// A Trailers-Only reply whose message was percent-encoded, including an escape that is not
+// one and a percent sign with nothing after it.
+TEST(Http2ClientWireTest, DecodesAPercentEncodedStatusMessage) {
+    tinyrpc::http2::internal::HpackEncoder encoder;
+    const std::string block = encoder.encode({{":status", "200"},
+                                              {"content-type", "application/grpc"},
+                                              {"grpc-status", "3"},
+                                              {"grpc-message", "bad%0Aline%01 %25 %G1"}});
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(result.value().status, GrpcStatus::InvalidArgument);
+    EXPECT_EQ(result.value().status_message, std::string("bad\nline\x01 % %G1"));
+}
+
+// RFC 9113 section 6.1: a DATA frame may be padded, and the padding is not message bytes.
+TEST(Http2ClientWireTest, StripsPaddingFromAReplyBody) {
+    std::string payload;
+    payload.push_back(static_cast<char>(4));
+    payload += tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("padded")));
+    payload.append(4U, '\0');
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
+    frames.push_back(frame_bytes(FrameType::Data, FLAG_PADDED | FLAG_END_STREAM, 1, payload));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(result.value().status, GrpcStatus::Ok);
+    EXPECT_EQ(result.value().message, "padded");
+}
+
+// A padding length longer than its frame is a malformed frame, as it is on the server.
+TEST(Http2ClientWireTest, RefusesAPaddingLengthLongerThanItsFrame) {
+    std::string payload;
+    payload.push_back(static_cast<char>(9));
+    payload += tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("x")));
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
+    frames.push_back(frame_bytes(FrameType::Data, FLAG_PADDED | FLAG_END_STREAM, 1, payload));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_MALFORMED_FRAME);
+}
+
+// A window may not grow past 2^31-1; the connection starts at 65535, so the largest legal
+// increment is the one that would push it over.
+TEST(Http2ClientWireTest, RefusesAWindowUpdateThatWouldOverflowTheSendWindow) {
+    std::vector<std::string> frames;
+    frames.push_back(tinyrpc::http2::internal::make_window_update(0, 0x7FFFFFFFU));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_STREAM_ERROR);
+}
+
+// RFC 9113 section 6.1: DATA on the connection itself is a protocol error, and this client
+// never opens a stream other than the one carrying the call.
+TEST(Http2ClientWireTest, RefusesDataOnAStreamTheClientDidNotOpen) {
+    std::vector<std::string> frames;
+    frames.push_back(
+        frame_bytes(FrameType::Data, FLAG_END_STREAM, 0,
+                    tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("stray")))));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
 }
 
 }  // namespace

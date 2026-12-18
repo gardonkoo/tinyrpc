@@ -487,9 +487,17 @@ Flow control is respected in both directions. Every DATA frame the endpoint
 consumes returns its window on the stream and on the connection, so a body
 larger than the 64 KiB a peer starts with still arrives; a reply larger than
 the peer's window is held per stream and released by WINDOW_UPDATE, chunked to
-the peer's `SETTINGS_MAX_FRAME_SIZE`. A header list is bounded by
-`HTTP2_MAX_HEADER_LIST_SIZE` after decoding rather than before -- the peer
-picks the compression ratio, so only the expanded size means anything.
+the peer's `SETTINGS_MAX_FRAME_SIZE`. The windows are enforced on the way in
+as well: DATA that runs past the connection's receive window or a stream's
+closes the connection with `GOAWAY(FLOW_CONTROL_ERROR)`, every WINDOW_UPDATE
+is checked before it is added so neither window can be pushed past 2^31-1,
+and a `SETTINGS_INITIAL_WINDOW_SIZE` change reaches every open stream as a
+checked delta. Both windows start at 65535 bytes and can be changed:
+`Options::initial_stream_window_size` is advertised as
+`SETTINGS_INITIAL_WINDOW_SIZE`, and `Options::connection_window_size` sets the
+connection's window, which SETTINGS has no field for. A header list is bounded by `HTTP2_MAX_HEADER_LIST_SIZE` after
+decoding rather than before -- the peer picks the compression ratio, so only
+the expanded size means anything.
 
 Two budgets, not one. `HTTP2_MAX_STREAM_BODY_SIZE` (6 MiB) is what one stream
 may accumulate in total; `GRPC_MAX_MESSAGE_SIZE` (4 MiB) is what one message may
@@ -504,15 +512,40 @@ total body passes its budget is reset with `ENHANCE_YOUR_CALM`; a declared
 message past `GRPC_MAX_MESSAGE_SIZE` is answered Trailers-Only with
 `RESOURCE_EXHAUSTED`, and the handler never runs.
 
-The frames are held to RFC 7540 rather than to what a cooperative peer sends.
+A third budget counts frames rather than bytes, because a PING, a SETTINGS,
+an empty DATA or a PRIORITY costs more to answer than it costs to send
+(RFC 9113 section 10.5). PING, SETTINGS, zero length frames, CONTINUATION and
+PRIORITY are each counted per connection over a rolling window
+(`HTTP2_FRAME_BUDGET_WINDOW_MS`, 60 seconds; `Options::frame_budget_window_ms`
+moves it), and a peer that spends any one of them is closed with
+`GOAWAY(ENHANCE_YOUR_CALM)`. Acknowledgements are not counted, since a peer
+cannot choose whether to send them.
+
+The frames are held to RFC 9113 rather than to what a cooperative peer sends.
 Client stream ids must be odd and increase; a second HEADERS, a DATA or a
 WINDOW_UPDATE on an idle stream is `PROTOCOL_ERROR`; DATA after the peer's
 END_STREAM is a `STREAM_CLOSED` reset; and the request header list goes through
 `http2/headers.hpp`, which rejects a field name with an uppercase byte, a
 duplicate pseudo header, a pseudo header after a regular one, a connection
-specific header, and a `te` other than `trailers`. A malformed request is a
-protocol error rather than a `400`, because its sender is not a client that can
-read a status line.
+specific header, and a `te` other than `trailers`. `PADDED` is read only
+where the frame definitions allow it, on HEADERS and DATA; DATA padding is
+stripped before the bytes reach a body, and a padding length longer than its
+frame is malformed. A PING or SETTINGS that names a stream, and a PRIORITY
+that names itself, are refused as the frame definitions require. A malformed
+request is a protocol error rather than a `400`, because its sender is not a
+client that can read a status line.
+
+What the handler produces is checked as well. A unary body must be exactly one
+message -- shorter or longer than its five byte prefix declares is
+`INVALID_ARGUMENT`, and the handler never runs. A handler that throws is
+answered `INTERNAL` and counted in `error_count()`; the connection stays
+usable, since the failure was the handler's and not the peer's. Reply
+metadata that is not a valid header field -- an invalid name, a pseudo header,
+a connection specific field, one of the endpoint's own `content-type`,
+`content-length`, `grpc-encoding`, `grpc-status` or `grpc-message`, or an
+invalid value -- is dropped and counted rather than put on the wire, and
+`grpc-message` is percent-encoded as the gRPC wire format asks, bounded to 128
+bytes of encoded text.
 
 A connection that neither side says anything on for `Options::idle_timeout_ms`
 (60 seconds by default, zero to keep it open) is closed. The endpoint sweeps its
@@ -606,7 +639,10 @@ It exchanges the preface and SETTINGS itself, splits a request body to
 `min(stream window, connection window, peer max frame size)` and waits for
 WINDOW_UPDATE when a window is empty, returns the window for every DATA frame it
 consumes, and reads `grpc-status` / `grpc-message` from the trailers or from a
-Trailers-Only reply alike. `use_tls(context)` puts it behind a handshake and
+Trailers-Only reply alike. A response header block split across CONTINUATION frames is
+reassembled before it is decoded, DATA padding is stripped from the reply body, and
+`grpc-message` is decoded from its percent encoding, so the client reads what a gRPC
+server sends the way grpc-go would. `use_tls(context)` puts it behind a handshake and
 `negotiated_protocol()` says what ALPN agreed on. Two limits are deliberate:
 calls are made one at a time rather than multiplexed onto the connection, and
 there is no streaming -- both are the server side's gaps as well, and a client

@@ -279,5 +279,51 @@ TEST(Http2HpackTest, RefusesAnIntegerTooLongToBeAValue) {
     ASSERT_FALSE(decoded.has_value());
     EXPECT_EQ(decoded.error(), ErrorCode::HTTP2_COMPRESSION_ERROR);
 }
+TEST(Http2HpackTest, DecodesTheUserAgentGrpcGoSendsOnItsFirstRequest) {
+    // grpc-go 1.61 (behind grpcurl 1.9.3) indexes `user-agent` -- static table entry 58 --
+    // so the field starts with 0x7a: literal with incremental indexing, six bit name index
+    // 58. Classifying that byte by bit 5 alone reads it as a resize to 26 and the remainder
+    // of the block desynchronises, which is the GOAWAY COMPRESSION_ERROR grpcurl reports.
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
+    const Fields fields = decode_ok(decoder, hex("7a0e677270632d676f2f312e36312e30"));
+    ASSERT_EQ(fields.size(), 1U);
+    EXPECT_EQ(fields[0].first, "user-agent");
+    EXPECT_EQ(fields[0].second, "grpc-go/1.61.0");
+    EXPECT_EQ(decoder.max_table_size(), 4096U) << "the field must not resize the table";
+    EXPECT_EQ(decoder.table_entry_count(), 1U) << "incremental indexing still adds the entry";
+}
+
+TEST(Http2HpackTest, DecodesALiteralWithoutIndexingWhenTheNameIndexExceedsThirtyOne) {
+    // The four bit prefix carries at most fifteen, so index 58 spills into one continuation
+    // byte (0x2b = 43, and 15 + 43 = 58) before the value string starts.
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
+    const Fields fields = decode_ok(decoder, hex("0f2b0e677270632d676f2f312e36312e30"));
+    ASSERT_EQ(fields.size(), 1U);
+    EXPECT_EQ(fields[0].first, "user-agent");
+    EXPECT_EQ(fields[0].second, "grpc-go/1.61.0");
+    EXPECT_EQ(decoder.table_entry_count(), 0U) << "no indexing means no dynamic entry";
+}
+
+TEST(Http2HpackTest, DecodesALiteralThatMustNeverBeIndexedAboveThirtyOne) {
+    // Same name index as the previous case, but with the never indexed prefix: a proxy that
+    // forwards an authorization header this way must not see it land in the dynamic table.
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
+    const Fields fields = decode_ok(decoder, hex("1f2b0e677270632d676f2f312e36312e30"));
+    ASSERT_EQ(fields.size(), 1U);
+    EXPECT_EQ(fields[0].first, "user-agent");
+    EXPECT_EQ(fields[0].second, "grpc-go/1.61.0");
+    EXPECT_EQ(decoder.table_entry_count(), 0U);
+}
+
+TEST(Http2HpackTest, StillReadsTheDynamicTableSizeUpdatePrefix) {
+    // 0x20 is the size update prefix: 0x3f 0x45 encodes 31 + 69 = 100. The indexed field
+    // that follows it proves the decoder consumed exactly the two update bytes.
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
+    const Fields fields = decode_ok(decoder, hex("3f45ba"));
+    ASSERT_EQ(fields.size(), 1U);
+    EXPECT_EQ(fields[0].first, "user-agent");
+    EXPECT_TRUE(fields[0].second.empty());
+    EXPECT_EQ(decoder.max_table_size(), 100U);
+}
 
 }  // namespace

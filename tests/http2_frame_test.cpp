@@ -17,6 +17,7 @@ using tinyrpc::BufferView;
 using tinyrpc::ErrorCode;
 using tinyrpc::http2::Setting;
 using ::tinyrpc::http2::internal::apply_settings;
+using ::tinyrpc::http2::internal::data_payload;
 using ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
 using ::tinyrpc::http2::internal::DEFAULT_MAX_FRAME_SIZE;
 using ::tinyrpc::http2::internal::FLAG_ACK;
@@ -41,6 +42,7 @@ using ::tinyrpc::http2::internal::make_settings_frame;
 using ::tinyrpc::http2::internal::make_window_update;
 using ::tinyrpc::http2::internal::parse_frame_header;
 using ::tinyrpc::http2::internal::parse_goaway;
+using ::tinyrpc::http2::internal::parse_priority_fields;
 using ::tinyrpc::http2::internal::parse_rst_stream;
 using ::tinyrpc::http2::internal::parse_settings;
 using ::tinyrpc::http2::internal::parse_window_update;
@@ -144,6 +146,23 @@ TEST(Http2FrameTest, ServerSettingsAreFiveEntriesAPeerCanRead) {
     }
     EXPECT_EQ(push, 0U) << "server push is never used by gRPC and must be refused";
     EXPECT_EQ(max_frame, ::tinyrpc::http2::internal::DEFAULT_MAX_FRAME_SIZE);
+}
+
+TEST(Http2FrameTest, ServerSettingsAdvertiseAConfiguredInitialWindow) {
+    const std::string frame = ::tinyrpc::http2::internal::make_server_settings_frame(4096U);
+    const auto header = ::tinyrpc::http2::internal::parse_frame_header(BufferView(frame));
+    ASSERT_TRUE(header.has_value());
+    EXPECT_EQ(header.value().type, ::tinyrpc::http2::internal::FrameType::Settings);
+    const auto settings = ::tinyrpc::http2::internal::parse_settings(BufferView(payload_of(frame)));
+    ASSERT_TRUE(settings.has_value());
+    ASSERT_EQ(settings.value().size(), 6U) << "the five always sent plus the configured window";
+    std::uint32_t initial_window = 0;
+    for (const Setting& setting : settings.value()) {
+        if (setting.id == ::tinyrpc::http2::internal::SETTING_INITIAL_WINDOW_SIZE) {
+            initial_window = setting.value;
+        }
+    }
+    EXPECT_EQ(initial_window, 4096U);
 }
 
 TEST(Http2FrameTest, SettingsAckIsEmpty) {
@@ -364,6 +383,124 @@ TEST(Http2FrameTest, AContinuationFragmentKeepsPriorityBytesAgain) {
         ::tinyrpc::http2::internal::header_fragment(header.value(), BufferView(payload_of(frame)));
     ASSERT_TRUE(fragment.has_value());
     EXPECT_EQ(fragment.value().bytes.as_string_view(), "abcde");
+}
+
+TEST(Http2FrameTest, AContinuationFragmentIgnoresThePaddedFlag) {
+    // PADDED is defined for HEADERS and DATA only (RFC 9113 section 6.10). On a
+    // CONTINUATION the bit is an undefined flag, which section 4.1 says to ignore; reading
+    // the first byte as a padding length would eat HPACK bytes.
+    std::string frame;
+    ::tinyrpc::http2::internal::append_frame(
+        frame, ::tinyrpc::http2::internal::FrameType::Continuation,
+        ::tinyrpc::http2::internal::FLAG_END_HEADERS | ::tinyrpc::http2::internal::FLAG_PADDED, 1,
+        std::string("\x02"
+                    "abc",
+                    4));
+    const auto header = ::tinyrpc::http2::internal::parse_frame_header(BufferView(frame));
+    ASSERT_TRUE(header.has_value());
+    const auto fragment =
+        ::tinyrpc::http2::internal::header_fragment(header.value(), BufferView(payload_of(frame)));
+    ASSERT_TRUE(fragment.has_value());
+    EXPECT_EQ(fragment.value().bytes.size(), 4U);
+    EXPECT_EQ(fragment.value().bytes.data()[0], 0x02U);
+    EXPECT_EQ(fragment.value().bytes.subview(1).as_string_view(), "abc");
+    EXPECT_FALSE(fragment.value().has_priority);
+}
+
+TEST(Http2FrameTest, ADataFragmentLosesItsPadding) {
+    std::string frame;
+    // One padding length byte, four bytes of body, three bytes of padding.
+    ::tinyrpc::http2::internal::append_frame(frame, ::tinyrpc::http2::internal::FrameType::Data,
+                                             ::tinyrpc::http2::internal::FLAG_PADDED, 1,
+                                             std::string("\x03"
+                                                         "abcd"
+                                                         "\0\0\0",
+                                                         8));
+    const auto header = ::tinyrpc::http2::internal::parse_frame_header(BufferView(frame));
+    ASSERT_TRUE(header.has_value());
+    const auto payload =
+        ::tinyrpc::http2::internal::data_payload(header.value(), BufferView(payload_of(frame)));
+    ASSERT_TRUE(payload.has_value());
+    EXPECT_EQ(payload.value().data.as_string_view(), "abcd");
+}
+
+TEST(Http2FrameTest, ADataFragmentKeepsEveryByteWhenTheFlagIsClear) {
+    // Without PADDED the first byte is body, whatever its value.
+    std::string frame;
+    ::tinyrpc::http2::internal::append_frame(frame, ::tinyrpc::http2::internal::FrameType::Data, 0,
+                                             1,
+                                             std::string("\x03"
+                                                         "abcd",
+                                                         5));
+    const auto header = ::tinyrpc::http2::internal::parse_frame_header(BufferView(frame));
+    ASSERT_TRUE(header.has_value());
+    const auto payload =
+        ::tinyrpc::http2::internal::data_payload(header.value(), BufferView(payload_of(frame)));
+    ASSERT_TRUE(payload.has_value());
+    EXPECT_EQ(payload.value().data.size(), 5U);
+    EXPECT_EQ(payload.value().data.data()[0], 0x03U);
+}
+
+TEST(Http2FrameTest, ADataFragmentRefusesPaddingLongerThanTheFrame) {
+    std::string frame;
+    // The padding length byte says nine, with three bytes left behind it.
+    ::tinyrpc::http2::internal::append_frame(frame, ::tinyrpc::http2::internal::FrameType::Data,
+                                             ::tinyrpc::http2::internal::FLAG_PADDED, 1,
+                                             std::string("\x09"
+                                                         "abc",
+                                                         4));
+    const auto header = ::tinyrpc::http2::internal::parse_frame_header(BufferView(frame));
+    ASSERT_TRUE(header.has_value());
+    const auto payload =
+        ::tinyrpc::http2::internal::data_payload(header.value(), BufferView(payload_of(frame)));
+    ASSERT_FALSE(payload.has_value());
+    EXPECT_EQ(payload.error(), ErrorCode::HTTP2_MALFORMED_FRAME);
+}
+
+TEST(Http2FrameTest, APriorityBlockCarriesItsDependencyExclusiveBitAndWeight) {
+    // Exclusive set, dependency on stream 2, weight 17.
+    const std::string exclusive("\x80\x00\x00\x02\x11", 5);
+    const auto fields = ::tinyrpc::http2::internal::parse_priority_fields(BufferView(exclusive));
+    ASSERT_TRUE(fields.has_value());
+    EXPECT_TRUE(fields.value().exclusive);
+    EXPECT_EQ(fields.value().stream_dependency, 2U);
+    EXPECT_EQ(fields.value().weight, 0x11U);
+
+    // No exclusive bit, dependency on stream 1, and the high bit of the dependency is the
+    // exclusive flag rather than part of the identifier.
+    const std::string plain("\x00\x00\x00\x01\x00", 5);
+    const auto unflagged = ::tinyrpc::http2::internal::parse_priority_fields(BufferView(plain));
+    ASSERT_TRUE(unflagged.has_value());
+    EXPECT_FALSE(unflagged.value().exclusive);
+    EXPECT_EQ(unflagged.value().stream_dependency, 1U);
+    EXPECT_EQ(unflagged.value().weight, 0U);
+
+    const std::string short_block("\x00\x00\x00\x01", 4);
+    EXPECT_FALSE(
+        ::tinyrpc::http2::internal::parse_priority_fields(BufferView(short_block)).has_value());
+}
+
+TEST(Http2FrameTest, AHeadersFragmentReportsThePriorityBlockItRemoved) {
+    // Pad length byte, five priority bytes, the block, then the padding.
+    std::string frame;
+    ::tinyrpc::http2::internal::append_frame(
+        frame, ::tinyrpc::http2::internal::FrameType::Headers,
+        ::tinyrpc::http2::internal::FLAG_PADDED | ::tinyrpc::http2::internal::FLAG_PRIORITY, 1,
+        std::string("\x01"
+                    "\x00\x00\x00\x05\x10"
+                    "abc"
+                    "\0",
+                    10));
+    const auto header = ::tinyrpc::http2::internal::parse_frame_header(BufferView(frame));
+    ASSERT_TRUE(header.has_value());
+    const auto fragment =
+        ::tinyrpc::http2::internal::header_fragment(header.value(), BufferView(payload_of(frame)));
+    ASSERT_TRUE(fragment.has_value());
+    EXPECT_TRUE(fragment.value().has_priority);
+    EXPECT_FALSE(fragment.value().priority.exclusive);
+    EXPECT_EQ(fragment.value().priority.stream_dependency, 5U);
+    EXPECT_EQ(fragment.value().priority.weight, 0x10U);
+    EXPECT_EQ(fragment.value().bytes.as_string_view(), "abc");
 }
 
 }  // namespace
