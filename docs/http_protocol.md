@@ -418,8 +418,9 @@ rewrite; a server must not automatically turn non-redirect statuses into redirec
   DATA body. Malformed message prefix/length or missing `grpc-status` is a gRPC protocol
   error (`INTERNAL`/`INVALID_ARGUMENT`), not success.
 - Status mapping uses `grpc_status_from_error` in `include/tinyrpc/http2/grpc.hpp` and
-  preserves the gRPC numeric vocabulary; `grpc-message` is percent-encoded/sanitized and
-  bounded. `grpc-timeout` (units `H`, `M`, `S`, `m`, `u`, `n`) sets the call deadline;
+  preserves the gRPC numeric vocabulary; `grpc-message` is percent-encoded as the gRPC
+  wire format asks and bounded to 128 bytes of encoded text. `grpc-timeout` (units `H`,
+  `M`, `S`, `m`, `u`, `n`) sets the call deadline;
   timeout -> `DEADLINE_EXCEEDED`, stream reset/cancel -> `CANCELLED`, auth failures ->
   `UNAUTHENTICATED`/`PERMISSION_DENIED`, resource limits -> `RESOURCE_EXHAUSTED`.
 - Metadata maps to HTTP/2 regular headers (lowercase names); `authorization: Bearer`
@@ -542,8 +543,14 @@ document; it is not a compatibility promise for future behavior.
   `rpc/grpc_bridge.hpp`): implements HTTP/2 framing, HPACK, SETTINGS, flow control,
   GOAWAY/RST_STREAM, h2c preface, and a gRPC unary endpoint/bridge over HTTP/2;
   `GrpcBridge` maps `/package.Service/Method`, auth bearer metadata and errors to gRPC
-  status and rejects async/streaming service methods as `UNIMPLEMENTED`. The HTTP/2
-  server's contract is gRPC-oriented (`GrpcRequest`/`GrpcReply`); it is not yet a generic
+  status and rejects async/streaming service methods as `UNIMPLEMENTED`. Both ends enforce
+  their receive windows with checked arithmetic and validate frame flags, padding and
+  priority per RFC 9113; the server budgets the frames that cost more to answer than to
+  send (section 10.5), catches handler exceptions at the dispatch boundary, requires a
+  unary body to be exactly one message and validates reply metadata; the client
+  reassembles a response header block split across CONTINUATION frames, strips DATA padding
+  and decodes `grpc-message`. The HTTP/2 server's contract is gRPC-oriented
+  (`GrpcRequest`/`GrpcReply`); it is not yet a generic
   HTTP/2 application server with arbitrary method/body routes. `ProtocolMux` provides
   ALPN/preface selection between HTTP/1.x and HTTP/2 on one listener; HTTP/1.1 `Upgrade:
   h2c` is not implemented.
