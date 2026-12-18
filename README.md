@@ -10,9 +10,9 @@ moved.
 
 ## Quick start
 
-Build and install the library. Payload compression is enabled by default and
-TLS is off by default; pass `-DTINYRPC_ENABLE_COMPRESSION=OFF` for a core-only
-build or `-DTINYRPC_ENABLE_TLS=ON` to build the TLS backends:
+Build and install the library. Payload compression and TLS are enabled by default;
+pass `-DTINYRPC_ENABLE_COMPRESSION=OFF` or `-DTINYRPC_ENABLE_TLS=OFF` to drop a
+component, or both to get a core-only build:
 
 ```bash
 cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_TESTS=OFF
@@ -23,12 +23,11 @@ cmake --install build/release --prefix "$HOME/.local"
 `cmake --install` writes `share/doc/tinyrpc/LICENSE` and
 `share/doc/tinyrpc/THIRD_PARTY_NOTICES.md` alongside the headers, archive and
 CMake package files. Installed consumers include only the public umbrella header
-`<tinyrpc/tinyrpc.hpp>`. On Windows/Cygwin the core builds with the optional features
-disabled (`-DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF`); the single
-platform/feature support table lives in `cmake/support_matrix.json`. Its booleans are
-independent capabilities, not fixed build presets: Linux, Darwin and FreeBSD accept every
-combination of compression and TLS on/off, the BSD/Solaris/AIX rows accept compression
-only or both optional features off, and Windows/Cygwin are core-only (both off).
+`<tinyrpc/tinyrpc.hpp>`. The single platform/feature support table lives in
+`cmake/support_matrix.json`: Linux, Darwin, FreeBSD, NetBSD, OpenBSD, DragonFly,
+SunOS, AIX, Windows and Cygwin all declare core, compression and TLS support. The
+feature switches stay independent, so every combination of compression and TLS on/off
+is buildable on those platforms.
 
 Point a separate project at that prefix. `CMakeLists.txt`:
 
@@ -175,8 +174,9 @@ Notes:
   `FetchContent`. If `github.com` is blocked, configure with
   `-DTINYRPC_DEPS_USE_MIRROR=ON` to fetch through the gitcode mirrors instead.
 - `TINYRPC_DEPS_USE_SYSTEM=ON` resolves zlib, zstd, lz4, OpenSSL and mbedTLS from the
-  environment instead of fetching pinned sources; this is the shape used by distro
-  packages, the Conan recipe and the vcpkg overlay port.
+  environment instead of fetching pinned sources; this is the whole-package packager
+  shape used by distro packages and the vcpkg overlay port. The Conan recipe builds and
+  bundles the pinned sources by default.
 - honggfuzz is the fuzz engine and is never linked by the library, tests or a consumer:
   `scripts/fuzz.sh` expects honggfuzz with its `hfuzz_cc` wrappers on `PATH`. CI builds
   tag `2.6` from source (it needs `libunwind-dev` and `binutils-dev`).
@@ -1925,9 +1925,9 @@ The RPC path takes the same factory rather than a context, so the channel keeps
 knowing nothing about certificates: `RpcChannel::set_transport_factory` on the
 client and `ConnectionManager::Options::transport_factory` on the server both
 accept `tinyrpc::tls::make_transport_factory(context)`. Server and client TLS are
-the same code path, and `TINYRPC_ENABLE_TLS` (off by default) with
-`TINYRPC_TLS_BACKENDS` = `both | openssl | mbedtls` decides which adapters are
-linked.
+the same code path. `TINYRPC_ENABLE_TLS` is on by default and builds both the
+OpenSSL and mbedTLS adapters; `TINYRPC_TLS_PROVIDER` selects the runtime provider
+(`openssl` by default) instead of a build-time backend switch.
 
 ```cpp
 tinyrpc::net::ConnectionManager::Options connections;
@@ -2108,10 +2108,10 @@ parser. That is the whole seam -- the mux reads four bytes, hands them back to
 whichever server owns the connection, and gets out of the way.
 
 ALPN had to become visible first. `tls::Session::negotiated_alpn()` reports what
-the handshake agreed on, `Transport::negotiated_protocol()` reports it for a
-connection, and the TLS ABI moved to version 2 to carry it: a descriptor that
-says `TINYRPC_TLS_ABI_VERSION == 1` leaves the new pointer null, so an older
-provider keeps loading (`TINYRPC_TLS_ABI_VERSION_MIN` is still 1).
+the handshake agreed on and `Transport::negotiated_protocol()` reports it for a
+connection. The unreleased TLS provider ABI remains a single-schema version 1
+with `negotiated_alpn` included; the loader requires exact `abi_version`
+equality and has no legacy descriptor fallback.
 
 ### A gRPC client
 
@@ -2255,12 +2255,12 @@ Two caveats worth knowing:
 - Transport seam and TLS (`include/tinyrpc/net/transport.hpp`,
   `include/tinyrpc/net/tls`): `Connection` reads and writes through one
   `Transport`, so a plain socket and a TLS session differ only in the factory;
-  `TINYRPC_ENABLE_TLS` (off by default) with `TINYRPC_TLS_BACKENDS` =
-  `both | openssl | mbedtls` links one adapter per provider through
-  `net/tls/provider_abi.h`, `verify_peer`, `require_client_certificate` and
-  `peer_identity()` are available, and `tls::make_transport_factory` serves the
-  RPC channel, the RPC server, the HTTP client and the admin plane. No header
-  outside `net/tls/` names either library.
+  `TINYRPC_ENABLE_TLS` (on by default; OFF links neither library) builds both the
+  OpenSSL and mbedTLS adapters through `net/tls/internal/provider_abi.h` and selects
+  one at runtime with `TINYRPC_TLS_PROVIDER`; `verify_peer`,
+  `require_client_certificate` and `peer_identity()` are available, and
+  `tls::make_transport_factory` serves the RPC channel, the RPC server, the HTTP
+  client and the admin plane. No header outside `net/tls/` names either library.
 - Timing wheel (`include/tinyrpc/timer/timer_wheel.hpp`): hashed wheel with an
   explicit millisecond clock, carry-over for delays spanning multiple rounds,
   full-round scan on large clock jumps, cancellation, callback driven
@@ -2442,14 +2442,14 @@ What an install contains, per configuration:
 
 | configure | exported targets | archives |
 | --- | --- | --- |
-| default | `tinyrpc::tinyrpc` | none |
-| `-DTINYRPC_ENABLE_COMPRESSION=ON` | `tinyrpc::compress` | `libtinyrpc_compress.a`, plus the zstd/zlib/lz4 statics in `lib/tinyrpc/vendor/` |
-| `-DTINYRPC_ENABLE_TLS=ON` | `tinyrpc::tls`, plus one archive per backend | `libtinyrpc_tls*.a`, `libssl.a`, `libcrypto.a`, `libmbed*.a` in `lib/tinyrpc/vendor/` |
+| default (`TINYRPC_ENABLE_COMPRESSION=ON`, `TINYRPC_ENABLE_TLS=ON`) | `tinyrpc::tinyrpc`, `tinyrpc::compress`, `tinyrpc::tls` | `libtinyrpc.a`, `libtinyrpc_compress.a`, `libtinyrpc_tls.a`, `libtinyrpc_tls_openssl.a`, `libtinyrpc_tls_mbedtls.a`, plus the third-party statics in `lib/tinyrpc/vendor/` |
+| `-DTINYRPC_ENABLE_COMPRESSION=OFF -DTINYRPC_ENABLE_TLS=OFF` | `tinyrpc::tinyrpc` | `libtinyrpc.a` |
+| `-DTINYRPC_HEADER_ONLY=ON` | INTERFACE `tinyrpc::tinyrpc` carrying `TINYRPC_HEADER_ONLY=1`; enabled components keep their own targets | no `libtinyrpc.a`; enabled component archives remain |
 
 Two details that make this a package rather than a directory of files. A component that was
 not configured is reported as not found: `find_package(tinyrpc COMPONENTS tls)` on a
-core-only install fails at configure time with the component's name in the message, instead
-of failing at link time with an unresolved symbol. And the third-party statics the
+build with TLS disabled fails at configure time with the component's name in the message,
+instead of failing at link time with an unresolved symbol. And the third-party statics the
 components were linked against travel with them, so a program that links a component needs
 nothing extra installed on the host — the same promise the header core makes.
 
@@ -2471,24 +2471,34 @@ versions the packaging system already chose. Nothing is vendored in that configu
 installed package config resolves those libraries with `find_dependency` in the consumer's
 build instead.
 
-The mbedTLS backend needs **3.x**: 2.x cannot negotiate TLS 1.3, so a system-dependency build
-asks for `mbedtls/build_info.h` — a 3.x file — and refuses 2.x at configure time with a message
-naming the requirement, instead of failing later on a missing include. Debian and Ubuntu still
-ship 2.28, where `-DTINYRPC_TLS_BACKENDS=openssl` is the build a distribution package wants.
+The TLS component always builds both adapters from the pinned sources; there is no
+per-backend build switch. The mbedTLS backend needs **3.x**: 2.x cannot negotiate TLS 1.3,
+so a system-dependency build asks for `mbedtls/build_info.h` — a 3.x file — and refuses 2.x
+at configure time with a message naming the requirement. Packagers whose system mbedTLS is
+still 2.x can supply mbedTLS 3.x for `TINYRPC_DEPS_USE_SYSTEM=ON` or disable the component
+with `-DTINYRPC_ENABLE_TLS=OFF`.
 
-**Conan** ([conanfile.py](conanfile.py)): the components are options, off by default.
-`conan create . -o "tinyrpc/*:compression=True" -o "tinyrpc/*:tls=True"` builds and packages
-the archives and exposes `tinyrpc::compress` / `tinyrpc::tls` as Conan components.
+**Conan** ([conanfile.py](conanfile.py)): `header-only` (default `False`),
+`compression` (default `True`) and `tls` (default `True`) form all eight delivery
+combinations. A header-only package ships the manifest headers and package metadata without
+`libtinyrpc.a` and exports an INTERFACE `tinyrpc::tinyrpc` target with
+`TINYRPC_HEADER_ONLY=1`; only a pure header-only package (`header-only=True`,
+`compression=False`, `tls=False`) clears compiler/build-type settings from `package_id()`.
+The recipe reads the shared support matrix and accepts all ten declared platforms,
+including the `Cygwin -> CYGWIN` mapping.
 
-**vcpkg**: [vcpkg/](vcpkg/README.md) carries an overlay port with `compression` and `tls`
-features, built against vcpkg's own zlib/zstd/lz4/openssl/mbedtls.
+**vcpkg**: [vcpkg/](vcpkg/README.md) carries an overlay port with `header-only`, `compression`
+and `tls` features for `linux | osx | freebsd | netbsd | openbsd | windows`. `compression`
+and `tls` are default features and `header-only` is opt-in; the port accepts all eight
+feature combinations and builds against vcpkg's own zlib/zstd/lz4/openssl/mbedtls.
 
 The gates for all of this install into a throwaway prefix and build a separate project
 against it, because a build inside the tree proves nothing about what leaves it:
-`scripts/check_package.sh` (core), `scripts/check_components.sh <build-dir>` (installed
-components, consumed by another project), `scripts/check_system_deps.sh` (the packager
-shape), `scripts/check_conan.sh` (Conan recipe) and `scripts/check_vcpkg.sh <vcpkg-root>`
-(the overlay port with both features).
+`scripts/check_package.sh` (compiled-core and header-only installs),
+`scripts/check_components.sh <build-dir>` (installed components, consumed by another
+project), `scripts/check_system_deps.sh` (the packager shape),
+`scripts/check_conan.sh` (all eight Conan combinations) and
+`scripts/check_vcpkg.sh <vcpkg-root>` (the overlay port's default and eight combinations).
 
 ## Versioning
 

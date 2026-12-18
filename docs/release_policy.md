@@ -83,8 +83,8 @@ Not covered:
 - The layout, paths, namespaces and symbols of internal headers under `internal/` or
   `detail/`, every symbol in `tinyrpc::internal` or `tinyrpc::detail`, and the internal
   C ABI in `include/tinyrpc/net/tls/internal/provider_abi.h`.
-- Third-party TLS backend extensions; TLS support is limited to the OpenSSL and mbedTLS
-  adapters selected by `TINYRPC_TLS_BACKENDS`.
+- Third-party TLS backend extensions; TLS support is limited to the bundled OpenSSL and
+  mbedTLS adapters, both built when `TINYRPC_ENABLE_TLS=ON` and selected at runtime.
 - Numbers in logs and in metric label values (label *keys* are covered).
 
 Compatibility is source-level, not a C++ binary ABI promise: rebuilding against matching
@@ -144,44 +144,52 @@ release they are using.
   recipe), `LICENSE` and `THIRD_PARTY_NOTICES.md` under `licenses/` (the CMake install
   also places both under `share/doc/tinyrpc/`), and the README and changelog. The core is
   `tinyrpc::tinyrpc`.
-- **Components.** `compression=True` and `tls=True` are options, off by default. With either
-  on, the package also carries that component's archive and the third-party statics it was
-  built against, and offers `tinyrpc::compress` / `tinyrpc::tls` as Conan components. The
-  package is self-contained either way: a Conan consumer of a component needs no
-  `conanfile.txt` entry for zlib, zstd, lz4, OpenSSL or mbedTLS.
+- **Options and components.** `header-only` (default `False`), `compression` (default
+  `True`) and `tls` (default `True`) form all eight delivery combinations. With
+  compression or TLS enabled, the package carries that component's archives and the
+  third-party statics they were built against, and offers `tinyrpc::compress` /
+  `tinyrpc::tls` as Conan components. The package is self-contained either way: a Conan
+  consumer of a component needs no `conanfile.txt` entry for zlib, zstd, lz4, OpenSSL or
+  mbedTLS.
+- **Header-only packages.** `header-only=True` ships the manifest headers, CMake config
+  files, `LICENSE` and `THIRD_PARTY_NOTICES.md` without `libtinyrpc.a`, and exports an
+  INTERFACE `tinyrpc::tinyrpc` target carrying `TINYRPC_HEADER_ONLY=1`. `package_id()`
+  clears compiler/build-type settings only for the pure header-only combination
+  (`header-only=True`, `compression=False`, `tls=False`); component archives keep their ABI
+  settings.
 - **Not packaged.** `idlc`, the tests, the benchmarks and the fuzz targets.
 - **Platform.** The supported matrix is declared once in
   [`cmake/support_matrix.json`](../cmake/support_matrix.json) and read by CMake,
-  `conanfile.py` and `scripts/check_packaging_metadata.sh`. The core supports Linux,
-  macOS/BSD, other POSIX systems and Windows/Cygwin; the optional compression and TLS
-  components are supported on the POSIX platforms listed there (Linux, macOS and FreeBSD
-  for TLS) and rejected with a clear configure-time error on Windows/Cygwin. Conan's
-  `validate()` rejects the same combinations rather than shipping a package whose
-  reactor cannot compile. The matrix booleans are independent capability flags rather than
-  fixed presets: every subset of the enabled optional features is a valid build.
+  `conanfile.py` and `scripts/check_packaging_metadata.sh`. All ten platforms — Linux,
+  Darwin, FreeBSD, NetBSD, OpenBSD, DragonFly, SunOS, AIX, Windows and CYGWIN — declare
+  `core=true`, `compression=true` and `tls=true`. Conan's `validate()` maps `Macos` to
+  `Darwin` and `Cygwin` to `CYGWIN` and supports every resulting combination, including
+  all eight feature combinations on Linux and Windows in CI.
 
-[vcpkg/](../vcpkg/README.md) carries an overlay port with the same two features, built
-against vcpkg's own zlib/zstd/lz4/openssl/mbedtls through `TINYRPC_DEPS_USE_SYSTEM=ON`.
-Its `vcpkg.json` supports the platforms where those features are declared supported
-(`linux | osx`), and `scripts/check_packaging_metadata.sh` keeps its version in step with
-`include/tinyrpc/version.hpp`. Its `vcpkg_install_copyright` call installs `LICENSE` and
-`THIRD_PARTY_NOTICES.md` together as `share/tinyrpc/copyright`, and the CMake install also
-places both under `share/doc/tinyrpc/`. It is an overlay rather than a registry entry
-because a registry portfile pins a release archive and its SHA512, and there is no tag to
-pin yet.
+[vcpkg/](../vcpkg/README.md) carries an overlay port with `header-only`, `compression` and
+`tls` features (all eight combinations), built against vcpkg's own
+zlib/zstd/lz4/openssl/mbedtls through `TINYRPC_DEPS_USE_SYSTEM=ON`. `compression` and
+`tls` are default features and `header-only` is opt-in. Its `vcpkg.json` supports
+`linux | osx | freebsd | netbsd | openbsd | windows`, and
+`scripts/check_packaging_metadata.sh` keeps its version and feature contract in step with
+`include/tinyrpc/version.hpp` and `cmake/support_matrix.json`. Its `vcpkg_install_copyright`
+call installs `LICENSE` and `THIRD_PARTY_NOTICES.md` together as
+`share/tinyrpc/copyright`, and the CMake install also places both under
+`share/doc/tinyrpc/`. It is an overlay rather than a registry entry because a registry
+portfile pins a release archive and its SHA512, and there is no tag to pin yet.
 
-`scripts/check_conan.sh` is what keeps this honest: it creates the package, then resolves
-it from a generated `conanfile.txt`, builds a consumer against `find_package(tinyrpc 0.9
-CONFIG)`, runs it, checks the installed layout and that the default package carries no
-archives, and consumes a copied package from a relocated path. It then creates a second
-package with `compression=True` and builds a consumer that asks for the component by
-name. `scripts/check_package.sh` covers the compiled-core and header-only `cmake --install`
+`scripts/check_conan.sh` is what keeps this honest: for every
+`header-only/compression/tls` combination it creates the package, resolves it from a
+generated `conanfile.txt`, builds a consumer against `find_package(tinyrpc 0.9 CONFIG)`,
+runs it, checks the installed layout (no `libtinyrpc.a` for header-only, no archives for a
+core-only package), and consumes a copied package from a relocated path.
+`scripts/check_package.sh` covers the compiled-core and header-only `cmake --install`
 shapes, the umbrella-only consumer, prefix relocation and the CPack archive;
 `scripts/check_components.sh` and `scripts/check_system_deps.sh` cover the two optional
-`cmake --install` shapes, while `scripts/check_vcpkg.sh` installs the overlay port with
-`compression` and `tls` enabled and builds the same separate component consumer against
-vcpkg's packages after moving the installed tree. CI runs all of them on the relevant
-tiers.
+`cmake --install` shapes, while `scripts/check_vcpkg.sh` installs the overlay port across
+the default features and all eight combinations and builds the same separate component
+consumer against vcpkg's packages after moving the installed tree. CI runs the full
+combination matrix on Linux and Windows and the relevant shapes on other tiers.
 
 **Not published.** The recipe lives in this repository; there is no Conan Center entry
 and no private remote. Consumers therefore `conan create` against the tag themselves, or
@@ -191,8 +199,8 @@ implied by the recipe existing.
 
 ## What is not promised yet
 
-Native Windows and Cygwin are supported for the compiled core and header-only core with
-the IOCP / POSIX backend selected by CMake, but the optional compression and TLS
-components are not part of their package yet; see `cmake/support_matrix.json`, which is
-the single source for the supported platform/feature matrix. The vcpkg port is an overlay
-port only — it has no registry entry, which is a separate decision with its own review.
+Native Windows and Cygwin support the compiled core, header-only core, compression and
+TLS with the IOCP / POSIX backend selected by CMake; `cmake/support_matrix.json` is the
+single source for the supported platform/feature matrix and declares all three capabilities
+on all ten platforms. The vcpkg port is an overlay port only — it has no registry entry,
+which is a separate decision with its own review.

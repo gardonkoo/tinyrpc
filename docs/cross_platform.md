@@ -128,6 +128,7 @@ The Windows platform layer and the upper network seam are in place and covered b
   sockets through `tests/test_socket_compat.hpp`, so the same suite runs on POSIX and
   Windows. All tinyrpc libraries remain static; the TLS provider ABI intentionally has no
   DLL export macros.
-- Conan accepts `os=Windows` for the core package (linking `ws2_32`); the optional
-  compression and TLS components are rejected on Windows until those providers are
-  ported.
+- Conan accepts all ten platforms declared in `cmake/support_matrix.json`, including the
+  `Cygwin -> CYGWIN` mapping; Windows and Cygwin support the core, compression and TLS
+  components (linking `ws2_32` on Windows). All tinyrpc libraries remain static, and the
+  TLS provider ABI intentionally has no DLL export macros.

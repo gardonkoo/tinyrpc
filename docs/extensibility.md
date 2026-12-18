@@ -50,7 +50,7 @@ All SPIs in this document share these rules:
 | Observability sinks | `trace::Exporter`, `trace::Sampler` (`trace/exporter.hpp`, `trace/sampler.hpp`); `audit::Sink` (`audit/audit_log.hpp`) | `set_trace_pipeline`, server options, `make_audit_interceptor`, `audit::fan_out` | Shipped; admin audit implementation is #118 |
 | IDL and streaming | `idl::Schema`, `idl::Descriptor` types, `idl::DynamicMessage`, `idl::MessageStream` (`idl/*.hpp`), `idlc` generated shape | Consumer code and generators generated from IDL/schema | Shipped |
 | Protocol adapters | Protocol-neutral session contract; gRPC and Thrift adapter contracts | Adapter above `Transport`/session; exact wire/HTTP contract is defined in [http_protocol.md](http_protocol.md) and [wire_protocol.md](wire_protocol.md) | gRPC base shipped (`http2/grpc.hpp`, `rpc/grpc_bridge.hpp`); Thrift contract reserved, not shipped |
-| TLS providers | `tls::Context`, `tls::Session` are public consumer/transport API | `TINYRPC_ENABLE_TLS` and `TINYRPC_TLS_BACKENDS=both\|openssl\|mbedtls` | **Not an extension SPI**; OpenSSL and mbedTLS only |
+| TLS providers | `tls::Context`, `tls::Session` are public consumer/transport API | `TINYRPC_ENABLE_TLS=ON` builds both OpenSSL and mbedTLS; `TINYRPC_TLS_PROVIDER` selects at runtime | **Not an extension SPI**; OpenSSL and mbedTLS only |
 
 ## 3. Transport SPI
 
@@ -154,14 +154,15 @@ Existing coverage: `tests/compression_test.cpp`, `tests/streaming_test.cpp`.
 are public APIs for configuring and integrating TLS into transports/connections. They are
 not a third-party TLS provider SPI:
 
-- Supported providers are fixed to OpenSSL and mbedTLS. `TINYRPC_TLS_BACKENDS` selects
-  `both`, `openssl` or `mbedtls` at build time; `TINYRPC_ENABLE_TLS` enables the
-  component.
+- Supported providers are fixed to OpenSSL and mbedTLS. `TINYRPC_ENABLE_TLS` (on by
+  default) builds both adapters and `TINYRPC_ENABLE_TLS=OFF` links neither; runtime
+  configuration selects one through `TlsSettings::provider` or the
+  `TINYRPC_TLS_PROVIDER` environment variable (`openssl` by default).
 - `include/tinyrpc/net/tls/internal/provider_abi.h` and
   `net/tls/internal/abi_adapter.hpp` are internal implementation ABI, not public headers.
   Adding a third-party TLS backend is not supported.
-- An enabled configuration naming a provider not present in the binary returns
-  `NOT_SUPPORTED`/fails startup; it must not fall back to plaintext. Capabilities are
+- A build without TLS, or a runtime configuration naming an unavailable provider, returns
+  `NOT_SUPPORTED` or fails startup; it must not fall back to plaintext. Capabilities are
   queried through `tls::find_capabilities()` before certificates are loaded.
 - `tls::Session` follows the same non-blocking/thread rules as `Transport`; its
   `peer_identity()`, `negotiated_alpn()` and `pending_output()` are consumed by the

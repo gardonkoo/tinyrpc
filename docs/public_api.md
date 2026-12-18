@@ -67,10 +67,13 @@ level building block.
 | Observability | `metrics/registry.hpp`, `metrics/exemplar.hpp`, `metrics/otlp_pusher.hpp`, `trace/span.hpp`, `trace/sampler.hpp`, `trace/exporter.hpp`, `trace/batch_exporter.hpp`, `trace/otlp_exporter.hpp`, `trace/config.hpp`, `audit/audit_log.hpp` | Metrics, tracing pipeline and audit records/sinks |
 | Runtime utilities | `config/ini.hpp`, `config/json.hpp`, `log/logger.hpp`, `concurrency/thread_pool.hpp`, `memory/memory_pool.hpp`, `timer/timer_wheel.hpp`, `util/buffer.hpp`, `util/buffer_view.hpp`, `util/fd_guard.hpp` | Configuration, logging, pools, timers, buffers and RAII helpers |
 
-TLS support is fixed to the two bundled adapters: OpenSSL and mbedTLS, selected by
-`TINYRPC_TLS_BACKENDS` (`both`, `openssl` or `mbedtls`). `include/tinyrpc/net/tls/internal/provider_abi.h`
-is an internal C ABI between the framework and those adapters, not a public SPI for
-third-party TLS backends.
+TLS support is fixed to the two bundled adapters: OpenSSL and mbedTLS. With
+`TINYRPC_ENABLE_TLS=ON` (the default) both adapters are built and linked, and runtime
+configuration (`TlsSettings::provider` or the `TINYRPC_TLS_PROVIDER` environment variable,
+default `openssl`) selects which one a context uses; `TINYRPC_ENABLE_TLS=OFF` links
+neither. There is no compile-time backend selector.
+`include/tinyrpc/net/tls/internal/provider_abi.h` is an internal C ABI between the
+framework and those adapters, not a public SPI for third-party TLS backends.
 
 ## 3. Directory and namespace boundary
 
@@ -171,13 +174,16 @@ architecture and limit numbers live in [`design.md`](design.md),
   consumer with `TINYRPC_HEADER_ONLY` and also link the compiled archive.
 - All translation units linked into one process must use the same delivery mode and
   matching feature options (`TINYRPC_ENABLE_COMPRESSION`, `TINYRPC_ENABLE_TLS`,
-  `TINYRPC_TLS_BACKENDS`, `TINYRPC_IO_BACKEND`, `TINYRPC_ENABLE_REFLECTION` and the
-  platform I/O selection). Mixing objects built with different feature sets is
-  unsupported.
+  `TINYRPC_IO_BACKEND`, `TINYRPC_ENABLE_REFLECTION` and the platform I/O selection).
+  Mixing objects built with different feature sets is unsupported.
 - CMake package consumers use `find_package(tinyrpc <version>)` and link the exported
   target `tinyrpc::tinyrpc`; optional components are `tinyrpc::compress` and
   `tinyrpc::tls`. A package that does not contain a component reports it as not found at
-  configure time rather than silently substituting a different implementation.
+  configure time rather than silently substituting a different implementation. Conan and
+  vcpkg expose the same `header-only`, `compression` and `tls` choices (all eight
+  combinations), with compression and TLS on by default and header-only opt-in; a
+  header-only package contains no `libtinyrpc.a` and exports an INTERFACE
+  `tinyrpc::tinyrpc` target carrying `TINYRPC_HEADER_ONLY=1`.
 
 ## 5. Compatibility and versioning
 
