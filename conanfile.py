@@ -1,21 +1,20 @@
 """Conan 2 recipe for tinyrpc.
 
-What is packaged: the `include/` tree, `libtinyrpc.a` (the compiled core), the CMake package
-files the project installs (`tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`,
-`tinyrpcTargets.cmake`, `tinyrpcVendored.cmake`), `LICENSE` and `THIRD_PARTY_NOTICES.md`
-under `licenses/`, and the README and changelog. With `compression=True` and/or `tls=True`
-it also carries the component archives and the third-party statics they were built
-against, so a Conan consumer gets the same self-contained package a `cmake --install`
-produces. What is never packaged: `idlc`, the tests, the benchmarks and the fuzz targets.
+What is packaged: the `include/` tree, the CMake package files the project installs
+(`tinyrpcConfig.cmake`, `tinyrpcConfigVersion.cmake`, `tinyrpcTargets.cmake`,
+`tinyrpcVendored.cmake`), `LICENSE` and `THIRD_PARTY_NOTICES.md` under `licenses/`, and
+the README and changelog. With `header-only=False` the package also carries
+`libtinyrpc.a`; with `header-only=True` it carries only headers and package metadata for
+the core. With `compression=True` and/or `tls=True` it carries the component archives and
+the third-party statics they were built against, so a Conan consumer gets the same
+self-contained package a `cmake --install` produces. What is never packaged: `idlc`, the
+tests, the benchmarks and the fuzz targets.
 
-The header-only delivery mode is a build-from-source choice (`-DTINYRPC_HEADER_ONLY=ON`),
-not a package shape: a package carries one binary, and which mode produced it would be a
-second thing a consumer has to match against the rest of its build.
-
-The components are off by default because they are what makes this package slow to build
-(OpenSSL alone is a full configure-and-make) and because a consumer that only wants the
-protocol should not pay for a TLS stack it never loads. `tls_backends` chooses how many
-backends that build carries; both is the same default the CMake project uses.
+The package exposes all eight combinations of `header-only`, `compression` and `tls`.
+Compression and TLS are on by default, matching the CMake build, and the TLS component
+always carries both OpenSSL and mbedTLS: callers choose which provider to use at runtime
+with `TINYRPC_TLS_PROVIDER`. The header-only option only turns the core into an INTERFACE
+package; compression and TLS still remain independently selectable.
 """
 
 import json
@@ -37,28 +36,29 @@ class TinyrpcConan(ConanFile):
     url = "https://github.com/gardonkoo/tinyrpc"
     homepage = "https://github.com/gardonkoo/tinyrpc"
     topics = ("rpc", "cpp17", "epoll", "kqueue", "protobuf-free")
-    # static-library, not header-library, because the optional components put archives in
-    # the package. The package_id below is what makes the header-only configuration collapse
-    # back to a settings-free id, so the default package stays one package per version.
+    # static-library, not header-library, because the optional components can put archives
+    # in the package. package_id() makes a pure header-only package independent of the
+    # consumer ABI, while component archives keep their settings.
     package_type = "static-library"
     settings = "os", "arch", "compiler", "build_type"
     options = {
+        "header-only": [True, False],
         "compression": [True, False],
         "tls": [True, False],
-        "tls_backends": ["both", "openssl", "mbedtls"],
     }
     default_options = {
-        "compression": False,
-        "tls": False,
-        "tls_backends": "both",
+        "header-only": False,
+        "compression": True,
+        "tls": True,
     }
 
-    # The package is the header tree, the core archive and the CMake package files the
-    # project already installs. Everything the configure step reads has to be exported, or
-    # `conan create` configures a directory that is missing a file and fails with a CMake
-    # error that says nothing about packaging. `src/` is exported because the core is
-    # compiled now, not only because a build with `compression=True` or `tls=True` has
-    # something to compile: the two `src/config/` units belong to the default package.
+    # The package is the header tree, the optional core archive, the optional component
+    # archives and the CMake package files the project already installs. Everything the
+    # configure step reads has to be exported, or `conan create` configures a directory
+    # that is missing a file and fails with a CMake error that says nothing about
+    # packaging. `src/` is exported because the core is compiled when header-only is off,
+    # not only because a build with `compression=True` or `tls=True` has something to
+    # compile: the two `src/config/` units belong to the default package.
     # validate() runs against the exported recipe folder before source() materializes
     # exports_sources, so the support matrix must also be exported with the recipe itself.
     exports = "cmake/support_matrix.json"
@@ -84,7 +84,7 @@ class TinyrpcConan(ConanFile):
         text = load(self, header)
         parts = {}
         for part in ("MAJOR", "MINOR", "PATCH"):
-            match = re.search(rf"^#define TINYRPC_VERSION_{part} ([0-9]+)$", text, re.MULTILINE)
+            match = re.search(rf"^#define TINYRPC_VERSION_{part} ([0-9]+)[ \t]*\r?$", text, re.MULTILINE)
             if not match:
                 raise ConanInvalidConfiguration(
                     f"{header} does not define TINYRPC_VERSION_{part} as a plain number"
@@ -104,8 +104,8 @@ class TinyrpcConan(ConanFile):
         matrix_path = next((path for path in candidates if os.path.isfile(path)), candidates[0])
         matrix = json.loads(load(self, matrix_path))
         platform = str(self.settings.os)
-        if platform == "Macos":
-            platform = "Darwin"
+        # Conan spells two platforms differently from cmake/support_matrix.json.
+        platform = {"Macos": "Darwin", "Cygwin": "CYGWIN"}.get(platform, platform)
         rules = matrix.get("platforms", {}).get(platform)
         if not rules or not rules.get("core", False):
             raise ConanInvalidConfiguration(
@@ -134,9 +134,11 @@ class TinyrpcConan(ConanFile):
         # The components are options rather than fixed choices: a consumer that wants them
         # asks for them, and the recipe then builds and packages the archives the same way
         # a `cmake --install` would.
+        toolchain.variables["TINYRPC_HEADER_ONLY"] = bool(
+            self.options.get_safe("header-only")
+        )
         toolchain.variables["TINYRPC_ENABLE_COMPRESSION"] = bool(self.options.compression)
         toolchain.variables["TINYRPC_ENABLE_TLS"] = bool(self.options.tls)
-        toolchain.variables["TINYRPC_TLS_BACKENDS"] = str(self.options.tls_backends)
         # Pinned so the installed CMake config lands in `lib/cmake/tinyrpc` on every
         # distribution. GNUInstallDirs picks `lib64` on some of them, and a package whose
         # layout depends on the host is a package a consumer has to guess at.
@@ -165,18 +167,14 @@ class TinyrpcConan(ConanFile):
         copy(self, "CHANGELOG.md", src=self.source_folder, dst=self.package_folder)
 
     def package_id(self):
-        # Nothing is collapsed any more. The package used to carry only headers when the
-        # components were off, and a header has no ABI, so its id could collapse to the
-        # version. The core is a compiled archive now, and an archive is exactly the kind of
-        # binary a consumer must not mix across compilers or build types: an id without the
-        # settings would hand a Debug GCC build to a Release Clang consumer and call it a
-        # match.
-        #
-        # `self.info.options`, not `self.options`: Conan 2 forbids touching the recipe's own
-        # options inside package_id(), because the id describes a binary that another
-        # configuration may build. The options themselves are still part of the id, which is
-        # what keeps a compression build from answering a request for the plain one.
-        pass
+        # A pure header-only package has no compiled archive at all, so compiler, build
+        # type and platform settings cannot change its bytes and must not split the cache.
+        # The options stay part of the id: a header-only build is still a different package
+        # from one that ships libtinyrpc.a, and enabling compression or TLS adds component
+        # archives that remain ABI-sensitive.
+        header_only = bool(self.info.options.get_safe("header-only"))
+        if header_only and not self.info.options.compression and not self.info.options.tls:
+            self.info.settings.clear()
 
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "tinyrpc")
@@ -188,10 +186,15 @@ class TinyrpcConan(ConanFile):
         # tinyrpcConfig.cmake defines.
         core = self.cpp_info.components["core"]
         core.set_property("cmake_target_name", "tinyrpc::tinyrpc")
-        # The archive itself. Without this line CMakeDeps produces an imported target that
-        # names no library, and the consumer's link fails on the first `tinyrpc::` symbol
-        # while the recipe still looks correct.
-        core.libs = ["tinyrpc"]
+        # Without the archive line CMakeDeps produces an imported target that names no
+        # library, and the consumer's link fails on the first `tinyrpc::` symbol. A pure
+        # header-only core has no archive; its imported target must carry the same inline
+        # definition the installed CMake INTERFACE target exports.
+        if self.options.get_safe("header-only"):
+            core.libs = []
+            core.defines = ["TINYRPC_HEADER_ONLY=1"]
+        else:
+            core.libs = ["tinyrpc"]
         # The compiled core still needs a thread: the async logger, the thread pool and
         # the reactor wakeup all create one, and the imported CMake target in the project
         # links Threads::Threads for the same reason. CMakeDeps expresses that with
@@ -218,11 +221,32 @@ class TinyrpcConan(ConanFile):
             tls.set_property("cmake_target_name", "tinyrpc::tls")
             tls.requires = ["core"]
             tls.libdirs = ["lib", "lib/tinyrpc/vendor"]
-            libs = ["tinyrpc_tls"]
-            if self.options.tls_backends in ("both", "openssl"):
-                libs += ["tinyrpc_tls_openssl", "ssl", "crypto"]
-                if self.settings.os == "Linux":
-                    tls.system_libs = ["dl"]
-            if self.options.tls_backends in ("both", "mbedtls"):
-                libs += ["tinyrpc_tls_mbedtls", "mbedtls", "mbedx509", "mbedcrypto"]
-            tls.libs = libs
+            tls.libs = [
+                "tinyrpc_tls",
+                "tinyrpc_tls_openssl",
+                "ssl",
+                "crypto",
+                "tinyrpc_tls_mbedtls",
+                "mbedtls",
+                "mbedx509",
+                "mbedcrypto",
+            ]
+            # These mirror the bundled link interface in tinyrpcVendored.cmake.in.
+            # CMakeDeps builds its imported targets from package_info(), not from the
+            # installed CMake export files, so static OpenSSL/mbedTLS dependencies must be
+            # repeated here or consumers fail at link time.
+            if self.settings.os == "Windows":
+                tls.system_libs = [
+                    "ws2_32",
+                    "crypt32",
+                    "bcrypt",
+                    "advapi32",
+                    "user32",
+                    "gdi32",
+                ]
+            elif str(self.settings.os) == "Cygwin":
+                tls.system_libs = ["ws2_32", "crypt32", "bcrypt"]
+            elif self.settings.os == "Linux":
+                tls.system_libs = ["dl"]
+            elif str(self.settings.os) == "SunOS":
+                tls.system_libs = ["dl", "socket", "nsl"]

@@ -14,6 +14,10 @@
 #error "TINYRPC_EXPECTED_VERSION must be defined by the build"
 #endif
 
+#if defined(TINYRPC_EXPECT_HEADER_ONLY) && !defined(TINYRPC_HEADER_ONLY)
+#error "the header-only package target did not propagate TINYRPC_HEADER_ONLY=1"
+#endif
+
 int main() {
     // Header-only means the whole library is bytes in headers: if the include path or the
     // exported target were wrong, either this does not compile or it links against nothing

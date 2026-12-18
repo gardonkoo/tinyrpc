@@ -50,128 +50,190 @@ if ! "${conan}" profile path default >/dev/null 2>&1; then
     "${conan}" profile detect --force
 fi
 
-# --build=missing rather than a bare create: if a dependency of the project itself is not
-# in the cache, building it here is the whole point of running this in CI.
-echo "check_conan: creating tinyrpc/${version}"
-"${conan}" create "${root}" --build=missing
+# The defaults are the CMake defaults: a compiled core with compression and TLS on. The
+# recipe itself is cheap to inspect; building the full default package is covered by the
+# combination matrix in CI.
+defaults="$("${conan}" inspect "${root}")"
+printf '%s\n' "${defaults}" | grep -q 'header-only: False' ||
+    fail "default header-only option is not False"
+printf '%s\n' "${defaults}" | grep -q 'compression: True' ||
+    fail "default compression option is not True"
+printf '%s\n' "${defaults}" | grep -q 'tls: True' ||
+    fail "default tls option is not True"
 
-# The consumer project needs the exact version in its own conanfile.txt, and the file is
-# generated so the repository never carries a second copy of the number.
-consumer="${work}/consumer"
-mkdir -p "${consumer}"
-cp "${consumer_src}/CMakeLists.txt" "${consumer_src}/main.cpp" "${consumer}/"
-cat > "${consumer}/conanfile.txt" <<EOF
-[requires]
-tinyrpc/${version}
+prepare_consumer() {
+    local consumer="$1"
+    shift
+    mkdir -p "${consumer}"
+    cp "${consumer_src}/CMakeLists.txt" "${consumer_src}/main.cpp" "${consumer}/"
+    {
+        printf '[requires]\ntinyrpc/%s\n\n[options]\n' "${version}"
+        for option in "$@"; do
+            printf '%s\n' "${option}"
+        done
+        printf '\n[generators]\nCMakeDeps\nCMakeToolchain\n'
+    } > "${consumer}/conanfile.txt"
+}
 
-[generators]
-CMakeDeps
-CMakeToolchain
-EOF
+package_root_for_build() {
+    local build_dir="$1"
+    local data_file
+    # `<Pkg>_DIR` in the consumer's cache is the directory the config file was found in —
+    # the generators folder here, not the package — so the package location is taken from
+    # the data file CMakeDeps writes, which names the package folder directly. Parsing
+    # Conan's own cache layout instead would break on the next Conan release; this file is
+    # part of the CMakeDeps contract.
+    data_file="$(find "${build_dir}" -name 'tinyrpc-*-data.cmake' -print -quit)"
+    [ -n "${data_file}" ] || fail "no CMakeDeps data file for tinyrpc under ${build_dir}"
+    sed -n 's/^set(tinyrpc_PACKAGE_FOLDER_[A-Z]* "\(.*\)")$/\1/p' "${data_file}" | head -n 1
+}
 
-echo "check_conan: resolving tinyrpc/${version} for the consumer"
+run_consumer() {
+    local consumer="$1"
+    local build_dir="$2"
+    local expect_header_only="$3"
+    local use_conan_toolchain="$4"
+    local prefix_value="$5"
+    local output
+
+    if [ "${use_conan_toolchain}" = "1" ]; then
+        echo "check_conan: building the consumer at ${build_dir}"
+        cmake -S "${consumer}" -B "${build_dir}" \
+            -DCMAKE_TOOLCHAIN_FILE="${build_dir}/conan_toolchain.cmake" \
+            -DCMAKE_PREFIX_PATH="${build_dir}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_EXPECTED_VERSION="${version}" \
+            -DTINYRPC_EXPECT_HEADER_ONLY="${expect_header_only}" >/dev/null
+    else
+        echo "check_conan: consuming the relocated package at ${build_dir}"
+        cmake -S "${consumer}" -B "${build_dir}" \
+            -DCMAKE_PREFIX_PATH="${prefix_value}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_EXPECTED_VERSION="${version}" \
+            -DTINYRPC_EXPECT_HEADER_ONLY="${expect_header_only}" >/dev/null
+    fi
+    cmake --build "${build_dir}" -j "$(nproc 2>/dev/null || echo 2)" >/dev/null
+    output="$("${build_dir}/consumer")"
+    echo "check_conan: consumer says: ${output}"
+    case "${output}" in
+        *"${version}"*) ;;
+        *) fail "the consumer reports a version other than ${version}" ;;
+    esac
+}
+
+check_package_common() {
+    local package_root="$1"
+    [ -f "${package_root}/include/tinyrpc/version.hpp" ] || fail "no headers in ${package_root}"
+    [ -f "${package_root}/include/tinyrpc/tinyrpc.hpp" ] || fail "no public umbrella header in ${package_root}"
+    [ -f "${package_root}/lib/cmake/tinyrpc/tinyrpcConfig.cmake" ] || fail "no CMake config in ${package_root}"
+    [ -f "${package_root}/licenses/LICENSE" ] || fail "no license in ${package_root}"
+    [ -f "${package_root}/licenses/THIRD_PARTY_NOTICES.md" ] ||
+        fail "no third-party notices under licenses/ in ${package_root}"
+    [ -f "${package_root}/share/doc/tinyrpc/LICENSE" ] ||
+        fail "no CMake-installed LICENSE in ${package_root}"
+    [ -f "${package_root}/share/doc/tinyrpc/THIRD_PARTY_NOTICES.md" ] ||
+        fail "no CMake-installed THIRD_PARTY_NOTICES.md in ${package_root}"
+    grep -q "Apache License" "${package_root}/licenses/THIRD_PARTY_NOTICES.md" ||
+        fail "the packaged third-party notices have no complete license texts"
+    grep -q "MIT License" "${package_root}/licenses/LICENSE" ||
+        fail "the packaged license is not the MIT license"
+    grep -q "PACKAGE_VERSION \"${version}\"" "${package_root}/lib/cmake/tinyrpc/tinyrpcConfigVersion.cmake" ||
+        fail "tinyrpcConfigVersion.cmake does not report ${version}"
+}
+
+package_libraries() {
+    local package_root="$1"
+    find "${package_root}" \( -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.dylib' -o -name '*.lib' \) -print |
+        sed "s|^${package_root}/||" | sort
+}
+
+assert_libraries() {
+    local package_root="$1"
+    local expected="$2"
+    local libraries
+    libraries="$(package_libraries "${package_root}")"
+    if [ "${libraries}" != "${expected}" ]; then
+        fail "unexpected package archives, expected:"$'\n'"${expected:-<none>}"$'\n'"found:"$'\n'"${libraries:-<none>}"
+    fi
+}
+
+# 1. Core-only compiled package: one archive and no components.
+echo "check_conan: creating tinyrpc/${version} core-only"
+"${conan}" create "${root}" --build=missing \
+    -o "tinyrpc/*:header-only=False" \
+    -o "tinyrpc/*:compression=False" \
+    -o "tinyrpc/*:tls=False"
+
+consumer="${work}/consumer-core"
+prepare_consumer "${consumer}" \
+    "tinyrpc/*:header-only=False" \
+    "tinyrpc/*:compression=False" \
+    "tinyrpc/*:tls=False"
 "${conan}" install "${consumer}" --output-folder="${consumer}/build" --build=missing
+run_consumer "${consumer}" "${consumer}/build" OFF 1 ""
+package_root="$(package_root_for_build "${consumer}/build")"
+[ -n "${package_root}" ] || fail "could not locate the core package folder"
+check_package_common "${package_root}"
+assert_libraries "${package_root}" "lib/libtinyrpc.a"
 
-# CMakeDeps writes the find files next to the toolchain in the output folder, so the
-# prefix path and the toolchain file are both that folder. Pointing at them explicitly
-# keeps this independent of whether CMakeToolchain happens to export a prefix path.
-echo "check_conan: building the consumer"
-cmake -S "${consumer}" -B "${consumer}/build" \
-    -DCMAKE_TOOLCHAIN_FILE="${consumer}/build/conan_toolchain.cmake" \
-    -DCMAKE_PREFIX_PATH="${consumer}/build" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DTINYRPC_EXPECTED_VERSION="${version}"
-cmake --build "${consumer}/build" -j "$(nproc 2>/dev/null || echo 2)"
-
-output="$("${consumer}/build/consumer")"
-echo "check_conan: consumer says: ${output}"
-case "${output}" in
-    *"${version}"*) ;;
-    *) fail "the consumer reports a version other than ${version}" ;;
-esac
-
-# The layout is part of the package: a consumer that installs with Conan and later builds
-# somewhere else has to find the same files. `<Pkg>_DIR` in the consumer's cache is the
-# directory the config file was found in — the generators folder here, not the package —
-# so the package location is taken from the data file CMakeDeps writes, which names the
-# package folder directly. Parsing Conan's own cache layout instead would break on the
-# next Conan release; this file is part of the CMakeDeps contract.
-data_file="$(find "${consumer}/build" -name 'tinyrpc-*-data.cmake' -print -quit)"
-[ -n "${data_file}" ] || fail "no CMakeDeps data file for tinyrpc under ${consumer}/build"
-package_root="$(sed -n 's/^set(tinyrpc_PACKAGE_FOLDER_[A-Z]* "\(.*\)")$/\1/p' "${data_file}" | head -n 1)"
-[ -n "${package_root}" ] || fail "${data_file} does not name the package folder"
-
-[ -f "${package_root}/include/tinyrpc/version.hpp" ] || fail "no headers in ${package_root}"
-[ -f "${package_root}/include/tinyrpc/tinyrpc.hpp" ] || fail "no public umbrella header in ${package_root}"
-[ -f "${package_root}/lib/cmake/tinyrpc/tinyrpcConfig.cmake" ] || fail "no CMake config in ${package_root}"
-[ -f "${package_root}/licenses/LICENSE" ] || fail "no license in ${package_root}"
-[ -f "${package_root}/licenses/THIRD_PARTY_NOTICES.md" ] ||
-    fail "no third-party notices under licenses/ in ${package_root}"
-[ -f "${package_root}/share/doc/tinyrpc/LICENSE" ] ||
-    fail "no CMake-installed LICENSE in ${package_root}"
-[ -f "${package_root}/share/doc/tinyrpc/THIRD_PARTY_NOTICES.md" ] ||
-    fail "no CMake-installed THIRD_PARTY_NOTICES.md in ${package_root}"
-grep -q "Apache License" "${package_root}/licenses/THIRD_PARTY_NOTICES.md" ||
-    fail "the packaged third-party notices have no complete license texts"
-grep -q "MIT License" "${package_root}/licenses/LICENSE" ||
-    fail "the packaged license is not the MIT license"
-
-# Relocated-package check: copy the Conan package out of its cache and consume it with
-# plain CMake. Any build-time prefix baked into the exported targets shows up here.
-relocated="${work}/tinyrpc-relocated"
+relocated="${work}/tinyrpc-core-relocated"
 cp -a "${package_root}" "${relocated}"
-relocated_build="${work}/consumer-relocated"
-echo "check_conan: consuming the package from a relocated copy"
-cmake -S "${consumer}" -B "${relocated_build}" \
-    -DCMAKE_PREFIX_PATH="${relocated}" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DTINYRPC_EXPECTED_VERSION="${version}" >/dev/null
-cmake --build "${relocated_build}" -j "$(nproc 2>/dev/null || echo 2)" >/dev/null
-relocated_output="$("${relocated_build}/consumer")"
-case "${relocated_output}" in
-    *"${version}"*) ;;
-    *) fail "the relocated consumer reports a version other than ${version}" ;;
+run_consumer "${consumer}" "${work}/consumer-core-relocated" OFF 0 "${relocated}"
+
+echo "check_conan: tinyrpc/${version} core-only packages and installs"
+
+# 2. Pure header-only package: no archive, but the INTERFACE target propagates the
+# inline-core definition through both CMakeDeps and the installed CMake config.
+echo "check_conan: creating tinyrpc/${version} header-only"
+"${conan}" create "${root}" --build=missing \
+    -o "tinyrpc/*:header-only=True" \
+    -o "tinyrpc/*:compression=False" \
+    -o "tinyrpc/*:tls=False"
+
+# The settings are cleared for a pure header-only binary, so the Debug configure below
+# resolves to the same package id and reuses the package that was just created.
+debug_output="$("${conan}" create "${root}" --build=missing -s build_type=Debug \
+    -o "tinyrpc/*:header-only=True" \
+    -o "tinyrpc/*:compression=False" \
+    -o "tinyrpc/*:tls=False" 2>&1)"
+case "${debug_output}" in
+    *"Already installed"*) ;;
+    *) fail "pure header-only package id changed across build_type" ;;
 esac
 
-# The version file the package carries is generated from the header by CMake, so this
-# catches a package built from a header whose number CMake never read.
-grep -q "PACKAGE_VERSION \"${version}\"" "${package_root}/lib/cmake/tinyrpc/tinyrpcConfigVersion.cmake" ||
-    fail "tinyrpcConfigVersion.cmake does not report ${version}"
+consumer="${work}/consumer-header-only"
+prepare_consumer "${consumer}" \
+    "tinyrpc/*:header-only=True" \
+    "tinyrpc/*:compression=False" \
+    "tinyrpc/*:tls=False"
+"${conan}" install "${consumer}" --output-folder="${consumer}/build" --build=missing
+run_consumer "${consumer}" "${consumer}/build" ON 1 ""
+package_root="$(package_root_for_build "${consumer}/build")"
+[ -n "${package_root}" ] || fail "could not locate the header-only package folder"
+check_package_common "${package_root}"
+assert_libraries "${package_root}" ""
+grep -q "TINYRPC_HEADER_ONLY=1" "${package_root}/lib/cmake/tinyrpc/tinyrpcTargets.cmake" ||
+    fail "header-only CMake target does not carry TINYRPC_HEADER_ONLY=1"
 
-# The default package carries the core archive and nothing else. A second archive would
-# mean the recipe quietly turned a component on, and a consumer linking it would get a
-# binary whose ABI its settings never agreed to; a missing one would mean the package is
-# still header-only while the recipe says otherwise, which shows up as undefined symbols in
-# the consumer the recipe was supposed to have proven.
-libraries="$(find "${package_root}" \( -name '*.a' -o -name '*.so' -o -name '*.so.*' -o -name '*.dylib' \) -print |
-    sed "s|^${package_root}/||" | sort)"
-if [ "${libraries}" != "lib/libtinyrpc.a" ]; then
-    fail "a core-only package must carry exactly lib/libtinyrpc.a, found:"$'\n'"${libraries:-<nothing>}"
-fi
+relocated="${work}/tinyrpc-header-only-relocated"
+cp -a "${package_root}" "${relocated}"
+run_consumer "${consumer}" "${work}/consumer-header-only-relocated" ON 0 "${relocated}"
 
-echo "check_conan: tinyrpc/${version} packages, installs and compresses"
+echo "check_conan: tinyrpc/${version} header-only packages and installs"
 
-# The components are a package shape of their own, and the recipe reaches them through
-# options. Compression is the one built here: TLS is the same path through the same code,
-# but it costs a full OpenSSL build that the `tls` job and check_components.sh already pay
-# for, and a gate that duplicates a ten-minute build to re-test the same recipe lines is a
-# gate people start skipping.
-echo "check_conan: creating tinyrpc/${version} with compression=True"
-"${conan}" create "${root}" --build=missing -o "tinyrpc/*:compression=True"
+# 3. Component package. Compression is the cheap path that still exercises the component
+# target shape; TLS uses the same recipe path and is covered by the CI combination matrix.
+echo "check_conan: creating tinyrpc/${version} with compression=True, tls=False"
+"${conan}" create "${root}" --build=missing \
+    -o "tinyrpc/*:header-only=False" \
+    -o "tinyrpc/*:compression=True" \
+    -o "tinyrpc/*:tls=False"
 
 component_consumer="${work}/consumer-components"
-mkdir -p "${component_consumer}"
-cat > "${component_consumer}/conanfile.txt" <<EOF
-[requires]
-tinyrpc/${version}
-
-[options]
-tinyrpc/*:compression=True
-
-[generators]
-CMakeDeps
-CMakeToolchain
-EOF
+prepare_consumer "${component_consumer}" \
+    "tinyrpc/*:header-only=False" \
+    "tinyrpc/*:compression=True" \
+    "tinyrpc/*:tls=False"
 
 cat > "${component_consumer}/CMakeLists.txt" <<'CMAKE'
 cmake_minimum_required(VERSION 3.20)
@@ -188,6 +250,8 @@ if(NOT TARGET tinyrpc::compress)
 endif()
 
 add_executable(consumer main.cpp)
+target_compile_features(consumer PRIVATE cxx_std_17)
+target_compile_definitions(consumer PRIVATE TINYRPC_EXPECTED_VERSION="${TINYRPC_EXPECTED_VERSION}")
 target_link_libraries(consumer PRIVATE tinyrpc::tinyrpc tinyrpc::compress)
 CMAKE
 
@@ -232,8 +296,9 @@ CPP
 cmake -S "${component_consumer}" -B "${component_consumer}/build" \
     -DCMAKE_TOOLCHAIN_FILE="${component_consumer}/build/conan_toolchain.cmake" \
     -DCMAKE_PREFIX_PATH="${component_consumer}/build" \
-    -DCMAKE_BUILD_TYPE=Release
-cmake --build "${component_consumer}/build" -j "$(nproc 2>/dev/null || echo 2)"
+    -DCMAKE_BUILD_TYPE=Release \
+    -DTINYRPC_EXPECTED_VERSION="${version}" >/dev/null
+cmake --build "${component_consumer}/build" -j "$(nproc 2>/dev/null || echo 2)" >/dev/null
 component_output="$("${component_consumer}/build/consumer")"
 echo "check_conan: component consumer says: ${component_output}"
 case "${component_output}" in
