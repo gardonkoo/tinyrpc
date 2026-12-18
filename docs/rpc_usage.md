@@ -1,0 +1,590 @@
+# RPC usage
+
+Writing services and calling them: the IDL compiler and its generated types,
+the `RpcServer` and `RpcChannel` surfaces, the client connection pool and
+facade, and the asynchronous logger. Wire-level contracts are in
+[wire_protocol.md](wire_protocol.md) and [multiplexing_and_interceptors.md](multiplexing_and_interceptors.md).
+
+## IDL compiler
+
+`idlc` parses a `.idl` file and emits a typed header: one `enum class` per enum,
+one struct per message, plus `descriptor()`, `to_message()`, `from_message()`
+and `encode()` / `decode()` helpers driven by the descriptors.
+
+Service definitions can additionally be split into a client stub header and a
+server interface header, so the two sides only compile their own half:
+
+```bash
+build/gcc/release/tools/idlc/idlc \
+    --input echo.idl \
+    --output echo.idl.hpp \
+    --client-output echo.idl.client.hpp \
+    --server-output echo.idl.server.hpp \
+    --namespace demo::echo
+```
+
+`--output` holds the message types; the service headers include it (by default
+the base name of `--output`, or an explicit `--include`). The client header
+declares `<Service>Client` with one typed method per `rpc`, taking a
+`Call(service, method, request) -> Expected<Buffer>` callback so the transport
+stays outside the generated code. The server header declares the abstract
+`<Service>` interface plus `<Service>Dispatcher`, which decodes the request,
+calls the implementation, encodes the response, and returns
+`METHOD_NOT_FOUND` for unknown methods.
+
+`stream` may mark the request, the response, both or neither, which covers the
+four shapes of a method. A streaming method changes what is generated: the
+client header grows `open_<Method>` (taking the first message for a
+client-streaming or unary request), `send_<Method>` and `recv_<Method>` over an
+`idl::MessageStream`, and the server header grows a `dispatch_stream` plus a
+`virtual Expected<void> <Method>(idl::MessageStream&)` in the interface. Both
+sides bind through `register_with(server)`, one entry point that registers the
+service once whatever mix of methods it has. The streaming forms reuse the
+existing `STREAM_*` frames.
+
+At runtime the generated code needs the schema built from the same IDL:
+
+```cpp
+tinyrpc::idl::Schema schema;
+tinyrpc::Expected<void> parsed = tinyrpc::idl::parse_idl(echo_idl_text, schema);
+
+demo::echo::EchoRequest request;
+request.text = "hello";
+request.count = 42;
+
+tinyrpc::Buffer wire;
+demo::echo::encode(request, schema, wire);
+demo::echo::EchoRequest decoded;
+demo::echo::decode(wire.view(), schema, decoded);
+```
+
+Messages are emitted in dependency order so nested messages are stored by
+value. Cyclic message graphs are rejected with `IDL_CYCLIC_MESSAGE`; model
+recursive data with `repeated` or a hand written descriptor instead.
+
+### Proto2 and proto3
+
+A document may declare `syntax = "proto2";` or `syntax = "proto3";`; omitting
+the declaration keeps the original proto2 rules.
+
+- **Labels and presence.** Proto2 requires an explicit label on every field and
+  accepts `required`, `optional` and `repeated`. Proto3 accepts `optional` and
+  `repeated`, rejects `required`, and treats an unlabelled scalar or enum as
+  implicit-presence: zero values are omitted on the wire and decode back to the
+  default. Message fields always have explicit presence. Repeated scalar and
+  enum fields are packed by default in proto3 and unpacked in proto2, and an
+  explicit `[packed = false]` overrides either default.
+- **Nested declarations and qualified names.** Messages and enums may be
+  declared inside a message. Type names resolve from the enclosing scope
+  outward, accept `Outer.Inner` and package-qualified forms, and an absolute
+  name starts with `.`. `Schema::find_message()`, `find_enum()` and
+  `find_service()` accept the same qualified names. The C++ generator flattens
+  nested types to `Outer_Inner` while keeping the dotted IDL name in `kIdlName`.
+- **Proto2 default values.** `[default = ...]` is accepted on proto2 scalar,
+  enum and string fields and validated at build time (range, enum member,
+  type compatibility). Repeated fields, messages, maps and all proto3 defaults
+  are rejected. Generated optional fields get a `<field>_or_default()` accessor
+  that reads the declared value when the field is absent.
+- **Imports.** `import public "x.idl";` re-exports the imported declarations
+  transitively; a plain import is visible only to the file that issues it.
+  `import weak "x.idl";` ignores a missing file (a present file loads
+  normally). Import cycles, missing strong imports and mismatched packages
+  still fail with `IDL_IMPORT_FAILED` / `IDL_DUPLICATE_SYMBOL`.
+- **Extensions and groups (proto2).** `extensions 100 to 199;` declares an
+  extension range, and `extend Target { optional int32 x = 100; }` adds
+  validated extensions to a message (`MessageDescriptor::extensions()`).
+  `optional group Name = 1 { ... }` declares a synthetic nested message and a
+  lowercase field, encoded with the group wire types (`START_GROUP` /
+  `END_GROUP`). `extend`, `extensions` and `group` are rejected in proto3.
+- **Unknown fields and enum values.** The codec preserves unknown field numbers
+  (including unknown groups) as raw bytes in `DynamicMessage::unknown_fields()`
+  and re-emits them on encode; an unknown enum value on a proto3 enum field is
+  kept as its `int32` bit pattern instead of being dropped.
+
+Options in `[...]` are parsed permissively (custom parenthesized options,
+aggregate values, `packed`, `default`, `allow_alias`). Field numbers in the
+protobuf-reserved `19000..19999` range are rejected, enum aliases require
+`option allow_alias = true;`, and proto3 enums must start with a zero value.
+The IDL error codes now run through `IDL_INVALID_ENUM_VALUE` (151).
+
+### Retiring fields: `reserved`
+
+A field number or name that has been deleted from a message cannot be reused:
+an old peer will still encode it, and the two meanings collide on the wire. The
+IDL says so explicitly, and the parser refuses to build a schema that reuses
+either:
+
+```idl
+message EchoRequest {
+    optional string text = 1;
+    reserved 2, 9 to 11, 100 to max;
+    reserved "legacy_count", "retired_note";
+}
+
+enum Status {
+    reserved -3 to -1, 7;
+    reserved "UNUSED";
+    OK = 0;
+    FAILED = 1;
+}
+```
+
+`reserved` takes either numbers or quoted names in one statement, never both
+(`IDL_SYNTAX_ERROR`). Numbers accept `N`, `A to B` and `A to max`, where `max`
+is the field number cap for a message and `INT32_MAX` for an enum. A span that
+leaves the legal range, or whose end precedes its start, is
+`IDL_INVALID_FIELD_NUMBER`; a field, oneof or enum value that lands on a
+reserved number or name, and two overlapping spans, are
+`IDL_RESERVED_CONFLICT`. The tags are visible at runtime as
+`MessageDescriptor::is_reserved_number()` / `is_reserved_name()`, which is what
+a proxy needs to recognise a retired field instead of passing it through.
+
+### Splitting a schema: `import`
+
+A document may import another file's declarations. Every `import` sits above
+the first declaration of the file that issues it, and paths are resolved
+relative to that file:
+
+```idl
+package demo.echo;
+
+import "common/base.idl";
+import "common/status.idl";
+
+message EchoRequest {
+    required Base meta = 1;
+    optional Status status = 2;
+}
+```
+
+`idlc` resolves the tree on its own, so a split schema generates one header just
+like a single file. From code, `parse_idl_file(path, schema)` does the same;
+`parse_idl` keeps its one-document form. One import is read once no matter how
+many files reach it (a diamond is not a duplicate), a cycle is
+`IDL_IMPORT_FAILED`, a missing file is `IDL_IMPORT_FAILED`, a chain deeper than
+`IDL_MAX_IMPORT_DEPTH` (8) is `IDL_IMPORT_FAILED`, and two documents that
+declare different packages are `IDL_DUPLICATE_SYMBOL`. The size of one document
+is capped by `IDL_MAX_SOURCE_SIZE`, the tree by `IDL_MAX_IMPORT_COUNT`.
+
+## IDL map and oneof
+
+### `map<K, V>`
+
+Maps are declared with `map<key_type, value_type>`. On the wire a map is a
+repeated synthetic entry message: each entry is length-delimited and carries
+`key = 1` and `value = 2`, matching the protobuf map layout.
+
+```idl
+message Catalog {
+    map<string, int32> counts = 1;
+    map<int32, string> names_by_id = 2;
+    map<string, EntryMeta> metas = 3;
+}
+```
+
+- Key types are the scalar integral types and `string`; messages, enums,
+  `bytes`, `float` and `double` are rejected by the parser with
+  `IDL_INVALID_MAP_KEY_TYPE`.
+- On decode, entries sharing a key are deduplicated: the later entry on the
+  wire overwrites the earlier one (last-wins). An empty map serializes to
+  nothing. The number of entries is bounded by `MESSAGE_MAX_MAP_ENTRIES`.
+
+### `oneof`
+
+A `oneof` groups fields that are mutually exclusive. Every member keeps its
+own field number, and only the active member is serialized.
+
+```idl
+message Choice {
+    oneof payload {
+        int32 id = 1;
+        string name = 2;
+        EntryMeta meta = 3;
+    }
+}
+```
+
+- Setting one member clears the rest. On the decode side, when a second member
+  of the same oneof appears, the previously active member is cleared and the
+  new member wins (last-wins on the wire).
+- Members cannot be `repeated` or `required`, and a map cannot be a oneof
+  member.
+
+## Logging
+
+```cpp
+#include <tinyrpc/tinyrpc.hpp>
+
+tinyrpc::log::logger().set_level(tinyrpc::log::Level::DEBUG);
+TINYRPC_LOG_INFO("listening on port %d", 9000);
+TINYRPC_LOG_ERROR("backend %s failed", node.c_str());
+```
+
+Records are formatted on the caller thread and written by one background thread.
+The global logger starts on first use; `TINYRPC_LOG_DISABLE` removes the calls at
+compile time. Call `tinyrpc::log::logger().flush()` before aborting or when a test
+must observe the sink immediately.
+
+## RPC server and client channel
+
+```cpp
+#include <tinyrpc/tinyrpc.hpp>
+
+tinyrpc::DefaultReactor reactor;
+reactor.open();
+tinyrpc::rpc::RpcServer server(reactor);
+server.register_service("Echo", [](std::string_view method, tinyrpc::BufferView request) {
+    tinyrpc::Buffer reply;
+    reply.append(request);
+    return reply;  // Expected<Buffer>
+});
+server.start("127.0.0.1", 9000);
+// reactor.run() on its own thread
+
+tinyrpc::rpc::RpcChannel channel("127.0.0.1", 9000, 3000);
+tinyrpc::Buffer payload;
+payload.append(std::string_view("ping"));
+auto reply = channel.call("Echo", "Echo", payload.view());
+```
+
+`RpcServer` sits on top of `ConnectionManager`: it routes `UNARY_REQUEST`
+frames by service name, decodes the method from the registered handler, maps
+handler errors onto `RpcStatus` values and answers with the same request id.
+Frames it cannot route close the connection, empty or duplicate service names are
+rejected, and the service table is capped by `SERVER_MAX_SERVICE_COUNT`. It also
+exposes request, failure and connection counters for metrics.
+
+`RpcChannel` is the synchronous client half: it lazily connects with the
+configured timeout, negotiates the protocol version (see below), writes one
+framed request, reads until a complete `UNARY_RESPONSE` with the matching request
+id arrives, maps the response status back to an `ErrorCode` and returns the
+payload. Timeouts, malformed frames and peer closes drop the connection so the
+next call reconnects. Both ends are single threaded; run the reactor on its own
+thread when a caller also uses a channel in the same process.
+
+### Version negotiation
+
+A `PING` frame carries a protocol version range and nothing else, so a peer can
+settle on a version before the first request instead of failing halfway through
+a session. Both directions use the same four byte payload, `{
+    min u16, max u16}`
+little endian:
+
+- the client offers `RPC_PROTOCOL_VERSION_MIN..RPC_PROTOCOL_VERSION_MAX` and
+  reads the server's range from the answer;
+- the server answers `OK` with its own range when the ranges overlap, and
+  `NOT_SUPPORTED` when they do not — the payload still carries its range, so
+  the caller can report what the server speaks;
+- a PING with a wrong sized payload or with a service or method name is answered
+  `INVALID_REQUEST`.
+
+Both sides derive the version they will use as the top of the overlap, so a
+client and a server that each speak several versions agree on the newest one
+they share. Today both ranges are `1..1`: there is one protocol version, so
+nothing is negotiated down and no code path branches on the result. The
+mechanism stays because it is the part that cannot be added after the fact, and
+because a later revision turns an optional payload feature on by widening the
+range rather than by changing the header.
+
+Protocol version 1 carries the metadata block, which is the context of one
+request outside the payload: an absolute deadline, a trace id and a span id.
+
+```cpp
+tinyrpc::codec::TraceId trace_id{};  // 16 bytes, W3C traceparent width
+channel.set_trace_context(trace_id, /*span_id=*/0x99);
+// Every call now also sends deadline = now + its own timeout budget.
+```
+
+The block is a few TLVs in front of the routing names, so a frame without one is
+byte for byte the version 1 shape, and a version 1 server never sees the flag:
+the channel only sets it once the negotiated version reaches 2. On the server the
+metadata drives deadline enforcement: a request already past its deadline is
+answered `DEADLINE_EXCEEDED` without being dispatched, and an async handler that
+is still running when the deadline passes is cut off by a timer that answers
+through the same reply-once gate, so the caller stops waiting and the connection
+window slot comes back. Async handlers read the trace ids through
+`RequestContext::metadata()`.
+
+The ids are not decorative: every request scoped log line ends with
+` trace=<32 hex> span=<16 hex>` when the peer sent them, so one `grep` follows a
+request through a log. A handler that calls another service forwards the context
+and keeps the trace:
+
+```cpp
+server.register_async_service("Relay", [&upstream](RpcServer::RequestContext ctx, Buffer req) {
+    upstream.set_trace_context(tinyrpc::codec::child_metadata(ctx.metadata(), 0x31));
+    ctx.reply(upstream.call("Backend", "Query", req.view()));
+});
+```
+
+`child_metadata()` keeps the trace id and replaces the span id, which is what
+makes the second hop a child of the first instead of a new trace.
+
+A PING never enters the request path: it allocates no worker task, takes no
+in-flight slot, is not counted in `tinyrpc_rpc_requests_total` and does not
+appear in the latency histograms. `RpcChannel::negotiated_version()` returns the
+agreed number, empty until the first successful negotiation and after `close()`.
+The channel negotiates once per connection, and a rejection surfaces as
+`UNSUPPORTED_VERSION` from `call()` without a request ever being written.
+
+A server can also own a reactor pool instead of borrowing one reactor:
+
+```cpp
+tinyrpc::rpc::RpcServer server(4);              // 4 reactors, 4 threads
+server.register_service("Echo", handler);
+server.start("127.0.0.1", 9000);                // one listener, round-robin dispatch
+server.start_background();                      // one run() thread per reactor
+// ...
+server.stop();                                  // stops the reactors and joins
+```
+
+A single listener is registered on the first reactor and every accepted
+connection is handed to the next reactor in round-robin order. All reactors share
+one immutable service table published behind an atomic pointer: lookups never
+take a lock, and a handler never runs under the registry lock. `accepted_count()`
+and `accepted_count(index)` expose the per endpoint accept counters for metrics.
+The single reactor constructor remains for callers that drive `reactor.run()`
+themselves.
+
+### Async services
+
+A handler that blocks on a database or another service keeps the reactor busy,
+so a server can own a worker pool and run those handlers off the reactor thread:
+
+```cpp
+tinyrpc::rpc::RpcServer::Options options;
+options.worker_count = 4;                      // 0 (default) keeps everything on the reactor
+tinyrpc::rpc::RpcServer server(reactor, options);
+
+server.register_async_service(
+    "Lookup", [](tinyrpc::rpc::RpcServer::RequestContext context, tinyrpc::Buffer request) {
+    tinyrpc::Buffer reply;
+    // ... work that may block ...
+    context.reply(reply);  // hops back to the connection's reactor
+    });
+```
+
+The context owns the service and method names and the request bytes, because the
+frame's views point into the connection read buffer. `reply()` is idempotent:
+the second answer for one request is dropped, so a handler may answer from both
+its success and its error path. Passing an `ErrorCode` replies with the matching
+`RpcStatus`; a context dropped without a reply leaves the caller waiting until
+its own deadline, so every handler must answer.
+
+The pool is sized exactly to `worker_count` (`min_workers == max_workers`); its
+queue capacity and idle timeout come from `Options::workers`
+(`ThreadPool::Options`). A full queue answers `OVERLOADED` instead of blocking
+the reactor, and `register_async_service` on a server built without workers is
+refused with `INVALID_ARGUMENT` rather than silently running on the reactor
+thread. `shutdown()` drains in-flight async requests just like synchronous ones;
+`stop()` does not. Latency observations for async services cover queueing plus
+the handler.
+
+One connection can have `SERVER_MAX_INFLIGHT_PER_CONNECTION` (64) requests
+inside the pool at a time. At the cap the server stops reading from that
+connection, so the peer is pushed back by TCP instead of queueing unbounded work
+for one socket, and each answer releases one slot. Requests are never dropped
+because of the window; synchronous handlers do not take slots at all.
+
+#### A service with a pool of its own
+
+One pool means one queue: a slow service that fills it answers everyone else with
+`OVERLOADED`. A service can be given its own pool instead:
+
+```cpp
+tinyrpc::rpc::RpcServer::Options options;
+options.worker_count = 4;                        // the default pool, for everything else
+options.service_workers = {{"Report", 2}, {"Import", 1}};
+```
+
+Each listed service gets `min_workers == max_workers == n` and a queue of
+`n * THREAD_POOL_QUEUE_PER_WORKER` slots, and `dispatch_async` / stream dispatch
+pick it by service name; a service that is not listed keeps using the default
+pool. The isolation unit is the service, not the method: threads multiplied by
+method count would exceed any sensible process budget, and methods of one
+service usually share the same downstream. The table is validated at `start()`
+and refused with `INVALID_ARGUMENT` rather than trimmed — at most
+`SERVER_MAX_SERVICE_POOL_COUNT` (4) services, each size 1..
+`THREAD_POOL_MAX_WORKER_COUNT`, non-empty names, and only on a server that
+actually has workers. `publish_metrics` adds `tinyrpc_rpc_pool_pending{service}`
+and `tinyrpc_rpc_pool_rejected_total{service}` for each isolated pool.
+
+#### Where a new connection lands
+
+With several reactors the listener accepts on the first one and hands each
+connection to a reactor in turn. `Options::accept_weighted = true` replaces that
+with the smallest current cost, where a connection counts one and a live stream
+counts `RPC_ACCEPT_STREAM_WEIGHT` (2), because a stream moves bytes for its whole
+duration. A tie falls back to the round robin cursor, so the spread stays
+reproducible. Only accept is weighted: an established connection is never moved.
+The default is `false`, which keeps the previous behaviour.
+
+#### Replies without a second buffer
+
+`register_in_place_service` (and the generated `dispatch_into` /
+`register_in_place_with`) gives the handler a `Buffer&` to encode into. With no
+interceptor attached that buffer belongs to the connection and keeps its
+capacity between requests, so a steady reply stream allocates once per connection
+instead of once per request; `send_reply` takes a view, so the storage is not
+handed away. With an interceptor chain the buffer belongs to the chain instead,
+because a link may replace the payload that reaches the peer.
+
+#### Which payloads travel compressed
+
+The frame bit is the wire contract; whether to ask for one is a separate decision, and
+`compress::estimator` makes it. `worth_compressing()` reads at most
+`RPC_COMPRESSION_PROBE_BYTES` (4 KiB) of the payload and answers "skip" only on evidence:
+the payload starts with the header of a container that is already entropy coded (gzip,
+zlib, zstd, lz4, xz, bzip2, zip, 7z, rar, png, jpeg, gif, webp, ogg, flac, matroska, mp4),
+or fewer than `RPC_COMPRESSION_PROBE_REPEAT_PERCENT` (1%) of the four byte sequences in
+the sample have been seen before. Text, JSON and protobuf repeat an order of magnitude
+more than that; encrypted or packed bytes repeat almost never.
+
+Every path asks it — the unary request, a stream message from the client, the unary reply,
+a stream message from a handler and the asynchronous reply — and the "did the block
+actually shrink" comparison stays where it was. The estimator can therefore only save a
+compressor call, never send a frame larger than the plain one, and a payload it skips
+travels exactly as it did before compression existed.
+
+#### Requests without a copy
+
+An async handler reads the bytes the socket read, not a copy of them: the dispatch
+pins the payload out of the connection's read buffer (`Buffer::pin`), and the share
+keeps that storage alive until the handler drops the request. The read buffer stays
+the owner, and before it compacts or grows over bytes a share can name it copies its
+live region into storage of its own, so a pin costs one reference count and no
+memcpy. A payload that arrived compressed is expanded first and the share names the
+expansion instead.
+
+A share is read only: writing through it detaches, so a handler that mutates the
+request it was handed cannot reach the connection's buffer. Streaming frames are
+still copied into the stream's queue, because a worker blocks in `recv()` and holds
+the bytes for as long as the stream lives.
+
+Generated stubs plug straight in: pass
+`[&channel](service, method, request) {
+    return channel.call(service, method, request); }`
+to the generated `<Service>Client`, and register a `<Service>Dispatcher` with
+`server.register_service(std::string(Service::service_name()), ...)`. The
+generated test in `tests/idl_generated_compile_test.cpp` exercises exactly that
+path over a loopback socket.
+
+## Client connection pool
+
+```cpp
+#include <tinyrpc/tinyrpc.hpp>
+
+tinyrpc::rpc::ConnectionPool pool("127.0.0.1", 9000);   // one pool per node
+auto lease = pool.acquire();                            // Expected<ConnectionLease>
+if (!lease) {
+    // RESOURCE_EXHAUSTED: every channel for this node is checked out
+}
+auto reply = lease->call("Echo", "Echo", request.view());
+// the channel returns to the pool when the lease goes out of scope
+```
+
+Each `BackendNode` owns one pool. Channels are created on demand up to
+`max_connections`, parked when the lease dies, and reused while they are still
+connected and inside `idle_timeout_ms`; expired or disconnected channels are
+closed instead of being parked, so a broken peer never comes back from the idle
+queue. Leases are move-only RAII handles, channel creation happens outside the
+pool lock, and idle expiry is checked lazily on acquire with an injected
+millisecond clock. `live_count()`, `idle_count()`, `created_count()` and
+`dropped_count()` are exposed for metrics.
+
+A `ConnectionBudget` adds an optional process wide ceiling shared by several
+pools, so a client that fans out to many nodes cannot exhaust the file descriptor
+budget even when every per-node cap is respected. Pools share the budget by
+ownership, and every path that retires a channel hands its slot back:
+
+```cpp
+auto budget = std::make_shared<tinyrpc::rpc::ConnectionBudget>(256);
+pool_a.set_budget(budget);
+pool_b.set_budget(budget);                  // summed live channels stay <= 256
+```
+
+Channels a pool already holds are charged to the budget when it is attached, and
+released when the pool dies, so `live_count()` never drifts from reality.
+`set_budget()` returns false instead of overcommitting when the budget is too
+small for what is already open.
+
+## Client facade
+
+`include/tinyrpc/rpc/rpc_client.hpp` composes the governance headers into one
+call path, so callers do not have to re-derive the ordering or the failure
+feedback loops:
+
+```cpp
+#include <tinyrpc/tinyrpc.hpp>
+
+tinyrpc::rpc::RpcClientOptions options;
+options.rate_per_second = 5000.0;           // 0 disables the limiter
+options.burst_capacity = 10000.0;
+options.budget = budget;                    // optional process wide ceiling
+tinyrpc::rpc::RpcClient client(options);
+client.add_node("node-a", "10.0.0.1", 9000, 2);
+client.add_node("node-b", "10.0.0.2", 9000, 1);
+
+auto reply = client.call("Echo", "Echo", request.view());
+```
+
+Each call walks rate limiter -> load balancer -> per-node pool -> circuit breaker
+-> `RpcChannel::call`, and the real outcome feeds back into the balancer and the
+breaker. It fails fast with `OVERLOADED` when the bucket is dry, `CIRCUIT_OPEN`
+when the breaker is open, or `NO_AVAILABLE_BACKEND` when every node is isolated.
+The breaker is consulted after a lease is taken so that a half-open probe always
+lands on a real attempt instead of being consumed by a call that fails early.
+
+`options.strategy` picks the balancer and `options.zone` is the zone preference
+handed to whichever one is built. A consistent-hash client places calls by the
+routing key, carried as the last argument of `call()` and `open_stream()`:
+
+```cpp
+options.strategy = tinyrpc::rpc::LoadBalanceStrategy::ConsistentHash;
+options.zone.local_zone = "eu-west";        // optional, works with every strategy
+tinyrpc::rpc::RpcClient client(options);
+client.add_node("cache-a", "10.0.0.1", 9000, 1, "eu-west");
+auto reply = client.call("Cache", "Get", request.view(), 0, "tenant-42");
+```
+
+Only backend-side failures (socket, connection closed, timeout, IO error,
+deadline exceeded, `OVERLOADED`, `RESOURCE_EXHAUSTED`, `INTERNAL_ERROR`) isolate
+a node or move the breaker; a rejected request or a missing method does not,
+because it says nothing about node health. A node with no local capacity is shed
+from the balancer but does not move the shared breaker. `balancer()`,
+`breaker()`, `limiter()` and `set_balancer()` expose the underlying objects for
+tuning and for wiring the admin config callback.
+
+Streams take the same path rather than a parallel one:
+
+```cpp
+auto stream = client.open_stream("ChatService", "Both");   // limiter, balancer, pool, breaker
+if (!stream) {
+    // OVERLOADED / CIRCUIT_OPEN / NO_AVAILABLE_BACKEND, decided before anything is dialled
+}
+stream.value().send(first_message.view());
+```
+
+The lease lives inside the handle, so the connection is held for as long as the
+stream is open and goes back to its pool when the handle is destroyed. A stream
+closes once, records its span and tells the breaker and balancer how it ended;
+`cancel` counts as the caller's decision and does not isolate a node, while a
+socket failure does. IDL services declare their streaming methods and the
+generated stubs carry them end to end:
+
+```idl
+service ChatService {
+    rpc Single(Line) returns(Line);
+    rpc Both(stream Line) returns(stream Line);
+    rpc Upload(stream Line) returns(Line);
+    rpc Feed(Line) returns(stream Line);
+}
+```
+
+```cpp
+generated::ChatServiceDispatcher dispatcher(implementation);
+dispatcher.register_with(server);   // one call, unary and streaming methods alike
+```
+
+The four shapes map onto the three existing frame types, so the wire format did
+not change for this.
