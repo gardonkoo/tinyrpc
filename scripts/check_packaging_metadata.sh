@@ -47,10 +47,34 @@ fi
 
 grep -q '"description".*compiled core' "${port_manifest}" ||
     fail "${port_manifest} description does not mention the compiled core"
-grep -q '"supports"[[:space:]]*:[[:space:]]*"[^"]*linux' "${port_manifest}" ||
-    fail "${port_manifest} no longer supports Linux"
-grep -q '"supports"[[:space:]]*:[[:space:]]*"[^"]*osx' "${port_manifest}" ||
-    fail "${port_manifest} no longer supports macOS"
+
+supports_expr="$(sed -n 's/^[[:space:]]*"supports"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${port_manifest}" | head -n 1)"
+[ -n "${supports_expr}" ] || fail "${port_manifest} has no supports expression"
+for platform in linux osx freebsd netbsd openbsd windows; do
+    case "${supports_expr}" in
+        *"${platform}"*) ;;
+        *) fail "${port_manifest} no longer supports vcpkg platform ${platform}" ;;
+    esac
+done
+
+default_features="$(awk '
+    /"default-features"[[:space:]]*:/ {inside = 1}
+    inside {print}
+    inside && /\]/ {exit}
+' "${port_manifest}")"
+[ -n "${default_features}" ] || fail "${port_manifest} has no default-features"
+printf '%s\n' "${default_features}" | grep -q '"compression"' ||
+    fail "${port_manifest} no longer enables compression by default"
+printf '%s\n' "${default_features}" | grep -q '"tls"' ||
+    fail "${port_manifest} no longer enables TLS by default"
+if printf '%s\n' "${default_features}" | grep -q '"header-only"'; then
+    fail "${port_manifest} must keep header-only opt-in rather than a default feature"
+fi
+grep -q '"header-only"[[:space:]]*:' "${port_manifest}" ||
+    fail "${port_manifest} has no header-only feature"
+if grep -q 'TINYRPC_TLS_BACKENDS' "${root}/vcpkg/ports/tinyrpc/portfile.cmake"; then
+    fail "vcpkg portfile.cmake still passes the removed TINYRPC_TLS_BACKENDS selector"
+fi
 
 grep -q 'cmake/support_matrix.json' "${conan_recipe}" ||
     fail "conanfile.py no longer reads the shared support matrix"

@@ -4,7 +4,11 @@
   "description": "Lightweight C++17 RPC framework with a compiled core and a header-only switch",
   "homepage": "https://github.com/gardonkoo/tinyrpc",
   "license": "MIT",
-  "supports": "linux | osx",
+  "supports": "linux | osx | freebsd | netbsd | openbsd | windows",
+  "default-features": [
+    "compression",
+    "tls"
+  ],
   "dependencies": [
     {
       "name": "vcpkg-cmake",
@@ -16,6 +20,9 @@
     }
   ],
   "features": {
+    "header-only": {
+      "description": "Build the core as inline headers without libtinyrpc"
+    },
     "compression": {
       "description": "Build the payload compression component (zstd, gzip, lz4)",
       "dependencies": [
