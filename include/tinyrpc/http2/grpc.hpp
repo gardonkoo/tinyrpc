@@ -228,22 +228,42 @@ struct GrpcReply {
     std::vector<std::pair<std::string, std::string>> metadata;
 };
 
+// Largest `grpc-message` on the wire, counted after percent-encoding. The cap bounds what
+// one failing call can put in a trailer; it is not a protocol limit.
+inline constexpr std::size_t GRPC_MESSAGE_TEXT_LIMIT = 128;
+
+// The text a `grpc-message` trailer carries. The gRPC wire format percent-encodes the
+// message: a byte outside 0x20-0x7E, and the percent sign itself, go out as three
+// characters, so a client that decodes the field reads the text it was given rather than
+// a placeholder for it. Output stops at GRPC_MESSAGE_TEXT_LIMIT and never cuts an escape
+// in half.
+inline std::string encode_grpc_message_text(std::string_view message) {
+    static constexpr char HEX[] = "0123456789ABCDEF";
+    std::string out;
+    for (const char character : message) {
+        const auto byte = static_cast<unsigned char>(character);
+        const bool plain = byte >= 0x20U && byte <= 0x7EU && byte != '%';
+        if (out.size() + (plain ? 1U : 3U) > GRPC_MESSAGE_TEXT_LIMIT) {
+            break;
+        }
+        if (plain) {
+            out.push_back(character);
+            continue;
+        }
+        out.push_back('%');
+        out.push_back(HEX[byte >> 4U]);
+        out.push_back(HEX[byte & 0x0FU]);
+    }
+    return out;
+}
+
 // The two headers a Trailers-Only reply carries beyond `:status` and `content-type`.
 inline std::vector<std::pair<std::string, std::string>> grpc_trailers(GrpcStatus status,
                                                                       std::string_view message) {
     std::vector<std::pair<std::string, std::string>> trailers;
     trailers.emplace_back("grpc-status", std::to_string(static_cast<std::uint32_t>(status)));
     if (!message.empty()) {
-        // The header is a byte string; a message with a newline in it would break the field
-        // on the wire, so anything outside printable ASCII is folded to '?'.
-        std::string safe(message.substr(0, 128));
-        for (char& character : safe) {
-            const auto byte = static_cast<unsigned char>(character);
-            if (byte < 0x20U || byte > 0x7EU) {
-                character = '?';
-            }
-        }
-        trailers.emplace_back("grpc-message", std::move(safe));
+        trailers.emplace_back("grpc-message", encode_grpc_message_text(message));
     }
     return trailers;
 }

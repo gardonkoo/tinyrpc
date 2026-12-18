@@ -137,16 +137,31 @@ TEST(Http2GrpcTest, TrailersCarryTheStatusAndNothingElseWhenThereIsNoMessage) {
     EXPECT_EQ(failed[1].second, "no such method");
 }
 
-TEST(Http2GrpcTest, TrailersFoldWhatAHeaderFieldCannotCarry) {
-    // A newline would end the field on the wire, so it becomes a placeholder and the caller
-    // still gets to see how long the message was.
-    const auto folded = grpc_trailers(GrpcStatus::Internal, "two\nlines");
-    ASSERT_EQ(folded.size(), 2U);
-    EXPECT_EQ(folded[1].second, "two?lines");
+// The gRPC wire format percent-encodes the message, so a client that decodes the field
+// reads the text it was given: a newline is `%0A`, the percent sign itself is `%25`, and a
+// byte above ASCII goes out as two hex digits.
+TEST(Http2GrpcTest, TrailersPercentEncodeWhatAHeaderFieldCannotCarry) {
+    const auto encoded = grpc_trailers(GrpcStatus::Internal, "two\nlines");
+    ASSERT_EQ(encoded.size(), 2U);
+    EXPECT_EQ(encoded[1].second, "two%0Alines");
 
+    const auto percent = grpc_trailers(GrpcStatus::Internal, "100% done");
+    EXPECT_EQ(percent[1].second, "100%25 done");
+
+    const auto wide = grpc_trailers(GrpcStatus::Internal, std::string("\xC3\xA9"));
+    EXPECT_EQ(wide[1].second, "%C3%A9");
+
+    // The cap counts the bytes on the wire and never cuts an escape in half.
     const auto long_message = grpc_trailers(GrpcStatus::Internal, std::string(200, 'x'));
     ASSERT_EQ(long_message.size(), 2U);
-    EXPECT_EQ(long_message[1].second.size(), 128U) << "a trailer must not reflect unbounded text";
+    EXPECT_EQ(long_message[1].second, std::string(128, 'x'));
+
+    const auto escapes = grpc_trailers(GrpcStatus::Internal, std::string(100, '\n'));
+    std::string expected;
+    for (std::size_t index = 0; index < 42U; ++index) {
+        expected += "%0A";
+    }
+    EXPECT_EQ(escapes[1].second, expected);
 }
 
 TEST(Http2GrpcTest, ConstantsMatchTheWireFormat) {

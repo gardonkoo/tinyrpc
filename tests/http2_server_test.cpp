@@ -911,6 +911,79 @@ TEST_F(Http2ServerTest, PassesHandlerMetadataIntoTheReplyHeaders) {
     EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
 }
 
+// A unary call carries one message, no more. Bytes after the one the prefix describes are
+// a second message or garbage, and the call is refused before the handler sees anything:
+// answering as if the body were the request would tell the peer a concatenated body was
+// understood.
+TEST_F(Http2ServerTest, RejectsAUnaryBodyWithBytesAfterItsMessage) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    std::string body = grpc_body("exactly");
+    body.append("extra", 5U);
+    const CallResult result = client.call("/echo/Echo", body);
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "3");
+    EXPECT_EQ(field_or(result.headers, "grpc-message", ""),
+              "message longer than its prefix declares");
+    EXPECT_EQ(field_or(result.headers, ":status", ""), "200");
+    EXPECT_TRUE(result.data.empty());
+}
+
+// Reply metadata is a handler's promise that the entries are valid header fields. One that
+// is not -- an uppercase name, a pseudo-header, a field the connection owns, a value with a
+// line break -- is dropped with a log line and a count rather than sent, and the rest of
+// the reply still reaches the peer.
+TEST_F(Http2ServerTest, DropsReplyMetadataThatIsNotAValidHeader) {
+    server_->route("/echo/BadMeta", [](const GrpcRequest&) {
+        GrpcReply reply;
+        reply.message = "kept";
+        reply.metadata.emplace_back("X-Upper", "1");
+        reply.metadata.emplace_back(":status", "500");
+        reply.metadata.emplace_back("connection", "close");
+        reply.metadata.emplace_back("content-type", "text/plain");
+        reply.metadata.emplace_back("grpc-status", "7");
+        reply.metadata.emplace_back("x-line-break", "a\nb");
+        reply.metadata.emplace_back("x-padded", " value");
+        reply.metadata.emplace_back("", "nameless");
+        reply.metadata.emplace_back("x-good", "kept");
+        return reply;
+    });
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult baseline = client.call("/echo/Echo", grpc_body("payload"));
+    EXPECT_EQ(field_or(baseline.trailers, "grpc-status", ""), "0");
+    const std::uint64_t errors_before = server_->error_count();
+
+    const CallResult result = client.call("/echo/BadMeta", grpc_body("payload"));
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "kept");
+    EXPECT_EQ(field_or(result.headers, "x-good", ""), "kept");
+    EXPECT_EQ(field_or(result.headers, ":status", ""), "200") << "the endpoint's own status wins";
+    EXPECT_EQ(field_or(result.headers, "content-type", ""), "application/grpc");
+    for (const char* dropped : {"x-upper", "connection", "x-line-break", "x-padded"}) {
+        EXPECT_EQ(field_or(result.headers, dropped, "<absent>"), "<absent>") << dropped;
+    }
+    EXPECT_EQ(result.headers.size(), baseline.headers.size() + 1U)
+        << "only the one valid entry reaches the peer";
+    EXPECT_EQ(server_->error_count(), errors_before + 8U);
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+// The status message is percent-encoded on the wire the way the gRPC wire format asks, so
+// a client that decodes the field reads the text the handler wrote.
+TEST_F(Http2ServerTest, PercentEncodesTheStatusMessageItSends) {
+    server_->route("/echo/Encoded", [](const GrpcRequest&) {
+        GrpcReply reply;
+        reply.status = GrpcStatus::InvalidArgument;
+        reply.status_message = std::string("two\nlines 100% \xC3\xA9");
+        return reply;
+    });
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const CallResult result = client.call("/echo/Encoded", grpc_body("payload"));
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "3");
+    EXPECT_EQ(field_or(result.headers, "grpc-message", ""), "two%0Alines 100%25 %C3%A9");
+    EXPECT_TRUE(result.data.empty());
+}
+
 // From here down: frames that are legal HTTP/2 but wrong for this endpoint. Each one is
 // answered with GOAWAY carrying the reason, then a close -- a peer that guessed wrong
 // should learn why from the frame rather than from a bare EOF.

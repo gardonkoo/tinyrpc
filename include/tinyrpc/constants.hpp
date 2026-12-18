@@ -436,8 +436,9 @@ inline constexpr std::size_t HTTP2_MAX_CONCURRENT_STREAMS = 64;
 // bytes that never add up to one message, and it is deliberately larger than
 // GRPC_MAX_MESSAGE_SIZE so that the message limit is the one a well formed peer meets and
 // the two failures stay distinguishable in a log. The 50% of headroom covers the five
-// byte prefix and the harmless case of a client that starts the next message in the same
-// stream.
+// byte prefix and the bytes a peer may keep sending after the message it declared; those
+// are refused at dispatch as a body longer than its prefix declares, and this budget is
+// what bounds them on the stream before that point.
 inline constexpr std::size_t HTTP2_MAX_STREAM_BODY_SIZE = 6U * 1024U * 1024U;
 // Largest gRPC message, the payload behind the five byte prefix. Kept under the stream
 // budget so a message that fits the prefix always fits the stream.

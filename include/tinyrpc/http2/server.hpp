@@ -1127,6 +1127,15 @@ private:
                                     "message shorter than its prefix claims");
                 return;
             }
+            // A unary call carries exactly one message. Bytes after the one the prefix
+            // describes are a second message or garbage, and either way the body is not
+            // the request this endpoint reads; answering as if it were would tell the
+            // peer that a concatenated body was understood.
+            if (found->second.body.size() != GRPC_PREFIX_SIZE + prefix.value().length) {
+                write_trailers_only(stream_id, GrpcStatus::InvalidArgument,
+                                    "message longer than its prefix declares");
+                return;
+            }
             const auto handler = server_.resolve(found->second.path);
             if (handler == nullptr) {
                 write_trailers_only(stream_id, GrpcStatus::Unimplemented,
@@ -1157,6 +1166,40 @@ private:
             write_reply(stream_id, reply);
         }
 
+        // Reply metadata is a handler's claim that each entry is a valid header field. One
+        // that is not -- an empty or uppercase name, a pseudo-header, a field the connection
+        // owns, a value with a line break -- would put a malformed header on the wire, and
+        // a real client treats the whole response as broken because of it. The endpoint
+        // also owns `content-type` and the status fields: a second one from the handler
+        // would contradict the reply it describes. Such an entry is dropped and counted;
+        // the call's own answer is not withheld for it.
+        static bool is_sendable_metadata(const std::pair<std::string, std::string>& entry) {
+            const std::string& name = entry.first;
+            if (!::tinyrpc::http2::internal::is_valid_field_name(name) ||
+                ::tinyrpc::http2::internal::is_connection_specific(name)) {
+                return false;
+            }
+            if (name == "content-type" || name == "content-length" || name == "grpc-encoding" ||
+                name == "grpc-status" || name == "grpc-message") {
+                return false;
+            }
+            return ::tinyrpc::http2::internal::is_valid_field_value(entry.second);
+        }
+
+        void append_reply_metadata(
+            std::vector<std::pair<std::string, std::string>>& headers,
+            const std::vector<std::pair<std::string, std::string>>& metadata) {
+            for (const auto& entry : metadata) {
+                if (is_sendable_metadata(entry)) {
+                    headers.push_back(entry);
+                    continue;
+                }
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_WARN("http2 reply metadata entry %s is not a valid header; dropped",
+                                 entry.first.c_str());
+            }
+        }
+
         void write_reply(std::uint32_t stream_id, const GrpcReply& reply) {
             if (reply.status != GrpcStatus::Ok && reply.message.empty()) {
                 write_trailers_only(stream_id, reply.status, reply.status_message);
@@ -1167,9 +1210,7 @@ private:
                 {"content-type", std::string(GRPC_CONTENT_TYPE)},
                 {"grpc-encoding", "identity"},
             };
-            for (const auto& entry : reply.metadata) {
-                headers.push_back(entry);
-            }
+            append_reply_metadata(headers, reply.metadata);
             const std::string block = encoder_.encode(headers);
             ::tinyrpc::http2::internal::append_frame(
                 outgoing_, ::tinyrpc::http2::internal::FrameType::Headers,

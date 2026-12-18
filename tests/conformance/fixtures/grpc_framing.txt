@@ -29,4 +29,5 @@ status_from_error_not_supported | grpc_status_from_error | NOT_SUPPORTED | UNIMP
 status_from_error_internal_default | grpc_status_from_error | INTERNAL_ERROR | INTERNAL
 trailers_status_and_message | grpc_trailers | status=7;message=denied | grpc-status=7;grpc-message=denied
 trailers_status_only | grpc_trailers | status=14;message=text: | grpc-status=14
-trailers_sanitizes_control_bytes | grpc_trailers | status=3;message=text:bad\nline\x01 | grpc-status=3;grpc-message=bad?line?
+trailers_percent_encodes_control_bytes | grpc_trailers | status=3;message=text:bad\nline\x01 | grpc-status=3;grpc-message=bad%0Aline%01
+trailers_percent_encodes_the_percent_sign | grpc_trailers | status=3;message=text:100% | grpc-status=3;grpc-message=100%25

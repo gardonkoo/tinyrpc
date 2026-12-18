@@ -477,6 +477,17 @@ numbers themselves are written down once, in
   a `HEADERS` frame that names itself as its own dependency is still decoded before the
   reset, so the HPACK dynamic table stays in sync. A `PING` on a stream is a connection
   error.
+- A gRPC unary call now has to carry exactly one message. Bytes after the one the
+  five byte prefix describes used to be ignored; they are now refused with
+  `INVALID_ARGUMENT` before the handler runs. Reply metadata that is not a valid
+  header field -- an uppercase or empty name, a pseudo-header, a connection-specific
+  field, a value with a line break or padded with spaces -- is dropped with a log
+  line and a count in `error_count()` instead of putting a malformed header on the
+  wire, and the endpoint's own `content-type` and status fields cannot be overridden
+  from metadata. `grpc-message` is percent-encoded as the gRPC wire format asks
+  (`\n` as `%0A`, `%` as `%25`), so a client that decodes it reads the text the
+  handler wrote instead of a `?` placeholder; the trailer stays capped at 128 bytes
+  on the wire.
 
 - Windows and Cygwin TLS/compression packaging now works end to end: TLS sockets use
   `NativeSocket`/Winsock error mapping and `ProtocolMux` drains driver-buffered bytes
