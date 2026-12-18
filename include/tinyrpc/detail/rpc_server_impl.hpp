@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -320,6 +322,34 @@ TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::end(codec::RpcStatus
 
 namespace detail {
 
+// Runs `callable` and turns any escaping exception into the caller's fallback result, so a
+// handler or interceptor that throws behaves like an ordinary failed Expected or reaches its
+// terminal action instead of unwinding the reactor or gateway thread. `on_error` receives the
+// exception message, or nullptr for an unknown exception, and is only used for logging.
+// `on_exception` supplies the result (or terminal action) after the error is logged; it runs
+// both for std::exception and for unknown exceptions.
+template <typename Callable, typename OnError, typename OnException>
+auto except_guard(Callable&& callable, OnError&& on_error, OnException&& on_exception)
+    -> std::invoke_result_t<Callable> {
+    try {
+        return std::forward<Callable>(callable)();
+    } catch (const std::exception& error) {
+        std::forward<OnError>(on_error)(error.what());
+        return std::forward<OnException>(on_exception)();
+    } catch (...) {
+        std::forward<OnError>(on_error)(nullptr);
+        return std::forward<OnException>(on_exception)();
+    }
+}
+
+// Convenience overload for callables returning Expected<T>: a thrown exception becomes
+// INTERNAL_ERROR through the normal Expected failure path.
+template <typename Callable, typename OnError>
+auto except_guard(Callable&& callable, OnError&& on_error) -> std::invoke_result_t<Callable> {
+    return except_guard(std::forward<Callable>(callable), std::forward<OnError>(on_error),
+                        []() -> ErrorCode { return ErrorCode::INTERNAL_ERROR; });
+}
+
 class RpcServerCore {
 public:
     using Clock = RpcServer::Clock;
@@ -529,18 +559,26 @@ public:
         }
         CallContext call(service, method, metadata, request);
         Buffer in_place;
-        return interceptors_.invoke(call, [&]() -> Expected<Buffer> {
-            if (entry->in_place_handler != nullptr && entry->handler == nullptr) {
-                in_place.clear();
-                const Expected<void> encoded =
-                    (*entry->in_place_handler)(method, request, in_place);
-                if (!encoded) {
-                    return encoded.error();
-                }
-                return std::move(in_place);
-            }
-            return (*entry->handler)(method, request);
-        });
+        return except_guard(
+            [&]() {
+                return interceptors_.invoke(call, [&]() -> Expected<Buffer> {
+                    if (entry->in_place_handler != nullptr && entry->handler == nullptr) {
+                        in_place.clear();
+                        const Expected<void> encoded =
+                            (*entry->in_place_handler)(method, request, in_place);
+                        if (!encoded) {
+                            return encoded.error();
+                        }
+                        return std::move(in_place);
+                    }
+                    return (*entry->handler)(method, request);
+                });
+            },
+            [&](const char* what) {
+                TINYRPC_LOG_ERROR("%.*s.%.*s threw: %s", static_cast<int>(service.size()),
+                                  service.data(), static_cast<int>(method.size()), method.data(),
+                                  what != nullptr ? what : "unknown exception");
+            });
     }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
@@ -2218,8 +2256,16 @@ private:
             interceptors_.empty()) {
             Buffer& out = connection.reply_scratch();
             out.clear();
-            const Expected<void> encoded =
-                (*entry->in_place_handler)(method_name, frame.payload, out);
+            const Expected<void> encoded = except_guard(
+                [&]() { return (*entry->in_place_handler)(method_name, frame.payload, out); },
+                [&](const char* what) {
+                    TINYRPC_LOG_ERROR("request id=%llu %.*s.%.*s threw: %s%s",
+                                      frame.header.request_id,
+                                      static_cast<int>(service_name.size()), service_name.data(),
+                                      static_cast<int>(method_name.size()), method_name.data(),
+                                      what != nullptr ? what : "unknown exception",
+                                      codec::trace_log_fields(metadata).c_str());
+                });
             const double handler_seconds =
                 timed ? std::chrono::duration<double>(Clock::now() - started).count() : 0.0;
             if (!encoded) {
@@ -2245,18 +2291,29 @@ private:
         // An in-place handler behind a chain still gets a buffer, but one the chain owns:
         // it is handed over with the payload, so a link that keeps or replaces it is safe.
         Buffer chained_out;
-        Expected<Buffer> handled = interceptors_.invoke(call, [&]() -> Expected<Buffer> {
-            if (entry->in_place_handler != nullptr && entry->handler == nullptr) {
-                chained_out.clear();
-                const Expected<void> encoded =
-                    (*entry->in_place_handler)(method_name, frame.payload, chained_out);
-                if (!encoded) {
-                    return encoded.error();
-                }
-                return std::move(chained_out);
-            }
-            return (*entry->handler)(method_name, frame.payload);
-        });
+        Expected<Buffer> handled = except_guard(
+            [&]() {
+                return interceptors_.invoke(call, [&]() -> Expected<Buffer> {
+                    if (entry->in_place_handler != nullptr && entry->handler == nullptr) {
+                        chained_out.clear();
+                        const Expected<void> encoded =
+                            (*entry->in_place_handler)(method_name, frame.payload, chained_out);
+                        if (!encoded) {
+                            return encoded.error();
+                        }
+                        return std::move(chained_out);
+                    }
+                    return (*entry->handler)(method_name, frame.payload);
+                });
+            },
+            [&](const char* what) {
+                TINYRPC_LOG_ERROR("request id=%llu %.*s.%.*s threw: %s%s",
+                                  frame.header.request_id,
+                                  static_cast<int>(service_name.size()), service_name.data(),
+                                  static_cast<int>(method_name.size()), method_name.data(),
+                                  what != nullptr ? what : "unknown exception",
+                                  codec::trace_log_fields(metadata).c_str());
+            });
         const double handler_seconds =
             timed ? std::chrono::duration<double>(Clock::now() - started).count() : 0.0;
 

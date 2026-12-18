@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -358,6 +359,67 @@ TEST(InPlaceServiceTest, AnInPlaceHandlerBehindAChainStillAnswers) {
 
     ASSERT_TRUE(error.empty()) << error;
     EXPECT_EQ(reply, "chained:ping");
+}
+
+TEST(InPlaceServiceTest, ThrowingInPlaceHandlerRepliesInternalError) {
+    tinyrpc::DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    ASSERT_TRUE(server
+                    .register_in_place_service("Encode",
+                                               [](std::string_view, BufferView, Buffer&)
+                                                   -> Expected<void> {
+                                                   throw std::runtime_error("in-place boom");
+                                               })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+    const Expected<Buffer> failed = channel.call("Encode", "Encode", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server.failure_count(), 1U);
+    EXPECT_EQ(server.inflight_requests(), 0U);
+    EXPECT_TRUE(channel.connected());
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+TEST(InPlaceServiceTest, ThrowingChainedInPlaceHandlerRepliesInternalError) {
+    tinyrpc::DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer::Options options;
+    options.interceptors.add(
+        [](tinyrpc::rpc::CallContext&, const tinyrpc::rpc::Next& next) { return next(); });
+    RpcServer server(reactor, options);
+    ASSERT_TRUE(server
+                    .register_in_place_service("Encode",
+                                               [](std::string_view, BufferView, Buffer&)
+                                                   -> Expected<void> {
+                                                   throw std::runtime_error("chained in-place boom");
+                                               })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+    const Expected<Buffer> failed = channel.call("Encode", "Encode", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server.failure_count(), 1U);
+    EXPECT_EQ(server.inflight_requests(), 0U);
+    EXPECT_TRUE(channel.connected());
+
+    reactor.stop();
+    loop.join();
+    server.stop();
 }
 
 }  // namespace

@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -212,6 +213,30 @@ TEST_F(RpcServerTest, EchoesAPayloadLargerThanTheReadChunk) {
 
 // The reactors of an owned pool share one listener, so they report the same
 // endpoint label, and the series they resolve is the one for the bound port.
+TEST_F(RpcServerTest, ThrowingSyncHandlerRepliesInternalError) {
+    ASSERT_TRUE(server_
+                    .register_service("Boom",
+                                      [](std::string_view, BufferView) -> Expected<Buffer> {
+                                          throw std::runtime_error("sync handler boom");
+                                      })
+                    .has_value());
+
+    RpcChannel channel("127.0.0.1", server_.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+    const auto failed = channel.call("Boom", "Boom", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server_.failure_count(), 1U);
+    EXPECT_EQ(server_.inflight_requests(), 0U);
+    EXPECT_TRUE(channel.connected());
+
+    const auto served = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "pong:ping");
+    EXPECT_EQ(server_.inflight_requests(), 0U);
+}
+
 TEST(RpcServerOwnedPoolTest, LabelsReactorPoolWithTheBoundEndpoint) {
     auto echo = [](std::string_view method, tinyrpc::BufferView request) -> Expected<Buffer> {
         if (method != "Echo") {
@@ -1963,4 +1988,139 @@ TEST(RpcServerInterceptorTest, RefusesACallTheLimitLinkHasNoCapacityFor) {
     reactor.stop();
     loop.join();
     server.stop();
+}
+
+TEST(RpcServerInterceptorTest, ThrowingSyncInterceptorBeforeNextRepliesInternalError) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+
+    RpcServer::Options options;
+    options.interceptors.add([](tinyrpc::rpc::CallContext& context,
+                                const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+        if (context.method == "Boom") {
+            throw std::runtime_error("interceptor before next");
+        }
+        return next();
+    });
+
+    RpcServer server(reactor, std::move(options));
+    serve_echo(server);
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+
+    const auto refused = channel.call("Echo", "Boom", request.view());
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server.failure_count(), 1U);
+    EXPECT_EQ(server.inflight_requests(), 0U);
+    EXPECT_TRUE(channel.connected());
+
+    const auto served = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "pong:ping");
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+TEST(RpcServerInterceptorTest, ThrowingSyncInterceptorAfterNextRepliesInternalError) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+
+    RpcServer::Options options;
+    options.interceptors.add([](tinyrpc::rpc::CallContext& context,
+                                const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+        Expected<Buffer> outcome = next();
+        if (context.method == "After") {
+            throw std::runtime_error("interceptor after next");
+        }
+        return outcome;
+    });
+
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_service("Svc",
+                                      [](std::string_view, BufferView request) -> Expected<Buffer> {
+                                          Buffer response;
+                                          response.append(request);
+                                          return response;
+                                      })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+
+    const auto failed = channel.call("Svc", "After", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server.failure_count(), 1U);
+    EXPECT_EQ(server.inflight_requests(), 0U);
+    EXPECT_TRUE(channel.connected());
+
+    const auto served = channel.call("Svc", "Ok", request.view());
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "ping");
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+TEST(RpcServerFacadeTest, ThrowingInvokeUnaryReturnsInternalError) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    ASSERT_TRUE(server
+                    .register_service("Boom",
+                                      [](std::string_view, BufferView) -> Expected<Buffer> {
+                                          throw std::runtime_error("invoke unary boom");
+                                      })
+                    .has_value());
+    ASSERT_TRUE(server
+                    .register_in_place_service("Encode",
+                                               [](std::string_view, BufferView, Buffer&)
+                                                   -> Expected<void> {
+                                                   throw std::runtime_error("invoke in place boom");
+                                               })
+                    .has_value());
+    Buffer request;
+    request.append(std::string_view("ping"));
+
+    const Expected<Buffer> failed = server.invoke_unary("Boom", "Boom", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
+
+    const Expected<Buffer> in_place = server.invoke_unary("Encode", "Encode", request.view());
+    ASSERT_FALSE(in_place.has_value());
+    EXPECT_EQ(in_place.error(), ErrorCode::INTERNAL_ERROR);
+}
+
+TEST(RpcServerFacadeTest, ThrowingInvokeUnaryInterceptorReturnsInternalError) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer::Options options;
+    options.interceptors.add(
+        [](tinyrpc::rpc::CallContext&, const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+            (void)next();
+            throw std::runtime_error("invoke interceptor boom");
+        });
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_service("Boom",
+                                      [](std::string_view, BufferView) -> Expected<Buffer> {
+                                          return Buffer{};
+                                      })
+                    .has_value());
+    Buffer request;
+    const Expected<Buffer> failed = server.invoke_unary("Boom", "Boom", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
 }
