@@ -90,10 +90,7 @@ option(TINYRPC_ENABLE_WERROR "Treat warnings as errors" ON)
 option(TINYRPC_LOG_DISABLE "Disable the async logger globally" OFF)
 option(TINYRPC_ENABLE_IWYU "Fail the build on an unused include (include-what-you-use)" OFF)
 option(TINYRPC_ENABLE_COMPRESSION "Build the optional payload compression component" ON)
-option(TINYRPC_ENABLE_TLS "Link TLS support into the build" OFF)
-set(TINYRPC_TLS_BACKENDS "both" CACHE STRING
-    "TLS backends to link: both | openssl | mbedtls")
-set_property(CACHE TINYRPC_TLS_BACKENDS PROPERTY STRINGS both openssl mbedtls)
+option(TINYRPC_ENABLE_TLS "Link TLS support into the build" ON)
 #Reflection is on by default because it is the one thing a new server is asked for first --
 #"what can I call, and with what" -- and a service that cannot answer that is discovered only
 #by reading the caller's source. It is a header only handler that registers one more service,
@@ -211,10 +208,6 @@ foreach(_feature TINYRPC_ENABLE_COMPRESSION TINYRPC_ENABLE_TLS)
         endif()
     endif()
 endforeach()
-if(TINYRPC_ENABLE_TLS AND NOT TINYRPC_TLS_BACKENDS MATCHES "^(both|openssl|mbedtls)$")
-    message(FATAL_ERROR
-        "TINYRPC_TLS_BACKENDS must be both, openssl, or mbedtls (got '${TINYRPC_TLS_BACKENDS}')")
-endif()
 
 include(${PROJECT_SOURCE_DIR}/cmake/Dependencies.cmake)
 
@@ -529,9 +522,9 @@ endif()
 #matter of linking another archive with the same entry point.
 if(TINYRPC_ENABLE_TLS)
 #Every backend that this build compiles gets a strong declaration in the registry, so the
-#linker extracts its archive member and the provider is present in the binary. Turning the
-#switch on therefore means "both are available", and which one runs is decided at run time
-#by TINYRPC_TLS_PROVIDER — not by which archive the build happened to favour.
+#linker extracts its archive member and the provider is present in the binary. TLS is one
+#capability rather than a backend menu: enabling it always builds both OpenSSL and mbedTLS,
+#and which one runs is decided at run time by TINYRPC_TLS_PROVIDER.
     add_library(tinyrpc_tls STATIC src/tls_registry.cpp)
     add_library(tinyrpc::tls ALIAS tinyrpc_tls)
     tinyrpc_apply_build_options(tinyrpc_tls)
@@ -540,33 +533,29 @@ if(TINYRPC_ENABLE_TLS)
         POSITION_INDEPENDENT_CODE ON
         EXPORT_NAME tls)
 
-    if(TINYRPC_TLS_BACKENDS STREQUAL "both" OR TINYRPC_TLS_BACKENDS STREQUAL "openssl")
-        tinyrpc_fetch_openssl()
-        add_library(tinyrpc_tls_openssl STATIC src/tls_openssl.cpp)
-        tinyrpc_apply_build_options(tinyrpc_tls_openssl)
-        target_link_libraries(tinyrpc_tls_openssl PRIVATE
-            $<BUILD_INTERFACE:tinyrpc::openssl_static>
-            $<INSTALL_INTERFACE:tinyrpc::vendor_openssl>)
-        set_target_properties(tinyrpc_tls_openssl PROPERTIES
-            POSITION_INDEPENDENT_CODE ON
-            EXPORT_NAME tls_openssl)
-        target_compile_definitions(tinyrpc_tls PRIVATE TINYRPC_TLS_CARRIES_OPENSSL)
-        target_link_libraries(tinyrpc_tls PUBLIC tinyrpc_tls_openssl)
-    endif()
+    tinyrpc_fetch_openssl()
+    add_library(tinyrpc_tls_openssl STATIC src/tls_openssl.cpp)
+    tinyrpc_apply_build_options(tinyrpc_tls_openssl)
+    target_link_libraries(tinyrpc_tls_openssl PRIVATE
+        $<BUILD_INTERFACE:tinyrpc::openssl_static>
+        $<INSTALL_INTERFACE:tinyrpc::vendor_openssl>)
+    set_target_properties(tinyrpc_tls_openssl PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        EXPORT_NAME tls_openssl)
+    target_compile_definitions(tinyrpc_tls PRIVATE TINYRPC_TLS_CARRIES_OPENSSL)
+    target_link_libraries(tinyrpc_tls PUBLIC tinyrpc_tls_openssl)
 
-    if(TINYRPC_TLS_BACKENDS STREQUAL "both" OR TINYRPC_TLS_BACKENDS STREQUAL "mbedtls")
-        tinyrpc_fetch_mbedtls()
-        add_library(tinyrpc_tls_mbedtls STATIC src/tls_mbedtls.cpp)
-        tinyrpc_apply_build_options(tinyrpc_tls_mbedtls)
-        target_link_libraries(tinyrpc_tls_mbedtls PRIVATE
-            $<BUILD_INTERFACE:tinyrpc::mbedtls_static>
-            $<INSTALL_INTERFACE:tinyrpc::vendor_mbedtls>)
-        set_target_properties(tinyrpc_tls_mbedtls PROPERTIES
-            POSITION_INDEPENDENT_CODE ON
-            EXPORT_NAME tls_mbedtls)
-        target_compile_definitions(tinyrpc_tls PRIVATE TINYRPC_TLS_CARRIES_MBEDTLS)
-        target_link_libraries(tinyrpc_tls PUBLIC tinyrpc_tls_mbedtls)
-    endif()
+    tinyrpc_fetch_mbedtls()
+    add_library(tinyrpc_tls_mbedtls STATIC src/tls_mbedtls.cpp)
+    tinyrpc_apply_build_options(tinyrpc_tls_mbedtls)
+    target_link_libraries(tinyrpc_tls_mbedtls PRIVATE
+        $<BUILD_INTERFACE:tinyrpc::mbedtls_static>
+        $<INSTALL_INTERFACE:tinyrpc::vendor_mbedtls>)
+    set_target_properties(tinyrpc_tls_mbedtls PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        EXPORT_NAME tls_mbedtls)
+    target_compile_definitions(tinyrpc_tls PRIVATE TINYRPC_TLS_CARRIES_MBEDTLS)
+    target_link_libraries(tinyrpc_tls PUBLIC tinyrpc_tls_mbedtls)
 endif()
 
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
@@ -737,22 +726,46 @@ install(TARGETS ${TINYRPC_EXPORT_TARGETS}
 # with TINYRPC_DEPS_USE_SYSTEM=ON has no archives to bundle: those libraries are the
 # packaging system's, and the package config resolves them with find_dependency instead.
 set(TINYRPC_VENDOR_DIR "${CMAKE_INSTALL_LIBDIR}/tinyrpc/vendor")
+set(TINYRPC_VENDOR_ARCHIVE_SUFFIX "${CMAKE_STATIC_LIBRARY_SUFFIX}")
+
+# Platform libraries a consumer must link when the bundled OpenSSL/mbedTLS archives are
+# linked statically. The system-dependency mode gets these from the imported package
+# targets; the bundled mode ships raw archives, so their dependencies have to be spelled
+# out in the generated config.
+set(TINYRPC_VENDOR_OPENSSL_LIBS "")
+if(CMAKE_SYSTEM_NAME STREQUAL "CYGWIN")
+    list(APPEND TINYRPC_VENDOR_OPENSSL_LIBS crypt32)
+elseif(WIN32)
+    list(APPEND TINYRPC_VENDOR_OPENSSL_LIBS ws2_32 crypt32 bcrypt advapi32 user32 gdi32)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "SunOS")
+    list(APPEND TINYRPC_VENDOR_OPENSSL_LIBS socket nsl)
+endif()
+set(TINYRPC_VENDOR_MBEDTLS_LIBS "")
+if(WIN32)
+    list(APPEND TINYRPC_VENDOR_MBEDTLS_LIBS ws2_32 bcrypt)
+endif()
 
 if(TARGET tinyrpc_compress AND TINYRPC_ZSTD_ARCHIVE)
-    install(FILES "${TINYRPC_ZSTD_ARCHIVE}" "${TINYRPC_ZLIB_ARCHIVE}"
-        DESTINATION "${TINYRPC_VENDOR_DIR}")
-    # Renamed on the way in: the archive is built by a target named after this project, and
-    # `liblz4.a` is what a link line and a reader both expect to see.
-    install(FILES "${TINYRPC_LZ4_ARCHIVE}" DESTINATION "${TINYRPC_VENDOR_DIR}" RENAME "liblz4.a")
+    install(FILES "${TINYRPC_ZSTD_ARCHIVE}" DESTINATION "${TINYRPC_VENDOR_DIR}"
+        RENAME "libzstd${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    install(FILES "${TINYRPC_ZLIB_ARCHIVE}" DESTINATION "${TINYRPC_VENDOR_DIR}"
+        RENAME "libz${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    install(FILES "${TINYRPC_LZ4_ARCHIVE}" DESTINATION "${TINYRPC_VENDOR_DIR}"
+        RENAME "liblz4${CMAKE_STATIC_LIBRARY_SUFFIX}")
 endif()
 if(TARGET tinyrpc_tls_openssl AND TINYRPC_OPENSSL_SSL_ARCHIVE)
-    install(FILES "${TINYRPC_OPENSSL_SSL_ARCHIVE}" "${TINYRPC_OPENSSL_CRYPTO_ARCHIVE}"
-        DESTINATION "${TINYRPC_VENDOR_DIR}")
+    install(FILES "${TINYRPC_OPENSSL_SSL_ARCHIVE}" DESTINATION "${TINYRPC_VENDOR_DIR}"
+        RENAME "libssl${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    install(FILES "${TINYRPC_OPENSSL_CRYPTO_ARCHIVE}" DESTINATION "${TINYRPC_VENDOR_DIR}"
+        RENAME "libcrypto${CMAKE_STATIC_LIBRARY_SUFFIX}")
 endif()
 if(TARGET tinyrpc_tls_mbedtls AND TINYRPC_MBEDTLS_ARCHIVE)
-    install(FILES "${TINYRPC_MBEDTLS_ARCHIVE}" "${TINYRPC_MBEDX509_ARCHIVE}"
-            "${TINYRPC_MBEDCRYPTO_ARCHIVE}"
-        DESTINATION "${TINYRPC_VENDOR_DIR}")
+    install(FILES "${TINYRPC_MBEDTLS_ARCHIVE}" DESTINATION "${TINYRPC_VENDOR_DIR}"
+        RENAME "libmbedtls${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    install(FILES "${TINYRPC_MBEDX509_ARCHIVE}" DESTINATION "${TINYRPC_VENDOR_DIR}"
+        RENAME "libmbedx509${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    install(FILES "${TINYRPC_MBEDCRYPTO_ARCHIVE}" DESTINATION "${TINYRPC_VENDOR_DIR}"
+        RENAME "libmbedcrypto${CMAKE_STATIC_LIBRARY_SUFFIX}")
 endif()
 
 # What the config file reports about the optional components and their backends. It has to

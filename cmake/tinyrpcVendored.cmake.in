@@ -29,48 +29,49 @@ if("@TINYRPC_VENDOR_MODE@" STREQUAL "bundled")
         if(tinyrpc_compression_FOUND)
             add_library(tinyrpc_vendor_zstd STATIC IMPORTED)
             set_target_properties(tinyrpc_vendor_zstd PROPERTIES
-                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libzstd.a")
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libzstd@TINYRPC_VENDOR_ARCHIVE_SUFFIX@")
             add_library(tinyrpc::vendor_zstd ALIAS tinyrpc_vendor_zstd)
 
             add_library(tinyrpc_vendor_zlib STATIC IMPORTED)
             set_target_properties(tinyrpc_vendor_zlib PROPERTIES
-                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libz.a")
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libz@TINYRPC_VENDOR_ARCHIVE_SUFFIX@")
             add_library(tinyrpc::vendor_zlib ALIAS tinyrpc_vendor_zlib)
 
             add_library(tinyrpc_vendor_lz4 STATIC IMPORTED)
             set_target_properties(tinyrpc_vendor_lz4 PROPERTIES
-                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/liblz4.a")
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/liblz4@TINYRPC_VENDOR_ARCHIVE_SUFFIX@")
             add_library(tinyrpc::vendor_lz4 ALIAS tinyrpc_vendor_lz4)
         endif()
 
         if(tinyrpc_tls_openssl_FOUND)
             add_library(tinyrpc_vendor_openssl_ssl STATIC IMPORTED)
             set_target_properties(tinyrpc_vendor_openssl_ssl PROPERTIES
-                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libssl.a")
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libssl@TINYRPC_VENDOR_ARCHIVE_SUFFIX@")
             add_library(tinyrpc_vendor_openssl_crypto STATIC IMPORTED)
             set_target_properties(tinyrpc_vendor_openssl_crypto PROPERTIES
-                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libcrypto.a")
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libcrypto@TINYRPC_VENDOR_ARCHIVE_SUFFIX@")
             add_library(tinyrpc_vendor_openssl INTERFACE)
             target_link_libraries(tinyrpc_vendor_openssl INTERFACE
                 tinyrpc_vendor_openssl_ssl tinyrpc_vendor_openssl_crypto
-                Threads::Threads ${CMAKE_DL_LIBS})
+                Threads::Threads ${CMAKE_DL_LIBS} @TINYRPC_VENDOR_OPENSSL_LIBS@)
             add_library(tinyrpc::vendor_openssl ALIAS tinyrpc_vendor_openssl)
         endif()
 
         if(tinyrpc_tls_mbedtls_FOUND)
             add_library(tinyrpc_vendor_mbedtls_lib STATIC IMPORTED)
             set_target_properties(tinyrpc_vendor_mbedtls_lib PROPERTIES
-                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libmbedtls.a")
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libmbedtls@TINYRPC_VENDOR_ARCHIVE_SUFFIX@")
             add_library(tinyrpc_vendor_mbedx509_lib STATIC IMPORTED)
             set_target_properties(tinyrpc_vendor_mbedx509_lib PROPERTIES
-                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libmbedx509.a")
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libmbedx509@TINYRPC_VENDOR_ARCHIVE_SUFFIX@")
             add_library(tinyrpc_vendor_mbedcrypto_lib STATIC IMPORTED)
             set_target_properties(tinyrpc_vendor_mbedcrypto_lib PROPERTIES
-                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libmbedcrypto.a")
+                IMPORTED_LOCATION "${_tinyrpc_vendor_dir}/libmbedcrypto@TINYRPC_VENDOR_ARCHIVE_SUFFIX@")
             add_library(tinyrpc_vendor_mbedtls INTERFACE)
             target_link_libraries(tinyrpc_vendor_mbedtls INTERFACE
                 tinyrpc_vendor_mbedtls_lib tinyrpc_vendor_mbedx509_lib
-                tinyrpc_vendor_mbedcrypto_lib Threads::Threads)
+                tinyrpc_vendor_mbedcrypto_lib Threads::Threads
+                @TINYRPC_VENDOR_MBEDTLS_LIBS@)
             add_library(tinyrpc::vendor_mbedtls ALIAS tinyrpc_vendor_mbedtls)
         endif()
     endif()
@@ -135,7 +136,8 @@ else()
         find_dependency(OpenSSL)
         add_library(tinyrpc::vendor_openssl INTERFACE IMPORTED)
         set_target_properties(tinyrpc::vendor_openssl PROPERTIES
-            INTERFACE_LINK_LIBRARIES "OpenSSL::SSL;OpenSSL::Crypto;Threads::Threads;${CMAKE_DL_LIBS}")
+            INTERFACE_LINK_LIBRARIES
+            "OpenSSL::SSL;OpenSSL::Crypto;Threads::Threads;${CMAKE_DL_LIBS};@TINYRPC_VENDOR_OPENSSL_LIBS@")
     endif()
 
     if(tinyrpc_tls_mbedtls_FOUND)
@@ -144,7 +146,7 @@ else()
             add_library(tinyrpc::vendor_mbedtls INTERFACE IMPORTED)
             set_target_properties(tinyrpc::vendor_mbedtls PROPERTIES
                 INTERFACE_LINK_LIBRARIES
-                "MbedTLS::mbedtls;MbedTLS::mbedx509;MbedTLS::mbedcrypto;Threads::Threads")
+                "MbedTLS::mbedtls;MbedTLS::mbedx509;MbedTLS::mbedcrypto;Threads::Threads;@TINYRPC_VENDOR_MBEDTLS_LIBS@")
         else()
             find_library(TINYRPC_MBEDTLS_LIBRARY NAMES mbedtls)
             find_library(TINYRPC_MBEDX509_LIBRARY NAMES mbedx509)
@@ -159,7 +161,7 @@ else()
             add_library(tinyrpc::vendor_mbedtls INTERFACE IMPORTED)
             set_target_properties(tinyrpc::vendor_mbedtls PROPERTIES
                 INTERFACE_LINK_LIBRARIES
-                "${TINYRPC_MBEDTLS_LIBRARY};${TINYRPC_MBEDX509_LIBRARY};${TINYRPC_MBEDCRYPTO_LIBRARY};Threads::Threads")
+                "${TINYRPC_MBEDTLS_LIBRARY};${TINYRPC_MBEDX509_LIBRARY};${TINYRPC_MBEDCRYPTO_LIBRARY};Threads::Threads;@TINYRPC_VENDOR_MBEDTLS_LIBS@")
         endif()
     endif()
 endif()

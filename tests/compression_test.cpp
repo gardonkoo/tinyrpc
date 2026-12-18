@@ -1,6 +1,6 @@
+#include "test_socket_compat.hpp"
+
 #include <gtest/gtest.h>
-#include <sys/poll.h>
-#include <sys/socket.h>
 
 #include <algorithm>
 #include <atomic>
@@ -78,6 +78,22 @@ std::string entropy_coded(std::size_t size) {
 
 // Sets or clears one environment variable for the duration of a scope, then restores what
 // was there. The cases below must not leak into each other or into the developer's shell.
+void set_environment(const std::string& name, const std::string& value) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    (void)::_putenv_s(name.c_str(), value.c_str());
+#else
+    (void)::setenv(name.c_str(), value.c_str(), 1);
+#endif
+}
+
+void unset_environment(const std::string& name) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    (void)::_putenv_s(name.c_str(), "");
+#else
+    (void)::unsetenv(name.c_str());
+#endif
+}
+
 class ScopedEnvironment {
 public:
     ScopedEnvironment(const char* name, const char* value) : name_(name) {
@@ -86,9 +102,9 @@ public:
             previous_ = previous;
         }
         if (value == nullptr) {
-            ::unsetenv(name);
+            unset_environment(name);
         } else {
-            ::setenv(name, value, 1);
+            set_environment(name, value);
         }
     }
 
@@ -97,9 +113,9 @@ public:
 
     ~ScopedEnvironment() {
         if (had_value_) {
-            ::setenv(name_.c_str(), previous_.c_str(), 1);
+            set_environment(name_, previous_);
         } else {
-            ::unsetenv(name_.c_str());
+            unset_environment(name_);
         }
     }
 
@@ -157,9 +173,9 @@ class CompressionOptionsTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Every case starts from nothing set, whatever the developer's shell has.
-        ::unsetenv("TINYRPC_COMPRESSION");
-        ::unsetenv("TINYRPC_COMPRESSION_PROVIDER");
-        ::unsetenv("TINYRPC_COMPRESSION_LEVEL");
+        unset_environment("TINYRPC_COMPRESSION");
+        unset_environment("TINYRPC_COMPRESSION_PROVIDER");
+        unset_environment("TINYRPC_COMPRESSION_LEVEL");
     }
 };
 
@@ -623,13 +639,16 @@ protected:
             return false;
         }
         const int fd = peer->get();
-        if (::send(fd, frame.data(), frame.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS) !=
+        if (tinyrpc::test::send_bytes(fd, frame.data(), frame.size(),
+                                      tinyrpc::SEND_NO_SIGNAL_FLAGS) !=
             static_cast<ssize_t>(frame.size())) {
             return false;
         }
         for (int attempt = 0; attempt < 100; ++attempt) {
-            ::pollfd pending{fd, POLLIN, 0};
-            const int ready = ::poll(&pending, 1, 50);
+            pollfd pending{};
+            pending.fd = fd;
+            pending.events = POLLIN;
+            const int ready = tinyrpc::test::poll(&pending, 1, 50);
             if (ready < 0) {
                 return false;
             }
@@ -637,7 +656,7 @@ protected:
                 continue;
             }
             char buffer[64];
-            const ssize_t received = ::recv(fd, buffer, sizeof(buffer), 0);
+            const ssize_t received = tinyrpc::test::recv_bytes(fd, buffer, sizeof(buffer), 0);
             if (received == 0) {
                 return true;
             }

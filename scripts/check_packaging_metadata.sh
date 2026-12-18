@@ -57,16 +57,12 @@ grep -q 'cmake/support_matrix.json' "${conan_recipe}" ||
 grep -q 'support_matrix.json' "${root}/CMakeLists.txt" ||
     fail "CMakeLists.txt no longer reads the shared support matrix"
 
-for platform in Linux Darwin CYGWIN Windows; do
+for platform in Linux Darwin FreeBSD NetBSD OpenBSD DragonFly SunOS AIX Windows CYGWIN; do
     grep -q "\"${platform}\"" "${matrix}" ||
         fail "support_matrix.json has no ${platform} entry"
+    grep -q "\"${platform}\".*\"core\": true.*\"compression\": true.*\"tls\": true" "${matrix}" ||
+        fail "support_matrix.json must declare ${platform} with core, compression and TLS"
 done
-grep -q '"CYGWIN".*"core": true.*"compression": false.*"tls": false' "${matrix}" ||
-    fail "support_matrix.json must declare Cygwin as core-only"
-grep -q '"Windows".*"core": true.*"compression": false.*"tls": false' "${matrix}" ||
-    fail "support_matrix.json must declare Windows as core-only"
-grep -q '"Linux".*"core": true.*"compression": true.*"tls": true' "${matrix}" ||
-    fail "support_matrix.json must declare Linux with compression and TLS"
 
 [ -f "${root}/scripts/check_headers_manifest.sh" ] ||
     fail "missing scripts/check_headers_manifest.sh"

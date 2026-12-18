@@ -470,6 +470,9 @@ private:
                 server_.wheel_.cancel(timer_id_);
                 timer_id_ = 0;
             }
+            if (transport_ != nullptr && is_valid_native_socket(transport_->fd())) {
+                (void)server_.driver_.remove(transport_->fd());
+            }
             transport_.reset();
             closed_ = true;
         }
