@@ -114,6 +114,25 @@ protected:
             response.body = "ok";
             return response;
         });
+        // One route per standard method, echoing which method arrived and how many
+        // body bytes it carried, so a convenience entry point that writes the wrong
+        // request line cannot pass by reaching the wrong handler.
+        const HttpMethod echo_methods[] = {HttpMethod::GET, HttpMethod::POST,
+                                           HttpMethod::PUT, HttpMethod::PATCH,
+                                           HttpMethod::DEL, HttpMethod::OPTIONS};
+        for (const HttpMethod& method : echo_methods) {
+            server_.route(method, "/echo", [](const HttpRequest& request) {
+                HttpResponse response;
+                response.body =
+                    std::string(request.method.token) + ":" + std::to_string(request.body.size());
+                return response;
+            });
+        }
+        server_.route(HttpMethod::HEAD, "/echo-head", [](const HttpRequest&) {
+            HttpResponse response;
+            response.status = 200;
+            return response;
+        });
         ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }
@@ -140,6 +159,40 @@ TEST_F(HttpClientHttpServerTest, GetHealthRoundTrip) {
     const std::string* content_type = response->header("content-type");
     ASSERT_NE(content_type, nullptr);
     EXPECT_NE(content_type->find("text/plain"), std::string::npos);
+}
+
+// Every standard method has an entry point, and each one puts its own token on the
+// request line: the echo route answers with `<METHOD>:<body bytes>`.
+TEST_F(HttpClientHttpServerTest, CoversEveryStandardMethod) {
+    HttpClient client("127.0.0.1", server_.port());
+
+    const auto head_response = client.head("/echo-head");
+    ASSERT_TRUE(head_response.has_value()) << tinyrpc::to_string(head_response.error());
+    EXPECT_EQ(head_response->status, 200);
+
+    const auto get_response = client.get("/echo");
+    ASSERT_TRUE(get_response.has_value()) << tinyrpc::to_string(get_response.error());
+    EXPECT_EQ(get_response->body, "GET:0");
+
+    const auto post_response = client.post("/echo", "p");
+    ASSERT_TRUE(post_response.has_value()) << tinyrpc::to_string(post_response.error());
+    EXPECT_EQ(post_response->body, "POST:1");
+
+    const auto put_response = client.put("/echo", "abc");
+    ASSERT_TRUE(put_response.has_value()) << tinyrpc::to_string(put_response.error());
+    EXPECT_EQ(put_response->body, "PUT:3");
+
+    const auto patch_response = client.patch("/echo", "ab");
+    ASSERT_TRUE(patch_response.has_value()) << tinyrpc::to_string(patch_response.error());
+    EXPECT_EQ(patch_response->body, "PATCH:2");
+
+    const auto delete_response = client.del("/echo");
+    ASSERT_TRUE(delete_response.has_value()) << tinyrpc::to_string(delete_response.error());
+    EXPECT_EQ(delete_response->body, "DELETE:0");
+
+    const auto options_response = client.options("/echo");
+    ASSERT_TRUE(options_response.has_value()) << tinyrpc::to_string(options_response.error());
+    EXPECT_EQ(options_response->body, "OPTIONS:0");
 }
 
 // Two requests, one dial: that is what keep-alive buys, and the counter is how a test
@@ -393,6 +446,10 @@ public:
 
     std::uint16_t port() const { return port_; }
 
+    // The bytes the client sent, kept so a test can assert the request line instead of
+    // trusting the code under test to describe itself. Safe to read after join().
+    const std::string& request() const { return request_; }
+
     void start() {
         if (!tinyrpc::is_valid_native_socket(listener_.get())) {
             return;
@@ -431,7 +488,10 @@ private:
         }
         if (tinyrpc::wait_socket_ready(fd, true, false, 1000) > 0) {
             char sink[4096];
-            (void)tinyrpc::test::recv_bytes(fd, sink, sizeof(sink), 0);
+            const ssize_t received = tinyrpc::test::recv_bytes(fd, sink, sizeof(sink), 0);
+            if (received > 0) {
+                request_.assign(sink, static_cast<std::size_t>(received));
+            }
         }
         std::size_t offset = 0;
         while (offset < reply_.size()) {
@@ -450,6 +510,7 @@ private:
     }
 
     std::string reply_;
+    std::string request_;
     bool hold_open_ = false;
     FdGuard listener_;
     std::uint16_t port_ = 0;
@@ -498,6 +559,16 @@ TEST(HttpClientEdgeTest, RejectsTargetsThatAreNotAbsolute) {
     HttpClient client("127.0.0.1", 1);
     EXPECT_EQ(client.get("metrics").error(), ErrorCode::INVALID_ARGUMENT);
     EXPECT_EQ(client.get("").error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(HttpClientEdgeTest, SendsTheAsteriskFormForOptions) {
+    ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto response = client.options("*");
+    server.join();
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(server.request().find("OPTIONS * HTTP/1.1\r\n"), 0U);
 }
 
 TEST(HttpClientEdgeTest, ReportsConnectionRefused) {
