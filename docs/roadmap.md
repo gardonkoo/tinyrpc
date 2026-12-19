@@ -172,13 +172,17 @@ being listed here.
   latency, connection, reactor and service metrics into the registry, labeled by
   listening endpoint.
 - Synchronous HTTP client (`include/tinyrpc/http/http_client.hpp`): blocking
-  client with separate connect / write / read deadlines, `GET` and `POST` with
-  automatic `Content-Length`, response parsing into `HttpResponseMessage`,
-  `Content-Length` and chunked response framing (trailer discarded, unknown
-  transfer codings refused), keep-alive reuse with `reused_request_count()`,
-  hostname resolution through the shared `Resolver` with every dialable address
-  tried in order, and an optional TLS context that wraps the socket without
-  changing any HTTP code above it; `101` upgrades stay refused with
+  client with separate connect / write / read deadlines and the full method surface
+  (`get/head/post/put/patch/del/options` plus `request(method_token, ...)`, including
+  `OPTIONS *`), `Content-Length`/`Content-Type` written once with caller headers held
+  to the token/field-value grammar, configurable `HttpLimits`, response parsing into
+  `HttpResponseMessage`, `Content-Length` and chunked response framing (trailer
+  discarded, unknown transfer codings refused, an unframed response refused rather than
+  read as empty), redirect following (301/302 POST->GET, 303->GET, 307/308 replayed,
+  bounded hops, cross-authority refused), keep-alive reuse with
+  `reused_request_count()`, hostname resolution through the shared `Resolver` with every
+  dialable address tried in order, and an optional TLS context that wraps the socket
+  without changing any HTTP code above it; `101` upgrades stay refused with
   `HTTP_PROTOCOL_UNSUPPORTED`.
 - Service discovery (`include/tinyrpc/registry/registry.hpp`): `FileRegistry`
   reloads a JSON / INI node table on mtime movement, `DnsRegistry` expands a
