@@ -283,6 +283,21 @@ public:
         return sent;
     }
 
+    // Gives back one in-flight slot for a request that ended without a response
+    // frame: a caller cancel or a server shutdown. Reactor thread only. When the
+    // window was full, frames already buffered are pumped here, because no new
+    // readiness edge reports them.
+    void finish_request(std::uint64_t id) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end()) {
+            return;
+        }
+        Connection& connection = *iterator->second;
+        if (connection.finish_request() && !connection.closed()) {
+            (void)connection.pump_frames();
+        }
+    }
+
     // Arms `task` on the same timing wheel that sweeps idle connections, so a
     // waiter does not need a clock of its own. Resolution is one
     // TIMER_WHEEL_TICK_MS and the delay is clamped by the caller.

@@ -419,6 +419,330 @@ TEST_F(RpcServerAsyncTest, TellsTheWorkerThatTheCallerCancelled) {
     EXPECT_EQ(payload, "done");
 }
 
+// A saturated pool refuses the third task before it reaches a handler. The
+// deadline timer armed for that task must be cancelled, the reply gate closed,
+// and only one OVERLOADED frame may leave the server.
+TEST_F(RpcServerAsyncTest, RejectedTaskCancelsDeadlineAndRepliesOverloadedOnce) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    options.workers.queue_capacity = 1;
+    RpcServer server(1, std::move(options));
+
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server
+                    .register_async_service(
+                        "Blocker",
+                        [started, release](RpcServer::RequestContext context, Buffer) {
+                            started->store(true, std::memory_order_release);
+                            for (int attempt = 0; attempt < 10000 &&
+                                 !release->load(std::memory_order_acquire); ++attempt) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            Buffer response;
+                            response.append(std::string_view("blocked"));
+                            context.reply(std::move(response));
+                        })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    // The queue rounds its capacity up to a floor of 64 slots, and one connection
+    // may only have that many requests outstanding, so filling the pool takes two
+    // peers: the first fills every slot but one, the second takes the last slot.
+    constexpr std::size_t kQueueSlots = 64;
+    constexpr std::uint64_t kFirstRequestId = 601;
+    constexpr std::uint64_t kSecondPeerRequestId = 700;
+    constexpr std::uint64_t kRejectedRequestId = 603;
+
+    const auto encode_request = [](std::uint64_t request_id, Buffer& out) {
+        tinyrpc::codec::FrameHeader header;
+        header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+        header.request_id = request_id;
+        (void)tinyrpc::codec::encode_frame(header, BufferView("Blocker"), BufferView("Echo"),
+                                           BufferView("hello"), out);
+    };
+    const auto send_request = [](int fd, const Buffer& encoded) {
+        return tinyrpc::test::send_bytes(fd, encoded.data(), encoded.size(),
+                                         tinyrpc::SEND_NO_SIGNAL_FLAGS) ==
+               static_cast<ssize_t>(encoded.size());
+    };
+    const auto wait_for_pending = [&server](std::size_t expected) {
+        tinyrpc::ThreadPool* pool = server.workers_for("Blocker");
+        for (int attempt = 0; attempt < 5000; ++attempt) {
+            if (pool != nullptr && pool->pending_count() == expected) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    auto first = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(first.has_value());
+    Buffer encoded;
+    encode_request(kFirstRequestId, encoded);
+    ASSERT_TRUE(send_request(first->get(), encoded));
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+    for (std::uint64_t request_id = kFirstRequestId + 1;
+         request_id < kFirstRequestId + kQueueSlots; ++request_id) {
+        Buffer queued;
+        encode_request(request_id, queued);
+        ASSERT_TRUE(send_request(first->get(), queued));
+    }
+    ASSERT_TRUE(wait_for_pending(kQueueSlots - 1));
+
+    auto second = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(second.has_value());
+    Buffer last_slot;
+    encode_request(kSecondPeerRequestId, last_slot);
+    ASSERT_TRUE(send_request(second->get(), last_slot));
+    ASSERT_TRUE(wait_for_pending(kQueueSlots));
+
+    // The queue is now full, so this frame never reaches the handler: its armed
+    // deadline timer must be cancelled and the refusal must be the only frame.
+    tinyrpc::codec::FrameHeader rejected_header;
+    rejected_header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    rejected_header.request_id = kRejectedRequestId;
+    tinyrpc::codec::FrameMetadata rejected_metadata;
+    rejected_metadata.deadline_unix_ms = now_unix_ms() + 300;
+    Buffer rejected;
+    ASSERT_TRUE(tinyrpc::codec::encode_frame(rejected_header, rejected_metadata,
+                                             BufferView("Blocker"), BufferView("Echo"),
+                                             BufferView("hello"), rejected)
+                    .has_value());
+    ASSERT_TRUE(send_request(second->get(), rejected));
+
+    tinyrpc::codec::FrameHeader header;
+    std::string payload;
+    ASSERT_TRUE(read_frame(second->get(), header, payload));
+    EXPECT_EQ(header.request_id, kRejectedRequestId);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OVERLOADED);
+    EXPECT_EQ(server.failure_count(), 1U);
+
+    // Past the deadline that was armed before the refusal: a leaked timer would
+    // settle this request a second time, either as another frame or as an
+    // inflight underflow.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    std::uint8_t extra[64];
+    EXPECT_LE(tinyrpc::test::recv_bytes(second->get(), extra, sizeof(extra), 0), 0);
+    EXPECT_EQ(server.failure_count(), 1U);
+
+    release->store(true, std::memory_order_release);
+    bool drained = false;
+    for (int attempt = 0; attempt < 8000 && !drained; ++attempt) {
+        drained = server.inflight_requests() == 0U;
+        if (!drained) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    EXPECT_TRUE(drained);
+    EXPECT_EQ(server.failure_count(), 1U);
+
+    Buffer rest;
+    EXPECT_TRUE(read_frame(second->get(), rest, header, payload));
+    EXPECT_EQ(header.request_id, kSecondPeerRequestId);
+    EXPECT_EQ(payload, "blocked");
+
+    first->reset();
+    second->reset();
+    server.stop();
+}
+
+// A cancel retires the async call on the reactor: the reply gate closes, the
+// deadline timer disappears, and a handler that answers late stays silent.
+TEST_F(RpcServerAsyncTest, CancelRetiresAsyncRequestAndLateReplyIsSilent) {
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Slow",
+                        [started, finished](RpcServer::RequestContext context, Buffer) {
+                            started->store(true, std::memory_order_release);
+                            for (int attempt = 0; attempt < 8000 && !context.cancelled();
+                                 ++attempt) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            context.reply(Buffer{});
+                            finished->store(true, std::memory_order_release);
+                        })
+                    .has_value());
+    run();
+
+    auto peer = tinyrpc::connect_tcp("127.0.0.1", server_->port());
+    ASSERT_TRUE(peer.has_value());
+    const Buffer request = encode_request_with_deadline("Slow", 710, now_unix_ms() + 5000);
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(request.size()));
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+    EXPECT_EQ(server_->inflight_requests(), 1U);
+
+    tinyrpc::codec::FrameHeader cancel_header;
+    cancel_header.type = tinyrpc::codec::MessageType::STREAM_CANCEL;
+    cancel_header.request_id = 710;
+    Buffer cancel;
+    ASSERT_TRUE(tinyrpc::codec::encode_frame(cancel_header, BufferView{}, BufferView{},
+                                             BufferView{}, cancel)
+                    .has_value());
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), cancel.data(), cancel.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(cancel.size()));
+
+    bool retired = false;
+    for (int attempt = 0; attempt < 8000 && !retired; ++attempt) {
+        retired = server_->inflight_requests() == 0U;
+        if (!retired) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    EXPECT_TRUE(retired);
+    for (int attempt = 0; attempt < 8000 && !finished->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(finished->load(std::memory_order_acquire));
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+    EXPECT_EQ(server_->request_count(), 1U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::uint8_t extra[64];
+    EXPECT_LE(tinyrpc::test::recv_bytes(peer->get(), extra, sizeof(extra), 0), 0);
+    peer->reset();
+}
+
+// Closing the socket retires every async unary call still attached to it. The
+// armed deadline timer is cancelled, so the request is settled exactly once.
+TEST_F(RpcServerAsyncTest, ConnectionCloseRetiresAsyncRequestAndCancelsDeadline) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    options.connections.idle_sweep_interval_ms = 10;
+    server_.reset();
+    server_ = std::make_unique<RpcServer>(reactor_, options);
+
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Slow",
+                        [started, release, finished](RpcServer::RequestContext context, Buffer) {
+                            started->store(true, std::memory_order_release);
+                            for (int attempt = 0; attempt < 5000 &&
+                                 !release->load(std::memory_order_acquire); ++attempt) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            context.reply(Buffer{});
+                            finished->store(true, std::memory_order_release);
+                        })
+                    .has_value());
+    run();
+
+    auto peer = tinyrpc::connect_tcp("127.0.0.1", server_->port());
+    ASSERT_TRUE(peer.has_value());
+    const Buffer request = encode_request_with_deadline("Slow", 720, now_unix_ms() + 300);
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(request.size()));
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+    EXPECT_EQ(server_->inflight_requests(), 1U);
+
+    peer->reset();
+    bool retired = false;
+    for (int attempt = 0; attempt < 2000 && !retired; ++attempt) {
+        retired = server_->inflight_requests() == 0U;
+        if (!retired) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    EXPECT_TRUE(retired);
+    EXPECT_EQ(server_->request_count(), 1U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+
+    // Past the deadline: a leaked timer would settle the request a second time.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+
+    release->store(true, std::memory_order_release);
+    for (int attempt = 0; attempt < 5000 && !finished->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(finished->load(std::memory_order_acquire));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+}
+
+// After the grace period, shutdown retires remaining async calls instead of
+// leaving their timers and inflight entries behind.
+TEST_F(RpcServerAsyncTest, ShutdownCancelsArmedAsyncTimers) {
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Slow",
+                        [started, release, finished](RpcServer::RequestContext context, Buffer) {
+                            started->store(true, std::memory_order_release);
+                            for (int attempt = 0; attempt < 5000 &&
+                                 !release->load(std::memory_order_acquire); ++attempt) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            context.reply(Buffer{});
+                            finished->store(true, std::memory_order_release);
+                        })
+                    .has_value());
+    run();
+
+    auto peer = tinyrpc::connect_tcp("127.0.0.1", server_->port());
+    ASSERT_TRUE(peer.has_value());
+    const Buffer request = encode_request_with_deadline("Slow", 730, now_unix_ms() + 300);
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(request.size()));
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+    EXPECT_EQ(server_->inflight_requests(), 1U);
+
+    server_->shutdown(std::chrono::milliseconds(20));
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+    EXPECT_EQ(server_->request_count(), 1U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+
+    // Past the deadline: a leaked timer would answer after shutdown returned.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    std::uint8_t extra[64];
+    EXPECT_LE(tinyrpc::test::recv_bytes(peer->get(), extra, sizeof(extra), 0), 0);
+
+    release->store(true, std::memory_order_release);
+    for (int attempt = 0; attempt < 5000 && !finished->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(finished->load(std::memory_order_acquire));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+    peer->reset();
+}
+
 TEST_F(RpcServerAsyncTest, AnswersFromAWorkerThread) {
     std::atomic<bool> ran_off_the_calling_thread{false};
     const auto loop_thread = std::this_thread::get_id();

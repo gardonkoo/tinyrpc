@@ -57,6 +57,14 @@ namespace tinyrpc::rpc {
 
 struct RpcServer::RequestContext::State {
     std::function<void(Expected<Buffer>&&)> complete;
+    // Settles a call that was retired before its handler answered: cancels the
+    // deadline timer, runs the completion hooks and records the outcome once.
+    // The bool defers the connection-window release to a posted reactor task,
+    // which is required when the retirement happens inside the decode loop.
+    std::function<void(ErrorCode, bool)> finish_retired;
+    // Claims the reply-once gate if still open, then runs finish_retired with the
+    // given outcome. Reactor thread only.
+    std::function<void(ErrorCode)> retire;
     std::string service;
     std::string method;
     std::uint64_t request_id = 0;
@@ -67,6 +75,12 @@ struct RpcServer::RequestContext::State {
     // Set by a cancel frame on the reactor thread and read by the handler on a
     // worker thread, which is the only pair that can race here.
     std::atomic<bool> cancelled{false};
+    // Connection metadata captured at dispatch so a retire path can cancel the
+    // timer and release the window slot without the original frame.
+    std::shared_ptr<std::uint64_t> deadline_timer;
+    std::weak_ptr<ConnectionManager> manager;
+    Reactor* reactor = nullptr;
+    std::uint64_t connection_id = 0;
 };
 struct RpcServer::ServerStream::State {
     std::mutex mutex;
@@ -138,6 +152,21 @@ TINYRPC_CORE_INLINE const codec::FrameMetadata& RpcServer::RequestContext::metad
 }
 TINYRPC_CORE_INLINE void RpcServer::RequestContext::reply(Expected<Buffer> response) const {
     if (state_ == nullptr || state_->replied.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    // The wheel tick is coarser than a short deadline, so the timer cannot be the only
+    // place that enforces one: a handler that answers after the deadline has passed is as
+    // late as one that never answers, and the caller is entitled to DEADLINE_EXCEEDED
+    // either way. Checked on the wall clock the deadline on the wire is expressed in.
+    const auto& deadline = state_->metadata.deadline_unix_ms;
+    const auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+    if (response.has_value() && deadline.has_value() &&
+        wall_ms >= static_cast<std::int64_t>(*deadline)) {
+        run_completion_hooks(std::move(state_->completion_hooks),
+                             Expected<Buffer>(ErrorCode::DEADLINE_EXCEEDED));
+        state_->complete(Expected<Buffer>(ErrorCode::DEADLINE_EXCEEDED));
         return;
     }
     run_completion_hooks(std::move(state_->completion_hooks), response);
@@ -413,7 +442,11 @@ public:
             },
             options_.connections);
         handle->manager->set_close_hook(
-            [this](std::uint64_t connection_id) { drop_connection_streams(connection_id); });
+            [this, handle](std::uint64_t connection_id) {
+                drop_connection_streams(connection_id);
+                drop_connection_requests(handle->manager.get(), connection_id,
+                                         ErrorCode::CONNECTION_CLOSED);
+            });
     }
 
     // One reactor thread per endpoint; a single listener dispatches accepted
@@ -450,7 +483,11 @@ public:
                 },
                 options_.connections);
             handle->manager->set_close_hook(
-                [this](std::uint64_t connection_id) { drop_connection_streams(connection_id); });
+                [this, handle](std::uint64_t connection_id) {
+                    drop_connection_streams(connection_id);
+                    drop_connection_requests(handle->manager.get(), connection_id,
+                                             ErrorCode::CONNECTION_CLOSED);
+                });
         }
     }
 
@@ -855,7 +892,17 @@ public:
         }
         const std::uint32_t remaining = total_inflight();
         if (remaining > 0) {
-            TINYRPC_LOG_WARN("graceful shutdown timed out with %u request(s) in flight", remaining);
+            // Grace is over: close their reply gates, cancel their deadline timers
+            // and settle their hooks/metrics before returning, so a late handler
+            // reply cannot touch a torn-down server. The cancel is silent, as a
+            // retired call never writes a response frame.
+            retire_all_inflight(ErrorCode::RPC_CANCELLED);
+        }
+        const std::uint32_t left = total_inflight();
+        if (left > 0) {
+            TINYRPC_LOG_WARN("graceful shutdown timed out with %u request(s) in flight", left);
+        } else if (remaining > 0) {
+            TINYRPC_LOG_INFO("graceful shutdown retired %u request(s) left in flight", remaining);
         } else {
             TINYRPC_LOG_INFO("graceful shutdown drained %zu reactor(s)", endpoints_.size());
         }
@@ -1624,8 +1671,9 @@ private:
     // A cancel names an id and nothing else, so it reaches both kinds of work the id can
     // belong to: a request running off the reactor, or a stream parked in a handler. The
     // unary table is consulted first because that call is the shorter lived of the two.
-    bool handle_cancel(Connection& connection, const codec::Frame& frame) {
-        if (mark_cancelled(connection.id(), frame.header.request_id)) {
+    bool handle_cancel(Connection& connection, const codec::Frame& frame,
+                       Endpoint& endpoint) {
+        if (cancel_inflight(endpoint.manager.get(), connection, frame.header.request_id)) {
             TINYRPC_LOG_DEBUG("connection id=%llu cancelled request id=%llu", connection.id(),
                               frame.header.request_id);
         } else if (drop_stream(connection.id(), frame.header.request_id,
@@ -2071,44 +2119,208 @@ private:
     }
 
     // Requests running off the reactor, so a cancel can reach the handler that is running
-    // them. Keyed by connection because a request id is only unique on the connection
-    // that minted it, and held weakly because the task owns its state: a cancel for a
-    // request that already finished finds nothing, which is the right answer.
-    void note_inflight(std::uint64_t connection_id, std::uint64_t request_id,
+    // them. Keyed by manager, connection and request id because each ConnectionManager
+    // numbers its own connections and request ids are only unique on one connection.
+    // Held weakly because the task owns its state: a cancel for a request that already
+    // finished finds nothing, which is the right answer.
+    using InflightByRequest =
+        std::unordered_map<std::uint64_t, std::weak_ptr<RequestContext::State>>;
+    using InflightByConnection = std::unordered_map<std::uint64_t, InflightByRequest>;
+
+    void note_inflight(const ConnectionManager* manager_key, std::uint64_t connection_id,
+                       std::uint64_t request_id,
                        const std::shared_ptr<RequestContext::State>& state) {
         std::lock_guard<std::mutex> lock(inflight_mutex_);
-        inflight_[connection_id][request_id] = state;
+        inflight_[manager_key][connection_id][request_id] = state;
     }
 
-    void drop_inflight(std::uint64_t connection_id, std::uint64_t request_id) {
+    void drop_inflight(const ConnectionManager* manager_key, std::uint64_t connection_id,
+                       std::uint64_t request_id) {
         std::lock_guard<std::mutex> lock(inflight_mutex_);
-        const auto connection = inflight_.find(connection_id);
-        if (connection == inflight_.end()) {
+        const auto manager = inflight_.find(manager_key);
+        if (manager == inflight_.end()) {
+            return;
+        }
+        const auto connection = manager->second.find(connection_id);
+        if (connection == manager->second.end()) {
             return;
         }
         connection->second.erase(request_id);
         if (connection->second.empty()) {
-            inflight_.erase(connection);
+            manager->second.erase(connection);
+        }
+        if (manager->second.empty()) {
+            inflight_.erase(manager);
         }
     }
 
-    bool mark_cancelled(std::uint64_t connection_id, std::uint64_t request_id) {
-        std::lock_guard<std::mutex> lock(inflight_mutex_);
-        const auto connection = inflight_.find(connection_id);
-        if (connection == inflight_.end()) {
-            return false;
+    // Cancels a deadline timer only on its owning reactor: callers on another
+    // thread post here first, and the timer id is cleared after cancellation so a
+    // later completion cannot cancel a reused id.
+    static void cancel_async_timer(const std::weak_ptr<ConnectionManager>& manager,
+                                   const std::shared_ptr<std::uint64_t>& timer) {
+        if (timer == nullptr || *timer == 0) {
+            return;
         }
-        const auto request = connection->second.find(request_id);
-        if (request == connection->second.end()) {
-            return false;
+        if (const std::shared_ptr<ConnectionManager> owner = manager.lock(); owner != nullptr) {
+            (void)owner->cancel_timer(*timer);
         }
-        const std::shared_ptr<RequestContext::State> state = request->second.lock();
-        if (state == nullptr) {
-            connection->second.erase(request);
-            return false;
+        *timer = 0;
+    }
+
+    // A cancel is a silent retirement: the gate closes so a late handler reply is
+    // dropped, the deadline timer is cancelled, completion hooks run once, and the
+    // inflight entry and window slot are returned. The window release is posted
+    // because this runs inside the decode loop and pumping here would re-enter it
+    // before the current frame has been consumed.
+    bool cancel_inflight(const ConnectionManager* manager_key, Connection& connection,
+                         std::uint64_t request_id) {
+        std::shared_ptr<RequestContext::State> state;
+        bool claimed = false;
+        {
+            std::lock_guard<std::mutex> lock(inflight_mutex_);
+            const auto manager = inflight_.find(manager_key);
+            if (manager == inflight_.end()) {
+                return false;
+            }
+            const auto connection_it = manager->second.find(connection.id());
+            if (connection_it == manager->second.end()) {
+                return false;
+            }
+            const auto request = connection_it->second.find(request_id);
+            if (request == connection_it->second.end()) {
+                return false;
+            }
+            state = request->second.lock();
+            if (state == nullptr) {
+                connection_it->second.erase(request);
+                if (connection_it->second.empty()) {
+                    manager->second.erase(connection_it);
+                }
+                if (manager->second.empty()) {
+                    inflight_.erase(manager);
+                }
+                return false;
+            }
+            // Close the reply gate before publishing cancelled(): a handler that
+            // observes cancelled() and answers immediately must lose the race.
+            claimed = !state->replied.exchange(true, std::memory_order_acq_rel);
+            state->cancelled.store(true, std::memory_order_release);
         }
-        state->cancelled.store(true, std::memory_order_release);
+        if (claimed && state->finish_retired) {
+            state->finish_retired(ErrorCode::RPC_CANCELLED, true);
+        }
         return true;
+    }
+
+    // Runs on the owning reactor (close hook, reactor-side sweep). Retirement
+    // settles synchronously; the connection is already gone or not pumping here.
+    void drop_connection_requests(const ConnectionManager* manager_key,
+                                  std::uint64_t connection_id, ErrorCode error) {
+        std::vector<std::shared_ptr<RequestContext::State>> retired;
+        {
+            std::lock_guard<std::mutex> lock(inflight_mutex_);
+            const auto manager = inflight_.find(manager_key);
+            if (manager == inflight_.end()) {
+                return;
+            }
+            const auto connection_it = manager->second.find(connection_id);
+            if (connection_it == manager->second.end()) {
+                return;
+            }
+            for (const auto& entry : connection_it->second) {
+                if (const std::shared_ptr<RequestContext::State> state = entry.second.lock();
+                    state != nullptr) {
+                    retired.push_back(state);
+                }
+            }
+            manager->second.erase(connection_it);
+            if (manager->second.empty()) {
+                inflight_.erase(manager);
+            }
+        }
+        for (const std::shared_ptr<RequestContext::State>& state : retired) {
+            if (state->retire) {
+                state->retire(error);
+            }
+        }
+    }
+
+    // Runs `task` on the reactor thread and waits for it to finish. A reactor
+    // that is not running falls back to running it inline: there is no timer wheel
+    // left to reach then, and the caller (shutdown) is the last owner of the state.
+    void run_on_reactor(Reactor* reactor, std::function<void()> task) {
+        if (reactor == nullptr || !reactor->running()) {
+            task();
+            return;
+        }
+        struct Signal {
+            std::mutex mutex;
+            std::condition_variable ready;
+            bool done = false;
+        };
+        auto signal = std::make_shared<Signal>();
+        reactor->post([task = std::move(task), signal]() mutable {
+            try {
+                task();
+            } catch (const std::exception& error) {
+                TINYRPC_LOG_ERROR("reactor retirement task failed: %s", error.what());
+            } catch (...) {
+                TINYRPC_LOG_ERROR("reactor retirement task failed: unknown exception");
+            }
+            {
+                std::lock_guard<std::mutex> lock(signal->mutex);
+                signal->done = true;
+            }
+            signal->ready.notify_all();
+        });
+        std::unique_lock<std::mutex> lock(signal->mutex);
+        signal->ready.wait(lock, [&signal] { return signal->done; });
+    }
+
+    // Shutdown, after grace has expired: take every remaining request out of the
+    // registry and retire it on the reactor that owns its timer. Batched per
+    // reactor so one posted task covers all requests of an endpoint.
+    void retire_all_inflight(ErrorCode error) {
+        struct Batch {
+            Reactor* reactor = nullptr;
+            std::vector<std::shared_ptr<RequestContext::State>> states;
+        };
+        std::vector<Batch> batches;
+        {
+            std::lock_guard<std::mutex> lock(inflight_mutex_);
+            for (const auto& manager : inflight_) {
+                for (const auto& connection : manager.second) {
+                    for (const auto& request : connection.second) {
+                        const std::shared_ptr<RequestContext::State> state = request.second.lock();
+                        if (state == nullptr) {
+                            continue;
+                        }
+                        auto batch = std::find_if(
+                            batches.begin(), batches.end(), [&](const Batch& candidate) {
+                                return candidate.reactor == state->reactor;
+                            });
+                        if (batch == batches.end()) {
+                            batches.push_back(Batch{state->reactor, {}});
+                            batch = batches.end() - 1;
+                        }
+                        batch->states.push_back(state);
+                    }
+                }
+            }
+            inflight_.clear();
+        }
+        for (Batch& batch : batches) {
+            Reactor* reactor = batch.reactor;
+            auto retire = [states = std::move(batch.states), error]() {
+                for (const std::shared_ptr<RequestContext::State>& state : states) {
+                    if (state->retire) {
+                        state->retire(error);
+                    }
+                }
+            };
+            run_on_reactor(reactor, std::move(retire));
+        }
     }
 
     static bool is_compressed(const codec::FrameHeader& header) noexcept {
@@ -2188,7 +2400,7 @@ private:
             return handle_ping(connection, frame);
         }
         if (frame.header.type == codec::MessageType::STREAM_CANCEL) {
-            return handle_cancel(connection, frame);
+            return handle_cancel(connection, frame, endpoint);
         }
         if (frame.header.type == codec::MessageType::STREAM_START) {
             return handle_stream_start(connection, endpoint, frame);
@@ -2446,6 +2658,7 @@ private:
         state->metadata = metadata;
         state->completion_hooks = std::move(completion_hooks);
 
+        const ConnectionManager* manager_key = endpoint.manager.get();
         const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
         const auto dispatched = Clock::now();
         // Built once here, because the completion runs on a thread that no longer
@@ -2458,10 +2671,14 @@ private:
         // completion never has to hold the state it belongs to.
         auto queue_micros = std::make_shared<std::atomic<std::uint64_t>>(0);
         // Id of the deadline timer guarding this request, 0 when there is none.
-        // Written and read on the reactor thread only, so a plain value behind a
-        // shared_ptr is enough: the completion needs it to cancel, and it outlives
-        // this call.
+        // Shared with the state so retirement can cancel it from whichever
+        // reactor-side path runs last.
         auto deadline_timer = std::make_shared<std::uint64_t>(0);
+        state->deadline_timer = deadline_timer;
+        state->manager = endpoint.manager;
+        state->reactor = endpoint.reactor;
+        state->connection_id = connection_id;
+
         // The completion runs on a worker thread, so it hops back to the reactor
         // that owns the connection before touching the connection, its counters
         // or the metrics registry. Captures are per-POD plus a weak reference to
@@ -2469,26 +2686,65 @@ private:
         // reaching a destroyed manager.
         state->complete = [this, counters = endpoint.counters.get(),
                            manager = std::weak_ptr<ConnectionManager>(endpoint.manager),
-                           reactor = endpoint.reactor, connection_id,
+                           manager_key, reactor = endpoint.reactor, connection_id,
                            request_id = state->request_id, service = state->service,
                            method = state->method, dispatched, timed, queue_micros, deadline_timer,
                            trace_fields, span, peer_features](Expected<Buffer>&& result) {
-            reactor->post([this, counters, manager, connection_id, request_id, service, method,
-                           dispatched, timed, queue_micros, deadline_timer, trace_fields, span,
-                           peer_features, result = std::move(result)]() mutable {
+            reactor->post([this, counters, manager, manager_key, connection_id, request_id,
+                           service, method, dispatched, timed, queue_micros, deadline_timer,
+                           trace_fields, span, peer_features, result = std::move(result)]() mutable {
                 // The request is answering, so its deadline no longer applies.
-                if (*deadline_timer != 0) {
+                cancel_async_timer(manager, deadline_timer);
+                complete_async(counters, manager, manager_key, connection_id, request_id, service,
+                               method, std::move(result), dispatched, timed,
+                               queue_micros->load(std::memory_order_relaxed), trace_fields, span,
+                               peer_features, true, false);
+            });
+        };
+
+        // Settlement for a call retired by cancel, connection close or shutdown:
+        // cancel the timer, run hooks once, and account silently without a frame.
+        auto finish_retired = [this, weak_state = std::weak_ptr<RequestContext::State>(state),
+                               counters = endpoint.counters.get(),
+                               manager = std::weak_ptr<ConnectionManager>(endpoint.manager),
+                               manager_key, reactor = endpoint.reactor, connection_id,
+                               request_id = state->request_id, service = state->service,
+                               method = state->method, dispatched, timed, queue_micros,
+                               deadline_timer, trace_fields, span, peer_features](
+                                  ErrorCode error, bool defer_window_release) {
+            const std::shared_ptr<RequestContext::State> active = weak_state.lock();
+            if (active == nullptr) {
+                return;
+            }
+            cancel_async_timer(manager, deadline_timer);
+            Expected<Buffer> outcome(error);
+            run_completion_hooks(std::move(active->completion_hooks), outcome);
+            complete_async(counters, manager, manager_key, connection_id, request_id, service,
+                           method, std::move(outcome), dispatched, timed,
+                           queue_micros->load(std::memory_order_relaxed), trace_fields, span,
+                           peer_features, false, defer_window_release);
+            if (defer_window_release && reactor != nullptr) {
+                // Safe to pump now: the posted task runs after the decode loop
+                // finishes consuming the frame that triggered the retirement.
+                reactor->post([manager, connection_id]() {
                     if (const std::shared_ptr<ConnectionManager> owner = manager.lock();
                         owner != nullptr) {
-                        (void)owner->cancel_timer(*deadline_timer);
+                        owner->finish_request(connection_id);
                     }
-                    *deadline_timer = 0;
-                }
-                complete_async(counters, manager, connection_id, request_id, service, method,
-                               std::move(result), dispatched, timed,
-                               queue_micros->load(std::memory_order_relaxed), trace_fields, span,
-                               peer_features);
-            });
+                });
+            }
+        };
+        state->finish_retired = finish_retired;
+        state->retire = [weak_state = std::weak_ptr<RequestContext::State>(state),
+                         finish_retired](ErrorCode error) {
+            const std::shared_ptr<RequestContext::State> active = weak_state.lock();
+            if (active == nullptr) {
+                return;
+            }
+            if (active->replied.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            finish_retired(error, false);
         };
 
         // Expiry while the handler runs. The timer answers through the same
@@ -2503,7 +2759,10 @@ private:
             // Captures the state, not a RequestContext: the context is move only,
             // and the timer holds its own reference anyway.
             *deadline_timer = endpoint.manager->schedule_timer(
-                deadline_delay_ms(*frame.metadata.deadline_unix_ms), [state]() {
+                deadline_delay_ms(*frame.metadata.deadline_unix_ms), [state, deadline_timer]() {
+                    // The wheel has already consumed this handle; clear it so the
+                    // completion that follows does not cancel a fired id.
+                    *deadline_timer = 0;
                     RequestContext deadline_reply(state);
                     deadline_reply.reply(ErrorCode::DEADLINE_EXCEEDED);
                 });
@@ -2511,10 +2770,24 @@ private:
 
         // Registered before the task reaches the pool, so a cancel cannot arrive for a
         // request that is running but not yet findable.
-        note_inflight(connection_id, state->request_id, state);
+        note_inflight(manager_key, connection_id, state->request_id, state);
+
+        // A task that never enters the pool is refused here: the gate closes, the
+        // armed timer is cancelled, hooks observe OVERLOADED and the inflight
+        // entry disappears. The caller still sends the single OVERLOADED frame.
+        auto refuse_dispatch = [&]() {
+            const bool claimed = !state->replied.exchange(true, std::memory_order_acq_rel);
+            cancel_async_timer(state->manager, deadline_timer);
+            drop_inflight(manager_key, connection_id, state->request_id);
+            if (claimed) {
+                const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+                run_completion_hooks(std::move(state->completion_hooks), refused);
+            }
+        };
+
         ThreadPool* pool = workers_for(state->service);
         if (pool == nullptr) {
-            drop_inflight(connection_id, state->request_id);
+            refuse_dispatch();
             return false;
         }
         const Expected<void> queued =
@@ -2541,7 +2814,7 @@ private:
                     [&]() { RequestContext(state).reply(ErrorCode::INTERNAL_ERROR); });
             });
         if (!queued) {
-            drop_inflight(connection_id, state->request_id);
+            refuse_dispatch();
             TINYRPC_LOG_WARN("worker pool rejected request id=%llu: %s%s", frame.header.request_id,
                              std::string(tinyrpc::to_string(queued.error())).c_str(),
                              trace_fields.c_str());
@@ -2556,14 +2829,15 @@ private:
     // wait for a worker from the time the handler itself took. `trace_fields` is
     // the request's trace context, formatted at dispatch.
     void complete_async(EndpointCounters* counters, const std::weak_ptr<ConnectionManager>& manager,
-                        std::uint64_t connection_id, std::uint64_t request_id,
-                        const std::string& service, const std::string& method,
-                        Expected<Buffer> result, Clock::time_point dispatched, bool timed,
-                        std::uint64_t queue_micros, const std::string& trace_fields,
-                        const trace::Span& span, std::uint32_t peer_features) {
-        // The request is leaving whether it was answered, cancelled or timed out, so it
-        // stops being a cancel target here and not at any of those three exits.
-        drop_inflight(connection_id, request_id);
+                        const ConnectionManager* manager_key, std::uint64_t connection_id,
+                        std::uint64_t request_id, const std::string& service,
+                        const std::string& method, Expected<Buffer> result,
+                        Clock::time_point dispatched, bool timed, std::uint64_t queue_micros,
+                        const std::string& trace_fields, const trace::Span& span,
+                        std::uint32_t peer_features, bool send_frame, bool defer_window_release) {
+        // The request is leaving whether it was answered, cancelled, closed or
+        // timed out, so it stops being a cancel target here and not at any exit.
+        drop_inflight(manager_key, connection_id, request_id);
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
         if (!result) {
@@ -2582,35 +2856,37 @@ private:
         // a saturated pool shows up as queueing instead of as slow handlers.
         const double served = elapsed > queued ? elapsed - queued : 0.0;
 
-        codec::FrameHeader header;
-        header.type = codec::MessageType::UNARY_RESPONSE;
-        header.status = status;
-        header.request_id = request_id;
-        // The connection is not reachable from here (this runs on the reactor, but the
-        // peer's features were read when the request was dispatched), so the bits travel
-        // with the completion.
-        Buffer squeezed;
-        BufferView payload = response.view();
-        if (options_.compressor != nullptr &&
-            ::tinyrpc::compress::internal::worth_compressing(response.view()) &&
-            (peer_features & options_.compressor->feature()) != 0U &&
-            options_.compressor->compress(response.view(), squeezed) &&
-            squeezed.size() < response.size()) {
-            header.flags |= static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED);
-            payload = squeezed.view();
-        }
-        const std::shared_ptr<ConnectionManager> owner = manager.lock();
-        if (owner == nullptr) {
-            TINYRPC_LOG_WARN("dropping the reply to request id=%llu: the server is gone",
-                             request_id);
-        } else {
-            const Expected<void> sent = owner->send_response(
-                connection_id, header, BufferView(service.data(), service.size()),
-                BufferView(method.data(), method.size()), payload);
-            if (!sent && sent.error() != ErrorCode::NOT_FOUND) {
-                TINYRPC_LOG_WARN("reply to request id=%llu failed: %s%s", request_id,
-                                 std::string(tinyrpc::to_string(sent.error())).c_str(),
-                                 trace_fields.c_str());
+        if (send_frame) {
+            codec::FrameHeader header;
+            header.type = codec::MessageType::UNARY_RESPONSE;
+            header.status = status;
+            header.request_id = request_id;
+            // The connection is not reachable from here (this runs on the reactor, but the
+            // peer's features were read when the request was dispatched), so the bits travel
+            // with the completion.
+            Buffer squeezed;
+            BufferView payload = response.view();
+            if (options_.compressor != nullptr &&
+                ::tinyrpc::compress::internal::worth_compressing(response.view()) &&
+                (peer_features & options_.compressor->feature()) != 0U &&
+                options_.compressor->compress(response.view(), squeezed) &&
+                squeezed.size() < response.size()) {
+                header.flags |= static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED);
+                payload = squeezed.view();
+            }
+            const std::shared_ptr<ConnectionManager> owner = manager.lock();
+            if (owner == nullptr) {
+                TINYRPC_LOG_WARN("dropping the reply to request id=%llu: the server is gone",
+                                 request_id);
+            } else {
+                const Expected<void> sent = owner->send_response(
+                    connection_id, header, BufferView(service.data(), service.size()),
+                    BufferView(method.data(), method.size()), payload);
+                if (!sent && sent.error() != ErrorCode::NOT_FOUND) {
+                    TINYRPC_LOG_WARN("reply to request id=%llu failed: %s%s", request_id,
+                                     std::string(tinyrpc::to_string(sent.error())).c_str(),
+                                     trace_fields.c_str());
+                }
             }
         }
         // Method level metrics stay on for async services as well, so traffic per
@@ -2628,6 +2904,14 @@ private:
         // request that was cut off produces one DEADLINE_EXCEEDED span rather than
         // one per participant.
         export_span(span, service, method, status);
+        if (!send_frame && !defer_window_release) {
+            // Silent retirement returns the connection's request-window slot here:
+            // there is no response frame whose send path would do it.
+            if (const std::shared_ptr<ConnectionManager> owner = manager.lock();
+                owner != nullptr) {
+                owner->finish_request(connection_id);
+            }
+        }
     }
 
     // Tail shared by every reply path that already incremented inflight.
@@ -2787,9 +3071,7 @@ private:
     // them and by the worker completion, so the map has a mutex of its own rather than
     // riding on the handler table's.
     mutable std::mutex inflight_mutex_;
-    std::unordered_map<std::uint64_t,
-                       std::unordered_map<std::uint64_t, std::weak_ptr<RequestContext::State>>>
-        inflight_;
+    std::unordered_map<const ConnectionManager*, InflightByConnection> inflight_;
     // Open streams, per connection, held strongly because the registry is what keeps a
     // stream alive while its handler is parked between messages. Guarded separately from
     // the inflight table: a stream lives for as long as its handler runs, and the two are
