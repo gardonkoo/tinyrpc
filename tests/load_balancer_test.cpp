@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -196,6 +197,68 @@ TEST(BackendNodeTest, AnAbandonedAttemptExpires) {
 
     node.expire_attempts(CLIENT_ATTEMPT_IDLE_RESET_MS);
     EXPECT_EQ(node.inflight(), 0U);
+}
+
+// The guard is the one place that closes the count, so every exit a call has -- settle, fail, or
+// simply dying -- leaves the node at zero instead of looking busy to a load aware strategy.
+TEST(AttemptGuardTest, ClosesTheCountOnEveryExit) {
+    using tinyrpc::governance::AttemptGuard;
+
+    P2CLoadBalancer settled(7);
+    ASSERT_TRUE(settled.add_node(make_node("a")).has_value());
+    BackendNode* node = settled.select(0).value();
+    EXPECT_EQ(node->inflight(), 1U);
+    {
+        AttemptGuard guard(&settled, node);
+        guard.succeed();
+    }
+    EXPECT_EQ(node->inflight(), 0U);
+    EXPECT_EQ(node->consecutive_failures(), 0U);
+
+    P2CLoadBalancer failed(7);
+    ASSERT_TRUE(failed.add_node(make_node("b")).has_value());
+    BackendNode* second = failed.select(0).value();
+    {
+        AttemptGuard guard(&failed, second);
+        guard.fail(10);
+    }
+    EXPECT_EQ(second->inflight(), 0U);
+    EXPECT_EQ(second->consecutive_failures(), 1U);
+}
+
+// A guard that dies unsettled still returns the count, and does so without touching health: a
+// request the peer refused is not evidence about the node.
+TEST(AttemptGuardTest, AGuardThatDiesUnsettledOnlyReturnsTheCount) {
+    using tinyrpc::governance::AttemptGuard;
+
+    P2CLoadBalancer balancer(3);
+    ASSERT_TRUE(balancer.add_node(make_node("a")).has_value());
+    BackendNode* node = balancer.select(0).value();
+    ASSERT_EQ(node->inflight(), 1U);
+    {
+        AttemptGuard guard(&balancer, node);
+        EXPECT_TRUE(guard.active());
+    }
+    EXPECT_FALSE(node->isolated());
+    EXPECT_EQ(node->consecutive_failures(), 0U);
+    EXPECT_EQ(node->inflight(), 0U);
+}
+
+// Moving the guard is what lets a facade hand the attempt to the handle that outlives the call,
+// and the count is closed once no matter how many times it changed owner.
+TEST(AttemptGuardTest, MovingTheGuardKeepsOneCount) {
+    using tinyrpc::governance::AttemptGuard;
+
+    P2CLoadBalancer balancer(5);
+    ASSERT_TRUE(balancer.add_node(make_node("a")).has_value());
+    BackendNode* node = balancer.select(0).value();
+    {
+        AttemptGuard first(&balancer, node);
+        AttemptGuard second(std::move(first));
+        EXPECT_TRUE(second.active());
+        EXPECT_EQ(node->inflight(), 1U);  // the owner changed, the open count did not
+    }
+    EXPECT_EQ(node->inflight(), 0U);  // and it is closed exactly once
 }
 
 TEST(P2CTest, PrefersTheFasterNode) {

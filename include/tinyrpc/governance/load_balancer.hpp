@@ -277,6 +277,12 @@ public:
         node.report_success();
     }
 
+    // Closes an attempt without a verdict. A call that was refused after the node was chosen --
+    // an open breaker, a full local pool, a request the peer found unacceptable -- says nothing
+    // about that node's health, but the count the selection opened still has to be closed, or the
+    // node looks busy to the strategies that place by load for as long as the count is wrong.
+    void report_abandoned(BackendNode& node) noexcept { node.end_attempt(); }
+
     // One latency sample for a node, taken by whoever timed the call. Kept separate from
     // report_success() because success and speed are different observations: a call can fail
     // slowly or succeed slowly, and the average is about how long the node takes.
@@ -326,6 +332,81 @@ private:
     // Nodes discovery removed. Kept alive because published pool tables and the pools
     // themselves still name them.
     std::vector<std::unique_ptr<BackendNode>> retired_nodes_;
+};
+
+// The attempt a selection opened, closed exactly once on every way out of a call.
+//
+// select() hands a node out and, for the strategies that place by load, opens an attempt on it.
+// The call that received the node then has many ways to end -- success, a backend failure, a
+// refusal that says nothing about the node, a stream the caller abandons -- and each of them used
+// to have to remember to close the count, which is how a node ends up looking busy forever after a
+// request that never reached it. A guard makes that structural instead: it is built from the
+// selection, moved into whatever owns the call (a stream handle outlives the call that opened it),
+// and closes the count when it settles or dies.
+class AttemptGuard {
+public:
+    AttemptGuard() noexcept = default;
+
+    AttemptGuard(LoadBalancer* balancer, BackendNode* node) noexcept
+        : balancer_(balancer), node_(node) {}
+
+    AttemptGuard(AttemptGuard&& other) noexcept : balancer_(other.balancer_), node_(other.node_) {
+        other.forget();
+    }
+
+    AttemptGuard& operator=(AttemptGuard&& other) noexcept {
+        if (this != &other) {
+            abandon();
+            balancer_ = other.balancer_;
+            node_ = other.node_;
+            other.forget();
+        }
+        return *this;
+    }
+
+    AttemptGuard(const AttemptGuard&) = delete;
+    AttemptGuard& operator=(const AttemptGuard&) = delete;
+
+    // An attempt nobody settled is closed without a verdict: the count returns and the node's
+    // health is left exactly as it was.
+    ~AttemptGuard() { abandon(); }
+
+    bool active() const noexcept { return node_ != nullptr; }
+
+    const BackendNode* node() const noexcept { return node_; }
+
+    // The call reached the node and came back: the count and the health both move.
+    void succeed() {
+        if (balancer_ != nullptr && node_ != nullptr) {
+            balancer_->report_success(*node_);
+        }
+        forget();
+    }
+
+    // The attempt failed in a way that says something about the node.
+    void fail(std::uint64_t now_ms) {
+        if (balancer_ != nullptr && node_ != nullptr) {
+            balancer_->report_failure(*node_, now_ms);
+        }
+        forget();
+    }
+
+    // The attempt is over and told us nothing about the node.
+    void abandon() noexcept {
+        if (balancer_ != nullptr && node_ != nullptr) {
+            balancer_->report_abandoned(*node_);
+        }
+        forget();
+    }
+
+private:
+    void forget() noexcept {
+        balancer_ = nullptr;
+        node_ = nullptr;
+    }
+
+    LoadBalancer* balancer_ = nullptr;
+    BackendNode* node_ = nullptr;
 };
 
 // Simple round robin over the currently selectable nodes.
