@@ -1,4 +1,5 @@
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -15,6 +16,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/rpc/retry.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -148,8 +150,11 @@ Expected<void> encode_answer(std::uint64_t request_id, std::string_view payload,
 // these cases are about, and none of them is exercised by a substituted socket.
 class ScriptedPeer {
 public:
-    explicit ScriptedPeer(std::function<void(tinyrpc::NativeSocket fd)> script)
-        : script_(std::move(script)) {
+    // `connections` is how many clients the script is willing to serve, one after the other.
+    // One is what a single call needs; more is what a case about reconnecting asks for.
+    explicit ScriptedPeer(std::function<void(tinyrpc::NativeSocket fd)> script,
+                          std::size_t connections = 1)
+        : script_(std::move(script)), connections_(connections) {
         auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
         if (!listener.has_value()) {
             return;
@@ -190,16 +195,19 @@ private:
     }
 
     void serve() {
-        const tinyrpc::NativeSocket fd = accept_client();
-        if (!tinyrpc::is_valid_native_socket(fd)) {
-            return;
+        for (std::size_t served = 0; served < connections_; ++served) {
+            const tinyrpc::NativeSocket fd = accept_client();
+            if (!tinyrpc::is_valid_native_socket(fd)) {
+                return;
+            }
+            script_(fd);
+            tinyrpc::test::shutdown_both(fd);
+            tinyrpc::close_native_socket(fd);
         }
-        script_(fd);
-        tinyrpc::test::shutdown_both(fd);
-        tinyrpc::close_native_socket(fd);
     }
 
     std::function<void(tinyrpc::NativeSocket fd)> script_;
+    std::size_t connections_ = 1;
     tinyrpc::FdGuard listener_;
     std::uint16_t port_ = 0;
     std::thread thread_;
@@ -310,6 +318,52 @@ TEST(FaultInjectionTest, FailsTheCallWhenThePeerHangsUpAfterTheRequest) {
         << "unexpected code " << static_cast<int>(code);
     EXPECT_FALSE(channel.connected());
     EXPECT_LT(elapsed_since(started), std::chrono::milliseconds(PEER_TIMEOUT_MS));
+}
+
+// A retry only means something if the second attempt can dial again. The link sits above the
+// channel, and everything that ends an attempt also closes the connection, so the repeat runs
+// with no socket left: connecting in front of the chain instead of inside the transmit would
+// leave it writing into the connection the first attempt dropped, and the caller would see a
+// local error the policy would not even repeat.
+TEST(FaultInjectionTest, RetryReconnectsAfterThePeerHangsUp) {
+    std::atomic<int> attempts{0};
+    ScriptedPeer peer(
+        [&attempts](tinyrpc::NativeSocket fd) {
+            if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+                return;
+            }
+            Buffer incoming;
+            PeerFrame request;
+            if (!read_frame(fd, incoming, request)) {
+                return;
+            }
+            if (attempts.fetch_add(1) == 0) {
+                // Hangs up on the first connection without answering, which is the failure the
+                // retry has to survive.
+                return;
+            }
+            Buffer answer;
+            if (!encode_answer(request.header.request_id, "reconnected", answer).has_value()) {
+                return;
+            }
+            (void)write_all(fd, answer.view());
+        },
+        2);
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+
+    tinyrpc::rpc::RetryPolicy policy;
+    policy.max_attempts = 3;
+    policy.initial_backoff = std::chrono::milliseconds(1);
+    tinyrpc::rpc::InterceptorChain chain;
+    chain.add(tinyrpc::rpc::make_idempotent_marker());
+    chain.add(tinyrpc::rpc::make_retry_interceptor(policy));
+    channel.set_interceptors(chain);
+
+    const auto served = channel.call("Echo", "Call", BufferView(std::string_view("again")), 5000);
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "reconnected");
+    EXPECT_EQ(attempts.load(), 2);
+    EXPECT_TRUE(channel.connected());
 }
 
 // The peer accepts and closes without reading a byte. The call must not sit out its whole
