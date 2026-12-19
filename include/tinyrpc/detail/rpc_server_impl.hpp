@@ -126,6 +126,16 @@ struct RpcServer::ServerStream::State {
     std::string scope;
     // Invoked once when the stream reaches its terminal state.
     std::vector<CompletionHook> completion_hooks;
+    // Id of the deadline timer guarding this stream, 0 once it fired or was
+    // cancelled. Shared, so whichever exit runs last can cancel it on the reactor
+    // that armed it.
+    std::shared_ptr<std::uint64_t> deadline_timer;
+    // Wired by the server when the stream is admitted. Settles the timer, the hooks,
+    // the metrics, the audit line and the registry entry exactly once, whichever exit
+    // runs first: the handler's END, a cancel, a deadline, a close or a shutdown.
+    std::function<void(ErrorCode)> settle;
+    // Cleared by the settlement. Guarded by mutex.
+    bool settled = false;
     // Messages each way, counted here rather than at the metrics call so a stream
     // that ends while its handler is parked still reports what it carried.
     std::size_t messages_in = 0;
@@ -333,7 +343,7 @@ TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::end(ErrorCode error)
     std::shared_ptr<ConnectionManager> manager;
     Reactor* reactor = nullptr;
     std::uint64_t connection_id = 0;
-    std::vector<CompletionHook> completion_hooks;
+    std::function<void(ErrorCode)> settle;
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         if (state_->finished) {
@@ -341,16 +351,19 @@ TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::end(ErrorCode error)
         }
         state_->finished = true;
         state_->failure = error;
-        completion_hooks = std::move(state_->completion_hooks);
+        settle = state_->settle;
         manager = state_->manager.lock();
         reactor = state_->reactor;
         connection_id = state_->connection_id;
         header.request_id = state_->request_id;
     }
     state_->ready.notify_all();
-    const Expected<Buffer> outcome =
-        error == ErrorCode::OK ? Expected<Buffer>(Buffer{}) : Expected<Buffer>(error);
-    run_completion_hooks(std::move(completion_hooks), outcome);
+    // Settled here rather than in the handler task: a stream is over the moment its
+    // END is decided, so a handler that lingers must not keep the deadline timer,
+    // the metrics and the registry entry alive behind it.
+    if (settle) {
+        settle(error);
+    }
     if (manager == nullptr || reactor == nullptr) {
         return ErrorCode::CONNECTION_CLOSED;
     }
@@ -1758,6 +1771,16 @@ private:
         state->manager = endpoint.manager;
         state->reactor = endpoint.reactor;
         state->started = Clock::now();
+        // Every exit shares one settlement, so the timer, the hooks, the metrics and
+        // the registry entry are each accounted once however the stream ends.
+        state->settle = [this, counters_ptr = &counters,
+                         weak_state = std::weak_ptr<ServerStream::State>(state)](ErrorCode error) {
+            const std::shared_ptr<ServerStream::State> active = weak_state.lock();
+            if (active == nullptr) {
+                return;
+            }
+            settle_stream(active, error, counters_ptr);
+        };
         // Both facts belong to the connection and are read here once, because the stream's
         // sender runs on a worker thread that must not touch the connection.
         state->peer_features = connection.peer_features();
@@ -1810,11 +1833,32 @@ private:
         const std::uint32_t delay_ms = frame.metadata.deadline_unix_ms.has_value()
                                            ? deadline_delay_ms(*frame.metadata.deadline_unix_ms)
                                            : RPC_STREAM_DEFAULT_DEADLINE_MS;
-        (void)endpoint.manager->schedule_timer(
-            delay_ms, [this, connection_id = connection.id(), request_id]() {
-                (void)drop_stream(connection_id, request_id, ErrorCode::DEADLINE_EXCEEDED);
+        // The id is kept, because a stream that ends before its deadline has to be able
+        // to cancel this. A timer left armed would later reach drop_stream with an id the
+        // peer is free to reuse for its next stream on the same connection, and end that
+        // stream instead.
+        auto deadline_timer = std::make_shared<std::uint64_t>(0);
+        *deadline_timer = endpoint.manager->schedule_timer(
+            delay_ms,
+            [this, deadline_timer, weak_state = std::weak_ptr<ServerStream::State>(state)]() {
+                // The wheel has already consumed this handle, so clear it: the
+                // settlement that follows must not cancel a fired id.
+                *deadline_timer = 0;
+                const std::shared_ptr<ServerStream::State> active = weak_state.lock();
+                if (active == nullptr) {
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(active->mutex);
+                    if (active->settled) {
+                        return;
+                    }
+                }
+                (void)drop_stream(active->connection_id, active->request_id,
+                                  ErrorCode::DEADLINE_EXCEEDED);
             });
-        dispatch_stream(state, entry->stream_handler, &counters);
+        state->deadline_timer = deadline_timer;
+        dispatch_stream(state, entry->stream_handler);
         return true;
     }
 
@@ -2030,6 +2074,42 @@ private:
         }
     }
 
+    // The single settlement of a stream: cancel its deadline timer on the reactor
+    // that armed it, run its completion hooks, record its metrics and audit line, and
+    // drop its registry entry. Every exit shares it and the first one wins, so a
+    // cancelled stream is not counted again when its handler finally returns.
+    void settle_stream(const std::shared_ptr<ServerStream::State>& state, ErrorCode error,
+                       EndpointCounters* counters) {
+        std::vector<CompletionHook> hooks;
+        std::shared_ptr<std::uint64_t> timer;
+        std::weak_ptr<ConnectionManager> manager;
+        Reactor* reactor = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->settled) {
+                return;
+            }
+            state->settled = true;
+            hooks = std::move(state->completion_hooks);
+            timer = state->deadline_timer;
+            manager = state->manager;
+            reactor = state->reactor;
+        }
+        // The wheel belongs to the reactor, and a handler that ends its own stream is
+        // on a worker, so the cancellation is posted instead of called from here.
+        if (timer != nullptr && reactor != nullptr) {
+            reactor->post([manager, timer]() { cancel_async_timer(manager, timer); });
+        }
+        const Expected<Buffer> outcome =
+            error == ErrorCode::OK ? Expected<Buffer>(Buffer{}) : Expected<Buffer>(error);
+        run_completion_hooks(std::move(hooks), outcome);
+        if (counters != nullptr) {
+            note_stream_end(*counters, *state);
+        }
+        note_stream_audit(*state);
+        forget_stream(state->connection_id, state->request_id);
+    }
+
     // Marks a stream unusable and tells the peer why, exactly once. Both halves matter: the
     // flag wakes a handler parked in recv(), and the END is the only way the peer learns
     // that its stream is over rather than merely quiet.
@@ -2040,6 +2120,7 @@ private:
         std::shared_ptr<ConnectionManager> manager;
         Reactor* reactor = nullptr;
         std::uint64_t connection_id = 0;
+        std::function<void(ErrorCode)> settle;
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             if (state->failure != ErrorCode::OK || state->finished) {
@@ -2049,12 +2130,16 @@ private:
             // This END is the stream's exit, so the handler's own end() must not add a
             // second one when it notices the failure and returns.
             state->finished = true;
+            settle = state->settle;
             manager = state->manager.lock();
             reactor = state->reactor;
             connection_id = state->connection_id;
             header.request_id = state->request_id;
         }
         state->ready.notify_all();
+        if (settle) {
+            settle(error);
+        }
         if (manager == nullptr || reactor == nullptr) {
             return;
         }
@@ -2069,8 +2154,7 @@ private:
     // "the handler ran out of items" and "the handler called finish()" the same thing to
     // the peer.
     void dispatch_stream(const std::shared_ptr<ServerStream::State>& state,
-                         const std::shared_ptr<StreamHandler>& handler,
-                         EndpointCounters* counters) {
+                         const std::shared_ptr<StreamHandler>& handler) {
         const std::uint64_t connection_id = state->connection_id;
         const std::uint64_t request_id = state->request_id;
         ThreadPool* pool = workers_for(state->service);
@@ -2078,17 +2162,11 @@ private:
             (void)drop_stream(connection_id, request_id, ErrorCode::OVERLOADED);
             return;
         }
-        const Expected<void> queued = pool->submit([this, handler, state, counters]() {
-            auto finalize = [this, state, counters]() {
-                // Reported after the handle is gone, so the numbers a stream publishes cover
-                // every write it made: the automatic END included.
-                if (counters != nullptr) {
-                    note_stream_end(*counters, *state);
-                }
-                note_stream_audit(*state);
-                forget_stream(state->connection_id, state->request_id);
-            };
-            ScopeExit<decltype(finalize)> finalize_guard(std::move(finalize));
+        // The task ends the stream when the handler returns without a verdict, and the
+        // settlement belongs to that exit rather than to the task: a stream retired by a
+        // cancel, a close or a deadline is not counted a second time when the handler
+        // finally notices and returns.
+        const Expected<void> queued = pool->submit([handler, state]() {
             {
                 ServerStream stream(state);
                 except_guard(
