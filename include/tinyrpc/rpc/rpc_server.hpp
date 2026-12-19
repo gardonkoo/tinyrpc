@@ -113,10 +113,15 @@ public:
         // Queues one message for the peer.
         Expected<void> send(BufferView payload) override;
 
-        // Ends the stream with OK.
+        // Ends the stream with OK. A stream that is already over -- the peer cancelled,
+        // the connection closed, the deadline passed or the server is shutting down --
+        // returns OK without writing a second END, because the first caller wins.
         Expected<void> finish() override;
 
-        // Ends the stream with the status the error maps to.
+        // Ends the stream with the status the error maps to, under the same first-wins
+        // rule as finish(). Either call is the stream's settlement: completion hooks,
+        // metrics, the audit line and a limiter slot are released here rather than when
+        // the handler returns.
         Expected<void> fail(ErrorCode error) override;
 
         bool cancelled() const;
@@ -139,7 +144,10 @@ public:
         std::shared_ptr<State> state_;
     };
 
-    // Runs on a worker thread and owns the stream for the length of the call.
+    // Runs on a worker thread and owns the stream for the length of the call. Returning
+    // without a verdict ends the stream with OK; the call itself may already have ended
+    // through a cancel, a close or the deadline, in which case it settled before the
+    // handler returned and the handler's later writes are refused.
     using StreamHandler = std::function<void(ServerStream stream)>;
 
     // Runs on a worker thread with the request bytes handed over, and answers

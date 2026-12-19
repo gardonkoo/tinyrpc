@@ -13,6 +13,15 @@ numbers themselves are written down once, in
 
 ### Added
 
+- RPC call lifecycle guarantees: every call settles exactly once at its terminal state —
+  the handler's answer, an admission or interceptor refusal, a queue refusal, a caller
+  cancel, a peer close, a `shutdown(grace)` retirement or the deadline — and the winner
+  runs the completion hooks, records the latency and outcome metrics, exports the trace
+  span, writes the stream's audit line and returns the connection window and limiter
+  slots. Streams follow the same one-exit rule: a stream handler that returns without a
+  verdict ends the stream with `OK`, and `finish()`/`fail()` after the stream is over are
+  no-ops. Documented in
+  [`docs/rpc_usage.md`](docs/rpc_usage.md#handler-exceptions-and-call-lifecycle).
 - Full-platform packaging matrix: `conanfile.py` and the vcpkg overlay port now expose
   the unified `header-only` option/feature (Conan `header-only=False`, vcpkg opt-in)
   alongside `compression` and `tls`, accept all eight combinations, and package a
@@ -449,6 +458,17 @@ numbers themselves are written down once, in
 
 ### Fixed
 
+- Handler and interceptor exceptions no longer escape the RPC dispatch boundary. A
+  synchronous, async or stream handler that throws is logged and answered
+  `INTERNAL_ERROR` (a stream gets one `STREAM_END`), a refusal path still runs the
+  completion hooks, and `shutdown(grace)` retires the calls it can no longer wait for as
+  `RPC_CANCELLED` instead of leaving their slots and deadline timers behind.
+- A stream's deadline timer is cancelled at every exit instead of staying on the wheel. A
+  timer that fired after the stream had ended could reach `drop_stream()` with a request
+  id the peer had already reused for its next stream on the same connection and end that
+  stream instead; the callback now checks the settled state first. Stream metrics, the
+  audit line and the limiter slot are recorded at settlement rather than when the handler
+  eventually returns.
 - HTTP/2 header blocks from real gRPC clients decode again. The HPACK decoder treated any
   byte with bit 5 set as a dynamic table size update, so a literal field that indexed a name
   above 31 -- grpc-go sends `user-agent` as `0x7a` -- was read as a resize and the rest of
