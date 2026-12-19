@@ -556,9 +556,9 @@ private:
             if (colon == std::string_view::npos) {
                 return ErrorCode::HTTP_MALFORMED_RESPONSE;
             }
-            const std::string_view name = trim(line.substr(0, colon));
+            const std::string_view name = line.substr(0, colon);
             const std::string_view value = trim(line.substr(colon + 1));
-            if (name.empty()) {
+            if (!is_http_token(name) || !is_http_field_value(value)) {
                 return ErrorCode::HTTP_MALFORMED_RESPONSE;
             }
             if (HttpRequest::equals_ignore_case(name, "transfer-encoding")) {

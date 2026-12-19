@@ -54,6 +54,32 @@ TEST(HttpMessageTest, KeepsTheConnectionWhenThePeerAsks) {
     EXPECT_FALSE(defaulted->keep_alive());
 }
 
+TEST(HttpMessageTest, RejectsHeadersThatAreNotTokensOrCarryControlBytes) {
+    // The name is a token: no leading space, no internal separator.
+    EXPECT_EQ(parse("GET / HTTP/1.1\r\n Foo: 1\r\n\r\n").error(),
+              ErrorCode::HTTP_MALFORMED_REQUEST);
+    EXPECT_EQ(parse("GET / HTTP/1.1\r\nFo o: 1\r\n\r\n").error(),
+              ErrorCode::HTTP_MALFORMED_REQUEST);
+    EXPECT_EQ(parse("GET / HTTP/1.1\r\nFo(o): 1\r\n\r\n").error(),
+              ErrorCode::HTTP_MALFORMED_REQUEST);
+
+    // A control byte in the value is neither a truncation nor a continuation.
+    const std::string control_value = std::string("GET / HTTP/1.1\r\nX-Pad: a\x01") + "b\r\n\r\n";
+    EXPECT_EQ(parse(control_value).error(), ErrorCode::HTTP_MALFORMED_REQUEST);
+
+    // A UTF-8 byte is not a tchar either, so a name carrying one is not a token.
+    EXPECT_EQ(parse(std::string("GET / HTTP/1.1\r\nX-Tr\xc3\xa9: 1\r\n\r\n")).error(),
+              ErrorCode::HTTP_MALFORMED_REQUEST);
+
+    // Tab and obs-text inside a value are legal, and so is padding around it.
+    const std::string legal_value =
+        std::string("GET / HTTP/1.1\r\nX-Pad:  a\tb\xc3\xa9  ") + "\r\n\r\n";
+    const auto ok = parse(legal_value);
+    ASSERT_TRUE(ok.has_value());
+    ASSERT_NE(ok->header("x-pad"), nullptr);
+    EXPECT_EQ(*ok->header("x-pad"), "a\tb\xc3\xa9");
+}
+
 TEST(HttpMessageTest, ClassifiesTheRequestTarget) {
     const auto origin = parse("GET /items?id=7 HTTP/1.1\r\n\r\n");
     ASSERT_TRUE(origin.has_value());

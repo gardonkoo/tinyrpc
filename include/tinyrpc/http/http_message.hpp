@@ -267,6 +267,46 @@ inline bool classify_http_target(std::string_view target, HttpRequest& request) 
     return false;
 }
 
+// A field name is a token: letters, digits and the handful of punctuation marks the
+// grammar reserves. Anything else -- a space, a separator, an obs-text byte -- is how a
+// header line tries to be two headers to one parser and one to another.
+inline bool is_http_token_char(char character) {
+    const auto byte = static_cast<unsigned char>(character);
+    if (byte >= 0x80) {
+        return false;
+    }
+    constexpr std::string_view TOKEN_SPECIALS = "!#$%&'*+-.^_`|~";
+    return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') ||
+           (byte >= 'A' && byte <= 'Z') || TOKEN_SPECIALS.find(character) != std::string_view::npos;
+}
+
+inline bool is_http_token(std::string_view text) {
+    if (text.empty()) {
+        return false;
+    }
+    for (const char character : text) {
+        if (!is_http_token_char(character)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A field value carries visible bytes, space, horizontal tab and obs-text. A control
+// byte other than tab is not a value: it is either a truncation or an injection.
+inline bool is_http_field_value(std::string_view text) {
+    for (const char character : text) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (byte == '\t') {
+            continue;
+        }
+        if (byte < 0x20 || byte == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline std::string_view trim(std::string_view text) {
     std::size_t begin = 0;
     while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t')) {
@@ -354,9 +394,12 @@ inline Expected<HttpRequest> parse_http_request(BufferView input,
         if (colon == std::string_view::npos) {
             return ErrorCode::HTTP_MALFORMED_REQUEST;
         }
-        const std::string_view name = trim(line.substr(0, colon));
+        // No trimming on the name side: a leading space would otherwise turn
+        // `\r\n Foo: 1` into an acceptable header, which is exactly the ambiguity
+        // request smuggling lives in.
+        const std::string_view name = line.substr(0, colon);
         const std::string_view value = trim(line.substr(colon + 1));
-        if (name.empty()) {
+        if (!is_http_token(name) || !is_http_field_value(value)) {
             return ErrorCode::HTTP_MALFORMED_REQUEST;
         }
         if (HttpRequest::equals_ignore_case(name, "transfer-encoding")) {
