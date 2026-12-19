@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,6 +29,7 @@ using tinyrpc::rpc::make_audit_interceptor;
 using tinyrpc::rpc::make_auth_interceptor;
 using tinyrpc::rpc::make_limit_interceptor;
 using tinyrpc::rpc::Next;
+using tinyrpc::rpc::run_completion_hooks;
 
 // The state one call would have: metadata a link may edit, and a request it may read.
 // Declared in this order because the context holds a reference to the metadata.
@@ -126,6 +128,113 @@ TEST(InterceptorChainTest, ALinkCanAddATagTheRestOfTheChainSees) {
     ASSERT_TRUE(chain.invoke(scope.context, [] { return answer("ok"); }).has_value());
     EXPECT_EQ(seen, "t-1");
     EXPECT_EQ(scope.metadata.auth_token, "t-1");
+}
+
+TEST(InterceptorChainTest, CompletionHooksRunOnceAfterOutcome) {
+    int hook_calls = 0;
+    bool saw_value = false;
+    std::string seen_body;
+    ErrorCode seen_error = ErrorCode::OK;
+    InterceptorChain chain;
+    chain.add([&](CallContext& context, const Next& next) {
+        context.on_complete([&](const Expected<Buffer>& outcome) {
+            ++hook_calls;
+            if (outcome) {
+                saw_value = true;
+                seen_body = outcome.value().to_string();
+            } else {
+                saw_value = false;
+                seen_error = outcome.error();
+            }
+        });
+        return next();
+    });
+
+    Scope scope;
+    const auto succeeded = chain.invoke(scope.context, [] { return answer("ok"); });
+    ASSERT_TRUE(succeeded.has_value());
+    EXPECT_EQ(hook_calls, 1);
+    EXPECT_TRUE(saw_value);
+    EXPECT_EQ(seen_body, "ok");
+
+    const auto failed =
+        chain.invoke(scope.context, [] { return Expected<Buffer>(ErrorCode::OVERLOADED); });
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(hook_calls, 2);
+    EXPECT_EQ(seen_error, ErrorCode::OVERLOADED);
+
+    // A link exception still unwinds completion hooks with INTERNAL_ERROR.
+    int exception_calls = 0;
+    ErrorCode exception_outcome = ErrorCode::OK;
+    InterceptorChain throwing_chain;
+    throwing_chain.add([&](CallContext& context, const Next& next) {
+        context.on_complete([&](const Expected<Buffer>& outcome) {
+            ++exception_calls;
+            exception_outcome = outcome ? ErrorCode::OK : outcome.error();
+        });
+        return next();
+    });
+    Scope throwing_scope;
+    EXPECT_THROW((void)throwing_chain.invoke(
+                     throwing_scope.context,
+                     []() -> Expected<Buffer> { throw std::runtime_error("tail boom"); }),
+                 std::runtime_error);
+    EXPECT_EQ(exception_calls, 1);
+    EXPECT_EQ(exception_outcome, ErrorCode::INTERNAL_ERROR);
+
+    // Deferred mode leaves hooks for transfer and later terminal completion.
+    int deferred_calls = 0;
+    ErrorCode deferred_error = ErrorCode::OK;
+    InterceptorChain deferred_chain;
+    deferred_chain.add([&](CallContext& context, const Next& next) {
+        context.on_complete([&](const Expected<Buffer>& outcome) {
+            ++deferred_calls;
+            deferred_error = outcome ? ErrorCode::OK : outcome.error();
+        });
+        return next();
+    });
+    Scope deferred_scope;
+    const auto admission =
+        deferred_chain.invoke_deferred(deferred_scope.context, [] { return answer("accepted"); });
+    ASSERT_TRUE(admission.has_value());
+    EXPECT_EQ(deferred_calls, 0);
+    auto hooks = deferred_scope.context.take_completion_hooks();
+    ASSERT_EQ(hooks.size(), 1U);
+    run_completion_hooks(std::move(hooks), Expected<Buffer>(ErrorCode::DEADLINE_EXCEEDED));
+    EXPECT_EQ(deferred_calls, 1);
+    EXPECT_EQ(deferred_error, ErrorCode::DEADLINE_EXCEEDED);
+    EXPECT_TRUE(deferred_scope.context.take_completion_hooks().empty());
+}
+
+TEST(InterceptorChainTest, CompletionHookExceptionDoesNotChangeOutcome) {
+    bool second_hook_ran = false;
+    bool second_saw_value = false;
+    InterceptorChain chain;
+    chain.add([&](CallContext& context, const Next& next) {
+        context.on_complete([](const Expected<Buffer>&) { throw std::runtime_error("hook boom"); });
+        context.on_complete([&](const Expected<Buffer>& outcome) {
+            second_hook_ran = true;
+            second_saw_value = outcome.has_value();
+        });
+        return next();
+    });
+
+    Scope scope;
+    const auto outcome = chain.invoke(scope.context, [] { return answer("kept"); });
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_EQ(outcome.value().to_string(), "kept");
+    EXPECT_TRUE(second_hook_ran);
+    EXPECT_TRUE(second_saw_value);
+
+    second_hook_ran = false;
+    second_saw_value = true;
+    const auto failed =
+        chain.invoke(scope.context, [] { return Expected<Buffer>(ErrorCode::OVERLOADED); });
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::OVERLOADED);
+    EXPECT_TRUE(second_hook_ran);
+    EXPECT_FALSE(second_saw_value);
 }
 
 TEST(InterceptorAuthTest, NamesTheCallerOfAKnownCredential) {
@@ -243,6 +352,45 @@ TEST(InterceptorLimitTest, RefusesEverythingWhenTheCapacityIsZero) {
     ASSERT_FALSE(outcome.has_value());
     EXPECT_EQ(outcome.error(), ErrorCode::OVERLOADED);
     EXPECT_FALSE(tail_ran);
+}
+
+TEST(InterceptorLimitTest, CompletionHookHoldsSlotUntilOutcome) {
+    auto limiter = std::make_shared<ConcurrencyLimiter>(1);
+    InterceptorChain chain;
+    chain.add(make_limit_interceptor(limiter));
+
+    Scope first;
+    bool tail_ran = false;
+    const auto admitted = chain.invoke_deferred(first.context, [&tail_ran] {
+        tail_ran = true;
+        return answer("ok");
+    });
+    ASSERT_TRUE(admitted.has_value());
+    EXPECT_TRUE(tail_ran);
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+
+    Scope second;
+    const auto refused = chain.invoke_deferred(second.context, [] { return answer("later"); });
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+
+    first.context.run_completion(admitted);
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
+
+    Scope third;
+    const auto third_admitted =
+        chain.invoke_deferred(third.context, [] { return answer("third"); });
+    ASSERT_TRUE(third_admitted.has_value());
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+    third.context.run_completion(third_admitted);
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
+
+    // A later sync call still releases its slot on return rather than waiting for a hook.
+    Scope sync;
+    const auto served = chain.invoke(sync.context, [] { return answer("sync"); });
+    ASSERT_TRUE(served.has_value());
+    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
 }
 
 }  // namespace

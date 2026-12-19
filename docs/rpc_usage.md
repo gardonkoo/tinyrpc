@@ -299,11 +299,14 @@ The block is a few TLVs in front of the routing names, so a frame without one is
 byte for byte the version 1 shape, and a version 1 server never sees the flag:
 the channel only sets it once the negotiated version reaches 2. On the server the
 metadata drives deadline enforcement: a request already past its deadline is
-answered `DEADLINE_EXCEEDED` without being dispatched, and an async handler that
-is still running when the deadline passes is cut off by a timer that answers
-through the same reply-once gate, so the caller stops waiting and the connection
-window slot comes back. Async handlers read the trace ids through
-`RequestContext::metadata()`.
+answered `DEADLINE_EXCEEDED` without being dispatched, and a call that is still
+running when the deadline passes is cut off by a wheel timer that answers through
+the same reply-once gate, so the caller stops waiting and the connection window
+slot comes back without waiting for the handler to return. A handler that answers
+late is not immune to the deadline either: the wheel tick is coarser than a short
+deadline, so a reply that reaches the reply-once gate after the deadline has passed
+is answered `DEADLINE_EXCEEDED` instead of `OK`. Async handlers read the trace ids
+through `RequestContext::metadata()`.
 
 The ids are not decorative: every request scoped log line ends with
 ` trace=<32 hex> span=<16 hex>` when the peer sent them, so one `grep` follows a
@@ -369,7 +372,10 @@ frame's views point into the connection read buffer. `reply()` is idempotent:
 the second answer for one request is dropped, so a handler may answer from both
 its success and its error path. Passing an `ErrorCode` replies with the matching
 `RpcStatus`; a context dropped without a reply leaves the caller waiting until
-its own deadline, so every handler must answer.
+its own deadline, so every handler must answer. Answering is not what ends the
+call, though: a cancelled, closed, retired or expired call has already settled,
+and a later `reply()` writes nothing instead of a second frame. See
+[Handler exceptions and call lifecycle](#handler-exceptions-and-call-lifecycle).
 
 The pool is sized exactly to `worker_count` (`min_workers == max_workers`); its
 queue capacity and idle timeout come from `Options::workers`
@@ -468,6 +474,70 @@ to the generated `<Service>Client`, and register a `<Service>Dispatcher` with
 `server.register_service(std::string(Service::service_name()), ...)`. The
 generated test in `tests/idl_generated_compile_test.cpp` exercises exactly that
 path over a loopback socket.
+
+## Handler exceptions and call lifecycle
+
+A call has exactly one terminal state, and every way of reaching it shares one
+settlement. That is what lets a handler be written without bookkeeping: however the
+call ends — the handler answers, an interceptor refuses it, the worker queue is full,
+the caller cancels it, the peer closes the socket, `shutdown(grace)` runs out of
+patience or a deadline passes — the framework closes the call once. Completion hooks
+run once, latency and outcome metrics are recorded once, the audit line a stream
+writes is written once, the trace span is exported once, and the connection window
+and limiter slots come back once.
+
+What the peer sees differs by call shape, because only a unary call has a frame it can
+answer:
+
+| Exit | Synchronous unary | Async unary | Stream |
+| --- | --- | --- | --- |
+| the handler answers | one reply | one reply | one `STREAM_END` |
+| admission or interceptor refusal | one reply, that status | one reply, that status | one `STREAM_END`, that status |
+| worker queue or pool refusal | — (runs inline) | one `OVERLOADED` reply | one `STREAM_END` `OVERLOADED` |
+| caller cancel (`STREAM_CANCEL`) | — (a cancel names a stream) | — | one `STREAM_END` `CANCELLED` |
+| peer close | no frame | no frame | no frame |
+| `shutdown(grace)` timeout | not tracked, so not retired; the reactor pool closes after the grace | retired as `RPC_CANCELLED`, no frame | one `STREAM_END` `RPC_CANCELLED` |
+| deadline | `DEADLINE_EXCEEDED` before dispatch; a running handler is not interrupted | one `DEADLINE_EXCEEDED` reply | one `STREAM_END` `DEADLINE_EXCEEDED` |
+
+Three rules follow from it:
+
+1. **A stream ends itself when the handler returns; an async call does not.** A stream
+   handler that returns without `finish()`/`fail()` ends the stream with `OK`, because
+   there is nothing left for the peer to wait for. An async handler that returns without
+   `reply()` leaves its caller waiting until its own deadline, so it must answer. In both
+   shapes, once the call is over a later write is refused rather than duplicated:
+   `reply()` writes nothing, `send()` returns `INVALID_ARGUMENT`, and `finish()`/`fail()`
+   return OK.
+2. **Hooks observe, they do not decide.** A completion hook sees the final
+   `Expected<Buffer>` and must not change it. A hook that throws is logged and the
+   remaining hooks still run, because a link that holds a resource — the limit link's
+   slot is the reference case — must not leak it just because a neighbour is buggy.
+3. **Exceptions are contained, not invited.** A handler, an interceptor link or a stream
+   admission callback that throws is logged and answered `INTERNAL_ERROR` through the
+   same terminal path, so the peer sees one frame instead of silence. Containing an
+   exception is the framework keeping its promise; a handler that throws is still a
+   defect, and the error it produces says nothing about the caller's request.
+
+So a handler needs no `try`/`catch` around its own body to keep the call consistent, and
+no flag to remember whether it already answered:
+
+```cpp
+server.register_async_service(
+    "Lookup", [](tinyrpc::rpc::RpcServer::RequestContext context, tinyrpc::Buffer request) {
+    // Throwing here is answered with INTERNAL_ERROR and settles once.
+    if (request.size() == 0) {
+        context.reply(tinyrpc::ErrorCode::INVALID_ARGUMENT);
+        return;  // the call is over; a second reply would write nothing
+    }
+    tinyrpc::Buffer reply;
+    // ... work that may block, and may throw ...
+    context.reply(reply);
+    });
+```
+
+A stream's deadline timer is armed when the `STREAM_START` is admitted and cancelled when
+the stream settles. The request id is chosen by the peer and may be reused, so a timer
+that fires for a stream which has already ended does nothing at all.
 
 ## Client connection pool
 

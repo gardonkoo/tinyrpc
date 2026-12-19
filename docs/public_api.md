@@ -116,8 +116,12 @@ architecture and limit numbers live in [`design.md`](design.md),
   `has_value()` / `operator bool` distinguish success from failure; `value()` on an error
   or `error()` on a success is a precondition violation and terminates the process.
   `make_ok()` and `make_error()` build the two sides explicitly.
-- Business paths do not rely on exceptions. Framework code contains exceptions at the
-  thread-pool task boundary and does not propagate them out of I/O callbacks.
+- Business paths do not rely on exceptions, and one thrown by a handler or an interceptor
+  cannot escape the dispatch boundary: it is contained, logged and answered as
+  `INTERNAL_ERROR` (a stream gets a single `STREAM_END` with that status). Framework code
+  also contains exceptions at the thread-pool task boundary and in completion hooks, and
+  does not propagate them out of I/O callbacks. See
+  [`rpc_usage.md`](rpc_usage.md#handler-exceptions-and-call-lifecycle).
 - Wire status mapping is explicit: `RpcServer::status_for(ErrorCode)` converts an
   internal error to `RpcStatus` on the server, and `RpcChannel::check_status(RpcStatus)`
   converts it back on the client. Transport/protocol failures that leave a channel or
@@ -137,6 +141,10 @@ architecture and limit numbers live in [`design.md`](design.md),
   Decoded frame views borrow the caller's input buffer and must not outlive it.
 - Asynchronous request contexts own the copied service/method/request data they need, so
   handlers may return after the connection's read buffer is reused.
+- A call settles exactly once, at its terminal state, whichever exit wins: the handler's
+  answer, a refusal, a cancel, a peer close, a `shutdown(grace)` retirement or the
+  deadline. Hooks, metrics, audit and limiter slots are released there, so a handler that
+  returns later changes nothing the framework records.
 - Callback and sink objects are borrowed or owned as documented by the accepting API;
   consumers must keep a registered callback/sink alive until the accepting object is
   destroyed or the callback is unregistered.

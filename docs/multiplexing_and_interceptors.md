@@ -234,6 +234,13 @@ This is also where the connection-count win shows up: `CLIENT_MAX_CONNECTION_PER
 
 ## 3. Stage 2 — interceptor chain
 
+> Status: shipped. The chain, `CallContext` and its completion hooks are in
+> `rpc/interceptor.hpp`; the hook contract is in
+> [`extensibility.md`](extensibility.md#9-interceptor-and-retry-spi) and the lifecycle
+> guarantees the hooks rest on are in
+> [`rpc_usage.md`](rpc_usage.md#handler-exceptions-and-call-lifecycle). The sections below
+> are the landing plan as written, kept for the reasoning rather than as an API reference.
+
 The chain is the mount point the rest of issue 40 needs: auth, audit, per-call metrics,
 retry-visible attributes and idempotency all become links instead of edits to the call
 path.

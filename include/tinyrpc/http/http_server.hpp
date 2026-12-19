@@ -138,7 +138,11 @@ public:
     // Takes a connection another listener accepted and already identified as HTTP/1, together
     // with whatever bytes it read before deciding. The transport arrives past any handshake,
     // so this is the same path accept_pending() takes after its own transport_factory ran.
-    bool adopt(std::unique_ptr<Transport> transport, std::string_view preloaded) {
+    // Takes the transport by reference and only takes ownership of it when the connection is
+    // accepted: on a refusal the caller still holds it, so it can roll back the bookkeeping it
+    // raised before the socket closes. Closing first would let the peer observe the refusal
+    // while the mux still reported the connection as adopted.
+    bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded) {
         if (transport == nullptr || clock_ == nullptr) {
             return false;
         }
@@ -151,6 +155,7 @@ public:
         const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             TINYRPC_LOG_DEBUG("http reactor add failed fd=%d", raw->fd());
+            transport = connection->release_transport();
             return false;
         }
         connections_.emplace(id, std::move(connection));
@@ -265,6 +270,10 @@ private:
         NativeSocket fd() const override {
             return transport_ != nullptr ? transport_->fd() : INVALID_NATIVE_SOCKET;
         }
+
+        // Hands the transport back so a caller that refused the connection can undo its own
+        // bookkeeping before anything observes the close.
+        std::unique_ptr<Transport> release_transport() noexcept { return std::move(transport_); }
 
         void close() noexcept {
             if (timer_id_ != 0) {

@@ -310,10 +310,25 @@ All framework failures travel through `Expected<T, ErrorCode>` (or the
 - `value()` on an error, or `error()` on a value, terminates the process;
   call sites must check `has_value()` first. `make_ok()` and `make_error()`
   build the two sides explicitly.
-- Business code paths do not rely on C++ exceptions. The only places
-  exceptions are contained are `ThreadPool` task bodies (see 2.3) and
-  third-party allocator behavior; framework code never propagates an
-  exception out of an IO callback.
+- Business code paths do not rely on C++ exceptions, and nothing a handler or an
+  interceptor throws escapes the dispatch boundary. Exceptions are contained at
+  three points: `ThreadPool` task bodies (see 2.3), the RPC dispatch boundary
+  (synchronous, async and stream handlers, plus the interceptor chain around
+  them), and `run_completion_hooks()`. A contained dispatch failure is answered
+  rather than dropped: a unary call gets one reply, an async call settles through
+  the same completion path as a handler's own answer, and a stream gets a single
+  `STREAM_END` carrying `INTERNAL_ERROR`. Containment is the last line of defence
+  and not a licence — a handler that throws is a bug in the handler. Framework
+  code never propagates an exception out of an IO callback, and allocator
+  behaviour remains the one place where an exception is not caught.
+- One call has one terminal state. The reply-once gate decides which exit wins —
+  the handler's own answer, an admission or interceptor refusal, a queue refusal,
+  a caller cancel, a peer close, a `shutdown(grace)` retirement or a deadline
+  timer — and the winner settles the call: completion hooks, latency and outcome
+  metrics, the audit line a stream writes, the trace span, the per-connection
+  window slot and any limiter slot a link holds. The loser is a silent no-op, so a
+  handler that outlives its call cannot write a second answer or be accounted
+  twice.
 
 ### 4.2 Error codes
 
@@ -402,9 +417,10 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
 - A request becomes a `trace::Span` before routing, so a refused request still
   produces one: `SERVICE_NOT_FOUND` and `DEADLINE_EXCEEDED` spans are half the
   reason to collect them. Sync and async requests share the path; an async one
-  keeps its span in the request state and exports at completion, which the
-  reply-once gate guarantees happens exactly once — the deadline timer and the
-  handler cannot both produce a record.
+  keeps its span in the request state and exports when the call settles, which
+  happens exactly once because every exit shares one settlement — the handler, the
+  deadline timer, a cancel, a peer close and a shutdown retirement cannot each
+  produce a record.
 - Sampling is a function of the trace id alone (`trace::Sampler`), never of
   arrival order or of a per process counter: every hop sees the same id, so a
   deterministic sampler makes a whole trace sampled or dropped without a sampling

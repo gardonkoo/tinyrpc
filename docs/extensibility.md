@@ -22,6 +22,10 @@ All SPIs in this document share these rules:
 - **Errors use `Expected`.** Failure is returned as `Expected<T>` with an `ErrorCode` (or
   as the documented result type of the interface). Do not use exceptions to cross an SPI
   boundary; implementations must not let exceptions escape callbacks or virtual methods.
+  The RPC dispatch boundary contains and logs an exception that does escape a handler,
+  interceptor link or completion hook and answers `INTERNAL_ERROR` through the call's
+  normal terminal path, but that is the last line of defence rather than a licence: an
+  extension that throws has already broken its contract.
 - **No silent degradation.** If an optional capability is unavailable or a requested
   provider is not built in, report `NOT_SUPPORTED`, `INVALID_ARGUMENT` or a startup failure
   as specified below. Do not silently substitute plaintext, a different algorithm or a
@@ -242,6 +246,16 @@ An interceptor observes or short-circuits one call.
   retain references to `CallContext`, the request view or `Next` after returning; it must
   propagate errors unchanged unless it is explicitly a policy link that transforms them,
   and must not throw.
+- A link that must hold a resource for the whole call does not release it when `next()`
+  returns: it registers `CallContext::on_complete(...)` instead, and the server runs that
+  hook once at the call's terminal state — the handler's answer, a refusal, a cancel, a
+  peer close, a `shutdown(grace)` retirement or the deadline. `deferred_completion()` is
+  true while `InterceptorChain::invoke_deferred()` is running links for such a call.
+  Hooks observe the final `Expected<Buffer>` and must not change it; a hook that throws is
+  logged and the remaining hooks still run. `make_limit_interceptor` is the reference
+  composition — its slot is taken on admission and returned by its completion hook, which
+  is what keeps a slot from leaking when the call ends without the handler's answer. See
+  [`rpc_usage.md`](rpc_usage.md#handler-exceptions-and-call-lifecycle).
 - A retrying link may call `next()` again only under its documented repeatability policy:
   `make_retry_interceptor` repeats only when the call carries an idempotency key/metadata
   marker, uses `RetryHooks` (`BackoffSource`/`Sleeper`) for timing and asks

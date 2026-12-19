@@ -4,10 +4,12 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/governance/peer_limiter.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
+#include "tinyrpc/rpc/peer_limit.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/trace/span.hpp"
@@ -21,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -37,6 +40,18 @@ using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::rpc::RpcChannel;
 using tinyrpc::rpc::RpcServer;
+
+// The audit sink can run on a worker as well as the reactor thread, so the capture needs
+// its own lock: tests read it after the calls being audited have returned.
+struct AuditCapture {
+    std::mutex mutex;
+    std::vector<tinyrpc::rpc::AuditRecord> records;
+
+    std::vector<tinyrpc::rpc::AuditRecord> snapshot() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return records;
+    }
+};
 
 class RpcServerTest : public ::testing::Test {
 protected:
@@ -212,6 +227,30 @@ TEST_F(RpcServerTest, EchoesAPayloadLargerThanTheReadChunk) {
 
 // The reactors of an owned pool share one listener, so they report the same
 // endpoint label, and the series they resolve is the one for the bound port.
+TEST_F(RpcServerTest, ThrowingSyncHandlerRepliesInternalError) {
+    ASSERT_TRUE(server_
+                    .register_service("Boom",
+                                      [](std::string_view, BufferView) -> Expected<Buffer> {
+                                          throw std::runtime_error("sync handler boom");
+                                      })
+                    .has_value());
+
+    RpcChannel channel("127.0.0.1", server_.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+    const auto failed = channel.call("Boom", "Boom", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server_.failure_count(), 1U);
+    EXPECT_EQ(server_.inflight_requests(), 0U);
+    EXPECT_TRUE(channel.connected());
+
+    const auto served = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "pong:ping");
+    EXPECT_EQ(server_.inflight_requests(), 0U);
+}
+
 TEST(RpcServerOwnedPoolTest, LabelsReactorPoolWithTheBoundEndpoint) {
     auto echo = [](std::string_view method, tinyrpc::BufferView request) -> Expected<Buffer> {
         if (method != "Echo") {
@@ -278,6 +317,9 @@ protected:
 bool read_frame(int fd, Buffer& incoming, tinyrpc::codec::FrameHeader& header,
                 std::string& payload);
 bool read_frame(int fd, tinyrpc::codec::FrameHeader& header, std::string& payload);
+Buffer encode_request_with_deadline(const char* service, std::uint64_t request_id,
+                                    std::uint64_t deadline_unix_ms);
+std::uint64_t now_unix_ms();
 
 // A cancel names a request the caller stopped waiting for, and the worker sees it at its
 // next checkpoint. The frame comes from a raw peer rather than from the channel, because
@@ -377,6 +419,327 @@ TEST_F(RpcServerAsyncTest, TellsTheWorkerThatTheCallerCancelled) {
     EXPECT_EQ(payload, "done");
 }
 
+// A saturated pool refuses the third task before it reaches a handler. The
+// deadline timer armed for that task must be cancelled, the reply gate closed,
+// and only one OVERLOADED frame may leave the server.
+TEST_F(RpcServerAsyncTest, RejectedTaskCancelsDeadlineAndRepliesOverloadedOnce) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    options.workers.queue_capacity = 1;
+    RpcServer server(1, std::move(options));
+
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server
+                    .register_async_service(
+                        "Blocker",
+                        [started, release](RpcServer::RequestContext context, Buffer) {
+                            started->store(true, std::memory_order_release);
+                            for (int attempt = 0;
+                                 attempt < 10000 && !release->load(std::memory_order_acquire);
+                                 ++attempt) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            Buffer response;
+                            response.append(std::string_view("blocked"));
+                            context.reply(std::move(response));
+                        })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    // The queue rounds its capacity up to a floor of 64 slots, and one connection
+    // may only have that many requests outstanding, so filling the pool takes two
+    // peers: the first fills every slot but one, the second takes the last slot.
+    constexpr std::size_t kQueueSlots = 64;
+    constexpr std::uint64_t kFirstRequestId = 601;
+    constexpr std::uint64_t kSecondPeerRequestId = 700;
+    constexpr std::uint64_t kRejectedRequestId = 603;
+
+    const auto encode_request = [](std::uint64_t request_id, Buffer& out) {
+        tinyrpc::codec::FrameHeader header;
+        header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+        header.request_id = request_id;
+        (void)tinyrpc::codec::encode_frame(header, BufferView("Blocker"), BufferView("Echo"),
+                                           BufferView("hello"), out);
+    };
+    const auto send_request = [](int fd, const Buffer& encoded) {
+        return tinyrpc::test::send_bytes(fd, encoded.data(), encoded.size(),
+                                         tinyrpc::SEND_NO_SIGNAL_FLAGS) ==
+               static_cast<ssize_t>(encoded.size());
+    };
+    const auto wait_for_pending = [&server](std::size_t expected) {
+        tinyrpc::ThreadPool* pool = server.workers_for("Blocker");
+        for (int attempt = 0; attempt < 5000; ++attempt) {
+            if (pool != nullptr && pool->pending_count() == expected) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    auto first = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(first.has_value());
+    Buffer encoded;
+    encode_request(kFirstRequestId, encoded);
+    ASSERT_TRUE(send_request(first->get(), encoded));
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+    for (std::uint64_t request_id = kFirstRequestId + 1; request_id < kFirstRequestId + kQueueSlots;
+         ++request_id) {
+        Buffer queued;
+        encode_request(request_id, queued);
+        ASSERT_TRUE(send_request(first->get(), queued));
+    }
+    ASSERT_TRUE(wait_for_pending(kQueueSlots - 1));
+
+    auto second = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(second.has_value());
+    Buffer last_slot;
+    encode_request(kSecondPeerRequestId, last_slot);
+    ASSERT_TRUE(send_request(second->get(), last_slot));
+    ASSERT_TRUE(wait_for_pending(kQueueSlots));
+
+    // The queue is now full, so this frame never reaches the handler: its armed
+    // deadline timer must be cancelled and the refusal must be the only frame.
+    tinyrpc::codec::FrameHeader rejected_header;
+    rejected_header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    rejected_header.request_id = kRejectedRequestId;
+    tinyrpc::codec::FrameMetadata rejected_metadata;
+    rejected_metadata.deadline_unix_ms = now_unix_ms() + 300;
+    Buffer rejected;
+    ASSERT_TRUE(tinyrpc::codec::encode_frame(rejected_header, rejected_metadata,
+                                             BufferView("Blocker"), BufferView("Echo"),
+                                             BufferView("hello"), rejected)
+                    .has_value());
+    ASSERT_TRUE(send_request(second->get(), rejected));
+
+    tinyrpc::codec::FrameHeader header;
+    std::string payload;
+    ASSERT_TRUE(read_frame(second->get(), header, payload));
+    EXPECT_EQ(header.request_id, kRejectedRequestId);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OVERLOADED);
+    EXPECT_EQ(server.failure_count(), 1U);
+
+    // Past the deadline that was armed before the refusal: a leaked timer would
+    // settle this request a second time, either as another frame or as an
+    // inflight underflow.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    std::uint8_t extra[64];
+    EXPECT_LE(tinyrpc::test::recv_bytes(second->get(), extra, sizeof(extra), 0), 0);
+    EXPECT_EQ(server.failure_count(), 1U);
+
+    release->store(true, std::memory_order_release);
+    bool drained = false;
+    for (int attempt = 0; attempt < 8000 && !drained; ++attempt) {
+        drained = server.inflight_requests() == 0U;
+        if (!drained) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    EXPECT_TRUE(drained);
+    EXPECT_EQ(server.failure_count(), 1U);
+
+    Buffer rest;
+    EXPECT_TRUE(read_frame(second->get(), rest, header, payload));
+    EXPECT_EQ(header.request_id, kSecondPeerRequestId);
+    EXPECT_EQ(payload, "blocked");
+
+    first->reset();
+    second->reset();
+    server.stop();
+}
+
+// A cancel retires the async call on the reactor: the reply gate closes, the
+// deadline timer disappears, and a handler that answers late stays silent.
+TEST_F(RpcServerAsyncTest, CancelRetiresAsyncRequestAndLateReplyIsSilent) {
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Slow",
+                        [started, finished](RpcServer::RequestContext context, Buffer) {
+                            started->store(true, std::memory_order_release);
+                            for (int attempt = 0; attempt < 8000 && !context.cancelled();
+                                 ++attempt) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            context.reply(Buffer{});
+                            finished->store(true, std::memory_order_release);
+                        })
+                    .has_value());
+    run();
+
+    auto peer = tinyrpc::connect_tcp("127.0.0.1", server_->port());
+    ASSERT_TRUE(peer.has_value());
+    const Buffer request = encode_request_with_deadline("Slow", 710, now_unix_ms() + 5000);
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(request.size()));
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+    EXPECT_EQ(server_->inflight_requests(), 1U);
+
+    tinyrpc::codec::FrameHeader cancel_header;
+    cancel_header.type = tinyrpc::codec::MessageType::STREAM_CANCEL;
+    cancel_header.request_id = 710;
+    Buffer cancel;
+    ASSERT_TRUE(tinyrpc::codec::encode_frame(cancel_header, BufferView{}, BufferView{},
+                                             BufferView{}, cancel)
+                    .has_value());
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), cancel.data(), cancel.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(cancel.size()));
+
+    bool retired = false;
+    for (int attempt = 0; attempt < 8000 && !retired; ++attempt) {
+        retired = server_->inflight_requests() == 0U;
+        if (!retired) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    EXPECT_TRUE(retired);
+    for (int attempt = 0; attempt < 8000 && !finished->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(finished->load(std::memory_order_acquire));
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+    EXPECT_EQ(server_->request_count(), 1U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::uint8_t extra[64];
+    EXPECT_LE(tinyrpc::test::recv_bytes(peer->get(), extra, sizeof(extra), 0), 0);
+    peer->reset();
+}
+
+// Closing the socket retires every async unary call still attached to it. The
+// armed deadline timer is cancelled, so the request is settled exactly once.
+TEST_F(RpcServerAsyncTest, ConnectionCloseRetiresAsyncRequestAndCancelsDeadline) {
+    RpcServer::Options options;
+    options.worker_count = 1;
+    options.connections.idle_sweep_interval_ms = 10;
+    server_.reset();
+    server_ = std::make_unique<RpcServer>(reactor_, options);
+
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Slow",
+                        [started, release, finished](RpcServer::RequestContext context, Buffer) {
+                            started->store(true, std::memory_order_release);
+                            for (int attempt = 0;
+                                 attempt < 5000 && !release->load(std::memory_order_acquire);
+                                 ++attempt) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            context.reply(Buffer{});
+                            finished->store(true, std::memory_order_release);
+                        })
+                    .has_value());
+    run();
+
+    auto peer = tinyrpc::connect_tcp("127.0.0.1", server_->port());
+    ASSERT_TRUE(peer.has_value());
+    const Buffer request = encode_request_with_deadline("Slow", 720, now_unix_ms() + 300);
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(request.size()));
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+    EXPECT_EQ(server_->inflight_requests(), 1U);
+
+    peer->reset();
+    bool retired = false;
+    for (int attempt = 0; attempt < 2000 && !retired; ++attempt) {
+        retired = server_->inflight_requests() == 0U;
+        if (!retired) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    EXPECT_TRUE(retired);
+    EXPECT_EQ(server_->request_count(), 1U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+
+    // Past the deadline: a leaked timer would settle the request a second time.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+
+    release->store(true, std::memory_order_release);
+    for (int attempt = 0; attempt < 5000 && !finished->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(finished->load(std::memory_order_acquire));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+}
+
+// After the grace period, shutdown retires remaining async calls instead of
+// leaving their timers and inflight entries behind.
+TEST_F(RpcServerAsyncTest, ShutdownCancelsArmedAsyncTimers) {
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server_
+                    ->register_async_service(
+                        "Slow",
+                        [started, release, finished](RpcServer::RequestContext context, Buffer) {
+                            started->store(true, std::memory_order_release);
+                            for (int attempt = 0;
+                                 attempt < 5000 && !release->load(std::memory_order_acquire);
+                                 ++attempt) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            context.reply(Buffer{});
+                            finished->store(true, std::memory_order_release);
+                        })
+                    .has_value());
+    run();
+
+    auto peer = tinyrpc::connect_tcp("127.0.0.1", server_->port());
+    ASSERT_TRUE(peer.has_value());
+    const Buffer request = encode_request_with_deadline("Slow", 730, now_unix_ms() + 300);
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), request.data(), request.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(request.size()));
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+    EXPECT_EQ(server_->inflight_requests(), 1U);
+
+    server_->shutdown(std::chrono::milliseconds(20));
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+    EXPECT_EQ(server_->request_count(), 1U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+
+    // Past the deadline: a leaked timer would answer after shutdown returned.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    std::uint8_t extra[64];
+    EXPECT_LE(tinyrpc::test::recv_bytes(peer->get(), extra, sizeof(extra), 0), 0);
+
+    release->store(true, std::memory_order_release);
+    for (int attempt = 0; attempt < 5000 && !finished->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(finished->load(std::memory_order_acquire));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+    peer->reset();
+}
+
 TEST_F(RpcServerAsyncTest, AnswersFromAWorkerThread) {
     std::atomic<bool> ran_off_the_calling_thread{false};
     const auto loop_thread = std::this_thread::get_id();
@@ -471,6 +834,89 @@ TEST_F(RpcServerAsyncTest, PropagatesHandlerErrors) {
     ASSERT_FALSE(response.has_value());
     EXPECT_EQ(response.error(), ErrorCode::INTERNAL_ERROR);
     EXPECT_EQ(server_->failure_count(), 1U);
+}
+
+TEST_F(RpcServerAsyncTest, ThrowingAsyncHandlerRepliesInternalError) {
+    ASSERT_TRUE(server_
+                    ->register_async_service("Boom",
+                                             [](RpcServer::RequestContext, Buffer) {
+                                                 throw std::runtime_error("async handler boom");
+                                             })
+                    .has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    const Buffer request;
+    const auto response = channel.call("Boom", "Any", request.view());
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server_->request_count(), 1U);
+    EXPECT_EQ(server_->failure_count(), 1U);
+    for (int spin = 0; spin < 200 && server_->inflight_requests() != 0; ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+}
+
+TEST_F(RpcServerAsyncTest, UnknownExceptionFromAsyncHandlerRepliesInternalError) {
+    ASSERT_TRUE(
+        server_->register_async_service("Boom", [](RpcServer::RequestContext, Buffer) { throw 42; })
+            .has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    const Buffer request;
+    const auto response = channel.call("Boom", "Any", request.view());
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server_->failure_count(), 1U);
+    for (int spin = 0; spin < 200 && server_->inflight_requests() != 0; ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(server_->inflight_requests(), 0U);
+}
+
+TEST_F(RpcServerAsyncTest, AsyncHandlerReplyThenThrowSendsOneFrame) {
+    const auto replied = std::make_shared<std::atomic<bool>>(false);
+    ASSERT_TRUE(server_
+                    ->register_async_service("After",
+                                             [replied](RpcServer::RequestContext context, Buffer) {
+                                                 Buffer response;
+                                                 response.append(std::string_view("first"));
+                                                 context.reply(std::move(response));
+                                                 replied->store(true, std::memory_order_release);
+                                                 throw std::runtime_error("after reply");
+                                             })
+                    .has_value());
+    ASSERT_TRUE(server_
+                    ->register_async_service("Follow",
+                                             [](RpcServer::RequestContext context, Buffer) {
+                                                 Buffer response;
+                                                 response.append(std::string_view("second"));
+                                                 context.reply(std::move(response));
+                                             })
+                    .has_value());
+    run();
+
+    RpcChannel channel("127.0.0.1", server_->port(), 2000);
+    const Buffer request;
+    const auto first = channel.call("After", "Any", request.view());
+    ASSERT_TRUE(first.has_value()) << std::string(tinyrpc::to_string(first.error()));
+    EXPECT_EQ(first.value().to_string(), "first");
+    for (int spin = 0; spin < 2000 && !replied->load(std::memory_order_acquire); ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(replied->load(std::memory_order_acquire));
+
+    const auto second = channel.call("Follow", "Any", request.view());
+    ASSERT_TRUE(second.has_value()) << std::string(tinyrpc::to_string(second.error()));
+    EXPECT_EQ(second.value().to_string(), "second");
+    EXPECT_EQ(server_->request_count(), 2U);
+    EXPECT_EQ(server_->failure_count(), 0U);
+    for (int spin = 0; spin < 200 && server_->inflight_requests() != 0; ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(server_->inflight_requests(), 0U);
 }
 
 // Graceful shutdown waits for the request that is inside a handler, so the reply
@@ -633,6 +1079,351 @@ TEST_F(RpcServerAsyncTest, ServesTwoPinnedRequestsOverOneConnection) {
     }
     EXPECT_EQ(answered_first, first);
     EXPECT_EQ(answered_second, second);
+}
+
+TEST_F(RpcServerAsyncTest, AuditRecordsRealTerminalOutcome) {
+    auto capture = std::make_shared<AuditCapture>();
+    auto slow_finished = std::make_shared<std::atomic<bool>>(false);
+    RpcServer::Options options;
+    options.worker_count = 2;
+    options.interceptors.add(
+        tinyrpc::rpc::make_audit_interceptor([capture](const tinyrpc::rpc::AuditRecord& record) {
+            std::lock_guard<std::mutex> lock(capture->mutex);
+            capture->records.push_back(record);
+        }));
+    RpcServer server(1, std::move(options));
+    ASSERT_TRUE(server
+                    .register_async_service("Ok", [](RpcServer::RequestContext context,
+                                                     Buffer) { context.reply(Buffer{}); })
+                    .has_value());
+    ASSERT_TRUE(server
+                    .register_async_service("Fail",
+                                            [](RpcServer::RequestContext context, Buffer) {
+                                                context.reply(
+                                                    Expected<Buffer>(ErrorCode::INVALID_ARGUMENT));
+                                            })
+                    .has_value());
+    ASSERT_TRUE(server
+                    .register_async_service("Boom",
+                                            [](RpcServer::RequestContext, Buffer) {
+                                                throw std::runtime_error("async audit boom");
+                                            })
+                    .has_value());
+    ASSERT_TRUE(server
+                    .register_async_service("Cancel",
+                                            [](RpcServer::RequestContext context, Buffer) {
+                                                context.reply(
+                                                    Expected<Buffer>(ErrorCode::RPC_CANCELLED));
+                                            })
+                    .has_value());
+    ASSERT_TRUE(
+        server
+            .register_async_service("Slow",
+                                    [slow_finished](RpcServer::RequestContext context, Buffer) {
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                                        context.reply(Buffer{});
+                                        slow_finished->store(true, std::memory_order_release);
+                                    })
+            .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    const Buffer request;
+    ASSERT_TRUE(channel.call("Ok", "Any", request.view()).has_value());
+    const auto failed = channel.call("Fail", "Any", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INVALID_ARGUMENT);
+    const auto thrown = channel.call("Boom", "Any", request.view());
+    ASSERT_FALSE(thrown.has_value());
+    EXPECT_EQ(thrown.error(), ErrorCode::INTERNAL_ERROR);
+    const auto cancelled = channel.call("Cancel", "Any", request.view());
+    ASSERT_FALSE(cancelled.has_value());
+    EXPECT_EQ(cancelled.error(), ErrorCode::RPC_CANCELLED);
+
+    auto peer = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(peer.has_value());
+    const Buffer timed = encode_request_with_deadline("Slow", 501, now_unix_ms() + 50);
+    ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), timed.data(), timed.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(timed.size()));
+    tinyrpc::codec::FrameHeader header;
+    std::string payload;
+    ASSERT_TRUE(read_frame(peer->get(), header, payload));
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::DEADLINE_EXCEEDED);
+    peer->reset();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    std::vector<tinyrpc::rpc::AuditRecord> records;
+    while (std::chrono::steady_clock::now() < deadline) {
+        records = capture->snapshot();
+        if (records.size() >= 5U && slow_finished->load(std::memory_order_acquire)) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    server.stop();
+
+    ASSERT_EQ(records.size(), 5U);
+    auto outcome_of = [&records](const char* service) {
+        int count = 0;
+        ErrorCode outcome = ErrorCode::OK;
+        for (const tinyrpc::rpc::AuditRecord& record : records) {
+            if (record.service == service) {
+                ++count;
+                outcome = record.outcome;
+            }
+        }
+        EXPECT_EQ(count, 1) << service;
+        return outcome;
+    };
+    EXPECT_EQ(outcome_of("Ok"), ErrorCode::OK);
+    EXPECT_EQ(outcome_of("Fail"), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(outcome_of("Boom"), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(outcome_of("Cancel"), ErrorCode::RPC_CANCELLED);
+    EXPECT_EQ(outcome_of("Slow"), ErrorCode::DEADLINE_EXCEEDED);
+}
+
+TEST_F(RpcServerAsyncTest, OuterInterceptorThrowAfterNextSendsOneReply) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    auto capture = std::make_shared<AuditCapture>();
+    auto handled = std::make_shared<std::atomic<int>>(0);
+    RpcServer::Options options;
+    options.worker_count = 1;
+    options.interceptors.add(
+        [](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+            Expected<Buffer> outcome = next();
+            if (context.method == "After") {
+                throw std::runtime_error("outer async interceptor after next");
+            }
+            return outcome;
+        });
+    options.interceptors.add(
+        tinyrpc::rpc::make_audit_interceptor([capture](const tinyrpc::rpc::AuditRecord& record) {
+            std::lock_guard<std::mutex> lock(capture->mutex);
+            capture->records.push_back(record);
+        }));
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_async_service("Echo",
+                                            [handled](RpcServer::RequestContext context, Buffer) {
+                                                handled->fetch_add(1, std::memory_order_relaxed);
+                                                Buffer response;
+                                                response.append(std::string_view("ok:"));
+                                                response.append(context.method());
+                                                context.reply(std::move(response));
+                                            })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+    const auto refused = channel.call("Echo", "After", request.view());
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(handled->load(std::memory_order_relaxed), 0);
+    EXPECT_EQ(server.failure_count(), 1U);
+    EXPECT_EQ(server.inflight_requests(), 0U);
+    EXPECT_TRUE(channel.connected());
+
+    const auto served = channel.call("Echo", "Ok", request.view());
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "ok:Ok");
+    EXPECT_EQ(handled->load(std::memory_order_relaxed), 1);
+
+    const std::vector<tinyrpc::rpc::AuditRecord> records = capture->snapshot();
+    ASSERT_EQ(records.size(), 2U);
+    EXPECT_EQ(records[0].method, "After");
+    EXPECT_EQ(records[0].outcome, ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(records[1].method, "Ok");
+    EXPECT_EQ(records[1].outcome, ErrorCode::OK);
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+TEST_F(RpcServerAsyncTest, LimitLinkHoldsSlotUntilAsyncCallFinishes) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    auto limiter = std::make_shared<tinyrpc::rpc::ConcurrencyLimiter>(1);
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+
+    RpcServer::Options options;
+    options.worker_count = 2;
+    options.interceptors.add(tinyrpc::rpc::make_limit_interceptor(limiter));
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_async_service(
+                        "Held",
+                        [started, release](RpcServer::RequestContext context, Buffer) {
+                            started->store(true, std::memory_order_release);
+                            while (!release->load(std::memory_order_acquire)) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            Buffer response;
+                            response.append(std::string_view("done"));
+                            context.reply(std::move(response));
+                        })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    Buffer request;
+    request.append(std::string_view("ping"));
+    RpcChannel first_channel("127.0.0.1", server.port(), 3000);
+    Expected<Buffer> first_result = ErrorCode::INTERNAL_ERROR;
+    std::thread caller([&] { first_result = first_channel.call("Held", "Work", request.view()); });
+
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool was_started = started->load(std::memory_order_acquire);
+    EXPECT_TRUE(was_started);
+    if (was_started) {
+        EXPECT_EQ(limiter->in_flight("Held.Work"), 1U);
+        RpcChannel second_channel("127.0.0.1", server.port(), 2000);
+        const auto refused = second_channel.call("Held", "Work", request.view());
+        EXPECT_FALSE(refused.has_value());
+        if (!refused) {
+            EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+        }
+        EXPECT_EQ(limiter->in_flight("Held.Work"), 1U);
+    }
+
+    release->store(true, std::memory_order_release);
+    caller.join();
+    ASSERT_TRUE(first_result.has_value()) << std::string(tinyrpc::to_string(first_result.error()));
+    EXPECT_EQ(first_result.value().to_string(), "done");
+    EXPECT_EQ(limiter->in_flight("Held.Work"), 0U);
+
+    RpcChannel third_channel("127.0.0.1", server.port(), 2000);
+    const auto served = third_channel.call("Held", "Work", request.view());
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "done");
+    EXPECT_EQ(limiter->in_flight("Held.Work"), 0U);
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+TEST_F(RpcServerAsyncTest, LimitLinkReleasesSlotOnThrowDeadlineAndCancel) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    auto limiter = std::make_shared<tinyrpc::rpc::ConcurrencyLimiter>(1);
+    auto slow_finished = std::make_shared<std::atomic<bool>>(false);
+    auto cancel_started = std::make_shared<std::atomic<bool>>(false);
+    auto cancel_seen = std::make_shared<std::atomic<bool>>(false);
+    auto cancel_finished = std::make_shared<std::atomic<bool>>(false);
+
+    RpcServer::Options options;
+    options.worker_count = 2;
+    options.interceptors.add(tinyrpc::rpc::make_limit_interceptor(limiter));
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_async_service("Throw",
+                                            [](RpcServer::RequestContext, Buffer) {
+                                                throw std::runtime_error("async limit throw");
+                                            })
+                    .has_value());
+    ASSERT_TRUE(
+        server
+            .register_async_service("Slow",
+                                    [slow_finished](RpcServer::RequestContext context, Buffer) {
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                                        context.reply(Buffer{});
+                                        slow_finished->store(true, std::memory_order_release);
+                                    })
+            .has_value());
+    ASSERT_TRUE(server
+                    .register_async_service(
+                        "Cancel",
+                        [cancel_started, cancel_seen, cancel_finished](
+                            RpcServer::RequestContext context, Buffer) {
+                            cancel_started->store(true, std::memory_order_release);
+                            for (int attempt = 0; attempt < 8000 && !context.cancelled();
+                                 ++attempt) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            cancel_seen->store(context.cancelled(), std::memory_order_release);
+                            context.reply(Buffer{});
+                            cancel_finished->store(true, std::memory_order_release);
+                        })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+    const auto thrown = channel.call("Throw", "Any", request.view());
+    ASSERT_FALSE(thrown.has_value());
+    EXPECT_EQ(thrown.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(limiter->in_flight("Throw.Any"), 0U);
+
+    const auto deadline_peer = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(deadline_peer.has_value());
+    const Buffer expired_slow = encode_request_with_deadline("Slow", 502, now_unix_ms() + 50);
+    ASSERT_EQ(tinyrpc::test::send_bytes(deadline_peer->get(), expired_slow.data(),
+                                        expired_slow.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(expired_slow.size()));
+    tinyrpc::codec::FrameHeader deadline_header;
+    std::string deadline_payload;
+    ASSERT_TRUE(read_frame(deadline_peer->get(), deadline_header, deadline_payload));
+    EXPECT_EQ(deadline_header.request_id, 502U);
+    EXPECT_EQ(deadline_header.status, tinyrpc::codec::RpcStatus::DEADLINE_EXCEEDED);
+    EXPECT_EQ(limiter->in_flight("Slow.Echo"), 0U);
+    for (int attempt = 0; attempt < 2000 && !slow_finished->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(slow_finished->load(std::memory_order_acquire));
+    EXPECT_EQ(limiter->in_flight("Slow.Echo"), 0U);
+
+    const auto cancel_peer = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(cancel_peer.has_value());
+    tinyrpc::codec::FrameHeader cancel_request_header;
+    cancel_request_header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    cancel_request_header.request_id = 503;
+    Buffer cancel_request;
+    (void)tinyrpc::codec::encode_frame(cancel_request_header, BufferView("Cancel"),
+                                       BufferView("Work"), BufferView("body"), cancel_request);
+    ASSERT_EQ(tinyrpc::test::send_bytes(cancel_peer->get(), cancel_request.data(),
+                                        cancel_request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(cancel_request.size()));
+    for (int attempt = 0; attempt < 5000 && !cancel_started->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(cancel_started->load(std::memory_order_acquire));
+    EXPECT_EQ(limiter->in_flight("Cancel.Work"), 1U);
+
+    tinyrpc::codec::FrameHeader cancel_header;
+    cancel_header.type = tinyrpc::codec::MessageType::STREAM_CANCEL;
+    cancel_header.request_id = 503;
+    Buffer cancel;
+    ASSERT_TRUE(tinyrpc::codec::encode_frame(cancel_header, BufferView{}, BufferView{},
+                                             BufferView{}, cancel)
+                    .has_value());
+    ASSERT_EQ(tinyrpc::test::send_bytes(cancel_peer->get(), cancel.data(), cancel.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              static_cast<ssize_t>(cancel.size()));
+    for (int attempt = 0; attempt < 8000 && !cancel_finished->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(cancel_finished->load(std::memory_order_acquire));
+    EXPECT_TRUE(cancel_seen->load(std::memory_order_acquire));
+    EXPECT_EQ(limiter->in_flight("Cancel.Work"), 0U);
+
+    reactor.stop();
+    loop.join();
+    server.stop();
 }
 
 TEST(RpcServerAsyncRegistrationTest, RequiresWorkerThreads) {
@@ -1824,18 +2615,6 @@ TEST(RpcServerBindTest, RejectsAnAddressThatIsNotALiteral) {
 
 namespace {
 
-// The audit sink runs on the reactor thread, so the capture needs its own lock: the
-// test thread reads it after the call it is auditing has already returned.
-struct AuditCapture {
-    std::mutex mutex;
-    std::vector<tinyrpc::rpc::AuditRecord> records;
-
-    std::vector<tinyrpc::rpc::AuditRecord> snapshot() {
-        std::lock_guard<std::mutex> lock(mutex);
-        return records;
-    }
-};
-
 void serve_echo(RpcServer& server) {
     const Expected<void> echo = server.register_service(
         "Echo", [](std::string_view method, BufferView request) -> Expected<Buffer> {
@@ -1911,6 +2690,73 @@ TEST(RpcServerInterceptorTest, RefusesWithoutACredentialAndAcceptsWithOne) {
     server.stop();
 }
 
+TEST(RpcServerInterceptorTest, AuditRecordsAdmissionRefusalOnce) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+
+    auto capture = std::make_shared<AuditCapture>();
+    auto handled = std::make_shared<std::atomic<int>>(0);
+    tinyrpc::rpc::AuthOptions auth;
+    auth.credentials.push_back(tinyrpc::rpc::Credential{"s3cret", "svc-a"});
+    RpcServer::Options options;
+    options.worker_count = 1;
+    options.interceptors.add(
+        tinyrpc::rpc::make_audit_interceptor([capture](const tinyrpc::rpc::AuditRecord& record) {
+            std::lock_guard<std::mutex> lock(capture->mutex);
+            capture->records.push_back(record);
+        }));
+    options.interceptors.add(tinyrpc::rpc::make_auth_interceptor(std::move(auth)));
+
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_async_service("Echo",
+                                            [handled](RpcServer::RequestContext context, Buffer) {
+                                                handled->fetch_add(1, std::memory_order_relaxed);
+                                                Buffer response;
+                                                response.append(std::string_view("ok"));
+                                                context.reply(std::move(response));
+                                            })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+    const auto first = channel.call("Echo", "Any", request.view());
+    ASSERT_FALSE(first.has_value());
+    EXPECT_EQ(first.error(), ErrorCode::UNAUTHENTICATED);
+    const auto second = channel.call("Echo", "Any", request.view());
+    ASSERT_FALSE(second.has_value());
+    EXPECT_EQ(second.error(), ErrorCode::UNAUTHENTICATED);
+    EXPECT_EQ(handled->load(std::memory_order_relaxed), 0);
+    EXPECT_EQ(server.request_count(), 2U);
+    EXPECT_EQ(server.failure_count(), 2U);
+    EXPECT_EQ(server.inflight_requests(), 0U);
+    std::vector<tinyrpc::rpc::AuditRecord> records = capture->snapshot();
+    ASSERT_EQ(records.size(), 2U);
+    EXPECT_EQ(records[0].outcome, ErrorCode::UNAUTHENTICATED);
+    EXPECT_EQ(records[1].outcome, ErrorCode::UNAUTHENTICATED);
+
+    tinyrpc::rpc::InterceptorChain links;
+    links.add([](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) {
+        context.metadata.auth_token = std::string("s3cret");
+        return next();
+    });
+    channel.set_interceptors(std::move(links));
+    const auto served = channel.call("Echo", "Any", request.view());
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "ok");
+    EXPECT_EQ(handled->load(std::memory_order_relaxed), 1);
+    records = capture->snapshot();
+    ASSERT_EQ(records.size(), 3U);
+    EXPECT_EQ(records[2].outcome, ErrorCode::OK);
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
 TEST(RpcServerFacadeTest, IntrospectsServicesAndManagesWorkers) {
     RpcServer::Options options;
     options.worker_count = 2;
@@ -1963,4 +2809,218 @@ TEST(RpcServerInterceptorTest, RefusesACallTheLimitLinkHasNoCapacityFor) {
     reactor.stop();
     loop.join();
     server.stop();
+}
+
+TEST(RpcServerInterceptorTest, PeerLimitHoldsConnectionSlotUntilCallFinishes) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    tinyrpc::governance::PeerLimitOptions peer_options;
+    peer_options.rate_per_second = 1.0e6;
+    peer_options.burst = 1.0e6;
+    peer_options.max_in_flight_per_connection = 1;
+    auto limiter = std::make_shared<tinyrpc::governance::PeerRateLimiter>(peer_options);
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+
+    RpcServer::Options options;
+    options.worker_count = 2;
+    options.interceptors.add(tinyrpc::rpc::make_peer_limit_interceptor(limiter));
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_async_service(
+                        "Held",
+                        [started, release](RpcServer::RequestContext context, Buffer) {
+                            started->store(true, std::memory_order_release);
+                            while (!release->load(std::memory_order_acquire)) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            }
+                            Buffer response;
+                            response.append(std::string_view("done"));
+                            context.reply(std::move(response));
+                        })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    const auto peer = tinyrpc::connect_tcp("127.0.0.1", server.port());
+    ASSERT_TRUE(peer.has_value());
+    const auto encode_request = [](std::uint64_t request_id) {
+        tinyrpc::codec::FrameHeader header;
+        header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+        header.request_id = request_id;
+        Buffer encoded;
+        (void)tinyrpc::codec::encode_frame(header, BufferView("Held"), BufferView("Work"),
+                                           BufferView("body"), encoded);
+        return encoded;
+    };
+    const auto send_request = [&](std::uint64_t request_id) {
+        const Buffer encoded = encode_request(request_id);
+        EXPECT_EQ(tinyrpc::test::send_bytes(peer->get(), encoded.data(), encoded.size(),
+                                            tinyrpc::SEND_NO_SIGNAL_FLAGS),
+                  static_cast<ssize_t>(encoded.size()));
+    };
+
+    send_request(801);
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+
+    Buffer incoming;
+    tinyrpc::codec::FrameHeader header;
+    std::string payload;
+    send_request(802);
+    ASSERT_TRUE(read_frame(peer->get(), incoming, header, payload));
+    EXPECT_EQ(header.request_id, 802U);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OVERLOADED);
+
+    release->store(true, std::memory_order_release);
+    ASSERT_TRUE(read_frame(peer->get(), incoming, header, payload));
+    EXPECT_EQ(header.request_id, 801U);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OK);
+    EXPECT_EQ(payload, "done");
+
+    send_request(803);
+    ASSERT_TRUE(read_frame(peer->get(), incoming, header, payload));
+    EXPECT_EQ(header.request_id, 803U);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OK);
+    EXPECT_EQ(payload, "done");
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+TEST(RpcServerInterceptorTest, ThrowingSyncInterceptorBeforeNextRepliesInternalError) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+
+    RpcServer::Options options;
+    options.interceptors.add(
+        [](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+            if (context.method == "Boom") {
+                throw std::runtime_error("interceptor before next");
+            }
+            return next();
+        });
+
+    RpcServer server(reactor, std::move(options));
+    serve_echo(server);
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+
+    const auto refused = channel.call("Echo", "Boom", request.view());
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server.failure_count(), 1U);
+    EXPECT_EQ(server.inflight_requests(), 0U);
+    EXPECT_TRUE(channel.connected());
+
+    const auto served = channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "pong:ping");
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+TEST(RpcServerInterceptorTest, ThrowingSyncInterceptorAfterNextRepliesInternalError) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+
+    RpcServer::Options options;
+    options.interceptors.add(
+        [](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+            Expected<Buffer> outcome = next();
+            if (context.method == "After") {
+                throw std::runtime_error("interceptor after next");
+            }
+            return outcome;
+        });
+
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_service("Svc",
+                                      [](std::string_view, BufferView request) -> Expected<Buffer> {
+                                          Buffer response;
+                                          response.append(request);
+                                          return response;
+                                      })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 2000);
+    Buffer request;
+    request.append(std::string_view("ping"));
+
+    const auto failed = channel.call("Svc", "After", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(server.failure_count(), 1U);
+    EXPECT_EQ(server.inflight_requests(), 0U);
+    EXPECT_TRUE(channel.connected());
+
+    const auto served = channel.call("Svc", "Ok", request.view());
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+    EXPECT_EQ(served.value().to_string(), "ping");
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+TEST(RpcServerFacadeTest, ThrowingInvokeUnaryReturnsInternalError) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    ASSERT_TRUE(server
+                    .register_service("Boom",
+                                      [](std::string_view, BufferView) -> Expected<Buffer> {
+                                          throw std::runtime_error("invoke unary boom");
+                                      })
+                    .has_value());
+    ASSERT_TRUE(
+        server
+            .register_in_place_service("Encode",
+                                       [](std::string_view, BufferView, Buffer&) -> Expected<void> {
+                                           throw std::runtime_error("invoke in place boom");
+                                       })
+            .has_value());
+    Buffer request;
+    request.append(std::string_view("ping"));
+
+    const Expected<Buffer> failed = server.invoke_unary("Boom", "Boom", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
+
+    const Expected<Buffer> in_place = server.invoke_unary("Encode", "Encode", request.view());
+    ASSERT_FALSE(in_place.has_value());
+    EXPECT_EQ(in_place.error(), ErrorCode::INTERNAL_ERROR);
+}
+
+TEST(RpcServerFacadeTest, ThrowingInvokeUnaryInterceptorReturnsInternalError) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer::Options options;
+    options.interceptors.add(
+        [](tinyrpc::rpc::CallContext&, const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+            (void)next();
+            throw std::runtime_error("invoke interceptor boom");
+        });
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(
+        server
+            .register_service(
+                "Boom", [](std::string_view, BufferView) -> Expected<Buffer> { return Buffer{}; })
+            .has_value());
+    Buffer request;
+    const Expected<Buffer> failed = server.invoke_unary("Boom", "Boom", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
 }

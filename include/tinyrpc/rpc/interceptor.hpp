@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -18,10 +19,35 @@
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
 namespace tinyrpc::rpc {
+
+// A completion hook observes the call's final outcome once. It must not change the
+// outcome; exceptions thrown by a hook are logged and isolated by run_completion_hooks.
+using CompletionHook = std::function<void(const Expected<Buffer>&)>;
+
+// Runs hooks after the outcome is fixed. The vector is consumed before any hook runs,
+// so every hook is called at most once even when one of them throws.
+inline void run_completion_hooks(std::vector<CompletionHook> hooks,
+                                 const Expected<Buffer>& outcome) {
+    for (CompletionHook& hook : hooks) {
+        if (!hook) {
+            continue;
+        }
+        try {
+            hook(outcome);
+        } catch (const std::exception& error) {
+            TINYRPC_LOG_ERROR("interceptor completion hook threw: %s", error.what());
+        } catch (...) {
+            TINYRPC_LOG_ERROR("interceptor completion hook threw: unknown exception");
+        }
+    }
+}
+
+class InterceptorChain;
 
 // Per call state a link may read and change. The same struct serves both sides of a
 // connection: a server fills in service, method, request and the peer's metadata, a
@@ -51,6 +77,36 @@ struct CallContext {
     // decision a later link reads. Keys and values are short by construction; a link
     // that needs more than a line belongs in the metadata or in the payload.
     std::map<std::string, std::string> attributes;
+
+    // Registers a callback for the final outcome. Sync chains run it before invoke()
+    // returns; deferred chains transfer it to the caller with take_completion_hooks().
+    void on_complete(CompletionHook hook) { completion_hooks_.push_back(std::move(hook)); }
+
+    // True while InterceptorChain::invoke_deferred() is running links for a call whose
+    // completion hooks will run at the terminal state later. A link that takes a resource
+    // on admission must hold it until that hook runs instead of releasing it when next()
+    // returns.
+    bool deferred_completion() const noexcept { return deferred_completion_; }
+
+    // Transfers ownership of the registered hooks and leaves the context empty, so a
+    // terminal path can run them exactly once.
+    std::vector<CompletionHook> take_completion_hooks() {
+        std::vector<CompletionHook> hooks;
+        hooks.swap(completion_hooks_);
+        return hooks;
+    }
+
+    void run_completion(const Expected<Buffer>& outcome) {
+        run_completion_hooks(take_completion_hooks(), outcome);
+    }
+
+private:
+    friend class InterceptorChain;
+
+    void set_deferred_completion(bool deferred) noexcept { deferred_completion_ = deferred; }
+
+    bool deferred_completion_ = false;
+    std::vector<CompletionHook> completion_hooks_;
 };
 
 // The rest of the chain, or the handler when a link is the last one.
@@ -71,16 +127,52 @@ public:
 
     std::size_t size() const noexcept { return links_.size(); }
 
-    // Runs the chain around `tail`. Templated rather than taking a Next so a call on an
-    // empty chain — the default everywhere — allocates nothing: the one std::function
+    // Runs the chain around `tail` and runs any completion hooks before returning. A
+    // link exception still lets already-registered hooks see INTERNAL_ERROR before the
+    // exception continues to the caller. Templated rather than taking a Next so a call on
+    // an empty chain — the default everywhere — allocates nothing: the one std::function
     // per level exists only when there is at least one link to hand it to.
     template <typename Tail>
     Expected<Buffer> invoke(CallContext& context, Tail&& tail) const {
-        if (links_.empty()) {
-            return std::forward<Tail>(tail)();
+        const auto call_chain = [&]() -> Expected<Buffer> {
+            if (links_.empty()) {
+                return std::forward<Tail>(tail)();
+            }
+            const Next terminal = std::forward<Tail>(tail);
+            return run(0, context, terminal);
+        };
+        try {
+            Expected<Buffer> outcome = call_chain();
+            context.run_completion(outcome);
+            return outcome;
+        } catch (...) {
+            const Expected<Buffer> failed(ErrorCode::INTERNAL_ERROR);
+            context.run_completion(failed);
+            throw;
         }
-        const Next terminal = std::forward<Tail>(tail);
-        return run(0, context, terminal);
+    }
+
+    // Runs the chain for admission and leaves completion hooks in the context for the
+    // caller to transfer and invoke at the real terminal state. Links see the deferred
+    // marker while the chain runs, and the marker is restored however the chain exits.
+    template <typename Tail>
+    Expected<Buffer> invoke_deferred(CallContext& context, Tail&& tail) const {
+        const bool previous = context.deferred_completion();
+        context.set_deferred_completion(true);
+        try {
+            if (links_.empty()) {
+                Expected<Buffer> outcome = std::forward<Tail>(tail)();
+                context.set_deferred_completion(previous);
+                return outcome;
+            }
+            const Next terminal = std::forward<Tail>(tail);
+            Expected<Buffer> outcome = run(0, context, terminal);
+            context.set_deferred_completion(previous);
+            return outcome;
+        } catch (...) {
+            context.set_deferred_completion(previous);
+            throw;
+        }
     }
 
 private:
@@ -193,9 +285,12 @@ inline Interceptor make_audit_interceptor(AuditSink sink) {
         // still names the caller an auth link further in resolved.
         record.caller = caller_identity_of(context);
         record.scope = caller_scope_of(context);
-        record.outcome = outcome ? ErrorCode::OK : outcome.error();
         if (sink) {
-            sink(record);
+            context.on_complete(
+                [sink, record = std::move(record)](const Expected<Buffer>& result) mutable {
+                    record.outcome = result ? ErrorCode::OK : result.error();
+                    sink(record);
+                });
         }
         return outcome;
     };
@@ -258,23 +353,35 @@ private:
 // flight. Keyed by method rather than by socket, which is what makes it per method
 // capacity instead of per connection fairness.
 inline Interceptor make_limit_interceptor(std::shared_ptr<ConcurrencyLimiter> limiter) {
-    return
-        [limiter = std::move(limiter)](CallContext& context, const Next& next) -> Expected<Buffer> {
-            std::string key(context.service);
-            key.push_back('.');
-            key.append(context.method);
-            if (!limiter->acquire(key)) {
-                return ErrorCode::OVERLOADED;
+    return [limiter = std::move(limiter)](CallContext& context,
+                                          const Next& next) -> Expected<Buffer> {
+        std::string key(context.service);
+        key.push_back('.');
+        key.append(context.method);
+        if (!limiter->acquire(key)) {
+            return ErrorCode::OVERLOADED;
+        }
+        // In a sync chain the slot returns however the next link exits, so a refusal
+        // further down cannot leak capacity and ratchet the limiter shut. In a deferred
+        // chain the slot is held until the call's completion hook runs, because an
+        // async or streaming handler is still working after admission returns.
+        bool release_by_hook = false;
+        struct Release {
+            ConcurrencyLimiter& limiter;
+            const std::string& key;
+            const bool& release_by_hook;
+            ~Release() {
+                if (!release_by_hook) {
+                    limiter.release(key);
+                }
             }
-            // The slot returns however the next link exits, so a refusal further down cannot
-            // leak capacity and ratchet the limiter shut.
-            struct Release {
-                ConcurrencyLimiter& limiter;
-                const std::string& key;
-                ~Release() { limiter.release(key); }
-            } release{*limiter, key};
-            return next();
-        };
+        } release{*limiter, key, release_by_hook};
+        if (context.deferred_completion()) {
+            context.on_complete([limiter, key](const Expected<Buffer>&) { limiter->release(key); });
+            release_by_hook = true;
+        }
+        return next();
+    };
 }
 
 }  // namespace tinyrpc::rpc

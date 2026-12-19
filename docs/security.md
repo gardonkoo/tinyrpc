@@ -308,14 +308,18 @@ tree and what it does not cover — so neither half is mistaken for the other:
    expired is answered `DEADLINE_EXCEEDED` without being dispatched, and one that
    expires while its async handler runs is answered by a wheel timer, its
    in-flight slot returns, and the answer the handler eventually produces is
-   dropped. Nothing interrupts the handler itself — a slow one keeps its worker
-   until it returns.
+   dropped. The same slot comes back when the connection closes, when a stream is
+   cancelled or hits its deadline, and when `shutdown(grace)` retires a call it can
+   no longer wait for; what does not come back early is the worker. Nothing
+   interrupts the handler itself — a slow one keeps its worker until it returns.
 5. **Streaming is implemented; keepalive is negotiated but never probed.**
    `STREAM_START`, `STREAM_MESSAGE`, `STREAM_END` and `STREAM_CANCEL` are served
    on both sides, with server, client and bidi streams, a per-stream byte window
    when the peer advertises `RPC_FEATURE_STREAM_WINDOW`, per-connection and
    per-stream caps, a deadline timer and cancellation that wakes a handler parked
-   in `recv`. What is missing: `PING` only exchanges the version range and feature
+   in `recv`. The timer is armed when a `STREAM_START` is admitted and cancelled when
+   the stream settles, and a timer that fires for a stream already over does nothing:
+   the request id is the peer's to choose and to reuse. What is missing: `PING` only exchanges the version range and feature
    bits when a connection opens or re-negotiates, and nothing sends a periodic
    probe, so a half-open peer is noticed by the idle deadline or a failed write
    rather than by a keepalive timeout.

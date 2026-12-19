@@ -40,12 +40,27 @@ inline Interceptor make_peer_limit_interceptor(
             }
             // The connection slot is given back however the rest of the chain exits, so a
             // refusal deeper in cannot leak capacity and turn the cap into a slow refusal of
-            // everything this connection sends.
+            // everything this connection sends. For a deferred chain it stays held until the
+            // call's completion hook runs, because the handler has not answered yet when
+            // admission returns.
+            bool release_by_hook = false;
             struct Release {
                 governance::PeerRateLimiter& limiter;
                 std::uint64_t connection_id;
-                ~Release() { limiter.release_connection(connection_id); }
-            } release{*limiter, context.connection_id};
+                const bool& release_by_hook;
+                ~Release() {
+                    if (!release_by_hook) {
+                        limiter.release_connection(connection_id);
+                    }
+                }
+            } release{*limiter, context.connection_id, release_by_hook};
+            if (context.deferred_completion()) {
+                const std::uint64_t connection_id = context.connection_id;
+                context.on_complete([limiter, connection_id](const Expected<Buffer>&) {
+                    limiter->release_connection(connection_id);
+                });
+                release_by_hook = true;
+            }
             return next();
         };
 }

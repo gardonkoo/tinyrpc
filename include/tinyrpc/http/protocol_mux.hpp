@@ -358,7 +358,9 @@ private:
         // Count before adopt(): a preloaded request can be answered and closed inside adopt(),
         // so a caller observing the response must already see the connection counted.
         http1_connection_count_.fetch_add(1, std::memory_order_relaxed);
-        if (!http1_->adopt(std::move(transport), preloaded)) {
+        // A refused adopt() leaves `transport` with us, so the count is rolled back before the
+        // socket closes: a peer that sees the refusal never finds the connection counted.
+        if (!http1_->adopt(transport, preloaded)) {
             http1_connection_count_.fetch_sub(1, std::memory_order_relaxed);
             refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -374,7 +376,8 @@ private:
         // Same ordering as HTTP/1: adopt() may write SETTINGS or an early response before it
         // returns, so the counter has to be visible first.
         http2_connection_count_.fetch_add(1, std::memory_order_relaxed);
-        if (!http2_->adopt(std::move(transport), preloaded)) {
+        // Same ordering as HTTP/1: roll back the count before the refused socket closes.
+        if (!http2_->adopt(transport, preloaded)) {
             http2_connection_count_.fetch_sub(1, std::memory_order_relaxed);
             refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
             return false;

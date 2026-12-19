@@ -8,6 +8,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -620,12 +622,620 @@ TEST_F(RpcStreamTest, RefusesMessagesOnceTheStreamIsOver) {
     EXPECT_EQ(sent.error(), ErrorCode::INVALID_ARGUMENT);
 }
 
+struct StreamAuditCapture {
+    std::mutex mutex;
+    std::vector<tinyrpc::rpc::AuditRecord> records;
+
+    std::vector<tinyrpc::rpc::AuditRecord> snapshot() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return records;
+    }
+};
+
+// A server whose chain has an audit link and, optionally, one outer link that can wrap
+// it. The capture runs on worker threads as well as the reactor.
+class AuditedStreamServer {
+public:
+    explicit AuditedStreamServer(tinyrpc::rpc::Interceptor outermost = {}) {
+        RpcServer::Options options;
+        options.worker_count = 2;
+        if (outermost) {
+            options.interceptors.add(std::move(outermost));
+        }
+        capture_ = std::make_shared<StreamAuditCapture>();
+        options.interceptors.add(tinyrpc::rpc::make_audit_interceptor(
+            [capture = capture_](const tinyrpc::rpc::AuditRecord& record) {
+                std::lock_guard<std::mutex> lock(capture->mutex);
+                capture->records.push_back(record);
+            }));
+        server_ = std::make_unique<RpcServer>(reactor_, std::move(options));
+        opened_ = reactor_.open().has_value();
+    }
+
+    ~AuditedStreamServer() {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        if (server_ != nullptr) {
+            server_->stop();
+        }
+    }
+
+    AuditedStreamServer(const AuditedStreamServer&) = delete;
+    AuditedStreamServer& operator=(const AuditedStreamServer&) = delete;
+
+    bool start() {
+        if (!opened_ || !server_->start("127.0.0.1", 0).has_value()) {
+            return false;
+        }
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+        return true;
+    }
+
+    RpcServer& server() { return *server_; }
+
+    std::uint16_t port() const { return server_->port(); }
+
+    std::vector<tinyrpc::rpc::AuditRecord> snapshot() { return capture_->snapshot(); }
+
+private:
+    std::shared_ptr<StreamAuditCapture> capture_;
+    DefaultReactor reactor_;
+    std::unique_ptr<RpcServer> server_;
+    std::thread loop_;
+    bool opened_ = false;
+};
+
+class ThrowingAdmissionServer {
+public:
+    ThrowingAdmissionServer() {
+        RpcServer::Options options;
+        options.worker_count = 2;
+        options.interceptors.add(
+            [](tinyrpc::rpc::CallContext&, const tinyrpc::rpc::Next&) -> Expected<Buffer> {
+                throw std::runtime_error("stream admission boom");
+            });
+        server_ = std::make_unique<RpcServer>(reactor_, options);
+        registered_ =
+            server_
+                ->register_stream_service("Echo",
+                                          [this](RpcServer::ServerStream stream) {
+                                              handled_.store(true, std::memory_order_relaxed);
+                                              (void)stream.finish();
+                                          })
+                .has_value();
+        opened_ = reactor_.open().has_value();
+        started_ = opened_ && server_->start("127.0.0.1", 0).has_value();
+        if (started_) {
+            loop_ = std::thread([this] { (void)reactor_.run(); });
+        }
+    }
+
+    ~ThrowingAdmissionServer() {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_->stop();
+    }
+
+    ThrowingAdmissionServer(const ThrowingAdmissionServer&) = delete;
+    ThrowingAdmissionServer& operator=(const ThrowingAdmissionServer&) = delete;
+
+    bool ready() const { return registered_ && started_; }
+
+    std::uint16_t port() const { return server_->port(); }
+
+    bool handled() const { return handled_.load(std::memory_order_relaxed); }
+
+private:
+    std::atomic<bool> handled_{false};
+    DefaultReactor reactor_;
+    std::unique_ptr<RpcServer> server_;
+    std::thread loop_;
+    bool registered_ = false;
+    bool opened_ = false;
+    bool started_ = false;
+};
+
 TEST_F(RpcStreamTest, RefusesAStreamServiceOnAServerWithoutWorkers) {
     RpcServer single(reactor_);
     const Expected<void> registered = single.register_stream_service(
         "Echo", [](RpcServer::ServerStream stream) { (void)stream.finish(); });
     ASSERT_FALSE(registered.has_value());
     EXPECT_EQ(registered.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST_F(RpcStreamTest, ThrowingStreamHandlerBeforeFinishSendsOneInternalErrorEnd) {
+    const Expected<void> registered = server_->register_stream_service(
+        "Boom", [](RpcServer::ServerStream) { throw std::runtime_error("stream handler boom"); });
+    ASSERT_TRUE(registered.has_value());
+
+    RpcChannel channel("127.0.0.1", port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Boom", "Chat");
+    ASSERT_TRUE(opened.has_value());
+    RpcChannel::Stream stream = std::move(opened.value());
+
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_FALSE(next.has_value());
+    EXPECT_EQ(next.error(), ErrorCode::INTERNAL_ERROR);
+}
+
+TEST_F(RpcStreamTest, ThrowingStreamHandlerAfterFinishSendsNoSecondEnd) {
+    const Expected<void> registered =
+        server_->register_stream_service("Done", [](RpcServer::ServerStream stream) {
+            (void)stream.finish();
+            throw std::runtime_error("after finish");
+        });
+    ASSERT_TRUE(registered.has_value());
+
+    RpcChannel channel("127.0.0.1", port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Done", "Chat");
+    ASSERT_TRUE(opened.has_value());
+    RpcChannel::Stream stream = std::move(opened.value());
+
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_TRUE(next.has_value()) << std::string(tinyrpc::to_string(next.error()));
+    EXPECT_FALSE(next.value());
+
+    Expected<RpcChannel::Stream> opened_again = channel.open_stream("Echo", "Chat");
+    ASSERT_TRUE(opened_again.has_value());
+    RpcChannel::Stream echo = std::move(opened_again.value());
+    ASSERT_TRUE(echo.finish().has_value());
+    const Expected<bool> echo_end = echo.recv(answer);
+    ASSERT_TRUE(echo_end.has_value());
+    EXPECT_FALSE(echo_end.value());
+}
+
+TEST_F(RpcStreamTest, ThrowingStreamAdmissionInterceptorEndsWithInternalError) {
+    ThrowingAdmissionServer admission_server;
+    ASSERT_TRUE(admission_server.ready());
+
+    RpcChannel channel("127.0.0.1", admission_server.port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Echo", "Chat");
+    ASSERT_TRUE(opened.has_value());
+    RpcChannel::Stream stream = std::move(opened.value());
+
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_FALSE(next.has_value());
+    EXPECT_EQ(next.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_FALSE(admission_server.handled());
+}
+
+TEST_F(RpcStreamTest, AuditRecordsRealTerminalOutcome) {
+    AuditedStreamServer audited;
+    ASSERT_TRUE(audited.server()
+                    .register_stream_service(
+                        "Ok", [](RpcServer::ServerStream stream) { (void)stream.finish(); })
+                    .has_value());
+    ASSERT_TRUE(audited.server()
+                    .register_stream_service("Failed",
+                                             [](RpcServer::ServerStream stream) {
+                                                 (void)stream.fail(ErrorCode::RESOURCE_EXHAUSTED);
+                                             })
+                    .has_value());
+    ASSERT_TRUE(audited.server()
+                    .register_stream_service("Boom",
+                                             [](RpcServer::ServerStream) {
+                                                 throw std::runtime_error("stream audit boom");
+                                             })
+                    .has_value());
+    ASSERT_TRUE(audited.server()
+                    .register_stream_service("Cancelled",
+                                             [](RpcServer::ServerStream stream) {
+                                                 (void)stream.fail(ErrorCode::RPC_CANCELLED);
+                                             })
+                    .has_value());
+    ASSERT_TRUE(audited.start());
+
+    RpcChannel channel("127.0.0.1", audited.port(), 3000);
+    for (const char* service : {"Ok", "Failed", "Boom", "Cancelled"}) {
+        Expected<RpcChannel::Stream> opened = channel.open_stream(service, "Chat");
+        ASSERT_TRUE(opened.has_value())
+            << service << ": " << std::string(tinyrpc::to_string(opened.error()));
+        RpcChannel::Stream stream = std::move(opened.value());
+        Buffer answer;
+        const Expected<bool> next = stream.recv(answer);
+        if (std::string_view(service) == "Ok") {
+            ASSERT_TRUE(next.has_value()) << std::string(tinyrpc::to_string(next.error()));
+            EXPECT_FALSE(next.value());
+        } else {
+            EXPECT_FALSE(next.has_value()) << service;
+        }
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    std::vector<tinyrpc::rpc::AuditRecord> records;
+    while (std::chrono::steady_clock::now() < deadline) {
+        records = audited.snapshot();
+        if (records.size() >= 4U) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(records.size(), 4U);
+    auto outcome_of = [&records](const char* service) {
+        int count = 0;
+        ErrorCode outcome = ErrorCode::OK;
+        for (const tinyrpc::rpc::AuditRecord& record : records) {
+            if (record.service == service) {
+                ++count;
+                outcome = record.outcome;
+            }
+        }
+        EXPECT_EQ(count, 1) << service;
+        return outcome;
+    };
+    EXPECT_EQ(outcome_of("Ok"), ErrorCode::OK);
+    EXPECT_EQ(outcome_of("Failed"), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(outcome_of("Boom"), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(outcome_of("Cancelled"), ErrorCode::RPC_CANCELLED);
+}
+
+TEST_F(RpcStreamTest, OuterInterceptorThrowAfterNextSendsOneEnd) {
+    auto handled = std::make_shared<std::atomic<bool>>(false);
+    AuditedStreamServer audited(
+        [](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+            Expected<Buffer> outcome = next();
+            if (context.method == "After") {
+                throw std::runtime_error("outer stream interceptor after next");
+            }
+            return outcome;
+        });
+    ASSERT_TRUE(audited.server()
+                    .register_stream_service("Echo",
+                                             [handled](RpcServer::ServerStream stream) {
+                                                 handled->store(true, std::memory_order_relaxed);
+                                                 (void)stream.finish();
+                                             })
+                    .has_value());
+    ASSERT_TRUE(audited.start());
+
+    RpcChannel channel("127.0.0.1", audited.port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Echo", "After");
+    ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
+    RpcChannel::Stream stream = std::move(opened.value());
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_FALSE(next.has_value());
+    EXPECT_EQ(next.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_FALSE(handled->load(std::memory_order_relaxed));
+
+    Expected<RpcChannel::Stream> opened_ok = channel.open_stream("Echo", "Ok");
+    ASSERT_TRUE(opened_ok.has_value()) << std::string(tinyrpc::to_string(opened_ok.error()));
+    RpcChannel::Stream ok_stream = std::move(opened_ok.value());
+    const Expected<bool> end = ok_stream.recv(answer);
+    ASSERT_TRUE(end.has_value()) << std::string(tinyrpc::to_string(end.error()));
+    EXPECT_FALSE(end.value());
+    EXPECT_TRUE(handled->load(std::memory_order_relaxed));
+
+    const std::vector<tinyrpc::rpc::AuditRecord> records = audited.snapshot();
+    ASSERT_EQ(records.size(), 2U);
+    auto outcome_of = [&records](const char* method) {
+        int count = 0;
+        ErrorCode outcome = ErrorCode::OK;
+        for (const tinyrpc::rpc::AuditRecord& record : records) {
+            if (record.method == method) {
+                ++count;
+                outcome = record.outcome;
+            }
+        }
+        EXPECT_EQ(count, 1) << method;
+        return outcome;
+    };
+    EXPECT_EQ(outcome_of("After"), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(outcome_of("Ok"), ErrorCode::OK);
+}
+
+TEST_F(RpcStreamTest, LimitLinkHoldsSlotUntilStreamEnds) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    auto limiter = std::make_shared<tinyrpc::rpc::ConcurrencyLimiter>(1);
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto release = std::make_shared<std::atomic<bool>>(false);
+
+    RpcServer::Options options;
+    options.worker_count = 2;
+    options.interceptors.add(tinyrpc::rpc::make_limit_interceptor(limiter));
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_stream_service("Held",
+                                             [started, release](RpcServer::ServerStream stream) {
+                                                 started->store(true, std::memory_order_release);
+                                                 while (!release->load(std::memory_order_acquire)) {
+                                                     std::this_thread::sleep_for(
+                                                         std::chrono::milliseconds(1));
+                                                 }
+                                                 (void)stream.finish();
+                                             })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    RpcChannel channel("127.0.0.1", server.port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Held", "Hold");
+    ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
+    RpcChannel::Stream held = std::move(opened.value());
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(started->load(std::memory_order_acquire));
+    EXPECT_EQ(limiter->in_flight("Held.Hold"), 1U);
+
+    Expected<RpcChannel::Stream> refused_open = channel.open_stream("Held", "Hold");
+    ASSERT_TRUE(refused_open.has_value()) << std::string(tinyrpc::to_string(refused_open.error()));
+    RpcChannel::Stream refused_stream = std::move(refused_open.value());
+    Buffer answer;
+    const Expected<bool> refused = refused_stream.recv(answer);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(limiter->in_flight("Held.Hold"), 1U);
+
+    release->store(true, std::memory_order_release);
+    const Expected<bool> first_end = held.recv(answer);
+    ASSERT_TRUE(first_end.has_value()) << std::string(tinyrpc::to_string(first_end.error()));
+    EXPECT_FALSE(first_end.value());
+    EXPECT_EQ(limiter->in_flight("Held.Hold"), 0U);
+
+    Expected<RpcChannel::Stream> reopened = channel.open_stream("Held", "Hold");
+    ASSERT_TRUE(reopened.has_value()) << std::string(tinyrpc::to_string(reopened.error()));
+    RpcChannel::Stream second = std::move(reopened.value());
+    const Expected<bool> second_end = second.recv(answer);
+    ASSERT_TRUE(second_end.has_value()) << std::string(tinyrpc::to_string(second_end.error()));
+    EXPECT_FALSE(second_end.value());
+    EXPECT_EQ(limiter->in_flight("Held.Hold"), 0U);
+
+    reactor.stop();
+    loop.join();
+    server.stop();
+}
+
+TEST_F(RpcStreamTest, ThrowingStreamHandlerStillPublishesMetricsAndForgetsStream) {
+    tinyrpc::metrics::Registry registry;
+    std::mutex records_mutex;
+    std::vector<tinyrpc::audit::Record> records;
+    server_->set_metrics(&registry);
+    server_->set_stream_audit_sink(
+        [&records, &records_mutex](const tinyrpc::audit::Record& record) {
+            std::lock_guard<std::mutex> lock(records_mutex);
+            records.push_back(record);
+        });
+    const Expected<void> registered =
+        server_->register_stream_service("Boom", [](RpcServer::ServerStream stream) {
+            Buffer payload;
+            payload.append(std::string_view("partial"));
+            (void)stream.send(payload.view());
+            throw std::runtime_error("stream handler boom");
+        });
+    ASSERT_TRUE(registered.has_value());
+
+    RpcChannel channel("127.0.0.1", port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Boom", "Chat");
+    ASSERT_TRUE(opened.has_value());
+    RpcChannel::Stream stream = std::move(opened.value());
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_TRUE(next.has_value()) << std::string(tinyrpc::to_string(next.error()));
+    ASSERT_TRUE(next.value());
+    EXPECT_EQ(view_of(answer), "partial");
+    answer.clear();
+    const Expected<bool> end = stream.recv(answer);
+    ASSERT_FALSE(end.has_value());
+    EXPECT_EQ(end.error(), ErrorCode::INTERNAL_ERROR);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        bool recorded = false;
+        {
+            std::lock_guard<std::mutex> lock(records_mutex);
+            recorded = !records.empty();
+        }
+        if (recorded) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    server_->set_metrics(nullptr);
+    const std::string rendered = registry.render();
+    std::vector<tinyrpc::audit::Record> observed;
+    {
+        std::lock_guard<std::mutex> lock(records_mutex);
+        observed = records;
+    }
+    server_->set_stream_audit_sink(tinyrpc::audit::Sink{});
+    ASSERT_EQ(observed.size(), 1U);
+    EXPECT_EQ(observed[0].service, "Boom");
+    EXPECT_EQ(observed[0].method, "Chat");
+    EXPECT_EQ(observed[0].outcome, ErrorCode::INTERNAL_ERROR);
+    const std::string endpoint = "127.0.0.1:" + std::to_string(port());
+    EXPECT_NE(rendered.find("tinyrpc_rpc_active_streams{endpoint=\"" + endpoint + "\"} 0"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_stream_seconds_count{endpoint=\"" + endpoint + "\"} 1"),
+              std::string::npos);
+    EXPECT_NE(rendered.find("tinyrpc_rpc_stream_messages_total{direction=\"out\",method=\"Chat\","
+                            "service=\"Boom\"} 1"),
+              std::string::npos);
+
+    Expected<RpcChannel::Stream> opened_again = channel.open_stream("Echo", "Chat");
+    ASSERT_TRUE(opened_again.has_value());
+    RpcChannel::Stream another = std::move(opened_again.value());
+    ASSERT_TRUE(another.finish().has_value());
+    answer.clear();
+    const Expected<bool> another_end = another.recv(answer);
+    ASSERT_TRUE(another_end.has_value());
+    EXPECT_FALSE(another_end.value());
+}
+
+// A server whose stream service parks until something ends it, with a single slot limiter
+// attached. The limiter is what makes the settlement of a stream visible from outside: the
+// slot is held by a completion hook, and a stream that ends through a cancel, a deadline or
+// a close has to give it back even though its handler may still be running.
+class ParkedStreamServer {
+public:
+    ParkedStreamServer() : limiter_(std::make_shared<tinyrpc::rpc::ConcurrencyLimiter>(1)) {
+        RpcServer::Options options;
+        // The handler parks, so it needs a worker that is not the one serving the wheel.
+        options.worker_count = 2;
+        options.interceptors.add(tinyrpc::rpc::make_limit_interceptor(limiter_));
+        server_ = std::make_unique<RpcServer>(reactor_, std::move(options));
+    }
+
+    ParkedStreamServer(const ParkedStreamServer&) = delete;
+    ParkedStreamServer& operator=(const ParkedStreamServer&) = delete;
+
+    ~ParkedStreamServer() {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_->stop();
+    }
+
+    bool start() {
+        const Expected<void> registered =
+            server_->register_stream_service("Parked", [this](RpcServer::ServerStream stream) {
+                parked_.store(true, std::memory_order_release);
+                Buffer incoming;
+                const Expected<bool> next = stream.recv(incoming);
+                saw_.store(next.has_value() ? ErrorCode::OK : next.error(),
+                           std::memory_order_release);
+                (void)stream.fail(next.has_value() ? ErrorCode::OK : next.error());
+            });
+        if (!registered.has_value() || !reactor_.open().has_value() ||
+            !server_->start("127.0.0.1", 0).has_value()) {
+            return false;
+        }
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+        return true;
+    }
+
+    RpcServer& server() { return *server_; }
+    std::uint16_t port() const { return server_->port(); }
+    unsigned in_flight(const std::string& key = "Parked.Hold") const {
+        return limiter_->in_flight(key);
+    }
+
+private:
+    std::shared_ptr<tinyrpc::rpc::ConcurrencyLimiter> limiter_;
+    std::atomic<bool> parked_{false};
+    std::atomic<ErrorCode> saw_{ErrorCode::OK};
+    DefaultReactor reactor_;
+    std::unique_ptr<RpcServer> server_;
+    std::thread loop_;
+};
+
+template <typename Predicate>
+bool wait_until(Predicate predicate, int attempts = 3000) {
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return predicate();
+}
+
+TEST_F(RpcStreamTest, ReleasesTheLimiterSlotWhenTheCallerCancels) {
+    ParkedStreamServer parked;
+    ASSERT_TRUE(parked.start());
+
+    RpcChannel channel("127.0.0.1", parked.port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Parked", "Hold");
+    ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
+    RpcChannel::Stream stream = std::move(opened.value());
+    ASSERT_TRUE(wait_until([&parked] { return parked.in_flight() == 1U; }));
+
+    stream.cancel();
+    // The slot belongs to the stream, not to the handler: once the peer cancelled, the
+    // capacity is free again even though the handler is still parked on its own thread.
+    EXPECT_TRUE(wait_until([&parked] { return parked.in_flight() == 0U; }));
+}
+
+TEST_F(RpcStreamTest, ReleasesTheLimiterSlotWhenTheDeadlineExpires) {
+    ParkedStreamServer parked;
+    ASSERT_TRUE(parked.start());
+
+    RpcChannel channel("127.0.0.1", parked.port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Parked", "Hold", BufferView{}, 150);
+    ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
+    RpcChannel::Stream stream = std::move(opened.value());
+    ASSERT_TRUE(wait_until([&parked] { return parked.in_flight() == 1U; }));
+
+    Buffer answer;
+    const Expected<bool> next = stream.recv(answer);
+    ASSERT_FALSE(next.has_value());
+    EXPECT_EQ(next.error(), ErrorCode::DEADLINE_EXCEEDED);
+    EXPECT_TRUE(wait_until([&parked] { return parked.in_flight() == 0U; }));
+}
+
+TEST_F(RpcStreamTest, ReleasesTheLimiterSlotWhenTheConnectionCloses) {
+    ParkedStreamServer parked;
+    ASSERT_TRUE(parked.start());
+
+    {
+        RpcChannel channel("127.0.0.1", parked.port(), 3000);
+        Expected<RpcChannel::Stream> opened = channel.open_stream("Parked", "Hold");
+        ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
+        RpcChannel::Stream stream = std::move(opened.value());
+        ASSERT_TRUE(wait_until([&parked] { return parked.in_flight() == 1U; }));
+    }
+    // The channel is gone, so the peer has no way left to end the stream: the close hook is
+    // the exit, and it owes the slot back the same way a handler's END does.
+    EXPECT_TRUE(wait_until([&parked] { return parked.in_flight() == 0U; }));
+}
+
+TEST_F(RpcStreamTest, SettlesAStreamOnceWhenItsHandlerKeepsRunning) {
+    ParkedStreamServer parked;
+    std::mutex records_mutex;
+    std::vector<tinyrpc::audit::Record> records;
+    parked.server().set_stream_audit_sink(
+        [&records, &records_mutex](const tinyrpc::audit::Record& record) {
+            std::lock_guard<std::mutex> lock(records_mutex);
+            records.push_back(record);
+        });
+    ASSERT_TRUE(parked.start());
+    const Expected<void> registered =
+        parked.server().register_stream_service("Stubborn", [](RpcServer::ServerStream stream) {
+            Buffer incoming;
+            (void)stream.recv(incoming);
+            // The handler ignores the wake up and keeps writing into a stream that is over.
+            // Every write is refused, and none of them may account for the stream again.
+            for (int attempt = 0; attempt < 20; ++attempt) {
+                Buffer payload;
+                payload.append(std::string_view("late"));
+                (void)stream.send(payload.view());
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            (void)stream.finish();
+        });
+    ASSERT_TRUE(registered.has_value());
+
+    RpcChannel channel("127.0.0.1", parked.port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Stubborn", "Hold");
+    ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
+    RpcChannel::Stream stream = std::move(opened.value());
+    ASSERT_TRUE(wait_until([&parked] { return parked.in_flight("Stubborn.Hold") == 1U; }));
+
+    stream.cancel();
+    EXPECT_TRUE(wait_until([&parked] { return parked.in_flight("Stubborn.Hold") == 0U; }));
+    // Long enough for the handler to run out its loop and return, which is where the second
+    // END would land.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    std::vector<tinyrpc::audit::Record> observed;
+    {
+        std::lock_guard<std::mutex> lock(records_mutex);
+        observed = records;
+    }
+    parked.server().set_stream_audit_sink(tinyrpc::audit::Sink{});
+    ASSERT_EQ(observed.size(), 1U);
+    EXPECT_EQ(observed[0].service, "Stubborn");
+    EXPECT_EQ(observed[0].method, "Hold");
+    EXPECT_EQ(observed[0].outcome, ErrorCode::RPC_CANCELLED);
 }
 
 }  // namespace
