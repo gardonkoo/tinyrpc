@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -38,6 +39,11 @@ struct HttpClientOptions {
     // Bounds applied to a response: the head and the header count are checked here, and
     // the body limit is what a caller sizes for its own traffic.
     HttpLimits limits{};
+    // Follow a 3xx that names a destination. A caller that wants to see the redirect
+    // itself turns this off and gets the response as it arrived.
+    bool follow_redirects = true;
+    // How many hops a redirect chain may take before it is reported as non-terminating.
+    std::size_t max_redirects = HTTP_MAX_REDIRECTS;
 };
 
 // One parsed HTTP response handed back to the caller.
@@ -182,20 +188,154 @@ public:
 
     // Generic request entry point. `body` is sent as-is when non-empty; no
     // method has its body stripped here. `content_type` only applies when a
-    // body is sent.
+    // body is sent. A 3xx that names a destination is followed unless the options
+    // turn that off.
     Expected<HttpResponseMessage> request(HttpMethod method, std::string_view target,
                                           std::string_view body = {},
                                           std::string_view content_type = {}) {
+        if (method.empty()) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
         // The same classification the server parses with, so a target this client
         // sends is one the server would accept: origin, absolute, authority or asterisk.
         HttpRequest probe;
         if (!classify_http_target(target, probe)) {
             return ErrorCode::INVALID_ARGUMENT;
         }
-        if (method.empty()) {
-            return ErrorCode::INVALID_ARGUMENT;
+        if (!options_.follow_redirects) {
+            return send_once(method, target, body, content_type);
         }
+        return follow_redirects(method, target, body, content_type);
+    }
 
+    void close() noexcept {
+        transport_.reset();
+        incoming_.clear();
+        reusable_ = false;
+    }
+
+    // Requests served on a socket that was already open. Zero after each close, and what
+    // a test reads to tell reuse from a second dial.
+    std::uint64_t reused_request_count() const noexcept { return reused_requests_; }
+
+private:
+    static bool is_redirect_status(int status) noexcept {
+        return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+    }
+
+    // 303 turns everything but HEAD into a GET; 301 and 302 do that for POST, which is
+    // what every browser and curl settled on. 307 and 308 keep the request as it was,
+    // body included, because replaying it verbatim is what the status asks for.
+    static bool redirect_rewrites_to_get(int status, HttpMethod method) noexcept {
+        if (!method.known()) {
+            // An extension method keeps its shape: guessing that `PROPFIND` should become
+            // a GET would change what the request means.
+            return false;
+        }
+        if (status == 303) {
+            return method != HttpMethod::HEAD;
+        }
+        return (status == 301 || status == 302) && method == HttpMethod::POST;
+    }
+
+    // Turns a Location value into the target to send next. Only origin-form and plain
+    // http on this client's own authority are followed: this client is bound to one
+    // host:port, and silently dialling another would contradict that contract.
+    Expected<std::string> followable_target(std::string_view location) const {
+        HttpRequest probe;
+        if (!classify_http_target(location, probe)) {
+            return ErrorCode::HTTP_MALFORMED_RESPONSE;
+        }
+        if (probe.target_form == HttpTargetForm::ORIGIN_FORM) {
+            return std::string(location);
+        }
+        if (probe.target_form != HttpTargetForm::ABSOLUTE_FORM) {
+            return ErrorCode::HTTP_REDIRECT_CROSS_ORIGIN;
+        }
+        // `https://` is a different scheme and, for this client, a different transport.
+        constexpr std::string_view HTTP_PREFIX = "http://";
+        if (location.size() <= HTTP_PREFIX.size() ||
+            location.substr(0, HTTP_PREFIX.size()) != HTTP_PREFIX) {
+            return ErrorCode::HTTP_REDIRECT_CROSS_ORIGIN;
+        }
+        const std::string_view rest = location.substr(HTTP_PREFIX.size());
+        const std::size_t slash = rest.find('/');
+        const std::string_view authority =
+            slash == std::string_view::npos ? rest : rest.substr(0, slash);
+        std::string_view host = authority;
+        std::uint32_t port = 80;
+        const std::size_t colon = authority.find_last_of(':');
+        if (colon != std::string_view::npos) {
+            host = authority.substr(0, colon);
+            const std::string_view port_text = authority.substr(colon + 1);
+            if (port_text.empty()) {
+                return ErrorCode::HTTP_MALFORMED_RESPONSE;
+            }
+            port = 0;
+            for (const char character : port_text) {
+                if (character < '0' || character > '9') {
+                    return ErrorCode::HTTP_MALFORMED_RESPONSE;
+                }
+                port = port * 10 + static_cast<std::uint32_t>(character - '0');
+                if (port > 65535) {
+                    return ErrorCode::HTTP_MALFORMED_RESPONSE;
+                }
+            }
+        }
+        if (host.empty() || host != std::string_view(host_) || port != port_) {
+            return ErrorCode::HTTP_REDIRECT_CROSS_ORIGIN;
+        }
+        if (slash == std::string_view::npos) {
+            return std::string("/");
+        }
+        return std::string(rest.substr(slash));
+    }
+
+    Expected<HttpResponseMessage> follow_redirects(HttpMethod method, std::string_view target,
+                                                   std::string_view body,
+                                                   std::string_view content_type) {
+        std::string current_target(target);
+        HttpMethod current_method = method;
+        std::string current_body(body);
+        std::string current_type(content_type);
+        // Revisiting a target means the chain does not terminate; the budget alone would
+        // catch it too, but only after spending every hop on the same two URLs.
+        std::unordered_set<std::string> visited{current_target};
+        for (std::size_t hop = 0;; ++hop) {
+            Expected<HttpResponseMessage> response =
+                send_once(current_method, current_target, current_body, current_type);
+            if (!response.has_value() || !is_redirect_status(response->status)) {
+                return response;
+            }
+            const std::string* location = response->header("location");
+            if (location == nullptr || location->empty()) {
+                // A 3xx that names no destination is not a redirect to follow.
+                return response;
+            }
+            if (hop >= options_.max_redirects) {
+                return ErrorCode::HTTP_TOO_MANY_REDIRECTS;
+            }
+            const Expected<std::string> next = followable_target(*location);
+            if (!next.has_value()) {
+                return next.error();
+            }
+            if (!visited.insert(next.value()).second) {
+                return ErrorCode::HTTP_TOO_MANY_REDIRECTS;
+            }
+            if (redirect_rewrites_to_get(response->status, current_method)) {
+                current_method = HttpMethod::GET;
+                current_body.clear();
+                current_type.clear();
+            }
+            current_target = next.value();
+        }
+    }
+
+    // One exchange on this client's own endpoint: dial unless a socket is already
+    // reusable, write the request, read one response, and close when the framing says
+    // the socket must not be reused.
+    Expected<HttpResponseMessage> send_once(HttpMethod method, std::string_view target,
+                                            std::string_view body, std::string_view content_type) {
         if (transport_ != nullptr && reusable_) {
             ++reused_requests_;
         } else {
@@ -229,17 +369,6 @@ public:
         return response;
     }
 
-    void close() noexcept {
-        transport_.reset();
-        incoming_.clear();
-        reusable_ = false;
-    }
-
-    // Requests served on a socket that was already open. Zero after each close, and what
-    // a test reads to tell reuse from a second dial.
-    std::uint64_t reused_request_count() const noexcept { return reused_requests_; }
-
-private:
     bool has_custom_header(std::string_view name) const noexcept {
         for (const auto& entry : custom_headers_) {
             if (HttpRequest::equals_ignore_case(entry.first, name)) {
