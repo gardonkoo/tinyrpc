@@ -207,9 +207,10 @@ public:
         // Node the stream was opened on, empty when nothing was dialled.
         const std::string& node_name() const noexcept;
 
-        // Reports the outcome once and releases the connection. Idempotent, and called by
-        // the destructor, so a caller that lets the handle go without finishing it still
-        // tells the governance layer and the trace what happened.
+        // Reports the outcome once, gives the connection back to its pool and leaves the handle
+        // spent: valid() turns false and send()/recv()/finish() answer CONNECTION_CLOSED from
+        // then on. Idempotent, and called by the destructor, so a caller that lets the handle go
+        // without finishing it still tells the governance layer and the trace what happened.
         void close();
 
     private:

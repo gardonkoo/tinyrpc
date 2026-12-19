@@ -901,6 +901,15 @@ TINYRPC_CORE_INLINE void RpcClient::ClientStream::close() {
         failure.has_value() ? codec::to_rpc_status(*failure) : codec::RpcStatus::OK;
     detail::RpcClientCore::emit_span(impl_->pipeline, impl_->span, impl_->service, impl_->method,
                                      status, impl_->node);
+    // The handle is spent here rather than when the caller lets it go: the lease rides in the
+    // Impl, so releasing it now is what returns the channel to the pool at the moment the
+    // stream is over. A caller that reports its outcome and keeps the handle -- to log the node
+    // or to read it after the fact -- would otherwise hold a pooled connection, and a pool
+    // waiting for it to drain would never be reclaimed.
+    //
+    // Destruction order inside the Impl is what makes the release safe: the stream is declared
+    // before the lease, so its END is written on the connection the lease still owns.
+    impl_.reset();
 }
 
 TINYRPC_CORE_INLINE RpcClient::RpcClient(Options options)

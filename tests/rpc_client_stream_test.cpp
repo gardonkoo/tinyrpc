@@ -109,6 +109,60 @@ TEST_F(RpcClientStreamTest, HoldsItsConnectionUntilItCloses) {
     }
 }
 
+// close() is the moment the lease returns. A caller that reports its outcome and then keeps the
+// handle -- to log the node, say -- must not leave the pool believing a connection is still out:
+// with one connection allowed per node, a second open can only succeed if the first gave it back.
+TEST_F(RpcClientStreamTest, CloseReturnsTheConnectionToThePool) {
+    RpcClientOptions options;
+    options.pool.max_connections = 1;
+    RpcClient client(options);
+    ASSERT_TRUE(client.add_node("node", "127.0.0.1", server_->port()).has_value());
+
+    Expected<RpcClient::ClientStream> opened = client.open_stream("Stream", "Echo");
+    ASSERT_TRUE(opened.has_value());
+    RpcClient::ClientStream first = std::move(opened.value());
+    first.close();
+    EXPECT_FALSE(first.valid());
+
+    const Expected<RpcClient::ClientStream> second = client.open_stream("Stream", "Echo");
+    ASSERT_TRUE(second.has_value()) << tinyrpc::to_string(second.error());
+}
+
+// Reporting is once-only whatever the caller does: closing twice, and the destructor closing what
+// was already closed, is still one outcome and one span.
+TEST_F(RpcClientStreamTest, CloseIsIdempotent) {
+    auto exporter = std::make_shared<tinyrpc::testing::CollectingExporter>();
+    RpcClient client;
+    client.set_trace_pipeline(std::make_shared<tinyrpc::trace::AlwaysOnSampler>(), exporter);
+    ASSERT_TRUE(client.add_node("node", "127.0.0.1", server_->port()).has_value());
+
+    Expected<RpcClient::ClientStream> opened = client.open_stream("Stream", "Echo");
+    ASSERT_TRUE(opened.has_value());
+    RpcClient::ClientStream stream = std::move(opened.value());
+    stream.close();
+    stream.close();
+    ASSERT_TRUE(exporter->wait_for_count(1));
+    EXPECT_EQ(exporter->count(), 1U);
+}
+
+// A spent handle says so rather than writing on a conversation somebody else may be having now
+// that its connection went back to the pool.
+TEST_F(RpcClientStreamTest, ASpentHandleRefusesTheStream) {
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("node", "127.0.0.1", server_->port()).has_value());
+
+    Expected<RpcClient::ClientStream> opened = client.open_stream("Stream", "Echo");
+    ASSERT_TRUE(opened.has_value());
+    RpcClient::ClientStream stream = std::move(opened.value());
+    stream.close();
+
+    EXPECT_FALSE(stream.valid());
+    EXPECT_EQ(stream.send(text("x").view()).error(), ErrorCode::CONNECTION_CLOSED);
+    Buffer out;
+    EXPECT_EQ(stream.recv(out).error(), ErrorCode::CONNECTION_CLOSED);
+    EXPECT_EQ(stream.finish().error(), ErrorCode::CONNECTION_CLOSED);
+}
+
 // A dry bucket refuses the open before anything is dialled, exactly as it does for a call.
 TEST_F(RpcClientStreamTest, RefusesToOpenWhenTheBucketIsDry) {
     RpcClientOptions options;
