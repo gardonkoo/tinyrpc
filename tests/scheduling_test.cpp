@@ -365,13 +365,13 @@ TEST(InPlaceServiceTest, ThrowingInPlaceHandlerRepliesInternalError) {
     tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     RpcServer server(reactor);
-    ASSERT_TRUE(server
-                    .register_in_place_service("Encode",
-                                               [](std::string_view, BufferView, Buffer&)
-                                                   -> Expected<void> {
-                                                   throw std::runtime_error("in-place boom");
-                                               })
-                    .has_value());
+    ASSERT_TRUE(
+        server
+            .register_in_place_service("Encode",
+                                       [](std::string_view, BufferView, Buffer&) -> Expected<void> {
+                                           throw std::runtime_error("in-place boom");
+                                       })
+            .has_value());
     ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
     std::thread loop([&reactor] { (void)reactor.run(); });
 
@@ -397,13 +397,13 @@ TEST(InPlaceServiceTest, ThrowingChainedInPlaceHandlerRepliesInternalError) {
     options.interceptors.add(
         [](tinyrpc::rpc::CallContext&, const tinyrpc::rpc::Next& next) { return next(); });
     RpcServer server(reactor, options);
-    ASSERT_TRUE(server
-                    .register_in_place_service("Encode",
-                                               [](std::string_view, BufferView, Buffer&)
-                                                   -> Expected<void> {
-                                                   throw std::runtime_error("chained in-place boom");
-                                               })
-                    .has_value());
+    ASSERT_TRUE(
+        server
+            .register_in_place_service("Encode",
+                                       [](std::string_view, BufferView, Buffer&) -> Expected<void> {
+                                           throw std::runtime_error("chained in-place boom");
+                                       })
+            .has_value());
     ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
     std::thread loop([&reactor] { (void)reactor.run(); });
 

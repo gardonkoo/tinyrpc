@@ -353,36 +353,35 @@ private:
 // flight. Keyed by method rather than by socket, which is what makes it per method
 // capacity instead of per connection fairness.
 inline Interceptor make_limit_interceptor(std::shared_ptr<ConcurrencyLimiter> limiter) {
-    return
-        [limiter = std::move(limiter)](CallContext& context, const Next& next) -> Expected<Buffer> {
-            std::string key(context.service);
-            key.push_back('.');
-            key.append(context.method);
-            if (!limiter->acquire(key)) {
-                return ErrorCode::OVERLOADED;
-            }
-            // In a sync chain the slot returns however the next link exits, so a refusal
-            // further down cannot leak capacity and ratchet the limiter shut. In a deferred
-            // chain the slot is held until the call's completion hook runs, because an
-            // async or streaming handler is still working after admission returns.
-            bool release_by_hook = false;
-            struct Release {
-                ConcurrencyLimiter& limiter;
-                const std::string& key;
-                const bool& release_by_hook;
-                ~Release() {
-                    if (!release_by_hook) {
-                        limiter.release(key);
-                    }
+    return [limiter = std::move(limiter)](CallContext& context,
+                                          const Next& next) -> Expected<Buffer> {
+        std::string key(context.service);
+        key.push_back('.');
+        key.append(context.method);
+        if (!limiter->acquire(key)) {
+            return ErrorCode::OVERLOADED;
+        }
+        // In a sync chain the slot returns however the next link exits, so a refusal
+        // further down cannot leak capacity and ratchet the limiter shut. In a deferred
+        // chain the slot is held until the call's completion hook runs, because an
+        // async or streaming handler is still working after admission returns.
+        bool release_by_hook = false;
+        struct Release {
+            ConcurrencyLimiter& limiter;
+            const std::string& key;
+            const bool& release_by_hook;
+            ~Release() {
+                if (!release_by_hook) {
+                    limiter.release(key);
                 }
-            } release{*limiter, key, release_by_hook};
-            if (context.deferred_completion()) {
-                context.on_complete(
-                    [limiter, key](const Expected<Buffer>&) { limiter->release(key); });
-                release_by_hook = true;
             }
-            return next();
-        };
+        } release{*limiter, key, release_by_hook};
+        if (context.deferred_completion()) {
+            context.on_complete([limiter, key](const Expected<Buffer>&) { limiter->release(key); });
+            release_by_hook = true;
+        }
+        return next();
+    };
 }
 
 }  // namespace tinyrpc::rpc

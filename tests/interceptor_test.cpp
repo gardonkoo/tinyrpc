@@ -176,12 +176,10 @@ TEST(InterceptorChainTest, CompletionHooksRunOnceAfterOutcome) {
         return next();
     });
     Scope throwing_scope;
-    EXPECT_THROW(
-        (void)throwing_chain.invoke(throwing_scope.context,
-                                    []() -> Expected<Buffer> {
-                                        throw std::runtime_error("tail boom");
-                                    }),
-        std::runtime_error);
+    EXPECT_THROW((void)throwing_chain.invoke(
+                     throwing_scope.context,
+                     []() -> Expected<Buffer> { throw std::runtime_error("tail boom"); }),
+                 std::runtime_error);
     EXPECT_EQ(exception_calls, 1);
     EXPECT_EQ(exception_outcome, ErrorCode::INTERNAL_ERROR);
 
@@ -197,8 +195,8 @@ TEST(InterceptorChainTest, CompletionHooksRunOnceAfterOutcome) {
         return next();
     });
     Scope deferred_scope;
-    const auto admission = deferred_chain.invoke_deferred(deferred_scope.context,
-                                                          [] { return answer("accepted"); });
+    const auto admission =
+        deferred_chain.invoke_deferred(deferred_scope.context, [] { return answer("accepted"); });
     ASSERT_TRUE(admission.has_value());
     EXPECT_EQ(deferred_calls, 0);
     auto hooks = deferred_scope.context.take_completion_hooks();
@@ -214,9 +212,7 @@ TEST(InterceptorChainTest, CompletionHookExceptionDoesNotChangeOutcome) {
     bool second_saw_value = false;
     InterceptorChain chain;
     chain.add([&](CallContext& context, const Next& next) {
-        context.on_complete([](const Expected<Buffer>&) {
-            throw std::runtime_error("hook boom");
-        });
+        context.on_complete([](const Expected<Buffer>&) { throw std::runtime_error("hook boom"); });
         context.on_complete([&](const Expected<Buffer>& outcome) {
             second_hook_ran = true;
             second_saw_value = outcome.has_value();
