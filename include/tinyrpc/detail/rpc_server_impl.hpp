@@ -370,8 +370,8 @@ namespace detail {
 // `on_exception` supplies the result (or terminal action) after the error is logged; it runs
 // both for std::exception and for unknown exceptions.
 template <typename Callable, typename OnError, typename OnException>
-auto except_guard(Callable&& callable, OnError&& on_error, OnException&& on_exception)
-    -> std::invoke_result_t<Callable> {
+auto except_guard(Callable&& callable, OnError&& on_error,
+                  OnException&& on_exception) -> std::invoke_result_t<Callable> {
     try {
         return std::forward<Callable>(callable)();
     } catch (const std::exception& error) {
@@ -441,12 +441,11 @@ public:
                 return handle_frame(connection, frame, *handle);
             },
             options_.connections);
-        handle->manager->set_close_hook(
-            [this, handle](std::uint64_t connection_id) {
-                drop_connection_streams(connection_id);
-                drop_connection_requests(handle->manager.get(), connection_id,
-                                         ErrorCode::CONNECTION_CLOSED);
-            });
+        handle->manager->set_close_hook([this, handle](std::uint64_t connection_id) {
+            drop_connection_streams(connection_id);
+            drop_connection_requests(handle->manager.get(), connection_id,
+                                     ErrorCode::CONNECTION_CLOSED);
+        });
     }
 
     // One reactor thread per endpoint; a single listener dispatches accepted
@@ -482,12 +481,11 @@ public:
                     return handle_frame(connection, frame, *handle);
                 },
                 options_.connections);
-            handle->manager->set_close_hook(
-                [this, handle](std::uint64_t connection_id) {
-                    drop_connection_streams(connection_id);
-                    drop_connection_requests(handle->manager.get(), connection_id,
-                                             ErrorCode::CONNECTION_CLOSED);
-                });
+            handle->manager->set_close_hook([this, handle](std::uint64_t connection_id) {
+                drop_connection_streams(connection_id);
+                drop_connection_requests(handle->manager.get(), connection_id,
+                                         ErrorCode::CONNECTION_CLOSED);
+            });
         }
     }
 
@@ -1671,8 +1669,7 @@ private:
     // A cancel names an id and nothing else, so it reaches both kinds of work the id can
     // belong to: a request running off the reactor, or a stream parked in a handler. The
     // unary table is consulted first because that call is the shorter lived of the two.
-    bool handle_cancel(Connection& connection, const codec::Frame& frame,
-                       Endpoint& endpoint) {
+    bool handle_cancel(Connection& connection, const codec::Frame& frame, Endpoint& endpoint) {
         if (cancel_inflight(endpoint.manager.get(), connection, frame.header.request_id)) {
             TINYRPC_LOG_DEBUG("connection id=%llu cancelled request id=%llu", connection.id(),
                               frame.header.request_id);
@@ -2100,14 +2097,12 @@ private:
                         (void)stream.finish();
                     },
                     [&](const char* what) {
-                        TINYRPC_LOG_ERROR("stream id=%llu %.*s.%.*s threw: %s%s",
-                                          state->request_id,
-                                          static_cast<int>(state->service.size()),
-                                          state->service.data(),
-                                          static_cast<int>(state->method.size()),
-                                          state->method.data(),
-                                          what != nullptr ? what : "unknown exception",
-                                          state->trace_fields.c_str());
+                        TINYRPC_LOG_ERROR(
+                            "stream id=%llu %.*s.%.*s threw: %s%s", state->request_id,
+                            static_cast<int>(state->service.size()), state->service.data(),
+                            static_cast<int>(state->method.size()), state->method.data(),
+                            what != nullptr ? what : "unknown exception",
+                            state->trace_fields.c_str());
                     },
                     [&]() { (void)stream.fail(ErrorCode::INTERNAL_ERROR); });
             }
@@ -2215,8 +2210,8 @@ private:
 
     // Runs on the owning reactor (close hook, reactor-side sweep). Retirement
     // settles synchronously; the connection is already gone or not pumping here.
-    void drop_connection_requests(const ConnectionManager* manager_key,
-                                  std::uint64_t connection_id, ErrorCode error) {
+    void drop_connection_requests(const ConnectionManager* manager_key, std::uint64_t connection_id,
+                                  ErrorCode error) {
         std::vector<std::shared_ptr<RequestContext::State>> retired;
         {
             std::lock_guard<std::mutex> lock(inflight_mutex_);
@@ -2296,10 +2291,10 @@ private:
                         if (state == nullptr) {
                             continue;
                         }
-                        auto batch = std::find_if(
-                            batches.begin(), batches.end(), [&](const Batch& candidate) {
-                                return candidate.reactor == state->reactor;
-                            });
+                        auto batch = std::find_if(batches.begin(), batches.end(),
+                                                  [&](const Batch& candidate) {
+                                                      return candidate.reactor == state->reactor;
+                                                  });
                         if (batch == batches.end()) {
                             batches.push_back(Batch{state->reactor, {}});
                             batch = batches.end() - 1;
@@ -2502,9 +2497,8 @@ private:
             // from the worker through reply(), where the completion hooks run.
             const Expected<Buffer> admitted = except_guard(
                 [&]() {
-                    return interceptors_.invoke_deferred(call, [&]() -> Expected<Buffer> {
-                        return Buffer{};
-                    });
+                    return interceptors_.invoke_deferred(
+                        call, [&]() -> Expected<Buffer> { return Buffer{}; });
                 },
                 [&](const char* what) {
                     TINYRPC_LOG_ERROR("request id=%llu %.*s.%.*s threw: %s%s",
@@ -2602,8 +2596,7 @@ private:
                 });
             },
             [&](const char* what) {
-                TINYRPC_LOG_ERROR("request id=%llu %.*s.%.*s threw: %s%s",
-                                  frame.header.request_id,
+                TINYRPC_LOG_ERROR("request id=%llu %.*s.%.*s threw: %s%s", frame.header.request_id,
                                   static_cast<int>(service_name.size()), service_name.data(),
                                   static_cast<int>(method_name.size()), method_name.data(),
                                   what != nullptr ? what : "unknown exception",
@@ -2690,9 +2683,9 @@ private:
                            request_id = state->request_id, service = state->service,
                            method = state->method, dispatched, timed, queue_micros, deadline_timer,
                            trace_fields, span, peer_features](Expected<Buffer>&& result) {
-            reactor->post([this, counters, manager, manager_key, connection_id, request_id,
-                           service, method, dispatched, timed, queue_micros, deadline_timer,
-                           trace_fields, span, peer_features, result = std::move(result)]() mutable {
+            reactor->post([this, counters, manager, manager_key, connection_id, request_id, service,
+                           method, dispatched, timed, queue_micros, deadline_timer, trace_fields,
+                           span, peer_features, result = std::move(result)]() mutable {
                 // The request is answering, so its deadline no longer applies.
                 cancel_async_timer(manager, deadline_timer);
                 complete_async(counters, manager, manager_key, connection_id, request_id, service,
@@ -2710,8 +2703,8 @@ private:
                                manager_key, reactor = endpoint.reactor, connection_id,
                                request_id = state->request_id, service = state->service,
                                method = state->method, dispatched, timed, queue_micros,
-                               deadline_timer, trace_fields, span, peer_features](
-                                  ErrorCode error, bool defer_window_release) {
+                               deadline_timer, trace_fields, span,
+                               peer_features](ErrorCode error, bool defer_window_release) {
             const std::shared_ptr<RequestContext::State> active = weak_state.lock();
             if (active == nullptr) {
                 return;
@@ -2799,19 +2792,16 @@ private:
                         std::chrono::duration_cast<std::chrono::microseconds>(picked - dispatched)
                             .count()),
                     std::memory_order_relaxed);
-                except_guard(
-                    [&]() { (*handler)(RequestContext(state), std::move(request)); },
-                    [&](const char* what) {
-                        TINYRPC_LOG_ERROR("request id=%llu %.*s.%.*s threw: %s%s",
-                                          state->request_id,
-                                          static_cast<int>(state->service.size()),
-                                          state->service.data(),
-                                          static_cast<int>(state->method.size()),
-                                          state->method.data(),
-                                          what != nullptr ? what : "unknown exception",
-                                          trace_fields.c_str());
-                    },
-                    [&]() { RequestContext(state).reply(ErrorCode::INTERNAL_ERROR); });
+                except_guard([&]() { (*handler)(RequestContext(state), std::move(request)); },
+                             [&](const char* what) {
+                                 TINYRPC_LOG_ERROR(
+                                     "request id=%llu %.*s.%.*s threw: %s%s", state->request_id,
+                                     static_cast<int>(state->service.size()), state->service.data(),
+                                     static_cast<int>(state->method.size()), state->method.data(),
+                                     what != nullptr ? what : "unknown exception",
+                                     trace_fields.c_str());
+                             },
+                             [&]() { RequestContext(state).reply(ErrorCode::INTERNAL_ERROR); });
             });
         if (!queued) {
             refuse_dispatch();
@@ -2907,8 +2897,7 @@ private:
         if (!send_frame && !defer_window_release) {
             // Silent retirement returns the connection's request-window slot here:
             // there is no response frame whose send path would do it.
-            if (const std::shared_ptr<ConnectionManager> owner = manager.lock();
-                owner != nullptr) {
+            if (const std::shared_ptr<ConnectionManager> owner = manager.lock(); owner != nullptr) {
                 owner->finish_request(connection_id);
             }
         }

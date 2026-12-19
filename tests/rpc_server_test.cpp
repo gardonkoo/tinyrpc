@@ -435,8 +435,9 @@ TEST_F(RpcServerAsyncTest, RejectedTaskCancelsDeadlineAndRepliesOverloadedOnce) 
                         "Blocker",
                         [started, release](RpcServer::RequestContext context, Buffer) {
                             started->store(true, std::memory_order_release);
-                            for (int attempt = 0; attempt < 10000 &&
-                                 !release->load(std::memory_order_acquire); ++attempt) {
+                            for (int attempt = 0;
+                                 attempt < 10000 && !release->load(std::memory_order_acquire);
+                                 ++attempt) {
                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             }
                             Buffer response;
@@ -487,8 +488,8 @@ TEST_F(RpcServerAsyncTest, RejectedTaskCancelsDeadlineAndRepliesOverloadedOnce) 
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ASSERT_TRUE(started->load(std::memory_order_acquire));
-    for (std::uint64_t request_id = kFirstRequestId + 1;
-         request_id < kFirstRequestId + kQueueSlots; ++request_id) {
+    for (std::uint64_t request_id = kFirstRequestId + 1; request_id < kFirstRequestId + kQueueSlots;
+         ++request_id) {
         Buffer queued;
         encode_request(request_id, queued);
         ASSERT_TRUE(send_request(first->get(), queued));
@@ -578,8 +579,7 @@ TEST_F(RpcServerAsyncTest, CancelRetiresAsyncRequestAndLateReplyIsSilent) {
     ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), request.data(), request.size(),
                                         tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
-    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire);
-         ++attempt) {
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ASSERT_TRUE(started->load(std::memory_order_acquire));
@@ -604,8 +604,7 @@ TEST_F(RpcServerAsyncTest, CancelRetiresAsyncRequestAndLateReplyIsSilent) {
         }
     }
     EXPECT_TRUE(retired);
-    for (int attempt = 0; attempt < 8000 && !finished->load(std::memory_order_acquire);
-         ++attempt) {
+    for (int attempt = 0; attempt < 8000 && !finished->load(std::memory_order_acquire); ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_TRUE(finished->load(std::memory_order_acquire));
@@ -636,8 +635,9 @@ TEST_F(RpcServerAsyncTest, ConnectionCloseRetiresAsyncRequestAndCancelsDeadline)
                         "Slow",
                         [started, release, finished](RpcServer::RequestContext context, Buffer) {
                             started->store(true, std::memory_order_release);
-                            for (int attempt = 0; attempt < 5000 &&
-                                 !release->load(std::memory_order_acquire); ++attempt) {
+                            for (int attempt = 0;
+                                 attempt < 5000 && !release->load(std::memory_order_acquire);
+                                 ++attempt) {
                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             }
                             context.reply(Buffer{});
@@ -652,8 +652,7 @@ TEST_F(RpcServerAsyncTest, ConnectionCloseRetiresAsyncRequestAndCancelsDeadline)
     ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), request.data(), request.size(),
                                         tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
-    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire);
-         ++attempt) {
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ASSERT_TRUE(started->load(std::memory_order_acquire));
@@ -677,8 +676,7 @@ TEST_F(RpcServerAsyncTest, ConnectionCloseRetiresAsyncRequestAndCancelsDeadline)
     EXPECT_EQ(server_->failure_count(), 1U);
 
     release->store(true, std::memory_order_release);
-    for (int attempt = 0; attempt < 5000 && !finished->load(std::memory_order_acquire);
-         ++attempt) {
+    for (int attempt = 0; attempt < 5000 && !finished->load(std::memory_order_acquire); ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_TRUE(finished->load(std::memory_order_acquire));
@@ -698,8 +696,9 @@ TEST_F(RpcServerAsyncTest, ShutdownCancelsArmedAsyncTimers) {
                         "Slow",
                         [started, release, finished](RpcServer::RequestContext context, Buffer) {
                             started->store(true, std::memory_order_release);
-                            for (int attempt = 0; attempt < 5000 &&
-                                 !release->load(std::memory_order_acquire); ++attempt) {
+                            for (int attempt = 0;
+                                 attempt < 5000 && !release->load(std::memory_order_acquire);
+                                 ++attempt) {
                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             }
                             context.reply(Buffer{});
@@ -714,8 +713,7 @@ TEST_F(RpcServerAsyncTest, ShutdownCancelsArmedAsyncTimers) {
     ASSERT_EQ(tinyrpc::test::send_bytes(peer->get(), request.data(), request.size(),
                                         tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(request.size()));
-    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire);
-         ++attempt) {
+    for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ASSERT_TRUE(started->load(std::memory_order_acquire));
@@ -732,8 +730,7 @@ TEST_F(RpcServerAsyncTest, ShutdownCancelsArmedAsyncTimers) {
     EXPECT_LE(tinyrpc::test::recv_bytes(peer->get(), extra, sizeof(extra), 0), 0);
 
     release->store(true, std::memory_order_release);
-    for (int attempt = 0; attempt < 5000 && !finished->load(std::memory_order_acquire);
-         ++attempt) {
+    for (int attempt = 0; attempt < 5000 && !finished->load(std::memory_order_acquire); ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_TRUE(finished->load(std::memory_order_acquire));
@@ -841,11 +838,10 @@ TEST_F(RpcServerAsyncTest, PropagatesHandlerErrors) {
 
 TEST_F(RpcServerAsyncTest, ThrowingAsyncHandlerRepliesInternalError) {
     ASSERT_TRUE(server_
-                    ->register_async_service(
-                        "Boom",
-                        [](RpcServer::RequestContext, Buffer) {
-                            throw std::runtime_error("async handler boom");
-                        })
+                    ->register_async_service("Boom",
+                                             [](RpcServer::RequestContext, Buffer) {
+                                                 throw std::runtime_error("async handler boom");
+                                             })
                     .has_value());
     run();
 
@@ -863,11 +859,9 @@ TEST_F(RpcServerAsyncTest, ThrowingAsyncHandlerRepliesInternalError) {
 }
 
 TEST_F(RpcServerAsyncTest, UnknownExceptionFromAsyncHandlerRepliesInternalError) {
-    ASSERT_TRUE(server_
-                    ->register_async_service(
-                        "Boom",
-                        [](RpcServer::RequestContext, Buffer) { throw 42; })
-                    .has_value());
+    ASSERT_TRUE(
+        server_->register_async_service("Boom", [](RpcServer::RequestContext, Buffer) { throw 42; })
+            .has_value());
     run();
 
     RpcChannel channel("127.0.0.1", server_->port(), 2000);
@@ -885,24 +879,22 @@ TEST_F(RpcServerAsyncTest, UnknownExceptionFromAsyncHandlerRepliesInternalError)
 TEST_F(RpcServerAsyncTest, AsyncHandlerReplyThenThrowSendsOneFrame) {
     const auto replied = std::make_shared<std::atomic<bool>>(false);
     ASSERT_TRUE(server_
-                    ->register_async_service(
-                        "After",
-                        [replied](RpcServer::RequestContext context, Buffer) {
-                            Buffer response;
-                            response.append(std::string_view("first"));
-                            context.reply(std::move(response));
-                            replied->store(true, std::memory_order_release);
-                            throw std::runtime_error("after reply");
-                        })
+                    ->register_async_service("After",
+                                             [replied](RpcServer::RequestContext context, Buffer) {
+                                                 Buffer response;
+                                                 response.append(std::string_view("first"));
+                                                 context.reply(std::move(response));
+                                                 replied->store(true, std::memory_order_release);
+                                                 throw std::runtime_error("after reply");
+                                             })
                     .has_value());
     ASSERT_TRUE(server_
-                    ->register_async_service(
-                        "Follow",
-                        [](RpcServer::RequestContext context, Buffer) {
-                            Buffer response;
-                            response.append(std::string_view("second"));
-                            context.reply(std::move(response));
-                        })
+                    ->register_async_service("Follow",
+                                             [](RpcServer::RequestContext context, Buffer) {
+                                                 Buffer response;
+                                                 response.append(std::string_view("second"));
+                                                 context.reply(std::move(response));
+                                             })
                     .has_value());
     run();
 
@@ -1101,10 +1093,8 @@ TEST_F(RpcServerAsyncTest, AuditRecordsRealTerminalOutcome) {
         }));
     RpcServer server(1, std::move(options));
     ASSERT_TRUE(server
-                    .register_async_service("Ok",
-                                            [](RpcServer::RequestContext context, Buffer) {
-                                                context.reply(Buffer{});
-                                            })
+                    .register_async_service("Ok", [](RpcServer::RequestContext context,
+                                                     Buffer) { context.reply(Buffer{}); })
                     .has_value());
     ASSERT_TRUE(server
                     .register_async_service("Fail",
@@ -1126,17 +1116,15 @@ TEST_F(RpcServerAsyncTest, AuditRecordsRealTerminalOutcome) {
                                                     Expected<Buffer>(ErrorCode::RPC_CANCELLED));
                                             })
                     .has_value());
-    ASSERT_TRUE(server
-                    .register_async_service("Slow",
-                                            [slow_finished](RpcServer::RequestContext context,
-                                                            Buffer) {
-                                                std::this_thread::sleep_for(
-                                                    std::chrono::milliseconds(150));
-                                                context.reply(Buffer{});
-                                                slow_finished->store(true,
-                                                                     std::memory_order_release);
-                                            })
-                    .has_value());
+    ASSERT_TRUE(
+        server
+            .register_async_service("Slow",
+                                    [slow_finished](RpcServer::RequestContext context, Buffer) {
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                                        context.reply(Buffer{});
+                                        slow_finished->store(true, std::memory_order_release);
+                                    })
+            .has_value());
     ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
     server.start_background();
 
@@ -1203,14 +1191,14 @@ TEST_F(RpcServerAsyncTest, OuterInterceptorThrowAfterNextSendsOneReply) {
     auto handled = std::make_shared<std::atomic<int>>(0);
     RpcServer::Options options;
     options.worker_count = 1;
-    options.interceptors.add([](tinyrpc::rpc::CallContext& context,
-                                const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
-        Expected<Buffer> outcome = next();
-        if (context.method == "After") {
-            throw std::runtime_error("outer async interceptor after next");
-        }
-        return outcome;
-    });
+    options.interceptors.add(
+        [](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+            Expected<Buffer> outcome = next();
+            if (context.method == "After") {
+                throw std::runtime_error("outer async interceptor after next");
+            }
+            return outcome;
+        });
     options.interceptors.add(
         tinyrpc::rpc::make_audit_interceptor([capture](const tinyrpc::rpc::AuditRecord& record) {
             std::lock_guard<std::mutex> lock(capture->mutex);
@@ -1218,15 +1206,14 @@ TEST_F(RpcServerAsyncTest, OuterInterceptorThrowAfterNextSendsOneReply) {
         }));
     RpcServer server(reactor, std::move(options));
     ASSERT_TRUE(server
-                    .register_async_service(
-                        "Echo",
-                        [handled](RpcServer::RequestContext context, Buffer) {
-                            handled->fetch_add(1, std::memory_order_relaxed);
-                            Buffer response;
-                            response.append(std::string_view("ok:"));
-                            response.append(context.method());
-                            context.reply(std::move(response));
-                        })
+                    .register_async_service("Echo",
+                                            [handled](RpcServer::RequestContext context, Buffer) {
+                                                handled->fetch_add(1, std::memory_order_relaxed);
+                                                Buffer response;
+                                                response.append(std::string_view("ok:"));
+                                                response.append(context.method());
+                                                context.reply(std::move(response));
+                                            })
                     .has_value());
     ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
     std::thread loop([&reactor] { (void)reactor.run(); });
@@ -1290,8 +1277,7 @@ TEST_F(RpcServerAsyncTest, LimitLinkHoldsSlotUntilAsyncCallFinishes) {
     request.append(std::string_view("ping"));
     RpcChannel first_channel("127.0.0.1", server.port(), 3000);
     Expected<Buffer> first_result = ErrorCode::INTERNAL_ERROR;
-    std::thread caller(
-        [&] { first_result = first_channel.call("Held", "Work", request.view()); });
+    std::thread caller([&] { first_result = first_channel.call("Held", "Work", request.view()); });
 
     for (int attempt = 0; attempt < 5000 && !started->load(std::memory_order_acquire); ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1311,8 +1297,7 @@ TEST_F(RpcServerAsyncTest, LimitLinkHoldsSlotUntilAsyncCallFinishes) {
 
     release->store(true, std::memory_order_release);
     caller.join();
-    ASSERT_TRUE(first_result.has_value())
-        << std::string(tinyrpc::to_string(first_result.error()));
+    ASSERT_TRUE(first_result.has_value()) << std::string(tinyrpc::to_string(first_result.error()));
     EXPECT_EQ(first_result.value().to_string(), "done");
     EXPECT_EQ(limiter->in_flight("Held.Work"), 0U);
 
@@ -1341,21 +1326,20 @@ TEST_F(RpcServerAsyncTest, LimitLinkReleasesSlotOnThrowDeadlineAndCancel) {
     options.interceptors.add(tinyrpc::rpc::make_limit_interceptor(limiter));
     RpcServer server(reactor, std::move(options));
     ASSERT_TRUE(server
-                    .register_async_service(
-                        "Throw",
-                        [](RpcServer::RequestContext, Buffer) {
-                            throw std::runtime_error("async limit throw");
-                        })
+                    .register_async_service("Throw",
+                                            [](RpcServer::RequestContext, Buffer) {
+                                                throw std::runtime_error("async limit throw");
+                                            })
                     .has_value());
-    ASSERT_TRUE(server
-                    .register_async_service(
-                        "Slow",
-                        [slow_finished](RpcServer::RequestContext context, Buffer) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                            context.reply(Buffer{});
-                            slow_finished->store(true, std::memory_order_release);
-                        })
-                    .has_value());
+    ASSERT_TRUE(
+        server
+            .register_async_service("Slow",
+                                    [slow_finished](RpcServer::RequestContext context, Buffer) {
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                                        context.reply(Buffer{});
+                                        slow_finished->store(true, std::memory_order_release);
+                                    })
+            .has_value());
     ASSERT_TRUE(server
                     .register_async_service(
                         "Cancel",
@@ -1412,8 +1396,8 @@ TEST_F(RpcServerAsyncTest, LimitLinkReleasesSlotOnThrowDeadlineAndCancel) {
     ASSERT_EQ(tinyrpc::test::send_bytes(cancel_peer->get(), cancel_request.data(),
                                         cancel_request.size(), tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(cancel_request.size()));
-    for (int attempt = 0;
-         attempt < 5000 && !cancel_started->load(std::memory_order_acquire); ++attempt) {
+    for (int attempt = 0; attempt < 5000 && !cancel_started->load(std::memory_order_acquire);
+         ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ASSERT_TRUE(cancel_started->load(std::memory_order_acquire));
@@ -1424,13 +1408,13 @@ TEST_F(RpcServerAsyncTest, LimitLinkReleasesSlotOnThrowDeadlineAndCancel) {
     cancel_header.request_id = 503;
     Buffer cancel;
     ASSERT_TRUE(tinyrpc::codec::encode_frame(cancel_header, BufferView{}, BufferView{},
-                                              BufferView{}, cancel)
+                                             BufferView{}, cancel)
                     .has_value());
     ASSERT_EQ(tinyrpc::test::send_bytes(cancel_peer->get(), cancel.data(), cancel.size(),
                                         tinyrpc::SEND_NO_SIGNAL_FLAGS),
               static_cast<ssize_t>(cancel.size()));
-    for (int attempt = 0;
-         attempt < 8000 && !cancel_finished->load(std::memory_order_acquire); ++attempt) {
+    for (int attempt = 0; attempt < 8000 && !cancel_finished->load(std::memory_order_acquire);
+         ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_TRUE(cancel_finished->load(std::memory_order_acquire));
@@ -2725,14 +2709,13 @@ TEST(RpcServerInterceptorTest, AuditRecordsAdmissionRefusalOnce) {
 
     RpcServer server(reactor, std::move(options));
     ASSERT_TRUE(server
-                    .register_async_service(
-                        "Echo",
-                        [handled](RpcServer::RequestContext context, Buffer) {
-                            handled->fetch_add(1, std::memory_order_relaxed);
-                            Buffer response;
-                            response.append(std::string_view("ok"));
-                            context.reply(std::move(response));
-                        })
+                    .register_async_service("Echo",
+                                            [handled](RpcServer::RequestContext context, Buffer) {
+                                                handled->fetch_add(1, std::memory_order_relaxed);
+                                                Buffer response;
+                                                response.append(std::string_view("ok"));
+                                                context.reply(std::move(response));
+                                            })
                     .has_value());
     ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
     std::thread loop([&reactor] { (void)reactor.run(); });
@@ -2913,13 +2896,13 @@ TEST(RpcServerInterceptorTest, ThrowingSyncInterceptorBeforeNextRepliesInternalE
     ASSERT_TRUE(reactor.open().has_value());
 
     RpcServer::Options options;
-    options.interceptors.add([](tinyrpc::rpc::CallContext& context,
-                                const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
-        if (context.method == "Boom") {
-            throw std::runtime_error("interceptor before next");
-        }
-        return next();
-    });
+    options.interceptors.add(
+        [](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+            if (context.method == "Boom") {
+                throw std::runtime_error("interceptor before next");
+            }
+            return next();
+        });
 
     RpcServer server(reactor, std::move(options));
     serve_echo(server);
@@ -2951,14 +2934,14 @@ TEST(RpcServerInterceptorTest, ThrowingSyncInterceptorAfterNextRepliesInternalEr
     ASSERT_TRUE(reactor.open().has_value());
 
     RpcServer::Options options;
-    options.interceptors.add([](tinyrpc::rpc::CallContext& context,
-                                const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
-        Expected<Buffer> outcome = next();
-        if (context.method == "After") {
-            throw std::runtime_error("interceptor after next");
-        }
-        return outcome;
-    });
+    options.interceptors.add(
+        [](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) -> Expected<Buffer> {
+            Expected<Buffer> outcome = next();
+            if (context.method == "After") {
+                throw std::runtime_error("interceptor after next");
+            }
+            return outcome;
+        });
 
     RpcServer server(reactor, std::move(options));
     ASSERT_TRUE(server
@@ -3002,13 +2985,13 @@ TEST(RpcServerFacadeTest, ThrowingInvokeUnaryReturnsInternalError) {
                                           throw std::runtime_error("invoke unary boom");
                                       })
                     .has_value());
-    ASSERT_TRUE(server
-                    .register_in_place_service("Encode",
-                                               [](std::string_view, BufferView, Buffer&)
-                                                   -> Expected<void> {
-                                                   throw std::runtime_error("invoke in place boom");
-                                               })
-                    .has_value());
+    ASSERT_TRUE(
+        server
+            .register_in_place_service("Encode",
+                                       [](std::string_view, BufferView, Buffer&) -> Expected<void> {
+                                           throw std::runtime_error("invoke in place boom");
+                                       })
+            .has_value());
     Buffer request;
     request.append(std::string_view("ping"));
 
@@ -3031,12 +3014,11 @@ TEST(RpcServerFacadeTest, ThrowingInvokeUnaryInterceptorReturnsInternalError) {
             throw std::runtime_error("invoke interceptor boom");
         });
     RpcServer server(reactor, std::move(options));
-    ASSERT_TRUE(server
-                    .register_service("Boom",
-                                      [](std::string_view, BufferView) -> Expected<Buffer> {
-                                          return Buffer{};
-                                      })
-                    .has_value());
+    ASSERT_TRUE(
+        server
+            .register_service(
+                "Boom", [](std::string_view, BufferView) -> Expected<Buffer> { return Buffer{}; })
+            .has_value());
     Buffer request;
     const Expected<Buffer> failed = server.invoke_unary("Boom", "Boom", request.view());
     ASSERT_FALSE(failed.has_value());
