@@ -15,7 +15,56 @@
 
 namespace tinyrpc::http {
 
-enum class HttpMethod { GET, POST };
+// The method is the token on the wire, kept verbatim: RFC 9110 section 9.1
+// method names are case-sensitive and an endpoint may define its own. The nine
+// standard methods are constants; `known()` only answers whether the token is
+// one of them, which is what separates a 405 from a 501.
+struct HttpMethod {
+    std::string_view token;
+
+    constexpr HttpMethod() noexcept = default;
+    constexpr HttpMethod(std::string_view value) noexcept : token(value) {}
+
+    // Declared here, defined below the class: a static data member cannot be
+    // defined with its own yet-incomplete type.
+    static const HttpMethod GET;
+    static const HttpMethod HEAD;
+    static const HttpMethod POST;
+    static const HttpMethod PUT;
+    static const HttpMethod PATCH;
+    // Windows headers define `DELETE` as an access-rights constant, so the member
+    // carries the three-letter spelling while the wire token stays `DELETE`.
+    static const HttpMethod DEL;
+    static const HttpMethod OPTIONS;
+    static const HttpMethod TRACE;
+    static const HttpMethod CONNECT;
+
+    constexpr bool empty() const noexcept { return token.empty(); }
+
+    constexpr bool known() const noexcept {
+        return token == "GET" || token == "HEAD" || token == "POST" || token == "PUT" ||
+               token == "PATCH" || token == "DELETE" || token == "OPTIONS" || token == "TRACE" ||
+               token == "CONNECT";
+    }
+};
+
+constexpr bool operator==(HttpMethod left, HttpMethod right) noexcept {
+    return left.token == right.token;
+}
+
+constexpr bool operator!=(HttpMethod left, HttpMethod right) noexcept {
+    return !(left == right);
+}
+
+inline constexpr HttpMethod HttpMethod::GET{"GET"};
+inline constexpr HttpMethod HttpMethod::HEAD{"HEAD"};
+inline constexpr HttpMethod HttpMethod::POST{"POST"};
+inline constexpr HttpMethod HttpMethod::PUT{"PUT"};
+inline constexpr HttpMethod HttpMethod::PATCH{"PATCH"};
+inline constexpr HttpMethod HttpMethod::DEL{"DELETE"};
+inline constexpr HttpMethod HttpMethod::OPTIONS{"OPTIONS"};
+inline constexpr HttpMethod HttpMethod::TRACE{"TRACE"};
+inline constexpr HttpMethod HttpMethod::CONNECT{"CONNECT"};
 
 struct HttpRequest {
     HttpMethod method = HttpMethod::GET;
@@ -175,13 +224,12 @@ inline Expected<HttpRequest> parse_http_request(BufferView input) {
 
     HttpRequest request;
     const std::string_view method = request_line.substr(0, first_space);
-    if (method == "GET") {
-        request.method = HttpMethod::GET;
-    } else if (method == "POST") {
-        request.method = HttpMethod::POST;
-    } else {
-        return ErrorCode::HTTP_METHOD_NOT_ALLOWED;
+    if (method.empty()) {
+        return ErrorCode::HTTP_MALFORMED_REQUEST;
     }
+    // Carried verbatim: the route table, not this parser, decides whether the
+    // method is allowed, so an extension token survives to the dispatcher.
+    request.method = HttpMethod(method);
 
     request.target.assign(request_line.substr(first_space + 1, second_space - first_space - 1));
     if (request.target.empty() || request.target[0] != '/') {

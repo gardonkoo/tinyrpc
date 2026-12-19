@@ -82,6 +82,7 @@ add_executable(tinyrpc_tests
     accept_dispatcher_test.cpp
     http_test.cpp
     http_message_test.cpp
+    http_method_test.cpp
     http_client_test.cpp
     admin_server_config_test.cpp
     admin_server_lifecycle_test.cpp

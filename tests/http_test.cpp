@@ -67,9 +67,12 @@ TEST(HttpMessageTest, ReportsTruncatedPrefixes) {
 }
 
 TEST(HttpMessageTest, RejectsUnsupportedShapes) {
-    const std::string put = "PUT /x HTTP/1.1\r\n\r\n";
-    EXPECT_EQ(parse_http_request(BufferView{std::string_view(put)}).error(),
-              ErrorCode::HTTP_METHOD_NOT_ALLOWED);
+    // An empty method is malformed. Whether a known method has a route is the
+    // dispatcher's decision, not the parser's: the token model keeps the parser
+    // out of the 405/501 call (#113).
+    const std::string empty_method = " /x HTTP/1.1\r\n\r\n";
+    EXPECT_EQ(parse_http_request(BufferView{std::string_view(empty_method)}).error(),
+              ErrorCode::HTTP_MALFORMED_REQUEST);
 
     const std::string chunked = "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
     EXPECT_EQ(parse_http_request(BufferView{std::string_view(chunked)}).error(),

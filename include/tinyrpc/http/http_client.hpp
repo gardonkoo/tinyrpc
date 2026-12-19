@@ -108,12 +108,12 @@ inline ErrorCode classify_connect_errno(int err) noexcept {
 // drives the record layer underneath; the parser above never sees a difference. All
 // failures travel through `Expected<T, ErrorCode>`, the client never throws.
 //
-// Supported request shapes: GET and POST with a body (Content-Length written
-// automatically), caller supplied headers that may override the default
-// Host / User-Agent / Connection entries. Supported response shapes: status
-// line + headers + a Content-Length or chunked framed body. HTTP/1.1 upgrades
-// (101 Switching Protocols) are rejected with HTTP_PROTOCOL_UNSUPPORTED instead
-// of being silently truncated.
+// Supported request shapes: any method token with an optional Content-Length
+// body; `get` and `post` are conveniences over the same path. Caller supplied
+// headers may override the default Host / User-Agent / Connection entries.
+// Supported response shapes: status line + headers + a Content-Length or
+// chunked framed body. HTTP/1.1 upgrades (101 Switching Protocols) are rejected
+// with HTTP_PROTOCOL_UNSUPPORTED instead of being silently truncated.
 class HttpClient {
 public:
     using Clock = std::chrono::steady_clock;
@@ -151,15 +151,16 @@ public:
         return request(HttpMethod::POST, target, body, content_type);
     }
 
-    // Generic request entry point. `body` is ignored for GET; `content_type`
-    // only applies when a non-empty body is sent.
+    // Generic request entry point. `body` is sent as-is when non-empty; no
+    // method has its body stripped here. `content_type` only applies when a
+    // body is sent.
     Expected<HttpResponseMessage> request(HttpMethod method, std::string_view target,
                                           std::string_view body = {},
                                           std::string_view content_type = {}) {
         if (target.empty() || target[0] != '/') {
             return ErrorCode::INVALID_ARGUMENT;
         }
-        if (method != HttpMethod::GET && method != HttpMethod::POST) {
+        if (method.empty()) {
             return ErrorCode::INVALID_ARGUMENT;
         }
 
@@ -402,7 +403,8 @@ private:
                               std::string_view content_type) const {
         std::string output;
         output.reserve(128 + body.size());
-        output += method == HttpMethod::GET ? "GET " : "POST ";
+        output += method.token;
+        output += ' ';
         output += target;
         output += " HTTP/1.1\r\n";
 

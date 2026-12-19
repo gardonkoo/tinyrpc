@@ -527,14 +527,9 @@ void run_grpc_case(const FixtureCase& item) {
 
 std::string serialize_http_request(const tinyrpc::http::HttpRequest& request) {
     std::string output = "ok;method=";
-    switch (request.method) {
-        case tinyrpc::http::HttpMethod::GET:
-            output += "GET";
-            break;
-        case tinyrpc::http::HttpMethod::POST:
-            output += "POST";
-            break;
-    }
+    // The token is what the parser preserved. A switch over a method enum would
+    // fold every extension method onto whichever branch it fell into.
+    output += std::string(request.method.token);
     output += ";target=" + request.target;
     output += ";minor=" + std::to_string(request.minor_version);
     output += ";keep_alive=" + std::string(request.keep_alive() ? "1" : "0");

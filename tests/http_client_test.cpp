@@ -681,6 +681,12 @@ protected:
             response.body = "ok";
             return response;
         });
+        server_.route(HttpMethod::POST, "/ok", [](const tinyrpc::http::HttpRequest&) {
+            HttpResponse response;
+            response.status = 200;
+            response.body = "post";
+            return response;
+        });
         ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }
@@ -708,9 +714,16 @@ TEST_F(HttpServerProtocolTest, AnswersRequestsWithTheRoutedBody) {
     EXPECT_NE(response.find("\r\n\r\nok"), std::string::npos);
 }
 
-TEST_F(HttpServerProtocolTest, RejectsUnsupportedMethodsWith405) {
-    const std::string response = exchange("PUT /ok HTTP/1.0\r\n\r\n");
-    EXPECT_NE(response.find("405"), std::string::npos);
+TEST_F(HttpServerProtocolTest, RoutesOnTheMethodTokenNotOnThePostFallback) {
+    // Before the token model every non-GET method shared the "POST " route key, so a
+    // PUT reached the POST handler by accident. It now has a key of its own and misses.
+    // Answering 405 with an Allow header lands with #113.
+    const std::string put_response = exchange("PUT /ok HTTP/1.0\r\n\r\n");
+    EXPECT_NE(put_response.find("404"), std::string::npos);
+    EXPECT_EQ(put_response.find("\r\n\r\npost"), std::string::npos);
+
+    const std::string post_response = exchange("POST /ok HTTP/1.0\r\n\r\n");
+    EXPECT_NE(post_response.find("\r\n\r\npost"), std::string::npos);
 }
 
 TEST_F(HttpServerProtocolTest, RejectsOversizedBodiesWith413) {

@@ -70,7 +70,7 @@ TEST(HttpMessageTest, ReportsWhyItCannotParseARequest) {
         {"GET " + long_line + " HTTP/1.1\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET /\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
-        {"PUT / HTTP/1.1\r\n\r\n", ErrorCode::HTTP_METHOD_NOT_ALLOWED},
+        {" / HTTP/1.1\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET items HTTP/1.1\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET / HTTP/2.0\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET / HTTP/1.2\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},

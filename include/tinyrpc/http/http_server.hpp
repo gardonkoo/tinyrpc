@@ -31,10 +31,11 @@
 
 namespace tinyrpc::http {
 
-// Minimal HTTP/1.x server for the admin interface: GET / POST only, no inbound
-// chunked request bodies. Requests are parsed incrementally and bounded by the
-// HTTP_MAX_* limits, so an oversized or malformed request gets a 4xx and the
-// connection is dropped.
+// Minimal HTTP/1.x server for the admin interface: routes on the method token
+// (the admin plane registers GET and POST only), no inbound chunked request
+// bodies. Requests are parsed incrementally and bounded by the HTTP_MAX_*
+// limits, so an oversized or malformed request gets a 4xx and the connection is
+// dropped.
 //
 // Bytes travel through a Transport, not a raw descriptor: `Options::transport_factory`
 // installs a record layer (a TLS context supplies one via
@@ -510,7 +511,8 @@ private:
     };
 
     static std::string key(HttpMethod method, std::string_view path) {
-        std::string key = method == HttpMethod::GET ? "GET " : "POST ";
+        std::string key(method.token);
+        key.push_back(' ');
         key.append(path);
         return key;
     }
