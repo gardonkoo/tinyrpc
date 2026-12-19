@@ -16,6 +16,7 @@ namespace {
 using tinyrpc::ErrorCode;
 using tinyrpc::http::HttpRequest;
 using tinyrpc::http::HttpResponse;
+using tinyrpc::http::HttpTargetForm;
 using tinyrpc::http::parse_http_request;
 using tinyrpc::http::trim;
 
@@ -51,6 +52,43 @@ TEST(HttpMessageTest, KeepsTheConnectionWhenThePeerAsks) {
     const auto defaulted = parse("GET / HTTP/1.0\r\n\r\n");
     ASSERT_TRUE(defaulted.has_value());
     EXPECT_FALSE(defaulted->keep_alive());
+}
+
+TEST(HttpMessageTest, ClassifiesTheRequestTarget) {
+    const auto origin = parse("GET /items?id=7 HTTP/1.1\r\n\r\n");
+    ASSERT_TRUE(origin.has_value());
+    EXPECT_EQ(origin->target_form, HttpTargetForm::ORIGIN_FORM);
+    EXPECT_EQ(origin->path, "/items");
+    EXPECT_EQ(origin->query, "id=7");
+    EXPECT_TRUE(origin->authority.empty());
+
+    const auto absolute = parse("GET http://example.com:8080/a?b=1 HTTP/1.1\r\n\r\n");
+    ASSERT_TRUE(absolute.has_value());
+    EXPECT_EQ(absolute->target_form, HttpTargetForm::ABSOLUTE_FORM);
+    EXPECT_EQ(absolute->authority, "example.com:8080");
+    EXPECT_EQ(absolute->path, "/a");
+    EXPECT_EQ(absolute->query, "b=1");
+
+    // An absolute target with no path means `/`, and https is spelled as one prefix.
+    const auto bare = parse("GET https://example.com HTTP/1.1\r\n\r\n");
+    ASSERT_TRUE(bare.has_value());
+    EXPECT_EQ(bare->target_form, HttpTargetForm::ABSOLUTE_FORM);
+    EXPECT_EQ(bare->authority, "example.com");
+    EXPECT_EQ(bare->path, "/");
+
+    const auto authority = parse("CONNECT example.com:443 HTTP/1.1\r\n\r\n");
+    ASSERT_TRUE(authority.has_value());
+    EXPECT_EQ(authority->target_form, HttpTargetForm::AUTHORITY_FORM);
+    EXPECT_EQ(authority->authority, "example.com:443");
+    EXPECT_TRUE(authority->path.empty());
+
+    const auto asterisk = parse("OPTIONS * HTTP/1.1\r\n\r\n");
+    ASSERT_TRUE(asterisk.has_value());
+    EXPECT_EQ(asterisk->target_form, HttpTargetForm::ASTERISK_FORM);
+    EXPECT_EQ(asterisk->path, "*");
+
+    // A bare word fits none of the four forms.
+    EXPECT_EQ(parse("GET metrics HTTP/1.1\r\n\r\n").error(), ErrorCode::HTTP_MALFORMED_REQUEST);
 }
 
 TEST(HttpMessageTest, HonoursAConfiguredLimitSet) {

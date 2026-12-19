@@ -128,6 +128,12 @@ protected:
                 return response;
             });
         }
+        // Registered on the asterisk-form target: `OPTIONS *` is not a path lookup.
+        server_.route(HttpMethod::OPTIONS, "*", [](const HttpRequest&) {
+            HttpResponse response;
+            response.body = "asterisk";
+            return response;
+        });
         server_.route(HttpMethod::HEAD, "/echo-head", [](const HttpRequest&) {
             HttpResponse response;
             response.status = 200;
@@ -193,6 +199,16 @@ TEST_F(HttpClientHttpServerTest, CoversEveryStandardMethod) {
     const auto options_response = client.options("/echo");
     ASSERT_TRUE(options_response.has_value()) << tinyrpc::to_string(options_response.error());
     EXPECT_EQ(options_response->body, "OPTIONS:0");
+}
+
+// The asterisk-form reaches a route registered on `*`, which is what makes the client's
+// OPTIONS * usable against a server rather than just spellable.
+TEST_F(HttpClientHttpServerTest, ReachesAnAsteriskRoute) {
+    HttpClient client("127.0.0.1", server_.port());
+    const auto response = client.options("*");
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(response->status, 200);
+    EXPECT_EQ(response->body, "asterisk");
 }
 
 // Two requests, one dial: that is what keep-alive buys, and the counter is how a test
@@ -555,10 +571,12 @@ TEST(HttpConnectErrnoTest, ClassifiesEveryConnectErrno) {
 #endif
 }
 
-TEST(HttpClientEdgeTest, RejectsTargetsThatAreNotAbsolute) {
+TEST(HttpClientEdgeTest, RejectsTargetsThatFitNoForm) {
     HttpClient client("127.0.0.1", 1);
     EXPECT_EQ(client.get("metrics").error(), ErrorCode::INVALID_ARGUMENT);
     EXPECT_EQ(client.get("").error(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(client.get("example.com").error(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(client.get("http://").error(), ErrorCode::INVALID_ARGUMENT);
 }
 
 TEST(HttpClientEdgeTest, RejectsAResponseHeadAboveTheConfiguredLimit) {

@@ -186,9 +186,10 @@ public:
     Expected<HttpResponseMessage> request(HttpMethod method, std::string_view target,
                                           std::string_view body = {},
                                           std::string_view content_type = {}) {
-        // Origin-form is the normal shape. The asterisk-form is the one target that
-        // is not a path, and only OPTIONS uses it (`OPTIONS *`).
-        if (target.empty() || (target[0] != '/' && target != "*")) {
+        // The same classification the server parses with, so a target this client
+        // sends is one the server would accept: origin, absolute, authority or asterisk.
+        HttpRequest probe;
+        if (!classify_http_target(target, probe)) {
             return ErrorCode::INVALID_ARGUMENT;
         }
         if (method.empty()) {

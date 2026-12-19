@@ -69,6 +69,16 @@ inline constexpr HttpMethod HttpMethod::CONNECT{"CONNECT"};
 // The bounds a peer is allowed to push against. The defaults are the compile time
 // constants, so an existing caller keeps today's behaviour; a deployment that wants a
 // different trade-off between memory and message size passes its own set.
+// The four shapes a request target takes, as RFC 9112 section 3.2 names them. The
+// `_FORM` suffix keeps these enumerators away from the `ABSOLUTE` macro that
+// `<wingdi.h>` defines, which would rewrite the name before the compiler saw it.
+enum class HttpTargetForm {
+    ORIGIN_FORM,     // `/path?query`
+    ABSOLUTE_FORM,   // `http://host[:port]/path?query`
+    AUTHORITY_FORM,  // `host:port`, for CONNECT
+    ASTERISK_FORM,   // `*`, for OPTIONS
+};
+
 struct HttpLimits {
     std::size_t max_request_line_length = HTTP_MAX_REQUEST_LINE_LENGTH;
     std::size_t max_header_size = HTTP_MAX_HEADER_SIZE;
@@ -79,6 +89,10 @@ struct HttpLimits {
 struct HttpRequest {
     HttpMethod method = HttpMethod::GET;
     std::string target;
+    // Which form the target took, and the pieces recovered from it. `authority` is set
+    // only for absolute-form and authority-form; `path` is `*` for asterisk-form.
+    HttpTargetForm target_form = HttpTargetForm::ORIGIN_FORM;
+    std::string authority;
     std::string path;
     std::string query;
     int minor_version = 0;
@@ -187,6 +201,72 @@ struct HttpResponse {
     }
 };
 
+// Splits a request target into the four forms above. Returns false when the bytes fit
+// none of them; the caller turns that into a malformed request. Which methods may use
+// which form is the dispatcher's business, so this only recovers the pieces.
+inline bool classify_http_target(std::string_view target, HttpRequest& request) {
+    if (target.empty()) {
+        return false;
+    }
+    if (target == "*") {
+        request.target_form = HttpTargetForm::ASTERISK_FORM;
+        request.path = "*";
+        return true;
+    }
+    if (target[0] == '/') {
+        request.target_form = HttpTargetForm::ORIGIN_FORM;
+        const std::size_t query_start = target.find('?');
+        if (query_start == std::string_view::npos) {
+            request.path.assign(target);
+        } else {
+            request.path.assign(target.substr(0, query_start));
+            request.query.assign(target.substr(query_start + 1));
+        }
+        return true;
+    }
+
+    constexpr std::string_view HTTP_SCHEME = "http://";
+    constexpr std::string_view HTTPS_SCHEME = "https://";
+    std::string_view rest;
+    if (target.size() > HTTP_SCHEME.size() && target.substr(0, HTTP_SCHEME.size()) == HTTP_SCHEME) {
+        rest = target.substr(HTTP_SCHEME.size());
+    } else if (target.size() > HTTPS_SCHEME.size() &&
+               target.substr(0, HTTPS_SCHEME.size()) == HTTPS_SCHEME) {
+        rest = target.substr(HTTPS_SCHEME.size());
+    }
+    if (!rest.empty()) {
+        // Absolute-form: what a proxy receives, so the authority rides along and an
+        // empty path means `/`.
+        request.target_form = HttpTargetForm::ABSOLUTE_FORM;
+        const std::size_t path_start = rest.find('/');
+        if (path_start == std::string_view::npos) {
+            request.authority.assign(rest);
+            request.path = "/";
+        } else {
+            request.authority.assign(rest.substr(0, path_start));
+            const std::string_view path_and_query = rest.substr(path_start);
+            const std::size_t query_start = path_and_query.find('?');
+            if (query_start == std::string_view::npos) {
+                request.path.assign(path_and_query);
+            } else {
+                request.path.assign(path_and_query.substr(0, query_start));
+                request.query.assign(path_and_query.substr(query_start + 1));
+            }
+        }
+        return !request.authority.empty();
+    }
+
+    // Authority-form: `host:port` and nothing else. Without the colon this is a bare
+    // word, which is no form at all.
+    if (target.find(':') != std::string_view::npos &&
+        target.find_first_of("/?") == std::string_view::npos) {
+        request.target_form = HttpTargetForm::AUTHORITY_FORM;
+        request.authority.assign(target);
+        return true;
+    }
+    return false;
+}
+
 inline std::string_view trim(std::string_view text) {
     std::size_t begin = 0;
     while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t')) {
@@ -243,15 +323,8 @@ inline Expected<HttpRequest> parse_http_request(BufferView input,
     request.method = HttpMethod(method);
 
     request.target.assign(request_line.substr(first_space + 1, second_space - first_space - 1));
-    if (request.target.empty() || request.target[0] != '/') {
+    if (!classify_http_target(request.target, request)) {
         return ErrorCode::HTTP_MALFORMED_REQUEST;
-    }
-    const std::size_t query_start = request.target.find('?');
-    if (query_start == std::string::npos) {
-        request.path = request.target;
-    } else {
-        request.path = request.target.substr(0, query_start);
-        request.query = request.target.substr(query_start + 1);
     }
 
     const std::string_view version = request_line.substr(second_space + 1);
