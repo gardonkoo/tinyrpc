@@ -265,6 +265,8 @@ TEST(HttpMessageTest, ReportsWhyItCannotParseARequest) {
         {"GET items HTTP/1.1\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET / HTTP/2.0\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET / HTTP/1.2\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET / HTTP/1.1x\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        {"GET / http/1.1\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
         {many_headers, ErrorCode::HTTP_TOO_MANY_HEADERS},
         {"GET / HTTP/1.1\r\nNoColon\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET / HTTP/1.1\r\n: empty-name\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},

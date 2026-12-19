@@ -202,6 +202,23 @@ public:
         if (!classify_http_target(target, probe)) {
             return ErrorCode::INVALID_ARGUMENT;
         }
+        // Custom headers are written as given, so they are held to the grammar the
+        // response parser already enforces. A caller-supplied Content-Length has to agree
+        // with the bytes this call carries: a second source of the same number can only
+        // disagree, and an agreeing one is written once. A caller-supplied
+        // Transfer-Encoding has no meaning here, because framing follows the body argument.
+        for (const auto& [name, value] : custom_headers_) {
+            if (!is_http_token(name) || !is_http_field_value(value)) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (HttpRequest::equals_ignore_case(name, "transfer-encoding")) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (HttpRequest::equals_ignore_case(name, "content-length") &&
+                !length_header_matches(value, body)) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+        }
         if (!options_.follow_redirects) {
             return send_once(method, target, body, content_type);
         }
@@ -219,6 +236,24 @@ public:
     std::uint64_t reused_request_count() const noexcept { return reused_requests_; }
 
 private:
+    // Whether a caller-written Content-Length names exactly the bytes this call carries.
+    static bool length_header_matches(std::string_view value, std::string_view body) noexcept {
+        if (value.empty()) {
+            return false;
+        }
+        std::size_t parsed = 0;
+        for (const char character : value) {
+            if (character < '0' || character > '9') {
+                return false;
+            }
+            parsed = parsed * 10 + static_cast<std::size_t>(character - '0');
+            if (parsed > body.size()) {
+                return false;
+            }
+        }
+        return parsed == body.size();
+    }
+
     static bool is_redirect_status(int status) noexcept {
         return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
     }
@@ -356,7 +391,7 @@ private:
             return sent.error();
         }
 
-        Expected<HttpResponseMessage> response = receive_response();
+        Expected<HttpResponseMessage> response = receive_response(method);
         if (!response.has_value()) {
             close();
             return response;
@@ -569,11 +604,23 @@ private:
         output += target;
         output += " HTTP/1.1\r\n";
 
-        output += "Host: ";
-        output += host_;
-        output += ':';
-        output += std::to_string(port_);
-        output += "\r\n";
+        // An absolute-form target names its own authority, and a request whose Host
+        // disagrees with the line above it is a different request. A caller-supplied Host
+        // wins over both, and is written by the loop below.
+        HttpRequest probe;
+        const bool absolute = classify_http_target(target, probe) &&
+                              probe.target_form == HttpTargetForm::ABSOLUTE_FORM;
+        if (!has_custom_header("host")) {
+            output += "Host: ";
+            if (absolute) {
+                output += probe.authority;
+            } else {
+                output += host_;
+                output += ':';
+                output += std::to_string(port_);
+            }
+            output += "\r\n";
+        }
         if (!has_custom_header("user-agent")) {
             output += "User-Agent: tinyrpc-http-client/1.0\r\n";
         }
@@ -588,18 +635,27 @@ private:
             output += "\r\n";
         }
         if (!body.empty()) {
-            output += "Content-Type: ";
-            output += content_type.empty() ? "application/octet-stream" : content_type;
-            output += "\r\nContent-Length: ";
-            output += std::to_string(body.size());
-            output += "\r\n";
+            if (!has_custom_header("content-type")) {
+                const std::string_view type =
+                    content_type.empty() || !is_http_field_value(content_type)
+                        ? std::string_view("application/octet-stream")
+                        : content_type;
+                output += "Content-Type: ";
+                output += type;
+                output += "\r\n";
+            }
+            if (!has_custom_header("content-length")) {
+                output += "Content-Length: ";
+                output += std::to_string(body.size());
+                output += "\r\n";
+            }
         }
         output += "\r\n";
         output += body;
         return output;
     }
 
-    Expected<HttpResponseMessage> receive_response() {
+    Expected<HttpResponseMessage> receive_response(HttpMethod method) {
         const Clock::time_point deadline =
             Clock::now() + std::chrono::milliseconds(options_.read_timeout_ms);
 
@@ -736,13 +792,26 @@ private:
         if (status == 101) {
             return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
         }
+        // 100/102/103 announce that the final response is still coming. Skipping to it
+        // needs the streaming seam kept for #116; handing an interim document back as the
+        // answer would describe a response the peer never meant as its last word.
+        if (status >= 100 && status < 200) {
+            return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
+        }
         if (unsupported_coding) {
             return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
         }
 
         // 204 and 304 carry no body whatever their headers say, and reading one would
-        // block on bytes that are never coming.
-        const bool bodyless = status == 204 || status == 304;
+        // block on bytes that are never coming. A HEAD response is bodyless by definition,
+        // even when it advertises the Content-Length of the body it did not send.
+        const bool bodyless = status == 204 || status == 304 || method == HttpMethod::HEAD;
+        // Neither bodyless nor length-delimited: RFC 9112 reads such a body until the peer
+        // closes, and that close-delimited policy belongs to #116. Answering with an empty
+        // body here would drop whatever the peer sent, so it is refused instead.
+        if (!bodyless && !chunked && !has_content_length) {
+            return ErrorCode::HTTP_MALFORMED_RESPONSE;
+        }
         const std::size_t body_start = header_end + 4;
         if (bodyless) {
             response.body.clear();

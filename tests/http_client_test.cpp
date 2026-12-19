@@ -884,6 +884,89 @@ TEST(HttpClientResponseTest, RefusesUpgradesAndUnknownCodings) {
     }
 }
 
+TEST(HttpClientResponseTest, RejectsAResponseWithNoFrame) {
+    // RFC 9112 would read this body until the peer closes; that policy is #116's. Until
+    // then an unbounded body must be refused, because returning it as empty truncates it.
+    ScriptedServer server("HTTP/1.1 200 OK\r\nX-Done: 1\r\n\r\ntrailing");
+    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+}
+
+TEST(HttpClientResponseTest, AcceptsAHeadResponseWithoutLength) {
+    ScriptedServer server("HTTP/1.1 200 OK\r\n\r\n");
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto response = client.head("/");
+    server.join();
+
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(response->status, 200);
+    EXPECT_TRUE(response->body.empty());
+}
+
+TEST(HttpClientRequestTest, WritesTheCallerHostOnce) {
+    ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    client.set_header("host", "other:8080");
+    const auto response = client.get("/");
+    server.join();
+
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    const std::string& sent = server.request();
+    EXPECT_EQ(sent.find("Host: "), std::string::npos);
+    EXPECT_NE(sent.find("host: other:8080\r\n"), std::string::npos);
+}
+
+TEST(HttpClientRequestTest, UsesTheAbsoluteFormAuthority) {
+    ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto response = client.get("http://example.com:81/x");
+    server.join();
+
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    const std::string& sent = server.request();
+    EXPECT_NE(sent.find("GET http://example.com:81/x HTTP/1.1\r\n"), std::string::npos);
+    EXPECT_NE(sent.find("Host: example.com:81\r\n"), std::string::npos);
+}
+
+TEST(HttpClientRequestTest, AgreesWithACallerLengthAndWritesItOnce) {
+    ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    client.set_header("Content-Length", "7");
+    const auto response = client.post("/", "payload", "text/plain");
+    server.join();
+
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    const std::string& sent = server.request();
+    EXPECT_EQ(sent.find("Content-Length: 7"), sent.rfind("Content-Length: 7"));
+}
+
+TEST(HttpClientRequestTest, RefusesALengthThatContradictsTheBody) {
+    HttpClient client("127.0.0.1", 9, HttpClientOptions{200, 500, 500});
+    client.set_header("Content-Length", "9");
+    const auto response = client.post("/", "payload");
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(HttpClientRequestTest, RefusesACallerTransferCoding) {
+    HttpClient client("127.0.0.1", 9, HttpClientOptions{200, 500, 500});
+    client.set_header("Transfer-Encoding", "chunked");
+    const auto response = client.post("/", "payload");
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(HttpClientRequestTest, RefusesAHeaderThatWouldInjectALine) {
+    HttpClient client("127.0.0.1", 9, HttpClientOptions{200, 500, 500});
+    client.set_header("X-Pad", "a\r\nX-Smuggled: b");
+    const auto response = client.get("/");
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
 // A redirect destination this client cannot follow is refused with a code that says why;
 // one it can resolve against its own endpoint is followed like any other.
 TEST(HttpClientRedirectTest, RefusesALocationThatIsNotATarget) {
@@ -958,6 +1041,187 @@ TEST(HttpClientRedirectTest, KeepsAnExtensionMethodOnARedirect) {
     const std::string& sent = server.request();
     EXPECT_NE(sent.find("PROPFIND /next HTTP/1.1\r\n"), std::string::npos);
     EXPECT_NE(sent.find("payload"), sent.rfind("payload"));
+}
+
+TEST(HttpClientRequestTest, RefusesAnEmptyMethodToken) {
+    HttpClient client("127.0.0.1", 9, HttpClientOptions{200, 500, 500});
+    const auto response = client.request(HttpMethod{}, "/");
+    ASSERT_FALSE(response.has_value());
+    EXPECT_EQ(response.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(HttpClientRequestTest, RefusesACallerLengthThatIsNotACount) {
+    // The caller's Content-Length is held to the bytes this call carries; one that is
+    // empty or not a number can never agree with them.
+    for (const std::string& value : {std::string(), std::string("7x")}) {
+        HttpClient client("127.0.0.1", 9, HttpClientOptions{200, 500, 500});
+        client.set_header("Content-Length", value);
+        const auto response = client.post("/", "payload");
+        ASSERT_FALSE(response.has_value()) << "value=" << value;
+        EXPECT_EQ(response.error(), ErrorCode::INVALID_ARGUMENT);
+    }
+}
+
+TEST(HttpClientResponseTest, RefusesAnInterimResponse) {
+    // 100 announces that the final answer is still coming. Skipping to it needs the
+    // streaming seam kept for #116, so it is refused rather than handed back as the answer.
+    ScriptedServer server("HTTP/1.1 100 Continue\r\n\r\n");
+    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_PROTOCOL_UNSUPPORTED);
+}
+
+TEST(HttpClientResponseTest, BoundsAChunkSizeLineByTheHeaderLimit) {
+    // A chunk-size line that never terminates is bounded by the header limit instead of
+    // being read until the peer runs out.
+    std::string reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    reply += std::string(200, 'a');
+    ScriptedServer server(reply);
+    server.start();
+
+    HttpClientOptions options;
+    options.limits.max_header_size = 64;
+    HttpClient client("127.0.0.1", server.port(), options);
+    const auto response = client.get("/");
+    server.join();
+    EXPECT_EQ(response.error(), ErrorCode::HTTP_MALFORMED_RESPONSE);
+}
+
+TEST(HttpClientResponseTest, ReportsAChunkedBodyCutShortByThePeer) {
+    ScriptedServer server("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n");
+    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_PARTIAL_RESPONSE);
+}
+
+TEST(HttpClientResponseTest, ReportsATrailerCutShortByThePeer) {
+    ScriptedServer server("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n");
+    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_PARTIAL_RESPONSE);
+}
+
+TEST(HttpClientResponseTest, ReadsAChunkExtensionAndUppercaseHexSizes) {
+    ScriptedServer server(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;name=value\r\nabc\r\nA\r\n"
+        "0123456789\r\n0\r\n\r\n");
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto response = client.get("/");
+    server.join();
+
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(response->body, "abc0123456789");
+}
+
+TEST(HttpClientResponseTest, RejectsAChunkSizeLineThatIsEmptyOrTooLong) {
+    for (const std::string& line : {std::string(), std::string("00000000000000001")}) {
+        ScriptedServer server("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + line +
+                              "\r\n");
+        EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    }
+}
+
+TEST(HttpClientResponseTest, RejectsAChunkSizedAboveTheResponseLimit) {
+    // 0xFFFFFF is 16 MiB, past the 256 KiB a response may carry: refused from the size
+    // line alone, before a byte of the chunk is buffered.
+    ScriptedServer server("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFF\r\n");
+    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_BODY_TOO_LARGE);
+}
+
+TEST(HttpClientResponseTest, RejectsAChunkWithoutItsTerminatingCrlf) {
+    ScriptedServer server("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX");
+    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+}
+
+TEST(HttpClientResponseTest, KeepsAOnePointZeroSocketOnlyWhenAskedTo) {
+    ScriptedServer server(std::vector<std::string>{
+        "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
+        "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nok2"});
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto first = client.get("/a");
+    const auto second = client.get("/b");
+    server.join();
+
+    ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
+    ASSERT_TRUE(second.has_value()) << tinyrpc::to_string(second.error());
+    EXPECT_EQ(second->body, "ok2");
+    // HTTP/1.0 closes by default, so only the peer's own header makes the second request
+    // share the first socket.
+    EXPECT_EQ(client.reused_request_count(), 1U);
+}
+
+TEST(HttpClientResponseTest, StopsReusingWhenCloseFollowsKeepAlive) {
+    ScriptedServer server(std::vector<std::string>{
+        "HTTP/1.1 200 OK\r\nConnection: keep-alive, close\r\nContent-Length: 2\r\n\r\nok",
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok2"});
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto first = client.get("/a");
+    const auto second = client.get("/b");
+    server.join();
+
+    ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
+    // `close` among the tokens wins over `keep-alive`, so the socket carries no second
+    // request and there is no second answer to read.
+    EXPECT_FALSE(second.has_value());
+    EXPECT_EQ(client.reused_request_count(), 0U);
+}
+
+TEST(HttpClientResponseTest, ReadsLowercaseHexChunkSizes) {
+    ScriptedServer server(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nc\r\n0123456789ab\r\n0\r\n\r\n");
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto response = client.get("/");
+    server.join();
+
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(response->body, "0123456789ab");
+}
+
+TEST(HttpClientResponseTest, ReadsAChunkThatArrivesInPieces) {
+    // The size line lands on its own, so the data read has to pull bytes rather than
+    // assume the chunk arrived with the head.
+    FdGuard listener;
+    const std::uint16_t port = listen_loopback(listener);
+    RawPeer peer(std::move(listener), [](tinyrpc::NativeSocket fd) {
+        char sink[4096];
+        // Only the shape of the answer matters here.
+        (void)tinyrpc::test::recv_bytes(fd, sink, sizeof(sink), 0);
+        write_raw(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        write_raw(fd, "hello\r\n0\r\n\r\n");
+    });
+
+    HttpClient client("127.0.0.1", port, HttpClientOptions{200, 500, 500});
+    const auto response = client.get("/");
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(response->body, "hello");
+}
+
+TEST(HttpClientResponseTest, RejectsAChunkedBodyThatAddsUpPastTheLimit) {
+    // Each size line fits the 256 KiB a response may carry; together they are one byte
+    // too many, and the second size line alone is enough to say so. Both are deliberately
+    // tiny: the whole answer lands in one segment, so no verdict depends on how the peer
+    // stops talking. The socket is held open for the same reason -- a close that resets
+    // the connection would otherwise drop a tail still in flight and the client would
+    // report a partial response instead of the limit it was asked about.
+    std::string reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    reply += "1\r\na\r\n";
+    reply += "40000\r\n";
+    ScriptedServer server(reply, true);
+    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_BODY_TOO_LARGE);
+}
+
+TEST(HttpClientResponseTest, TriesEveryAddressANameResolvesTo) {
+    // A name can answer with more than one address. An unreachable one must not hide the
+    // ones behind it, so every address is dialled before the failure is reported.
+    std::uint16_t port = 0;
+    {
+        auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
+        ASSERT_TRUE(listener.has_value());
+        const auto bound = tinyrpc::bound_port(listener->get());
+        ASSERT_TRUE(bound.has_value());
+        port = bound.value();
+    }
+    HttpClient client("localhost", port, HttpClientOptions{200, 500, 500});
+    EXPECT_FALSE(client.get("/").has_value());
 }
 
 // Sends raw bytes to a listener and returns everything the peer wrote back.
