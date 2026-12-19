@@ -7,7 +7,9 @@
 #include <cerrno>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -31,11 +33,13 @@
 
 namespace tinyrpc::http {
 
-// Minimal HTTP/1.x server for the admin interface: routes on the method token
-// (the admin plane registers GET and POST only), no inbound chunked request
-// bodies. Requests are parsed incrementally and bounded by the HTTP_MAX_*
-// limits, so an oversized or malformed request gets a 4xx and the connection is
-// dropped.
+// Minimal HTTP/1.x server: routes on the method token, so every standard method and
+// any extension token can be served (the admin plane registers GET and POST). A HEAD
+// request answers whatever its GET route answers -- the body suppressed, the headers and
+// the `Content-Length` kept -- a path that exists under another method answers 405 with
+// `Allow`, and `OPTIONS` answers `Allow` without being registered. No inbound chunked
+// request bodies: a body is buffered whole and bounded by the HTTP_MAX_* limits, so an
+// oversized or malformed request gets a 4xx and the connection is dropped.
 //
 // Bytes travel through a Transport, not a raw descriptor: `Options::transport_factory`
 // installs a record layer (a TLS context supplies one via
@@ -91,9 +95,22 @@ public:
     HttpServer(const HttpServer&) = delete;
     HttpServer& operator=(const HttpServer&) = delete;
 
-    // Exact path match; the query string is stripped before routing.
-    void route(HttpMethod method, std::string path, Handler handler) {
-        routes_[key(method, path)] = std::move(handler);
+    // Registers one handler per (method, path) pair. The path is matched exactly, once the
+    // query string is stripped; `*` is the asterisk-form target `OPTIONS *` uses and the
+    // only path that need not start with '/'. A refusal instead of an overwrite, because a
+    // route table that quietly loses an entry only shows up as a 404 nobody can explain.
+    Expected<void> route(HttpMethod method, std::string path, Handler handler) {
+        const bool usable_path = !path.empty() && (path.front() == '/' || path == "*");
+        if (method.empty() || !usable_path || !handler) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        const std::string token(method.token);
+        const auto existing = routes_.find(path);
+        if (existing != routes_.end() && existing->second.find(token) != existing->second.end()) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        routes_[path].emplace(token, std::move(handler));
+        return make_ok();
     }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
@@ -516,29 +533,103 @@ private:
         bool pending_response_ = false;
     };
 
-    static std::string key(HttpMethod method, std::string_view path) {
-        std::string key(method.token);
-        key.push_back(' ');
-        key.append(path);
-        return key;
+    static HttpResponse reply(int status, std::string body) {
+        HttpResponse response;
+        response.status = status;
+        response.body = std::move(body);
+        return response;
+    }
+
+    // The `Allow` header for one path: the standard tokens in the order a reader expects
+    // them, then any extension token this path was given, alphabetically, so the header
+    // text is stable enough for a test or a proxy to compare as a string. HEAD follows GET
+    // because a GET route answers HEAD, and OPTIONS is always offered once a path exists.
+    static std::string allow_text(std::set<std::string> available) {
+        if (available.count(std::string(HttpMethod::GET.token)) != 0) {
+            available.insert(std::string(HttpMethod::HEAD.token));
+        }
+        available.insert(std::string(HttpMethod::OPTIONS.token));
+        static constexpr std::string_view STANDARD[] = {
+            "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"};
+        std::string output;
+        for (const std::string_view standard : STANDARD) {
+            const auto position = available.find(std::string(standard));
+            if (position == available.end()) {
+                continue;
+            }
+            if (!output.empty()) {
+                output += ", ";
+            }
+            output += *position;
+            available.erase(position);
+        }
+        for (const std::string& token : available) {
+            if (!output.empty()) {
+                output += ", ";
+            }
+            output += token;
+        }
+        return output;
+    }
+
+    static std::set<std::string> methods_of(const std::map<std::string, Handler>& methods) {
+        std::set<std::string> tokens;
+        for (const auto& entry : methods) {
+            tokens.insert(entry.first);
+        }
+        return tokens;
+    }
+
+    std::set<std::string> every_method() const {
+        std::set<std::string> tokens;
+        for (const auto& route_entry : routes_) {
+            for (const auto& method_entry : route_entry.second) {
+                tokens.insert(method_entry.first);
+            }
+        }
+        return tokens;
     }
 
     HttpResponse dispatch(const HttpRequest& request) {
         if (draining_.load(std::memory_order_acquire)) {
-            HttpResponse response;
-            response.status = 503;
-            response.body = "Server is shutting down";
+            return reply(503, "Server is shutting down");
+        }
+        const std::string token(request.method.token);
+        const auto route_entry = routes_.find(request.path);
+        if (route_entry != routes_.end()) {
+            const auto& methods = route_entry->second;
+            const auto handler = methods.find(token);
+            if (handler != methods.end()) {
+                active_requests_.fetch_add(1, std::memory_order_acq_rel);
+                return handler->second(request);
+            }
+            // An explicit HEAD route was looked up above and wins; without one, HEAD is the
+            // GET answer with the body suppressed, which the serializer already does.
+            if (token == HttpMethod::HEAD.token) {
+                const auto get_handler = methods.find(std::string(HttpMethod::GET.token));
+                if (get_handler != methods.end()) {
+                    active_requests_.fetch_add(1, std::memory_order_acq_rel);
+                    return get_handler->second(request);
+                }
+            }
+            if (token == HttpMethod::OPTIONS.token) {
+                HttpResponse response;
+                response.headers.emplace_back("Allow", allow_text(methods_of(methods)));
+                return response;
+            }
+            HttpResponse response = reply(405, "Method Not Allowed");
+            response.headers.emplace_back("Allow", allow_text(methods_of(methods)));
             return response;
         }
-        const auto iterator = routes_.find(key(request.method, request.path));
-        if (iterator == routes_.end()) {
+        // `OPTIONS *` asks the server, not one path, which methods it speaks at all. A route
+        // registered on `*` was found above, so an explicit answer still wins.
+        if (token == HttpMethod::OPTIONS.token &&
+            request.target_form == HttpTargetForm::ASTERISK_FORM) {
             HttpResponse response;
-            response.status = 404;
-            response.body = "Not Found";
+            response.headers.emplace_back("Allow", allow_text(every_method()));
             return response;
         }
-        active_requests_.fetch_add(1, std::memory_order_acq_rel);
-        return iterator->second(request);
+        return reply(404, "Not Found");
     }
 
     void arm_idle_timer(std::uint64_t id) {
@@ -651,7 +742,10 @@ private:
     std::unordered_map<std::uint64_t, std::unique_ptr<HttpConnection>> connections_;
     // Mirrors connections_.size() for readers outside the reactor thread.
     std::atomic<std::size_t> live_connections_{0};
-    std::unordered_map<std::string, Handler> routes_;
+    // One entry per path, one handler per method token on that path. Two levels rather than
+    // one "METHOD path" string because `Allow` has to enumerate the methods of a path, and a
+    // flat key would make that a scan of the whole table.
+    std::unordered_map<std::string, std::map<std::string, Handler>> routes_;
     Options options_;
     std::atomic<std::uint64_t> requests_{0};
     std::atomic<bool> draining_{false};

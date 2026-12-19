@@ -97,7 +97,7 @@ public:
         if (!reactor_.open().has_value()) {
             return;
         }
-        server_.route(HttpMethod::POST, "/v1/metrics", [this](const HttpRequest& request) {
+        (void)server_.route(HttpMethod::POST, "/v1/metrics", [this](const HttpRequest& request) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 last_body_ = request.body;

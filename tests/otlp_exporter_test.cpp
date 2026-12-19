@@ -43,7 +43,7 @@ public:
         if (!reactor_.open().has_value()) {
             return;
         }
-        server_.route(HttpMethod::POST, "/v1/traces", std::move(handler));
+        (void)server_.route(HttpMethod::POST, "/v1/traces", std::move(handler));
         started_ = server_.start("127.0.0.1", 0).has_value();
         if (started_) {
             loop_ = std::thread([this] { (void)reactor_.run(); });

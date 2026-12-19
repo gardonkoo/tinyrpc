@@ -110,7 +110,7 @@ class HttpClientHttpServerTest : public ::testing::Test {
 protected:
     void SetUp() override {
         ASSERT_TRUE(reactor_.open().has_value());
-        server_.route(HttpMethod::GET, "/health", [](const HttpRequest&) {
+        (void)server_.route(HttpMethod::GET, "/health", [](const HttpRequest&) {
             HttpResponse response;
             response.body = "ok";
             return response;
@@ -122,7 +122,7 @@ protected:
                                            HttpMethod::PUT, HttpMethod::PATCH,
                                            HttpMethod::DEL, HttpMethod::OPTIONS};
         for (const HttpMethod& method : echo_methods) {
-            server_.route(method, "/echo", [](const HttpRequest& request) {
+            (void)server_.route(method, "/echo", [](const HttpRequest& request) {
                 HttpResponse response;
                 response.body =
                     std::string(request.method.token) + ":" + std::to_string(request.body.size());
@@ -130,12 +130,12 @@ protected:
             });
         }
         // Registered on the asterisk-form target: `OPTIONS *` is not a path lookup.
-        server_.route(HttpMethod::OPTIONS, "*", [](const HttpRequest&) {
+        (void)server_.route(HttpMethod::OPTIONS, "*", [](const HttpRequest&) {
             HttpResponse response;
             response.body = "asterisk";
             return response;
         });
-        server_.route(HttpMethod::HEAD, "/echo-head", [](const HttpRequest&) {
+        (void)server_.route(HttpMethod::HEAD, "/echo-head", [](const HttpRequest&) {
             HttpResponse response;
             response.status = 200;
             return response;
@@ -1272,13 +1272,13 @@ class HttpServerProtocolTest : public ::testing::Test {
 protected:
     void SetUp() override {
         ASSERT_TRUE(reactor_.open().has_value());
-        server_.route(HttpMethod::GET, "/ok", [](const tinyrpc::http::HttpRequest&) {
+        (void)server_.route(HttpMethod::GET, "/ok", [](const tinyrpc::http::HttpRequest&) {
             HttpResponse response;
             response.status = 200;
             response.body = "ok";
             return response;
         });
-        server_.route(HttpMethod::POST, "/ok", [](const tinyrpc::http::HttpRequest&) {
+        (void)server_.route(HttpMethod::POST, "/ok", [](const tinyrpc::http::HttpRequest&) {
             HttpResponse response;
             response.status = 200;
             response.body = "post";
@@ -1313,10 +1313,11 @@ TEST_F(HttpServerProtocolTest, AnswersRequestsWithTheRoutedBody) {
 
 TEST_F(HttpServerProtocolTest, RoutesOnTheMethodTokenNotOnThePostFallback) {
     // Before the token model every non-GET method shared the "POST " route key, so a
-    // PUT reached the POST handler by accident. It now has a key of its own and misses.
-    // Answering 405 with an Allow header lands with #113.
+    // PUT reached the POST handler by accident. It now has a key of its own, misses, and
+    // is answered with 405 plus the methods this path does serve.
     const std::string put_response = exchange("PUT /ok HTTP/1.0\r\n\r\n");
-    EXPECT_NE(put_response.find("404"), std::string::npos);
+    EXPECT_NE(put_response.find("405"), std::string::npos);
+    EXPECT_NE(put_response.find("Allow: GET, HEAD, POST, OPTIONS"), std::string::npos);
     EXPECT_EQ(put_response.find("\r\n\r\npost"), std::string::npos);
 
     const std::string post_response = exchange("POST /ok HTTP/1.0\r\n\r\n");

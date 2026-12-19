@@ -159,7 +159,7 @@ TEST(GracefulShutdownTest, HttpDrainsSlowResponseAndThenRejects) {
     DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
     HttpServer http(reactor);
-    http.route(tinyrpc::http::HttpMethod::GET, "/slow", [](const HttpRequest&) {
+    (void)http.route(tinyrpc::http::HttpMethod::GET, "/slow", [](const HttpRequest&) {
         std::this_thread::sleep_for(250ms);
         HttpResponse response;
         response.body = "slow-done";

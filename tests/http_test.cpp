@@ -592,17 +592,17 @@ class KeepAliveTest : public ::testing::Test {
 protected:
     void SetUp() override {
         ASSERT_TRUE(reactor_.open().has_value());
-        server_.route(HttpMethod::GET, "/alpha", [](const HttpRequest&) {
+        (void)server_.route(HttpMethod::GET, "/alpha", [](const HttpRequest&) {
             HttpResponse response;
             response.body = "alpha-body";
             return response;
         });
-        server_.route(HttpMethod::GET, "/beta", [](const HttpRequest&) {
+        (void)server_.route(HttpMethod::GET, "/beta", [](const HttpRequest&) {
             HttpResponse response;
             response.body = "beta-body";
             return response;
         });
-        server_.route(HttpMethod::POST, "/alpha", [](const HttpRequest& request) {
+        (void)server_.route(HttpMethod::POST, "/alpha", [](const HttpRequest& request) {
             HttpResponse response;
             response.body = request.body;
             return response;
@@ -819,7 +819,7 @@ protected:
     void SetUp() override {
         ASSERT_TRUE(reactor_.open().has_value());
         server_ = std::make_unique<HttpServer>(reactor_);
-        server_->route(HttpMethod::GET, "/ok", [](const tinyrpc::http::HttpRequest&) {
+        (void)server_->route(HttpMethod::GET, "/ok", [](const tinyrpc::http::HttpRequest&) {
             HttpResponse response;
             response.status = 200;
             response.body = "ok";
@@ -904,7 +904,7 @@ TEST_F(HttpLifecycleTest, ServesTheRouteAfterAKeepAliveRequest) {
 // to switch the descriptor to write readiness and finish when the peer drains.
 TEST_F(HttpLifecycleTest, FinishesALargeBodyOnceThePeerReads) {
     const std::string payload(1024 * 1024, 'x');
-    server_->route(HttpMethod::GET, "/big", [payload](const tinyrpc::http::HttpRequest&) {
+    (void)server_->route(HttpMethod::GET, "/big", [payload](const tinyrpc::http::HttpRequest&) {
         HttpResponse response;
         response.status = 200;
         response.body = payload;
@@ -961,7 +961,7 @@ protected:
         options.keep_alive_idle_timeout_ms = 50;
         options.max_requests_per_connection = 8;
         server_ = std::make_unique<HttpServer>(reactor_, options);
-        server_->route(HttpMethod::GET, "/ok", [](const tinyrpc::http::HttpRequest&) {
+        (void)server_->route(HttpMethod::GET, "/ok", [](const tinyrpc::http::HttpRequest&) {
             HttpResponse response;
             response.status = 200;
             response.body = "ok";
