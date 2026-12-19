@@ -64,6 +64,7 @@ add_executable(tinyrpc_tests
     otlp_metrics_test.cpp
     util_edge_test.cpp
     load_balancer_test.cpp
+    load_balancer_concurrency_test.cpp
     circuit_breaker_test.cpp
     rate_limiter_test.cpp
     rpc_server_test.cpp
