@@ -1,10 +1,12 @@
 #ifndef TINYRPC_GOVERNANCE_LOAD_BALANCER_HPP
 #define TINYRPC_GOVERNANCE_LOAD_BALANCER_HPP
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <string_view>
@@ -41,6 +43,12 @@ struct ZonePolicy {
 
 // A remote service node the client may call. Health state is updated by the
 // caller after each attempt; the load balancer only reads it.
+//
+// The state a call path writes and a selection reads -- failures, isolation, the load gauge,
+// the latency average -- is atomic. The thread that reports a call is not the thread that picks
+// the next node, and the report often runs after the call returned, on a thread that holds no
+// lock at all; plain fields here would be a data race on every concurrent client, and under
+// enough of them a node that reads as isolated to one thread and healthy to another.
 class BackendNode {
 public:
     BackendNode(std::string name, std::string host, std::uint16_t port, std::uint32_t weight = 1,
@@ -51,63 +59,106 @@ public:
           weight_(weight == 0 ? 1 : weight),
           zone_(std::move(zone)) {}
 
+    // A node is moved into the table when it is registered, so the move has to carry the
+    // counters as they stand. An atomic is not movable, which is why this is written out: the
+    // alternative is a copy that silently resets a node's health on the way in.
+    BackendNode(BackendNode&& other) noexcept
+        : name_(std::move(other.name_)),
+          host_(std::move(other.host_)),
+          port_(other.port_),
+          weight_(other.weight_.load(std::memory_order_relaxed)),
+          zone_(other.zone_copy()),
+          consecutive_failures_(other.consecutive_failures_.load(std::memory_order_relaxed)),
+          isolated_(other.isolated_.load(std::memory_order_relaxed)),
+          draining_(other.draining_.load(std::memory_order_relaxed)),
+          isolated_until_ms_(other.isolated_until_ms_.load(std::memory_order_relaxed)),
+          ewma_latency_us_(other.ewma_latency_us_.load(std::memory_order_relaxed)),
+          inflight_(other.inflight_.load(std::memory_order_relaxed)),
+          last_attempt_ms_(other.last_attempt_ms_.load(std::memory_order_relaxed)) {}
+
+    BackendNode& operator=(BackendNode&&) = delete;
+    BackendNode(const BackendNode&) = delete;
+    BackendNode& operator=(const BackendNode&) = delete;
+
     const std::string& name() const noexcept { return name_; }
     const std::string& host() const noexcept { return host_; }
     std::uint16_t port() const noexcept { return port_; }
-    std::uint32_t weight() const noexcept { return weight_; }
+    std::uint32_t weight() const noexcept { return weight_.load(std::memory_order_relaxed); }
 
     // Where this replica runs, as whoever registered it declared. Empty means unknown, and
     // an unknown zone is never the local one: a policy that assumed it would send every
     // call to the nodes that forgot to declare where they are.
-    const std::string& zone() const noexcept { return zone_; }
+    //
+    // Returned by value rather than by reference: a registry may move a replica between zones
+    // while a selection is reading it, and a reference would hand out the string a concurrent
+    // set_zone() is rewriting.
+    std::string zone() const {
+        std::lock_guard<std::mutex> guard(zone_mutex_);
+        return zone_;
+    }
 
-    std::uint32_t consecutive_failures() const noexcept { return consecutive_failures_; }
-    bool isolated() const noexcept { return isolated_; }
+    std::uint32_t consecutive_failures() const noexcept {
+        return consecutive_failures_.load(std::memory_order_relaxed);
+    }
+
+    bool isolated() const noexcept { return isolated_.load(std::memory_order_acquire); }
 
     // Selectable again once the isolation window has elapsed; that attempt acts
     // as the probe and either restores the node or isolates it again. A draining
     // node is never selectable: it was removed from the table, so new calls must
     // go elsewhere while the calls already holding it finish.
     bool available(std::uint64_t now_ms) const noexcept {
-        if (draining_) {
+        if (draining_.load(std::memory_order_relaxed)) {
             return false;
         }
-        return !isolated_ || now_ms >= isolated_until_ms_;
+        return !isolated() || now_ms >= isolated_until_ms_.load(std::memory_order_relaxed);
     }
 
     // Called when discovery says this node is gone. It is a one-way switch: a node
     // that comes back is a new node with a new pool, not this one revived.
-    void mark_draining() noexcept { draining_ = true; }
+    void mark_draining() noexcept { draining_.store(true, std::memory_order_release); }
 
-    bool draining() const noexcept { return draining_; }
+    bool draining() const noexcept { return draining_.load(std::memory_order_acquire); }
 
     // Weight is the one field a registry may change in place; host and port are not,
     // because a pool is bound to an address.
-    void set_weight(std::uint32_t weight) noexcept { weight_ = weight == 0 ? 1 : weight; }
+    void set_weight(std::uint32_t weight) noexcept {
+        weight_.store(weight == 0 ? 1 : weight, std::memory_order_relaxed);
+    }
 
     // A registry may move a replica between zones while the client runs, so the zone is
     // mutable for the same reason the weight is. The effect on a keyed strategy is
     // immediate, because the score folds the zone in -- which is the point of moving the
     // replica in the first place.
-    void set_zone(std::string zone) { zone_ = std::move(zone); }
-
-    void report_success() {
-        consecutive_failures_ = 0;
-        isolated_ = false;
-        isolated_until_ms_ = 0;
+    void set_zone(std::string zone) {
+        std::lock_guard<std::mutex> guard(zone_mutex_);
+        zone_ = std::move(zone);
     }
 
-    void report_failure(std::uint64_t now_ms, const HealthPolicy& policy) {
-        if (consecutive_failures_ < UINT32_MAX) {
-            ++consecutive_failures_;
+    void report_success() noexcept {
+        consecutive_failures_.store(0, std::memory_order_relaxed);
+        isolated_.store(false, std::memory_order_release);
+        isolated_until_ms_.store(0, std::memory_order_relaxed);
+    }
+
+    void report_failure(std::uint64_t now_ms, const HealthPolicy& policy) noexcept {
+        // A read followed by a store would lose a failure reported by another thread in
+        // between, and a node one failure short of the threshold would take that many extra
+        // failures to isolate.
+        std::uint32_t previous = consecutive_failures_.load(std::memory_order_relaxed);
+        while (previous < UINT32_MAX &&
+               !consecutive_failures_.compare_exchange_weak(
+                   previous, previous + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
         }
+        const std::uint32_t failures = previous == UINT32_MAX ? UINT32_MAX : previous + 1;
         const std::uint32_t threshold =
             policy.failure_threshold == 0 ? 1 : policy.failure_threshold;
-        if (consecutive_failures_ >= threshold) {
-            isolated_ = true;
-            isolated_until_ms_ = now_ms + policy.isolation_window_ms;
+        if (failures >= threshold) {
+            isolated_until_ms_.store(now_ms + policy.isolation_window_ms,
+                                     std::memory_order_relaxed);
+            isolated_.store(true, std::memory_order_release);
             TINYRPC_LOG_WARN("backend %s isolated after %u consecutive failures", name_.c_str(),
-                             consecutive_failures_);
+                             failures);
         }
     }
 
@@ -119,10 +170,12 @@ public:
     // microseconds. Zero means nothing has been measured yet: a node the client has never
     // called is an unknown, not a fast one, and the strategies that read this treat it as
     // worth one exploratory call.
-    std::uint64_t ewma_latency_us() const noexcept { return ewma_latency_us_; }
+    std::uint64_t ewma_latency_us() const noexcept {
+        return ewma_latency_us_.load(std::memory_order_relaxed);
+    }
 
     // Calls this node was handed and that have not reported back yet.
-    std::uint32_t inflight() const noexcept { return inflight_; }
+    std::uint32_t inflight() const noexcept { return inflight_.load(std::memory_order_relaxed); }
 
     // One latency sample, blended with the configured decay. A sample is clamped rather than
     // rejected: a call that took a minute is a real observation, it just must not swamp the
@@ -130,56 +183,88 @@ public:
     void observe_latency(std::uint64_t latency_us) noexcept {
         const std::uint64_t sample =
             latency_us > CLIENT_MAX_LATENCY_SAMPLE_US ? CLIENT_MAX_LATENCY_SAMPLE_US : latency_us;
-        if (ewma_latency_us_ == 0) {
-            ewma_latency_us_ = sample;
-            return;
-        }
         const std::uint64_t decay =
             CLIENT_LATENCY_EWMA_DECAY_PERCENT > 100 ? 100 : CLIENT_LATENCY_EWMA_DECAY_PERCENT;
-        ewma_latency_us_ = (ewma_latency_us_ * (100ULL - decay) + sample * decay) / 100ULL;
+        std::uint64_t current = ewma_latency_us_.load(std::memory_order_relaxed);
+        for (;;) {
+            const std::uint64_t blended =
+                current == 0 ? sample : (current * (100ULL - decay) + sample * decay) / 100ULL;
+            if (ewma_latency_us_.compare_exchange_weak(current, blended, std::memory_order_relaxed,
+                                                       std::memory_order_relaxed)) {
+                return;
+            }
+        }
     }
 
     // The balancer counts an attempt when it hands the node out and closes it on the report,
     // so inflight is a gauge of calls in progress rather than a total.
     void begin_attempt(std::uint64_t now_ms) noexcept {
-        if (inflight_ < UINT32_MAX) {
-            ++inflight_;
+        std::uint32_t current = inflight_.load(std::memory_order_relaxed);
+        while (current < UINT32_MAX &&
+               !inflight_.compare_exchange_weak(current, current + 1, std::memory_order_relaxed,
+                                                std::memory_order_relaxed)) {
         }
-        last_attempt_ms_ = now_ms;
+        last_attempt_ms_.store(now_ms, std::memory_order_relaxed);
     }
 
     void end_attempt() noexcept {
-        if (inflight_ > 0) {
-            --inflight_;
+        // A decrement that never goes below zero: a report can arrive for a node whose count
+        // was already written off by expire_attempts().
+        std::uint32_t current = inflight_.load(std::memory_order_relaxed);
+        while (current > 0 &&
+               !inflight_.compare_exchange_weak(current, current - 1, std::memory_order_relaxed,
+                                                std::memory_order_relaxed)) {
         }
     }
 
     // Writes off attempts a caller never reported, so a leaked count cannot make a healthy
     // node look permanently busy.
     void expire_attempts(std::uint64_t now_ms) noexcept {
-        if (inflight_ != 0 && now_ms >= last_attempt_ms_ &&
-            now_ms - last_attempt_ms_ >= CLIENT_ATTEMPT_IDLE_RESET_MS) {
-            inflight_ = 0;
+        const std::uint64_t last = last_attempt_ms_.load(std::memory_order_relaxed);
+        std::uint32_t current = inflight_.load(std::memory_order_relaxed);
+        if (current != 0 && now_ms >= last && now_ms - last >= CLIENT_ATTEMPT_IDLE_RESET_MS) {
+            while (current != 0 &&
+                   !inflight_.compare_exchange_weak(current, 0, std::memory_order_relaxed,
+                                                    std::memory_order_relaxed)) {
+            }
         }
     }
 
 private:
+    // Moved-from state, under the same lock set_zone() takes: a move in flight is still a
+    // concurrent read as far as the compiler knows.
+    std::string zone_copy() const {
+        std::lock_guard<std::mutex> guard(zone_mutex_);
+        return zone_;
+    }
+
     std::string name_;
     std::string host_;
     std::uint16_t port_ = 0;
-    std::uint32_t weight_ = 1;
+    std::atomic<std::uint32_t> weight_;
+    mutable std::mutex zone_mutex_;
     std::string zone_;
-    std::uint32_t consecutive_failures_ = 0;
-    bool isolated_ = false;
-    bool draining_ = false;
-    std::uint64_t isolated_until_ms_ = 0;
-    std::uint64_t ewma_latency_us_ = 0;
-    std::uint32_t inflight_ = 0;
-    std::uint64_t last_attempt_ms_ = 0;
+    std::atomic<std::uint32_t> consecutive_failures_{0};
+    std::atomic<bool> isolated_{false};
+    std::atomic<bool> draining_{false};
+    std::atomic<std::uint64_t> isolated_until_ms_{0};
+    std::atomic<std::uint64_t> ewma_latency_us_{0};
+    std::atomic<std::uint32_t> inflight_{0};
+    std::atomic<std::uint64_t> last_attempt_ms_{0};
 };
 
 // Strategy base class. select() returns a non-owning pointer into the pool;
 // nodes stay alive until the balancer is destroyed.
+//
+// One lock guards the node table and the strategy state, because the two are read together:
+// every thread that has no connection to reuse selects a node, and discovery adds, reweights and
+// retires nodes from another thread while that happens. pick() is called with the lock held,
+// which is what makes a strategy's own cursor, engine or accumulated weight safe to touch
+// without a second lock and without a lock order that could invert.
+//
+// Reporting goes the other way and takes no lock at all: report_success(), report_failure() and
+// report_latency() only move the node's atomics, so the thread finishing a call can report while
+// another thread is picking the next node.
 class LoadBalancer {
 public:
     explicit LoadBalancer(HealthPolicy policy = HealthPolicy{}) : policy_(policy) {}
@@ -190,6 +275,7 @@ public:
     LoadBalancer& operator=(const LoadBalancer&) = delete;
 
     Expected<void> add_node(BackendNode node) {
+        std::lock_guard<std::mutex> guard(table_mutex_);
         if (nodes_.size() >= CLIENT_MAX_BACKEND_NODE_COUNT) {
             TINYRPC_LOG_ERROR("backend node count exceeds %zu", CLIENT_MAX_BACKEND_NODE_COUNT);
             return ErrorCode::LIMIT_EXCEEDED;
@@ -201,17 +287,25 @@ public:
         return make_ok();
     }
 
-    std::size_t node_count() const noexcept { return nodes_.size(); }
+    std::size_t node_count() const noexcept {
+        std::lock_guard<std::mutex> guard(table_mutex_);
+        return nodes_.size();
+    }
 
+    // The pointer stays valid for the life of the balancer -- a retired node is moved aside, not
+    // freed -- so a caller that got it here may keep it across later table changes.
     const BackendNode* node_at(std::size_t index) const {
+        std::lock_guard<std::mutex> guard(table_mutex_);
         return index < nodes_.size() ? nodes_[index].get() : nullptr;
     }
 
     BackendNode* node_at(std::size_t index) {
+        std::lock_guard<std::mutex> guard(table_mutex_);
         return index < nodes_.size() ? nodes_[index].get() : nullptr;
     }
 
     std::size_t available_count(std::uint64_t now_ms) const {
+        std::lock_guard<std::mutex> guard(table_mutex_);
         std::size_t count = 0;
         for (const auto& node : nodes_) {
             if (node->available(now_ms)) {
@@ -234,6 +328,7 @@ public:
     // node is and how a node is chosen are different questions: every strategy answers the
     // second one about the candidates this leaves it.
     Expected<BackendNode*> select(std::uint64_t now_ms, std::string_view key) {
+        std::lock_guard<std::mutex> guard(table_mutex_);
         std::vector<BackendNode*> candidates;
         candidates.reserve(nodes_.size());
         for (auto& node : nodes_) {
@@ -295,6 +390,7 @@ public:
     // alive until the next publish, so freeing it here would be a use-after-free waiting
     // for a reload. Retired nodes are kept until the balancer dies.
     void retire(BackendNode* node) {
+        std::lock_guard<std::mutex> guard(table_mutex_);
         for (auto iterator = nodes_.begin(); iterator != nodes_.end(); ++iterator) {
             if (iterator->get() == node) {
                 node->mark_draining();
@@ -309,9 +405,15 @@ public:
 
     // Where this client prefers to call. Set before the first select(), like the node table,
     // and read by every strategy.
-    void set_zone_policy(ZonePolicy policy) { zone_policy_ = std::move(policy); }
+    void set_zone_policy(ZonePolicy policy) {
+        std::lock_guard<std::mutex> guard(table_mutex_);
+        zone_policy_ = std::move(policy);
+    }
 
-    const ZonePolicy& zone_policy() const noexcept { return zone_policy_; }
+    ZonePolicy zone_policy() const {
+        std::lock_guard<std::mutex> guard(table_mutex_);
+        return zone_policy_;
+    }
 
     virtual std::string_view name() const noexcept = 0;
 
@@ -327,6 +429,9 @@ protected:
 
 private:
     HealthPolicy policy_;
+    // Guards the table, the zone policy and -- because pick() runs under it -- every strategy's
+    // own state.
+    mutable std::mutex table_mutex_;
     ZonePolicy zone_policy_;
     std::vector<std::unique_ptr<BackendNode>> nodes_;
     // Nodes discovery removed. Kept alive because published pool tables and the pools
