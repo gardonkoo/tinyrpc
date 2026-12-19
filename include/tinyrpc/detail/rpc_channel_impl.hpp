@@ -317,19 +317,6 @@ private:
         const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
         const auto deadline = Clock::now() + std::chrono::milliseconds(budget);
 
-        {
-            // One thread connects and negotiates; the rest wait and find both done.
-            std::lock_guard<std::mutex> connect(connect_mutex_);
-            const Expected<void> connected = ensure_connected(deadline);
-            if (!connected) {
-                return connected.error();
-            }
-            const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
-            if (!negotiated) {
-                return negotiated.error();
-            }
-        }
-
         // Version 3 is what lets several calls share the connection; below it the calls
         // take turns, because a peer that reads one answer per write would otherwise
         // receive answers belonging to calls it is not serving yet.
@@ -339,7 +326,24 @@ private:
         // travels in, and the transport only sizes and frames it.
         codec::FrameMetadata metadata = call_metadata(budget, trace_id, span_id);
         const std::shared_ptr<const InterceptorChain> chain = interceptors();
+        // Connecting inside the transmit rather than in front of the chain is what makes a
+        // retry a retry. Everything that ends an attempt -- a peer hanging up, a read error, a
+        // deadline -- also closes the connection, so the repeat has to be able to dial again;
+        // above the chain, the second attempt would write into the socket the first one just
+        // dropped and come back with a local error the retry policy would not even repeat.
         const auto transmit = [&](const codec::FrameMetadata& framed) -> Expected<Buffer> {
+            {
+                // One thread connects and negotiates; the rest wait and find both done.
+                std::lock_guard<std::mutex> connect(connect_mutex_);
+                const Expected<void> connected = ensure_connected(deadline);
+                if (!connected) {
+                    return connected.error();
+                }
+                const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
+                if (!negotiated) {
+                    return negotiated.error();
+                }
+            }
             return call_multiplexed(service, method, request, framed, deadline);
         };
         if (chain == nullptr || chain->empty()) {

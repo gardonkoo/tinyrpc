@@ -241,9 +241,11 @@ inline RetryHooks default_retry_hooks() {
 // succeed keeps its ability to retry and one that is failing everywhere loses it. Without a
 // budget the policy is the only bound, which is what a single channel wants.
 //
-// A retry link on a channel repeats on the same channel. Re-selecting a node needs the
-// pool, so the client-level retry that reruns selection is a separate link with the same
-// policy; this one is what makes a reset connection invisible to a single channel.
+// A retry link on a channel repeats on the same channel, and the repeated attempt redials the
+// transport when the failure dropped it: connecting is part of the attempt, not of the call, so
+// a peer that hung up does not turn a repeatable call into a caller-visible error. What this link
+// cannot do is re-select a node, because selection needs the pool and the pool belongs to the
+// client: rerunning selection is the client-level link, with the same policy.
 inline Interceptor make_retry_interceptor(RetryPolicy policy, RetryHooks hooks = {},
                                           std::shared_ptr<RetryBudget> budget = nullptr) {
     if (!hooks.backoff || !hooks.sleep) {

@@ -223,6 +223,42 @@ TEST_F(RpcClientTest, RejectedRequestDoesNotIsolateTheNode) {
     ASSERT_TRUE(client.call("Echo", "Echo", request.view()).has_value());
 }
 
+// A call the peer refuses still ends, and the node must not be left counting it: the balancer
+// places by load, so a count nobody closes biases every later pick against a healthy node.
+TEST_F(RpcClientTest, AttemptIsClosedOnARequestLevelFailure) {
+    RpcClient client;
+    ASSERT_TRUE(
+        client.set_balancer(std::make_unique<tinyrpc::governance::P2CLoadBalancer>(7)).has_value());
+    ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
+
+    const Buffer request = make_payload("ping");
+    const auto missing = client.call("Echo", "NoSuchMethod", request.view());
+    ASSERT_FALSE(missing.has_value());
+    EXPECT_EQ(missing.error(), ErrorCode::METHOD_NOT_FOUND);
+    EXPECT_EQ(client.balancer().node_at(0)->inflight(), 0U);
+}
+
+// The failure that opens the breaker is the backend's and is charged; the fast fail after it is
+// the node being skipped, and must not add a second count.
+TEST_F(RpcClientTest, AttemptIsClosedWhenTheBreakerRefuses) {
+    RpcClientOptions options;
+    options.breaker.failure_threshold = 1;
+    RpcClient client(options);
+    ASSERT_TRUE(
+        client.set_balancer(std::make_unique<tinyrpc::governance::P2CLoadBalancer>(7)).has_value());
+    ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
+    stop_server();
+
+    const Buffer request = make_payload("unreachable");
+    ASSERT_FALSE(client.call("Echo", "Echo", request.view()).has_value());
+    ASSERT_EQ(client.breaker().state(), RpcClient::CircuitBreaker::State::Open);
+
+    const auto rejected = client.call("Echo", "Echo", request.view());
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::CIRCUIT_OPEN);
+    EXPECT_EQ(client.balancer().node_at(0)->inflight(), 0U);
+}
+
 TEST_F(RpcClientTest, BudgetCapsChannelsAcrossNodes) {
     auto budget = std::make_shared<ConnectionBudget>(1);
     RpcClientOptions options;

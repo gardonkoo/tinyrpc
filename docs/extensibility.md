@@ -49,7 +49,7 @@ All SPIs in this document share these rules:
 | I/O backend | `Reactor`, `IoDriver`, `EventHandler` (`net/reactor.hpp`, `net/io_driver.hpp`) | Build-time `TINYRPC_IO_BACKEND` (`auto`, `epoll`, `kqueue`, `poll`, `iocp`) | Shipped backends; compile-time seam, not a runtime plug-in |
 | Compression | `codec::Compressor` (`codec/compression.hpp`), `compress::Provider` table (`compress/registry.hpp`) | Compile-time provider table plus runtime `CompressionOptions` | Shipped; compile-time extension |
 | Discovery | `registry::Registry` (`registry/registry.hpp`), `Resolver` and `AsyncResolver::LookupFn` (`net/resolver.hpp`, `net/async_resolver.hpp`) | `RpcClient::set_registry`, `DnsRegistry::open(..., ResolveFn)` | Shipped; custom `Registry` implementations |
-| Load balancing | `governance::LoadBalancer` (`governance/load_balancer.hpp`) | `RpcClient::set_balancer` | Shipped |
+| Load balancing | `governance::LoadBalancer` and its strategies, `governance::BackendNode`, `governance::AttemptGuard` (`governance/load_balancer.hpp`) | `RpcClient::set_balancer` | Shipped; thread-safe to share, `pick()` runs under the table lock |
 | Interceptors and retry | `Interceptor`, `InterceptorChain`, `CallContext`, `Next`; `RetryPolicy`, `RetryHooks`, `RetryBudget` (`rpc/interceptor.hpp`, `rpc/retry.hpp`) | `RpcChannel::set_interceptors`, `RpcServer::Options::interceptors`, client retry interceptor | Shipped |
 | Observability sinks | `trace::Exporter`, `trace::Sampler` (`trace/exporter.hpp`, `trace/sampler.hpp`); `audit::Sink` (`audit/audit_log.hpp`) | `set_trace_pipeline`, server options, `make_audit_interceptor`, `audit::fan_out` | Shipped; admin audit implementation is #118 |
 | IDL and streaming | `idl::Schema`, `idl::Descriptor` types, `idl::DynamicMessage`, `idl::MessageStream` (`idl/*.hpp`), `idlc` generated shape | Consumer code and generators generated from IDL/schema | Shipped |
@@ -260,7 +260,12 @@ An interceptor observes or short-circuits one call.
   `make_retry_interceptor` repeats only when the call carries an idempotency key/metadata
   marker, uses `RetryHooks` (`BackoffSource`/`Sleeper`) for timing and asks
   `RetryBudget` for a token before each retry. A channel-level retry repeats on the same
-  channel; rerunning node selection belongs to the client-level link.
+  channel, and the repeated attempt redials the transport the failure dropped — connecting
+  is part of an attempt, so a peer that hung up does not end a repeatable call. Rerunning
+  *node selection* is the one thing it cannot do, because selection needs the client's
+  pools; that belongs to the client-level link, with the same policy. Today the factory is
+  the shipped piece and a facade installs it by hand: `RpcClientOptions` has no retry
+  field yet.
 - `RpcChannel::set_interceptors(InterceptorChain)` and
   `RpcServer::Options::interceptors` install the chain. The same policy factories
   (`make_auth_interceptor`, `make_audit_interceptor`, `make_limit_interceptor`,
@@ -430,7 +435,13 @@ fixtures are added in the conformance-fixture commit.
    `AsyncResolver::LookupFn` for DNS-style lookups. Apply deltas on the caller thread.
 3. **Custom load balancer:** subclass `governance::LoadBalancer`, implement `name()` and
    `pick()`/optional `pick_with_key()`, and call `RpcClient::set_balancer()` before the
-   first backend is added.
+   first backend is added. `pick()` runs with the balancer's table mutex held, so it must
+   not call `select()`/`add_node()`/`retire()`/`node_at()` on the same balancer (the mutex
+   is not recursive) and must not block; the candidates it is handed are the whole input.
+   The node table and the strategy state are therefore safe to share between threads
+   without a second lock. A strategy that counts attempts must close each one exactly
+   once — `report_success()`, `report_failure()`, `report_abandoned()` or an
+   `AttemptGuard` — or a node looks busy forever after one refused call.
 4. **Custom policy:** build an `Interceptor` (or use the existing auth/audit/limit/retry/
    authorization factories), keep per-call state in `CallContext`, and install an
    `InterceptorChain` on the channel/server.
