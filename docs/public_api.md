@@ -163,6 +163,18 @@ architecture and limit numbers live in [`design.md`](design.md),
   through their documented result or status rather than a dangling reference.
 - APIs that are documented as thread-safe may be called from any thread; APIs without
   that statement are single-threaded or externally synchronized as stated on the type.
+- `governance::LoadBalancer` and its strategies are thread-safe as one shared object:
+  `select()`, `add_node()`, `retire()`, `node_count()`, `node_at()`, `available_count()`
+  and `set_zone_policy()` serialize on the balancer's own mutex, while
+  `report_success()`, `report_failure()`, `report_latency()` and `report_abandoned()`
+  move only node atomics and may run on any thread — including a thread other than the
+  one that selected. `BackendNode` counters are atomic, `zone()` returns a copy, and a
+  node is move-only. A custom strategy's `pick()` runs with that mutex held and must not
+  call back into the balancer. `RpcChannel` is thread-safe as documented in
+  [`multiplexing_and_interceptors.md`](multiplexing_and_interceptors.md). A facade's
+  wiring — `set_balancer()`, `set_registry()`, `set_trace_pipeline()` and the options the
+  constructor took — is configured before the first call, because those replace members a
+  call reads, and swapping one under a running call is not a supported operation.
 
 ### Backpressure and limits
 

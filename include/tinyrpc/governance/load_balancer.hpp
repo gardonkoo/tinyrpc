@@ -262,6 +262,10 @@ private:
 // which is what makes a strategy's own cursor, engine or accumulated weight safe to touch
 // without a second lock and without a lock order that could invert.
 //
+// The lock is not recursive, so pick() must not call back into the balancer: select(), add_node(),
+// retire() and node_at() from inside a strategy deadlock the thread that is already holding it.
+// A strategy reads the candidates it is handed and nothing else.
+//
 // Reporting goes the other way and takes no lock at all: report_success(), report_failure() and
 // report_latency() only move the node's atomics, so the thread finishing a call can report while
 // another thread is picking the next node.

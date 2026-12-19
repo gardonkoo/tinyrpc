@@ -258,9 +258,11 @@ exposes request, failure and connection counters for metrics.
 configured timeout, negotiates the protocol version (see below), writes one
 framed request, reads until a complete `UNARY_RESPONSE` with the matching request
 id arrives, maps the response status back to an `ErrorCode` and returns the
-payload. Timeouts, malformed frames and peer closes drop the connection so the
-next call reconnects. Both ends are single threaded; run the reactor on its own
-thread when a caller also uses a channel in the same process.
+payload. Timeouts, malformed frames and peer closes drop the connection, and the
+next attempt dials again: the connection is established inside the attempt rather
+than once per call, so a retry link above the channel can recover from a peer that
+hung up without the caller repeating anything. Both ends are single threaded; run
+the reactor on its own thread when a caller also uses a channel in the same process.
 
 ### Version negotiation
 
@@ -625,6 +627,16 @@ from the balancer but does not move the shared breaker. `balancer()`,
 `breaker()`, `limiter()` and `set_balancer()` expose the underlying objects for
 tuning and for wiring the admin config callback.
 
+Shedding a node and blaming it are different verdicts on the same attempt, so the
+count a selection opened is closed on every way out: the call's own outcome settles
+it as a success or a failure, and a refusal — an open breaker, no local capacity, a
+request the peer rejected — closes the count without touching health. The facade
+does that through `governance::AttemptGuard`, whose destructor closes a count nobody
+settled, so a path that forgets to report cannot leave a node looking busy forever.
+A balancer of your own that counts attempts owes the same: the count is what a
+latency-aware strategy reads to decide load, so a leaked one misplaces every
+later call.
+
 Streams take the same path rather than a parallel one:
 
 ```cpp
@@ -635,12 +647,18 @@ if (!stream) {
 stream.value().send(first_message.view());
 ```
 
-The lease lives inside the handle, so the connection is held for as long as the
-stream is open and goes back to its pool when the handle is destroyed. A stream
-closes once, records its span and tells the breaker and balancer how it ended;
-`cancel` counts as the caller's decision and does not isolate a node, while a
-socket failure does. IDL services declare their streaming methods and the
-generated stubs carry them end to end:
+The lease lives inside the handle and the attempt that selected the node lives next
+to it, which is what makes a stream's lifetime explicit: `close()` settles the
+outcome once, returns the connection to its pool and spends the handle, so `valid()`
+turns false and a later `send`/`recv`/`finish` answers `CONNECTION_CLOSED`. Letting
+the handle die unclosed does the same work, so closing is never required for
+correctness — it is required for a pool to reuse the connection before the caller
+drops the handle, and a pool with one connection is the case where that is visible:
+the next `open_stream` succeeds after `close()` and fails with `RESOURCE_EXHAUSTED`
+before it. A stream closes once, records its span and tells the breaker and
+balancer how it ended; `cancel` counts as the caller's decision and does not
+isolate a node, while a socket failure does. IDL services declare their streaming
+methods and the generated stubs carry them end to end:
 
 ```idl
 service ChatService {

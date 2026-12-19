@@ -22,6 +22,9 @@ numbers themselves are written down once, in
   verdict ends the stream with `OK`, and `finish()`/`fail()` after the stream is over are
   no-ops. Documented in
   [`docs/rpc_usage.md`](docs/rpc_usage.md#handler-exceptions-and-call-lifecycle).
+- `governance::AttemptGuard` and `LoadBalancer::report_abandoned()`: the attempt a
+  selection opened is a scoped object, settled as a success, a failure, or neither. A
+  custom balancer can adopt the same shape instead of tracking down every early return.
 - Full-platform packaging matrix: `conanfile.py` and the vcpkg overlay port now expose
   the unified `header-only` option/feature (Conan `header-only=False`, vcpkg opt-in)
   alongside `compression` and `tls`, accept all eight combinations, and package a
@@ -330,6 +333,12 @@ numbers themselves are written down once, in
   the same steps without handing each other object bytes.
 
 ### Changed
+- `governance::LoadBalancer` is safe to share between threads: one mutex guards the node
+  table and the strategy state, and node health, latency and attempt counters are atomic,
+  so a selection may be settled on a thread other than the one that made it. `pick()` is
+  called with that mutex held and must not call back into the balancer, which is not
+  recursive. `BackendNode::zone()` returns the string by value and a node is move-only, so
+  a registry may move a replica between zones while a selection reads it.
 - Compression and TLS are default capabilities on all ten platforms declared by
   `cmake/support_matrix.json`: `TINYRPC_ENABLE_COMPRESSION` and `TINYRPC_ENABLE_TLS`
   default to `ON` (including Windows and Cygwin), and TLS-enabled builds always bundle
@@ -458,6 +467,25 @@ numbers themselves are written down once, in
 
 ### Fixed
 
+- `ClientStream::close()` hands the connection and the attempt back. Closing a stream
+  settles its outcome once, returns the pooled lease and spends the handle, so `valid()`
+  turns false and a later `send()`/`recv()`/`finish()` answers `CONNECTION_CLOSED`
+  instead of writing on a stream that was already over. Before this, the lease stayed
+  with the destructor, so a caller that closed and kept the handle held a pool slot and
+  its share of the connection budget for as long as the handle lived — a pool with one
+  connection could not serve the next stream.
+- Every selection now closes its attempt on every way out of a call. An attempt is
+  opened when the balancer returns a node and was previously closed only by a success or
+  a backend failure; an open breaker, a pool out of local capacity, a request the peer
+  rejected or a stream the caller abandoned left the count raised, so a latency-aware
+  strategy (P2C) counted the node as busy until the 60 s idle reset and `inflight()` never
+  returned to zero. `governance::AttemptGuard` closes the count structurally, and a
+  refusal still says nothing about node health: it returns the count without isolating a
+  node or moving the shared breaker.
+- A retry recreates the connection it lost. Connecting and version negotiation moved
+  inside the attempt, so a peer that hung up no longer ends a repeatable call with
+  `IO_ERROR`: the repeat dials again on the same channel, which before this left the
+  transport empty and the retry with nothing to send on.
 - Handler and interceptor exceptions no longer escape the RPC dispatch boundary. A
   synchronous, async or stream handler that throws is logged and answered
   `INTERNAL_ERROR` (a stream gets one `STREAM_END`), a refusal path still runs the

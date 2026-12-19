@@ -85,9 +85,16 @@ A registry is an external thing with its own thread. Its callback therefore runs
 thread, and the only thing it may do is append a delta to a bounded queue. The reactor
 drains that queue and applies the deltas to the balancer.
 
-This is not defensive style: `RpcClient` publishes an immutable table for readers
-(`rpc_client.hpp:235`, `:386`), and a callback that mutated it directly would be a data
-race that TSan catches on the first run and nobody can reproduce locally.
+This is not defensive style. Two tables answer the readers, and neither tolerates a
+callback writing to it. `RpcClientCore` publishes the node-to-pool mapping as an
+immutable table behind an atomic pointer (`publish_table_locked()`), rebuilt and
+swapped whenever the set of nodes changes, so a call reads one consistent table and
+keeps the pools it names alive. `governance::LoadBalancer` keeps its node table
+mutable instead, guarded by one mutex, because every selection reads it alongside the
+strategy's own cursor and discovery rewrites it from another thread. A callback that
+edited either one directly would be a data race that TSan catches on the first run and
+nobody can reproduce locally; going through the queue is what keeps the two sides
+apart.
 
 The queue is bounded, and a full queue is a dropped-delta error reported to the registry,
 which will resend on its next snapshot. Losing a delta is recoverable; an unbounded queue

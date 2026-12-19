@@ -351,7 +351,10 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
 - On the client, `RpcChannel::check_status(RpcStatus)` translates the wire
   status back to an `ErrorCode`. A timeout, malformed frame, truncated
   stream or peer close leaves the channel unusable, so the connection is
-  dropped and the next call reconnects.
+  dropped. Connecting belongs to the attempt rather than to the call, so the
+  next attempt on that channel dials again: a call wrapped in a retry link
+  recovers from a peer that hung up without the caller repeating it, and a
+  call with no retry link reconnects on its next call.
 
 ### 4.4 Version negotiation
 
