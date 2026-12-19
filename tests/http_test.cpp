@@ -91,8 +91,8 @@ TEST(HttpMessageTest, SerializesResponses) {
     HttpResponse response;
     response.status = 404;
     response.body = "nope";
-    const std::string wire = response.serialize(false);
-    EXPECT_NE(wire.find("HTTP/1.0 404 Not Found\r\n"), std::string::npos);
+    const std::string wire = response.serialize(1, false);
+    EXPECT_NE(wire.find("HTTP/1.1 404 Not Found\r\n"), std::string::npos);
     EXPECT_NE(wire.find("Content-Length: 4\r\n"), std::string::npos);
     EXPECT_NE(wire.find("Connection: close\r\n"), std::string::npos);
     EXPECT_EQ(wire.substr(wire.size() - 4), "nope");

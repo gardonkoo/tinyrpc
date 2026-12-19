@@ -69,6 +69,46 @@ inline constexpr HttpMethod HttpMethod::CONNECT{"CONNECT"};
 // The bounds a peer is allowed to push against. The defaults are the compile time
 // constants, so an existing caller keeps today's behaviour; a deployment that wants a
 // different trade-off between memory and message size passes its own set.
+// A field name is a token: letters, digits and the handful of punctuation marks the
+// grammar reserves. Anything else -- a space, a separator, an obs-text byte -- is how a
+// header line tries to be two headers to one parser and one to another.
+inline bool is_http_token_char(char character) {
+    const auto byte = static_cast<unsigned char>(character);
+    if (byte >= 0x80) {
+        return false;
+    }
+    constexpr std::string_view TOKEN_SPECIALS = "!#$%&'*+-.^_`|~";
+    return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') ||
+           (byte >= 'A' && byte <= 'Z') || TOKEN_SPECIALS.find(character) != std::string_view::npos;
+}
+
+inline bool is_http_token(std::string_view text) {
+    if (text.empty()) {
+        return false;
+    }
+    for (const char character : text) {
+        if (!is_http_token_char(character)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A field value carries visible bytes, space, horizontal tab and obs-text. A control
+// byte other than tab is not a value: it is either a truncation or an injection.
+inline bool is_http_field_value(std::string_view text) {
+    for (const char character : text) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (byte == '\t') {
+            continue;
+        }
+        if (byte < 0x20 || byte == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The four shapes a request target takes, as RFC 9112 section 3.2 names them. The
 // `_FORM` suffix keeps these enumerators away from the `ABSOLUTE` macro that
 // `<wingdi.h>` defines, which would rewrite the name before the compiler saw it.
@@ -146,57 +186,141 @@ struct HttpResponse {
     std::string body;
     std::vector<std::pair<std::string, std::string>> headers;
 
-    std::string serialize(bool keep_alive) const {
+    // `minor_version` is the version the peer spoke, so a 1.1 exchange is answered in
+    // 1.1 instead of the fixed 1.0 this used to emit. `include_body` is how a HEAD reply
+    // describes the body it would have sent without sending it; 204 and 304 never carry
+    // one, whichever the caller asks for.
+    std::string serialize(int minor_version, bool keep_alive, bool include_body = true) const {
+        const bool carries_body = include_body && status != 204 && status != 304;
         std::string output;
         output.reserve(128 + body.size());
-        output += "HTTP/1.0 ";
-        output += std::to_string(status);
+        output += "HTTP/1.";
+        output += std::to_string(minor_version);
         output += ' ';
-        output += reason_phrase(status);
+        output += std::to_string(status);
+        const std::string_view phrase = reason_phrase(status);
+        if (!phrase.empty()) {
+            output += ' ';
+            output += phrase;
+        }
         output += "\r\nContent-Type: ";
-        output += content_type;
+        output += is_http_field_value(content_type) && !content_type.empty()
+                      ? content_type
+                      : std::string("text/plain; charset=utf-8");
         output += "\r\nContent-Length: ";
         output += std::to_string(body.size());
         output += "\r\nServer: tinyrpc\r\nConnection: ";
         output += keep_alive ? "keep-alive" : "close";
         output += "\r\n";
         for (const auto& header : headers) {
+            // A name is a token and a value has no control bytes. A field that breaks
+            // either rule is dropped rather than escaped, so nothing it carried can be
+            // read back as a header of its own.
+            if (!is_http_token(header.first) || !is_http_field_value(header.second)) {
+                continue;
+            }
             output += header.first;
             output += ": ";
             output += header.second;
             output += "\r\n";
         }
         output += "\r\n";
-        output += body;
+        if (carries_body) {
+            output += body;
+        }
         return output;
+    }
+
+    // A 3xx that names where to go next. The client side decides whether to follow it;
+    // this only builds the response a redirect handler returns.
+    static HttpResponse redirect(int status, std::string location) {
+        HttpResponse response;
+        response.status = status;
+        response.headers.emplace_back("Location", std::move(location));
+        response.body.clear();
+        return response;
     }
 
     static std::string_view reason_phrase(int status) noexcept {
         switch (status) {
+            case 100:
+                return "Continue";
+            case 101:
+                return "Switching Protocols";
             case 200:
                 return "OK";
+            case 201:
+                return "Created";
             case 202:
                 return "Accepted";
+            case 203:
+                return "Non-Authoritative Information";
             case 204:
                 return "No Content";
+            case 205:
+                return "Reset Content";
+            case 206:
+                return "Partial Content";
+            case 300:
+                return "Multiple Choices";
+            case 301:
+                return "Moved Permanently";
+            case 302:
+                return "Found";
+            case 303:
+                return "See Other";
+            case 304:
+                return "Not Modified";
+            case 307:
+                return "Temporary Redirect";
+            case 308:
+                return "Permanent Redirect";
             case 400:
                 return "Bad Request";
             case 401:
                 return "Unauthorized";
+            case 403:
+                return "Forbidden";
             case 404:
                 return "Not Found";
             case 405:
                 return "Method Not Allowed";
+            case 408:
+                return "Request Timeout";
+            case 409:
+                return "Conflict";
+            case 410:
+                return "Gone";
+            case 411:
+                return "Length Required";
             case 413:
                 return "Payload Too Large";
+            case 414:
+                return "URI Too Long";
+            case 415:
+                return "Unsupported Media Type";
+            case 426:
+                return "Upgrade Required";
+            case 428:
+                return "Precondition Required";
+            case 429:
+                return "Too Many Requests";
             case 431:
                 return "Request Header Fields Too Large";
             case 500:
                 return "Internal Server Error";
+            case 501:
+                return "Not Implemented";
+            case 502:
+                return "Bad Gateway";
             case 503:
                 return "Service Unavailable";
+            case 504:
+                return "Gateway Timeout";
+            case 505:
+                return "HTTP Version Not Supported";
             default:
-                return "Unknown";
+                return {};
         }
     }
 };
@@ -265,46 +389,6 @@ inline bool classify_http_target(std::string_view target, HttpRequest& request) 
         return true;
     }
     return false;
-}
-
-// A field name is a token: letters, digits and the handful of punctuation marks the
-// grammar reserves. Anything else -- a space, a separator, an obs-text byte -- is how a
-// header line tries to be two headers to one parser and one to another.
-inline bool is_http_token_char(char character) {
-    const auto byte = static_cast<unsigned char>(character);
-    if (byte >= 0x80) {
-        return false;
-    }
-    constexpr std::string_view TOKEN_SPECIALS = "!#$%&'*+-.^_`|~";
-    return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') ||
-           (byte >= 'A' && byte <= 'Z') || TOKEN_SPECIALS.find(character) != std::string_view::npos;
-}
-
-inline bool is_http_token(std::string_view text) {
-    if (text.empty()) {
-        return false;
-    }
-    for (const char character : text) {
-        if (!is_http_token_char(character)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// A field value carries visible bytes, space, horizontal tab and obs-text. A control
-// byte other than tab is not a value: it is either a truncation or an injection.
-inline bool is_http_field_value(std::string_view text) {
-    for (const char character : text) {
-        const auto byte = static_cast<unsigned char>(character);
-        if (byte == '\t') {
-            continue;
-        }
-        if (byte < 0x20 || byte == 0x7f) {
-            return false;
-        }
-    }
-    return true;
 }
 
 inline std::string_view trim(std::string_view text) {

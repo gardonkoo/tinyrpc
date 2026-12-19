@@ -54,6 +54,107 @@ TEST(HttpMessageTest, KeepsTheConnectionWhenThePeerAsks) {
     EXPECT_FALSE(defaulted->keep_alive());
 }
 
+TEST(HttpMessageTest, SerializesTheVersionItWasGiven) {
+    HttpResponse response;
+    response.status = 200;
+    response.body = "ok";
+
+    const std::string http10 = response.serialize(0, false);
+    EXPECT_EQ(http10.substr(0, 17), "HTTP/1.0 200 OK\r\n");
+
+    const std::string http11 = response.serialize(1, false);
+    EXPECT_EQ(http11.substr(0, 17), "HTTP/1.1 200 OK\r\n");
+}
+
+TEST(HttpMessageTest, OmitsTheBodyWhenTheResponseHasNone) {
+    HttpResponse head;
+    head.status = 200;
+    head.body = "would-be";
+    const std::string head_wire = head.serialize(1, false, false);
+    EXPECT_NE(head_wire.find("Content-Length: 8\r\n"), std::string::npos);
+    EXPECT_EQ(head_wire.substr(head_wire.find("\r\n\r\n")), "\r\n\r\n");
+
+    // 204 and 304 carry no body even when the caller asks for one.
+    HttpResponse no_content;
+    no_content.status = 204;
+    no_content.body = "ignored";
+    const std::string no_content_wire = no_content.serialize(1, false, true);
+    EXPECT_EQ(no_content_wire.substr(no_content_wire.find("\r\n\r\n")), "\r\n\r\n");
+}
+
+TEST(HttpMessageTest, DropsAHeaderThatWouldInjectALine) {
+    HttpResponse response;
+    response.status = 200;
+    response.headers.emplace_back("X-Good", "1");
+    response.headers.emplace_back("X-Smuggle", "a\r\nX-Injected: 1");
+    response.headers.emplace_back("Bad Name", "2");
+
+    const std::string wire = response.serialize(1, false);
+    EXPECT_NE(wire.find("X-Good: 1\r\n"), std::string::npos);
+    EXPECT_EQ(wire.find("X-Injected"), std::string::npos);
+    EXPECT_EQ(wire.find("Bad Name"), std::string::npos);
+}
+
+TEST(HttpMessageTest, RedirectCarriesTheLocationHeader) {
+    const HttpResponse response = HttpResponse::redirect(302, "/next");
+    EXPECT_EQ(response.status, 302);
+
+    const std::string wire = response.serialize(1, true);
+    EXPECT_EQ(wire.substr(0, 20), "HTTP/1.1 302 Found\r\n");
+    EXPECT_NE(wire.find("Location: /next\r\n"), std::string::npos);
+    EXPECT_NE(wire.find("Content-Length: 0\r\n"), std::string::npos);
+}
+
+TEST(HttpMessageTest, ReasonPhraseCoversTheCodesItEmits) {
+    // Every code the table names, with the phrase it has to answer. A code missing here
+    // is one the status line would carry without a reason.
+    const std::pair<int, std::string_view> phrases[] = {
+        {100, "Continue"},
+        {101, "Switching Protocols"},
+        {200, "OK"},
+        {201, "Created"},
+        {202, "Accepted"},
+        {203, "Non-Authoritative Information"},
+        {204, "No Content"},
+        {205, "Reset Content"},
+        {206, "Partial Content"},
+        {300, "Multiple Choices"},
+        {301, "Moved Permanently"},
+        {302, "Found"},
+        {303, "See Other"},
+        {304, "Not Modified"},
+        {307, "Temporary Redirect"},
+        {308, "Permanent Redirect"},
+        {400, "Bad Request"},
+        {401, "Unauthorized"},
+        {403, "Forbidden"},
+        {404, "Not Found"},
+        {405, "Method Not Allowed"},
+        {408, "Request Timeout"},
+        {409, "Conflict"},
+        {410, "Gone"},
+        {411, "Length Required"},
+        {413, "Payload Too Large"},
+        {414, "URI Too Long"},
+        {415, "Unsupported Media Type"},
+        {426, "Upgrade Required"},
+        {428, "Precondition Required"},
+        {429, "Too Many Requests"},
+        {431, "Request Header Fields Too Large"},
+        {500, "Internal Server Error"},
+        {501, "Not Implemented"},
+        {502, "Bad Gateway"},
+        {503, "Service Unavailable"},
+        {504, "Gateway Timeout"},
+        {505, "HTTP Version Not Supported"},
+    };
+    for (const auto& [code, phrase] : phrases) {
+        EXPECT_EQ(HttpResponse::reason_phrase(code), phrase) << "status " << code;
+    }
+    // An unregistered code has no phrase, which is legal on the wire.
+    EXPECT_TRUE(HttpResponse::reason_phrase(599).empty());
+}
+
 TEST(HttpMessageTest, RejectsHeadersThatAreNotTokensOrCarryControlBytes) {
     // The name is a token: no leading space, no internal separator.
     EXPECT_EQ(parse("GET / HTTP/1.1\r\n Foo: 1\r\n\r\n").error(),
@@ -210,14 +311,16 @@ TEST(HttpMessageTest, NamesEveryStatusItEmits) {
     EXPECT_EQ(HttpResponse::reason_phrase(413), "Payload Too Large");
     EXPECT_EQ(HttpResponse::reason_phrase(431), "Request Header Fields Too Large");
     EXPECT_EQ(HttpResponse::reason_phrase(500), "Internal Server Error");
-    EXPECT_EQ(HttpResponse::reason_phrase(599), "Unknown");
+    // An unregistered code has no phrase, which is legal: the status code is what a
+    // client reads, and the reason is advisory.
+    EXPECT_TRUE(HttpResponse::reason_phrase(599).empty());
 }
 
 TEST(HttpMessageTest, SerialisesTheResponseThePeerExpects) {
     HttpResponse response;
     response.status = 204;
     response.headers.emplace_back("X-Trace", "abc");
-    const std::string serialized = response.serialize(true);
+    const std::string serialized = response.serialize(0, true);
     EXPECT_EQ(serialized.substr(0, std::string_view("HTTP/1.0 204 No Content").size()),
               "HTTP/1.0 204 No Content");
     EXPECT_NE(serialized.find("Connection: keep-alive\r\n"), std::string::npos);

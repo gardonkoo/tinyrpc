@@ -403,7 +403,8 @@ private:
                     requests_on_connection_ < server_.options_.max_requests_per_connection;
                 HttpResponse response = server_.dispatch(request);
                 pending_response_ = true;
-                outgoing_ = response.serialize(keep_alive);
+                outgoing_ = response.serialize(request.minor_version, keep_alive,
+                                               request.method != HttpMethod::HEAD);
                 out_offset_ = 0;
                 wants_keep_alive_ = keep_alive;
 
@@ -430,7 +431,7 @@ private:
             HttpResponse response;
             response.status = status_for_error(error);
             response.body = std::string(HttpResponse::reason_phrase(response.status));
-            outgoing_ = response.serialize(false);
+            outgoing_ = response.serialize(1, false);
             out_offset_ = 0;
             if (!flush()) {
                 finish();
