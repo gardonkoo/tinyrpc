@@ -225,6 +225,7 @@ trailer-section = *( field-line CRLF )
 | Body/chunk/trailer exceeds limit | 413 / 431, close | `HTTP_BODY_TOO_LARGE`/`LIMIT_EXCEEDED` |
 | EOF/timeout before terminating chunk | close (400 only if no response started) | `HTTP_PARTIAL_RESPONSE`/`CONNECTION_TIMEOUT` |
 | Forbidden trailer field | 400, close | `HTTP_MALFORMED_RESPONSE` |
+| Response has neither `Content-Length` nor `Transfer-Encoding`, and is not bodyless | n/a (the server always frames) | `HTTP_MALFORMED_RESPONSE` until the close-delimited reader of #116 lands |
 
 ### 2.5 Interim responses and 100-continue
 
@@ -290,8 +291,8 @@ rewrite; a server must not automatically turn non-redirect statuses into redirec
 
 | Status | Meaning | Followed method/body rule |
 | --- | --- | --- |
-| 301 Moved Permanently | Permanent redirect | May rewrite `POST` to `GET` for legacy compatibility only when configured; otherwise preserve method for non-GET/HEAD unless explicit policy says rewrite |
-| 302 Found | Temporary redirect | Same historical POST->GET compatibility policy as 301; safe methods remain unchanged; 307/308 preferred when preserving semantics |
+| 301 Moved Permanently | Permanent redirect | `POST` becomes `GET` (the browser/curl convention); every other method keeps its token and body |
+| 302 Found | Temporary redirect | Same rule as 301: `POST` becomes `GET`, other methods keep their token and body; use 307/308 when the POST must stay a POST |
 | 303 See Other | Redirect to retrieval | Always switch to `GET` except `HEAD` remains `HEAD`; drop request body |
 | 307 Temporary Redirect | Temporary redirect preserving method | Preserve method and body; requires replayable body |
 | 308 Permanent Redirect | Permanent redirect preserving method | Preserve method and body; requires replayable body |
@@ -302,11 +303,13 @@ rewrite; a server must not automatically turn non-redirect statuses into redirec
 - A redirect to the same URL or a cycle stops after a configurable maximum hop count
   (default small, bounded); exceeding the cap returns a redirect-limit error, never an
   infinite loop.
-- Cross-origin redirects must strip `Authorization`, `Proxy-Authorization`, `Cookie` and
-  other credential headers unless the redirect target is explicitly authorized to receive
-  them; `Set-Cookie` handling follows the client's cookie policy (not an HTTP adapter
-  implication). HTTPS-to-HTTP downgrade is rejected by default; any opt-in must be
-  explicit and documented.
+- This client is bound to one `host:port`: a `Location` naming another authority, or an
+  `https://` target, is answered with `HTTP_REDIRECT_CROSS_ORIGIN` rather than dialled.
+  That removes the credential question instead of solving it, and is the deliberate
+  contract until cross-authority following exists. An implementation that does follow
+  must strip `Authorization`, `Proxy-Authorization`, `Cookie` and other credential
+  headers unless the target is explicitly authorized to receive them, and `Set-Cookie`
+  follows the client's cookie policy rather than an adapter implication.
 - A non-replayable/streaming request body cannot follow a 307/308; return an explicit
   error rather than sending a truncated/empty body. 303/301/302 rewrites that discard the
   body may follow without replaying it. Redirects are not followed for `CONNECT`, an
@@ -528,17 +531,30 @@ document; it is not a compatibility promise for future behavior.
 ### 6.1 Shipped baseline
 
 - **HTTP/1.x message parser and server** (`http/http_message.hpp`, `http/http_server.hpp`):
-  `HttpMethod` currently contains only `GET` and `POST`; the parser accepts origin-form
-  targets, HTTP/1.0 and HTTP/1.1, `Content-Length` bodies, and rejects any
-  `Transfer-Encoding` with `HTTP_MALFORMED_REQUEST`. `HttpResponse::serialize` emits an
-  HTTP/1.0 status line with `Content-Length`; there is no chunked response encoder,
-  redirect handling, 100-continue, or Upgrade implementation. Keep-alive request parsing
-  and bounded header/body limits are implemented.
-- **HTTP/1.x client** (`http/http_client.hpp`): supports GET and POST request methods;
-  responses decode `Content-Length` and chunked bodies, enforce response size limits, and
-  currently drop trailers after decoding. It rejects `101` with
-  `HTTP_PROTOCOL_UNSUPPORTED`, rejects unsupported transfer-codings explicitly, and does
-  not follow redirects. Response framing supports reuse when length-delimited.
+  `HttpMethod` is a token struct, so the nine standard methods and any valid extension
+  token share one representation and the parser keeps the spelling it read (`get` stays
+  `get`). Request targets are classified into origin, absolute, authority and asterisk
+  form by a helper the server and the client both use. Header names must be tokens and
+  header values field-values, so CR/LF injection, an empty name and whitespace before
+  the colon are rejected; the `HTTP_MAX_*` defaults moved into a configurable
+  `HttpLimits` carried by the server and client options. `HttpResponse::serialize`
+  writes the version it is given and a complete reason phrase, suppresses the body for
+  `204`/`304` and for a `HEAD` request, drops a header value that would inject a line,
+  and `HttpResponse::redirect` builds a 3xx with a validated `Location`. Request chunked
+  decoding, a chunked response encoder, 100-continue and Upgrade remain unimplemented.
+- **HTTP/1.x client** (`http/http_client.hpp`): the method surface is
+  `get/head/post/put/patch/del/options` plus `request(method_token, ...)`, so an
+  extension method and `OPTIONS *` are expressible. The builder writes `Host`,
+  `Content-Length` and `Content-Type` once each, uses an absolute-form target's own
+  authority, and refuses a caller `Content-Length` that disagrees with the body or a
+  caller `Transfer-Encoding`. Responses decode `Content-Length` and chunked bodies,
+  enforce response size limits and drop trailers after decoding. A `HEAD` answer is
+  bodyless, interim `1xx` and `101` answers are refused with
+  `HTTP_PROTOCOL_UNSUPPORTED`, an unknown transfer coding is refused explicitly, and a
+  response with no framing is refused with `HTTP_MALFORMED_RESPONSE` instead of being
+  read as empty. Redirects are followed (301/302 POST->GET, 303 to GET, 307/308
+  replayed) up to `HTTP_MAX_REDIRECTS`, with cross-authority targets refused. Response
+  framing supports reuse when it is length-delimited and the peer did not ask to close.
 - **HTTP/2 and gRPC baseline** (`http2/server.hpp`, `http2/client.hpp`, `http2/grpc.hpp`,
   `rpc/grpc_bridge.hpp`): implements HTTP/2 framing, HPACK, SETTINGS, flow control,
   GOAWAY/RST_STREAM, h2c preface, and a gRPC unary endpoint/bridge over HTTP/2;
@@ -561,14 +577,14 @@ document; it is not a compatibility promise for future behavior.
 
 | Capability | Current state | Target contract |
 | --- | --- | --- |
-| HTTP method token vocabulary | `GET`/`POST` enum only | Full standard methods + valid extension tokens (2.2) |
+| HTTP method token vocabulary | Token struct: nine standard methods plus any valid extension token, spelling preserved | Done for the parser and client; server routing by token in #113 |
 | HTTP/1.x request chunked decoding | Rejected as malformed | Incremental chunked parser + limits/trailers (2.4) |
-| HTTP/1.x response chunked encoding | Not emitted (HTTP/1.0 + Content-Length) | Chunked streaming responses and bodyless rules (2.4/2.9) |
+| HTTP/1.x response chunked encoding | Not emitted; the serializer chooses the version and applies bodyless rules with `Content-Length` | Chunked streaming responses (2.4/2.9) |
 | Chunk extensions / trailers | Not parsed/preserved (client drops trailers) | Validated extensions ignored; trailers exposed separately (2.4.4) |
-| HTTP/1.x `100-continue` and other 1xx | Not implemented | Expect handling and interim-response semantics (2.5) |
+| HTTP/1.x `100-continue` and other 1xx | Interim `1xx` refused with `HTTP_PROTOCOL_UNSUPPORTED` | Expect handling and interim-response skipping (#116, 2.5) |
 | HTTP/1.x `Upgrade`/`101` | Not implemented; client rejects 101 | Opt-in upgrade handoff with no byte loss (2.6) |
-| Redirects | Not followed | Method/body/replay/credential/downgrade policy (2.8) |
-| HEAD/OPTIONS/TRACE/CONNECT | Not implemented | Table and disabled-by-default policy (2.2) |
+| Redirects | Followed: 301/302 POST->GET, 303->GET, 307/308 replayed, `HTTP_MAX_REDIRECTS` cap, cross-authority refused | Credential/downgrade policy once cross-authority following exists (2.8) |
+| HEAD/OPTIONS/TRACE/CONNECT | Client surface complete; server HEAD->GET fallback, `OPTIONS`/405 `Allow` and token routing in #113 | Table and disabled-by-default policy (2.2) |
 | Generic HTTP/2 application semantics | gRPC unary endpoint only | Full method/header/DATA/trailers/streams contract (3) |
 | HTTP/2 streaming/upgrade h2c | HTTP/2 framing/flow control present; HTTP/1.1 h2c Upgrade absent | ALPN/preface plus opt-in Upgrade rules (2.6/3.1) |
 | gRPC streaming / HTTP/1 gRPC | Streaming rejected (`UNIMPLEMENTED`); HTTP/2 only | Streaming profile over HTTP/2, no HTTP/1 gRPC (3.5) |
@@ -580,10 +596,11 @@ document; it is not a compatibility promise for future behavior.
 Shared fixtures live in `tests/conformance/fixtures/` with the format and operations
 specified in `README.md` there. They cover the implemented baseline only:
 
-- `http1_baseline.txt`: the current HTTP/1 parser contract for GET/POST with
-  `Content-Length`, HTTP/1.0 and HTTP/1.1 keep-alive rules, header trimming, pipelined
-  trailing bytes, truncated requests, malformed request lines/headers, unsupported
-  methods, `Transfer-Encoding` and duplicate/non-numeric `Content-Length` rejection, and
+- `http1_baseline.txt`: the current HTTP/1 parser contract — method tokens carried
+  verbatim (an extension `PROPFIND` and a lower-case `get` included), `Content-Length`
+  bodies, HTTP/1.0 and HTTP/1.1 keep-alive rules, header trimming, pipelined trailing
+  bytes, truncated requests, malformed request lines/headers, unsupported methods,
+  `Transfer-Encoding` and duplicate/non-numeric `Content-Length` rejection, and
   header-count/header-size/body-size limits;
 - `grpc_framing.txt`: five-byte message prefix encode/decode/peek, compressed-flag,
   truncation and limit errors, status names/mappings and trailer serialization;

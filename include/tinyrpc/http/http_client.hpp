@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -35,6 +36,14 @@ struct HttpClientOptions {
     // close`, or one whose body length cannot be known in advance, closes the socket and
     // the next request dials again; nothing is ever reused when it is unsafe to.
     bool keep_alive_enabled = true;
+    // Bounds applied to a response: the head and the header count are checked here, and
+    // the body limit is what a caller sizes for its own traffic.
+    HttpLimits limits{};
+    // Follow a 3xx that names a destination. A caller that wants to see the redirect
+    // itself turns this off and gets the response as it arrived.
+    bool follow_redirects = true;
+    // How many hops a redirect chain may take before it is reported as non-terminating.
+    std::size_t max_redirects = HTTP_MAX_REDIRECTS;
 };
 
 // One parsed HTTP response handed back to the caller.
@@ -108,12 +117,13 @@ inline ErrorCode classify_connect_errno(int err) noexcept {
 // drives the record layer underneath; the parser above never sees a difference. All
 // failures travel through `Expected<T, ErrorCode>`, the client never throws.
 //
-// Supported request shapes: GET and POST with a body (Content-Length written
-// automatically), caller supplied headers that may override the default
-// Host / User-Agent / Connection entries. Supported response shapes: status
-// line + headers + a Content-Length or chunked framed body. HTTP/1.1 upgrades
-// (101 Switching Protocols) are rejected with HTTP_PROTOCOL_UNSUPPORTED instead
-// of being silently truncated.
+// Supported request shapes: any method token with an optional Content-Length
+// body; `get`, `post` and the other standard methods are conveniences over the
+// same path. Caller supplied
+// headers may override the default Host / User-Agent / Connection entries.
+// Supported response shapes: status line + headers + a Content-Length or
+// chunked framed body. HTTP/1.1 upgrades (101 Switching Protocols) are rejected
+// with HTTP_PROTOCOL_UNSUPPORTED instead of being silently truncated.
 class HttpClient {
 public:
     using Clock = std::chrono::steady_clock;
@@ -151,18 +161,216 @@ public:
         return request(HttpMethod::POST, target, body, content_type);
     }
 
-    // Generic request entry point. `body` is ignored for GET; `content_type`
-    // only applies when a non-empty body is sent.
+    Expected<HttpResponseMessage> head(std::string_view target) {
+        return request(HttpMethod::HEAD, target, {}, {});
+    }
+
+    Expected<HttpResponseMessage> put(std::string_view target, std::string_view body,
+                                      std::string_view content_type = "application/octet-stream") {
+        return request(HttpMethod::PUT, target, body, content_type);
+    }
+
+    Expected<HttpResponseMessage> patch(
+        std::string_view target, std::string_view body,
+        std::string_view content_type = "application/octet-stream") {
+        return request(HttpMethod::PATCH, target, body, content_type);
+    }
+
+    // `delete` is a keyword, so the entry point keeps the three-letter spelling the
+    // C++ standard library uses for the same problem.
+    Expected<HttpResponseMessage> del(std::string_view target) {
+        return request(HttpMethod::DEL, target, {}, {});
+    }
+
+    Expected<HttpResponseMessage> options(std::string_view target) {
+        return request(HttpMethod::OPTIONS, target, {}, {});
+    }
+
+    // Generic request entry point. `body` is sent as-is when non-empty; no
+    // method has its body stripped here. `content_type` only applies when a
+    // body is sent. A 3xx that names a destination is followed unless the options
+    // turn that off.
     Expected<HttpResponseMessage> request(HttpMethod method, std::string_view target,
                                           std::string_view body = {},
                                           std::string_view content_type = {}) {
-        if (target.empty() || target[0] != '/') {
+        if (method.empty()) {
             return ErrorCode::INVALID_ARGUMENT;
         }
-        if (method != HttpMethod::GET && method != HttpMethod::POST) {
+        // The same classification the server parses with, so a target this client
+        // sends is one the server would accept: origin, absolute, authority or asterisk.
+        HttpRequest probe;
+        if (!classify_http_target(target, probe)) {
             return ErrorCode::INVALID_ARGUMENT;
         }
+        // Custom headers are written as given, so they are held to the grammar the
+        // response parser already enforces. A caller-supplied Content-Length has to agree
+        // with the bytes this call carries: a second source of the same number can only
+        // disagree, and an agreeing one is written once. A caller-supplied
+        // Transfer-Encoding has no meaning here, because framing follows the body argument.
+        for (const auto& [name, value] : custom_headers_) {
+            if (!is_http_token(name) || !is_http_field_value(value)) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (HttpRequest::equals_ignore_case(name, "transfer-encoding")) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (HttpRequest::equals_ignore_case(name, "content-length") &&
+                !length_header_matches(value, body)) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+        }
+        if (!options_.follow_redirects) {
+            return send_once(method, target, body, content_type);
+        }
+        return follow_redirects(method, target, body, content_type);
+    }
 
+    void close() noexcept {
+        transport_.reset();
+        incoming_.clear();
+        reusable_ = false;
+    }
+
+    // Requests served on a socket that was already open. Zero after each close, and what
+    // a test reads to tell reuse from a second dial.
+    std::uint64_t reused_request_count() const noexcept { return reused_requests_; }
+
+private:
+    // Whether a caller-written Content-Length names exactly the bytes this call carries.
+    static bool length_header_matches(std::string_view value, std::string_view body) noexcept {
+        if (value.empty()) {
+            return false;
+        }
+        std::size_t parsed = 0;
+        for (const char character : value) {
+            if (character < '0' || character > '9') {
+                return false;
+            }
+            parsed = parsed * 10 + static_cast<std::size_t>(character - '0');
+            if (parsed > body.size()) {
+                return false;
+            }
+        }
+        return parsed == body.size();
+    }
+
+    static bool is_redirect_status(int status) noexcept {
+        return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+    }
+
+    // 303 turns everything but HEAD into a GET; 301 and 302 do that for POST, which is
+    // what every browser and curl settled on. 307 and 308 keep the request as it was,
+    // body included, because replaying it verbatim is what the status asks for.
+    static bool redirect_rewrites_to_get(int status, HttpMethod method) noexcept {
+        if (!method.known()) {
+            // An extension method keeps its shape: guessing that `PROPFIND` should become
+            // a GET would change what the request means.
+            return false;
+        }
+        if (status == 303) {
+            return method != HttpMethod::HEAD;
+        }
+        return (status == 301 || status == 302) && method == HttpMethod::POST;
+    }
+
+    // Turns a Location value into the target to send next. Only origin-form and plain
+    // http on this client's own authority are followed: this client is bound to one
+    // host:port, and silently dialling another would contradict that contract.
+    Expected<std::string> followable_target(std::string_view location) const {
+        HttpRequest probe;
+        if (!classify_http_target(location, probe)) {
+            return ErrorCode::HTTP_MALFORMED_RESPONSE;
+        }
+        if (probe.target_form == HttpTargetForm::ORIGIN_FORM) {
+            return std::string(location);
+        }
+        if (probe.target_form != HttpTargetForm::ABSOLUTE_FORM) {
+            return ErrorCode::HTTP_REDIRECT_CROSS_ORIGIN;
+        }
+        // `https://` is a different scheme and, for this client, a different transport.
+        constexpr std::string_view HTTP_PREFIX = "http://";
+        if (location.size() <= HTTP_PREFIX.size() ||
+            location.substr(0, HTTP_PREFIX.size()) != HTTP_PREFIX) {
+            return ErrorCode::HTTP_REDIRECT_CROSS_ORIGIN;
+        }
+        const std::string_view rest = location.substr(HTTP_PREFIX.size());
+        const std::size_t slash = rest.find('/');
+        const std::string_view authority =
+            slash == std::string_view::npos ? rest : rest.substr(0, slash);
+        std::string_view host = authority;
+        std::uint32_t port = 80;
+        const std::size_t colon = authority.find_last_of(':');
+        if (colon != std::string_view::npos) {
+            host = authority.substr(0, colon);
+            const std::string_view port_text = authority.substr(colon + 1);
+            if (port_text.empty()) {
+                return ErrorCode::HTTP_MALFORMED_RESPONSE;
+            }
+            port = 0;
+            for (const char character : port_text) {
+                if (character < '0' || character > '9') {
+                    return ErrorCode::HTTP_MALFORMED_RESPONSE;
+                }
+                port = port * 10 + static_cast<std::uint32_t>(character - '0');
+                if (port > 65535) {
+                    return ErrorCode::HTTP_MALFORMED_RESPONSE;
+                }
+            }
+        }
+        if (host.empty() || host != std::string_view(host_) || port != port_) {
+            return ErrorCode::HTTP_REDIRECT_CROSS_ORIGIN;
+        }
+        if (slash == std::string_view::npos) {
+            return std::string("/");
+        }
+        return std::string(rest.substr(slash));
+    }
+
+    Expected<HttpResponseMessage> follow_redirects(HttpMethod method, std::string_view target,
+                                                   std::string_view body,
+                                                   std::string_view content_type) {
+        std::string current_target(target);
+        HttpMethod current_method = method;
+        std::string current_body(body);
+        std::string current_type(content_type);
+        // Revisiting a target means the chain does not terminate; the budget alone would
+        // catch it too, but only after spending every hop on the same two URLs.
+        std::unordered_set<std::string> visited{current_target};
+        for (std::size_t hop = 0;; ++hop) {
+            Expected<HttpResponseMessage> response =
+                send_once(current_method, current_target, current_body, current_type);
+            if (!response.has_value() || !is_redirect_status(response->status)) {
+                return response;
+            }
+            const std::string* location = response->header("location");
+            if (location == nullptr || location->empty()) {
+                // A 3xx that names no destination is not a redirect to follow.
+                return response;
+            }
+            if (hop >= options_.max_redirects) {
+                return ErrorCode::HTTP_TOO_MANY_REDIRECTS;
+            }
+            const Expected<std::string> next = followable_target(*location);
+            if (!next.has_value()) {
+                return next.error();
+            }
+            if (!visited.insert(next.value()).second) {
+                return ErrorCode::HTTP_TOO_MANY_REDIRECTS;
+            }
+            if (redirect_rewrites_to_get(response->status, current_method)) {
+                current_method = HttpMethod::GET;
+                current_body.clear();
+                current_type.clear();
+            }
+            current_target = next.value();
+        }
+    }
+
+    // One exchange on this client's own endpoint: dial unless a socket is already
+    // reusable, write the request, read one response, and close when the framing says
+    // the socket must not be reused.
+    Expected<HttpResponseMessage> send_once(HttpMethod method, std::string_view target,
+                                            std::string_view body, std::string_view content_type) {
         if (transport_ != nullptr && reusable_) {
             ++reused_requests_;
         } else {
@@ -183,7 +391,7 @@ public:
             return sent.error();
         }
 
-        Expected<HttpResponseMessage> response = receive_response();
+        Expected<HttpResponseMessage> response = receive_response(method);
         if (!response.has_value()) {
             close();
             return response;
@@ -196,17 +404,6 @@ public:
         return response;
     }
 
-    void close() noexcept {
-        transport_.reset();
-        incoming_.clear();
-        reusable_ = false;
-    }
-
-    // Requests served on a socket that was already open. Zero after each close, and what
-    // a test reads to tell reuse from a second dial.
-    std::uint64_t reused_request_count() const noexcept { return reused_requests_; }
-
-private:
     bool has_custom_header(std::string_view name) const noexcept {
         for (const auto& entry : custom_headers_) {
             if (HttpRequest::equals_ignore_case(entry.first, name)) {
@@ -402,15 +599,28 @@ private:
                               std::string_view content_type) const {
         std::string output;
         output.reserve(128 + body.size());
-        output += method == HttpMethod::GET ? "GET " : "POST ";
+        output += method.token;
+        output += ' ';
         output += target;
         output += " HTTP/1.1\r\n";
 
-        output += "Host: ";
-        output += host_;
-        output += ':';
-        output += std::to_string(port_);
-        output += "\r\n";
+        // An absolute-form target names its own authority, and a request whose Host
+        // disagrees with the line above it is a different request. A caller-supplied Host
+        // wins over both, and is written by the loop below.
+        HttpRequest probe;
+        const bool absolute = classify_http_target(target, probe) &&
+                              probe.target_form == HttpTargetForm::ABSOLUTE_FORM;
+        if (!has_custom_header("host")) {
+            output += "Host: ";
+            if (absolute) {
+                output += probe.authority;
+            } else {
+                output += host_;
+                output += ':';
+                output += std::to_string(port_);
+            }
+            output += "\r\n";
+        }
         if (!has_custom_header("user-agent")) {
             output += "User-Agent: tinyrpc-http-client/1.0\r\n";
         }
@@ -425,18 +635,27 @@ private:
             output += "\r\n";
         }
         if (!body.empty()) {
-            output += "Content-Type: ";
-            output += content_type.empty() ? "application/octet-stream" : content_type;
-            output += "\r\nContent-Length: ";
-            output += std::to_string(body.size());
-            output += "\r\n";
+            if (!has_custom_header("content-type")) {
+                const std::string_view type =
+                    content_type.empty() || !is_http_field_value(content_type)
+                        ? std::string_view("application/octet-stream")
+                        : content_type;
+                output += "Content-Type: ";
+                output += type;
+                output += "\r\n";
+            }
+            if (!has_custom_header("content-length")) {
+                output += "Content-Length: ";
+                output += std::to_string(body.size());
+                output += "\r\n";
+            }
         }
         output += "\r\n";
         output += body;
         return output;
     }
 
-    Expected<HttpResponseMessage> receive_response() {
+    Expected<HttpResponseMessage> receive_response(HttpMethod method) {
         const Clock::time_point deadline =
             Clock::now() + std::chrono::milliseconds(options_.read_timeout_ms);
 
@@ -444,7 +663,7 @@ private:
             if (incoming_.as_string_view().find("\r\n\r\n") != std::string_view::npos) {
                 break;
             }
-            if (incoming_.size() > HTTP_MAX_HEADER_SIZE) {
+            if (incoming_.size() > options_.limits.max_header_size) {
                 return ErrorCode::HTTP_HEADER_TOO_LARGE;
             }
             bool peer_closed = false;
@@ -459,6 +678,11 @@ private:
 
         const std::string_view text = incoming_.as_string_view();
         const std::size_t header_end = text.find("\r\n\r\n");
+        // The peek in the loop above only bounds a head that has not finished arriving;
+        // one that did arrive whole still has to fit, or the limit would be advisory.
+        if (header_end + 4 > options_.limits.max_header_size) {
+            return ErrorCode::HTTP_HEADER_TOO_LARGE;
+        }
         const std::string_view head = text.substr(0, header_end);
 
         const std::size_t line_end = head.find("\r\n");
@@ -510,16 +734,16 @@ private:
             if (line.empty()) {
                 continue;
             }
-            if (response.headers.size() >= HTTP_MAX_HEADER_COUNT) {
+            if (response.headers.size() >= options_.limits.max_header_count) {
                 return ErrorCode::HTTP_TOO_MANY_HEADERS;
             }
             const std::size_t colon = line.find(':');
             if (colon == std::string_view::npos) {
                 return ErrorCode::HTTP_MALFORMED_RESPONSE;
             }
-            const std::string_view name = trim(line.substr(0, colon));
+            const std::string_view name = line.substr(0, colon);
             const std::string_view value = trim(line.substr(colon + 1));
-            if (name.empty()) {
+            if (!is_http_token(name) || !is_http_field_value(value)) {
                 return ErrorCode::HTTP_MALFORMED_RESPONSE;
             }
             if (HttpRequest::equals_ignore_case(name, "transfer-encoding")) {
@@ -568,13 +792,26 @@ private:
         if (status == 101) {
             return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
         }
+        // 100/102/103 announce that the final response is still coming. Skipping to it
+        // needs the streaming seam kept for #116; handing an interim document back as the
+        // answer would describe a response the peer never meant as its last word.
+        if (status >= 100 && status < 200) {
+            return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
+        }
         if (unsupported_coding) {
             return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
         }
 
         // 204 and 304 carry no body whatever their headers say, and reading one would
-        // block on bytes that are never coming.
-        const bool bodyless = status == 204 || status == 304;
+        // block on bytes that are never coming. A HEAD response is bodyless by definition,
+        // even when it advertises the Content-Length of the body it did not send.
+        const bool bodyless = status == 204 || status == 304 || method == HttpMethod::HEAD;
+        // Neither bodyless nor length-delimited: RFC 9112 reads such a body until the peer
+        // closes, and that close-delimited policy belongs to #116. Answering with an empty
+        // body here would drop whatever the peer sent, so it is refused instead.
+        if (!bodyless && !chunked && !has_content_length) {
+            return ErrorCode::HTTP_MALFORMED_RESPONSE;
+        }
         const std::size_t body_start = header_end + 4;
         if (bodyless) {
             response.body.clear();
@@ -654,7 +891,7 @@ private:
             if (end != std::string_view::npos) {
                 return incoming_.as_string_view().substr(from, end - from);
             }
-            if (incoming_.size() - from > HTTP_MAX_HEADER_SIZE) {
+            if (incoming_.size() - from > options_.limits.max_header_size) {
                 return ErrorCode::HTTP_MALFORMED_RESPONSE;
             }
             bool peer_closed = false;

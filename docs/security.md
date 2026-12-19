@@ -44,7 +44,8 @@ Decode happens in three staged checkpoints, before any body allocation:
 - Request line length, header block size and header field count before a
   route is dispatched.
 - Body size limit after headers are parsed.
-- Only `GET` and `POST` are routed; any other method answers `405`.
+- Routing keys on the exact method token, so a method with no registered route on an
+  existing path answers `404`; the `405`/`Allow` rule lands with #113.
 - Connection reuse is negotiated per request: HTTP/1.1 keeps the connection
   alive by default and HTTP/1.0 closes by default; an explicit
   `Connection: close` / `Connection: keep-alive` overrides the default. The

@@ -349,19 +349,47 @@ client.set_header("Authorization", "Bearer token");  // overrides defaults
 
 ### Supported request and response shapes
 
-- Methods: `GET` and `POST`. A POST body writes `Content-Length`
-  automatically; an optional `Content-Type` can be supplied.
-- Headers: caller supplied entries are sent with the request; a custom
-  `Host`, `User-Agent` or `Connection` entry overrides the matching default.
+- Methods: `get`, `head`, `post`, `put`, `patch`, `del` and `options`, plus
+  `request(method_token, target, body, content_type)` for anything else. The token is
+  emitted verbatim, so an extension method keeps its own spelling; `OPTIONS *` is sent
+  with `client.request(tinyrpc::http::HttpMethod::OPTIONS, "*")`.
+- Bodies: a non-empty body writes `Content-Length` and `Content-Type` automatically;
+  every method sends the body it was given, so a `GET` with a body is the caller's
+  decision rather than something the client strips.
+- Headers: caller supplied entries are sent with the request; a custom `Host`,
+  `User-Agent`, `Connection` or `Content-Type` entry overrides the matching default and
+  is written once. A name that is not an HTTP token, or a value carrying CR/LF, is
+  refused with `INVALID_ARGUMENT` instead of reaching the wire (request splitting).
+- `Content-Length` supplied by the caller must equal the body length, and a caller
+  `Transfer-Encoding` is refused with `INVALID_ARGUMENT`: framing follows the body
+  argument, so a second source of the same number can only disagree.
 - Response: the status line, headers and the body are parsed into
   `HttpResponseMessage` (`status`, `reason_phrase`, `headers`, `body`), with a
   case-insensitive `header(name)` accessor.
-- Framing: `Content-Length` and `Transfer-Encoding: chunked` are both decoded,
-  chunk extensions are tolerated and the trailer section is discarded. A
-  `204`/`304` answer carries no body by definition.
-- A transfer coding other than `chunked`/`identity` (for example
-  `gzip, chunked`) is refused with `HTTP_PROTOCOL_UNSUPPORTED`: decoding it is
-  the caller's job, not the framing layer's.
+- Framing: `Content-Length` and `Transfer-Encoding: chunked` are both decoded, chunk
+  extensions are tolerated and the trailer section is discarded. A `HEAD` answer, and a
+  `204`/`304` answer, carries no body by definition even when it advertises a
+  `Content-Length`.
+- A response with neither `Content-Length` nor `Transfer-Encoding` cannot be bounded, so
+  it is refused with `HTTP_MALFORMED_RESPONSE` rather than returned as an empty body;
+  reading it until the peer closes is the close-delimited policy kept for #116.
+- A transfer coding other than `chunked`/`identity` (for example `gzip, chunked`) is
+  refused with `HTTP_PROTOCOL_UNSUPPORTED`: decoding it is the caller's job, not the
+  framing layer's. Interim `1xx` answers (100/102/103) are refused the same way until
+  the streaming seam of #116 can skip to the final response.
+
+### Redirects
+
+A `301`, `302`, `303`, `307` or `308` that names a destination is followed by default:
+`POST` becomes `GET` for `301`/`302`, every non-`HEAD` method becomes `GET` for `303`,
+and `307`/`308` replay the method and body unchanged. The rewrite drops the body, so a
+`303` needs no replayable one; a `307`/`308` replays what the call was given.
+
+`HttpClientOptions::follow_redirects` (default `true`) turns following off, and
+`max_redirects` (default `HTTP_MAX_REDIRECTS`, 5) bounds the chain. Exceeding it, or
+revisiting a target, is `HTTP_TOO_MANY_REDIRECTS`. A `Location` that names another
+authority, or an `https://` target, is `HTTP_REDIRECT_CROSS_ORIGIN`: this client is
+bound to one `host:port` and does not silently dial another.
 
 ### Connection reuse
 
@@ -425,7 +453,9 @@ connections.transport_factory = tinyrpc::tls::make_transport_factory(server_cont
 | `HTTP_CONNECTION_REFUSED` | peer rejected the dial (`ECONNREFUSED`) |
 | `CONNECTION_TIMEOUT` | connect or read wait expired |
 | `ADDRESS_INVALID` | no dialable address for the target |
-| `HTTP_PROTOCOL_UNSUPPORTED` | unknown transfer coding, or a `101` upgrade answer |
+| `HTTP_PROTOCOL_UNSUPPORTED` | unknown transfer coding, an interim `1xx` answer, or a `101` upgrade answer |
+| `HTTP_TOO_MANY_REDIRECTS` | the chain exceeded `max_redirects` or revisited a target |
+| `HTTP_REDIRECT_CROSS_ORIGIN` | `Location` names another authority or an `https://` target |
 | `HTTP_PARTIAL_RESPONSE` | peer closed before the declared body arrived |
 | `HTTP_MALFORMED_RESPONSE` | status line, headers, `Content-Length` or chunk framing invalid |
 | `IO_ERROR` / `SOCKET_IO_ERROR` | other socket or OS failure |
@@ -434,8 +464,13 @@ connections.transport_factory = tinyrpc::tls::make_transport_factory(server_cont
 
 - HTTP/1.1 upgrades: a `101 Switching Protocols` answer is refused with
   `HTTP_PROTOCOL_UNSUPPORTED`; the client has no handshake to continue with.
-- Streaming request bodies and response bodies with no known framing: the
-  response still has to be complete before it is handed back.
+- Interim responses: `100`, `102` and `103` are refused rather than skipped, because
+  skipping to the final answer needs the streaming seam of #116 (`Expect: 100-continue`
+  lands with it).
+- Close-delimited responses: a body with no `Content-Length` and no `Transfer-Encoding`
+  is refused, as above; reading until the peer closes is #116.
+- Chunked uploads and streamed bodies: the request body is complete before it is sent,
+  so a `Transfer-Encoding: chunked` request and an unknown-length upload are #116.
 
 ## HTTP/2 and gRPC interop
 

@@ -16,6 +16,6 @@ extern "C" int tinyrpc_fuzz_one_input(const std::uint8_t* data, std::size_t size
 
     tinyrpc::http::HttpResponse response;
     response.body = request.value().path;
-    (void)response.serialize(request.value().keep_alive());
+    (void)response.serialize(request.value().minor_version, request.value().keep_alive());
     return 0;
 }

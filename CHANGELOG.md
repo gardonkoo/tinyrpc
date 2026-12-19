@@ -13,6 +13,22 @@ numbers themselves are written down once, in
 
 ### Added
 
+- HTTP/1.1 message semantics (#112): the method travels as a token instead of a
+  `GET`/`POST` enum, so `get/head/post/put/patch/del/options` and
+  `request(method_token, ...)` reach the wire verbatim and `OPTIONS *` is expressible;
+  the request target is classified into origin/absolute/authority/asterisk form; header
+  names and values are validated as tokens and field-values on both sides, with a
+  caller `Content-Length` required to match the body and `Transfer-Encoding` refused;
+  the parser and client limits are configurable through `HttpLimits`; the serializer
+  emits the version it was given with a complete reason phrase and suppresses 204/304
+  bodies; the client follows 301/302/303/307/308 with a bounded hop count and refuses
+  cross-authority targets instead of silently dialling them; and a response with no
+  framing is refused rather than truncated. The method and target-form names that
+  would collide with the `DELETE` and `ABSOLUTE` macros `<windows.h>` defines are
+  spelled `HttpMethod::DEL` and `HttpTargetForm::*_FORM` instead, so a Windows
+  translation unit compiles. Documented in
+  [`docs/http_protocol.md`](docs/http_protocol.md) and
+  [`docs/http_usage.md`](docs/http_usage.md).
 - RPC call lifecycle guarantees: every call settles exactly once at its terminal state —
   the handler's answer, an admission or interceptor refusal, a queue refusal, a caller
   cancel, a peer close, a `shutdown(grace)` retirement or the deadline — and the winner

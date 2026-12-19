@@ -31,10 +31,11 @@
 
 namespace tinyrpc::http {
 
-// Minimal HTTP/1.x server for the admin interface: GET / POST only, no inbound
-// chunked request bodies. Requests are parsed incrementally and bounded by the
-// HTTP_MAX_* limits, so an oversized or malformed request gets a 4xx and the
-// connection is dropped.
+// Minimal HTTP/1.x server for the admin interface: routes on the method token
+// (the admin plane registers GET and POST only), no inbound chunked request
+// bodies. Requests are parsed incrementally and bounded by the HTTP_MAX_*
+// limits, so an oversized or malformed request gets a 4xx and the connection is
+// dropped.
 //
 // Bytes travel through a Transport, not a raw descriptor: `Options::transport_factory`
 // installs a record layer (a TLS context supplies one via
@@ -62,6 +63,10 @@ public:
         // Maximum requests served on one reused connection; the response that
         // reaches the limit carries Connection: close.
         std::size_t max_requests_per_connection = HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION;
+        // Bounds applied while parsing a request. The defaults are the compile time
+        // constants; a deployment that serves larger bodies raises `max_body_size` here
+        // instead of rebuilding the library.
+        HttpLimits limits{};
         // Builds the byte stream for an accepted socket. Empty means plain TCP; a
         // record layer installs its own and nothing above it -- parsing, keep-alive,
         // the timing wheel -- learns the difference. The same contract the RPC
@@ -375,7 +380,8 @@ private:
 
         bool process_incoming() {
             while (!closed_ && !incoming_.empty()) {
-                const Expected<HttpRequest> parsed = parse_http_request(incoming_.view());
+                const Expected<HttpRequest> parsed =
+                    parse_http_request(incoming_.view(), server_.options_.limits);
                 if (!parsed.has_value()) {
                     if (parsed.error() == ErrorCode::TRUNCATED) {
                         // Partial request: keep the bytes, wait for the remainder.
@@ -397,7 +403,8 @@ private:
                     requests_on_connection_ < server_.options_.max_requests_per_connection;
                 HttpResponse response = server_.dispatch(request);
                 pending_response_ = true;
-                outgoing_ = response.serialize(keep_alive);
+                outgoing_ = response.serialize(request.minor_version, keep_alive,
+                                               request.method != HttpMethod::HEAD);
                 out_offset_ = 0;
                 wants_keep_alive_ = keep_alive;
 
@@ -424,7 +431,7 @@ private:
             HttpResponse response;
             response.status = status_for_error(error);
             response.body = std::string(HttpResponse::reason_phrase(response.status));
-            outgoing_ = response.serialize(false);
+            outgoing_ = response.serialize(1, false);
             out_offset_ = 0;
             if (!flush()) {
                 finish();
@@ -510,7 +517,8 @@ private:
     };
 
     static std::string key(HttpMethod method, std::string_view path) {
-        std::string key = method == HttpMethod::GET ? "GET " : "POST ";
+        std::string key(method.token);
+        key.push_back(' ');
         key.append(path);
         return key;
     }

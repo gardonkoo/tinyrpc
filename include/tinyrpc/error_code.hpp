@@ -121,6 +121,9 @@ enum class ErrorCode : std::uint16_t {
     HTTP_PROTOCOL_UNSUPPORTED = 216,
     HTTP_PARTIAL_RESPONSE = 217,
     HTTP_MALFORMED_RESPONSE = 218,
+    // The redirect budget ran out, or the chain revisited a target it had already
+    // followed. Both are the same answer to the caller: this chain does not terminate.
+    HTTP_TOO_MANY_REDIRECTS = 219,
 
     // HTTP/2 and gRPC interop errors.
     // A frame the protocol does not allow: a bad length, a stream id in a frame that
@@ -140,6 +143,9 @@ enum class ErrorCode : std::uint16_t {
     // The request named a path but not `application/grpc`, so it is an HTTP request to
     // a gRPC service and is answered with 415 instead of a status code.
     GRPC_UNSUPPORTED_CONTENT_TYPE = 225,
+    // A redirect pointed at another host:port. This client is bound to one endpoint, so
+    // following it would silently change who the request is addressed to.
+    HTTP_REDIRECT_CROSS_ORIGIN = 226,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -278,6 +284,10 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "HTTP_PARTIAL_RESPONSE";
         case ErrorCode::HTTP_MALFORMED_RESPONSE:
             return "HTTP_MALFORMED_RESPONSE";
+        case ErrorCode::HTTP_TOO_MANY_REDIRECTS:
+            return "HTTP_TOO_MANY_REDIRECTS";
+        case ErrorCode::HTTP_REDIRECT_CROSS_ORIGIN:
+            return "HTTP_REDIRECT_CROSS_ORIGIN";
         case ErrorCode::HTTP2_MALFORMED_FRAME:
             return "HTTP2_MALFORMED_FRAME";
         case ErrorCode::HTTP2_PROTOCOL_ERROR:

@@ -404,6 +404,9 @@ inline constexpr std::size_t HTTP_MAX_BODY_SIZE = 64U * 1024U;
 inline constexpr std::size_t HTTP_MAX_RESPONSE_SIZE = 256U * 1024U;
 inline constexpr std::uint32_t HTTP_KEEP_ALIVE_TIMEOUT_SECONDS = 10;
 inline constexpr std::size_t HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION = 1000;
+// How many redirects one client request follows before giving up. The bound is a
+// budget, not a clock: a peer that keeps pointing elsewhere gets an error, not a loop.
+inline constexpr std::size_t HTTP_MAX_REDIRECTS = 5;
 
 // ---------------------------------------------------------------------------
 // HTTP/2 and gRPC interop limits

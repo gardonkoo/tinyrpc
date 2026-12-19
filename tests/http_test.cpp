@@ -67,9 +67,12 @@ TEST(HttpMessageTest, ReportsTruncatedPrefixes) {
 }
 
 TEST(HttpMessageTest, RejectsUnsupportedShapes) {
-    const std::string put = "PUT /x HTTP/1.1\r\n\r\n";
-    EXPECT_EQ(parse_http_request(BufferView{std::string_view(put)}).error(),
-              ErrorCode::HTTP_METHOD_NOT_ALLOWED);
+    // An empty method is malformed. Whether a known method has a route is the
+    // dispatcher's decision, not the parser's: the token model keeps the parser
+    // out of the 405/501 call (#113).
+    const std::string empty_method = " /x HTTP/1.1\r\n\r\n";
+    EXPECT_EQ(parse_http_request(BufferView{std::string_view(empty_method)}).error(),
+              ErrorCode::HTTP_MALFORMED_REQUEST);
 
     const std::string chunked = "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
     EXPECT_EQ(parse_http_request(BufferView{std::string_view(chunked)}).error(),
@@ -88,8 +91,8 @@ TEST(HttpMessageTest, SerializesResponses) {
     HttpResponse response;
     response.status = 404;
     response.body = "nope";
-    const std::string wire = response.serialize(false);
-    EXPECT_NE(wire.find("HTTP/1.0 404 Not Found\r\n"), std::string::npos);
+    const std::string wire = response.serialize(1, false);
+    EXPECT_NE(wire.find("HTTP/1.1 404 Not Found\r\n"), std::string::npos);
     EXPECT_NE(wire.find("Content-Length: 4\r\n"), std::string::npos);
     EXPECT_NE(wire.find("Connection: close\r\n"), std::string::npos);
     EXPECT_EQ(wire.substr(wire.size() - 4), "nope");
