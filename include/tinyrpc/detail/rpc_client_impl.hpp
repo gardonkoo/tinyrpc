@@ -54,6 +54,9 @@ struct RpcClient::ClientStream::Impl {
     ConnectionLease lease;
     RpcChannel::Stream stream;
     RpcClient::BackendNode* node = nullptr;
+    // The attempt this stream is still inside, as the balancer counts it. Settled by close(),
+    // because that is when the outcome is known; until then the node is honestly busy.
+    ::tinyrpc::governance::AttemptGuard attempt;
     std::string node_name;
     std::string service;
     std::string method;
@@ -61,12 +64,14 @@ struct RpcClient::ClientStream::Impl {
     trace::Span span;
 
     Impl(detail::RpcClientCore* owner_, ConnectionLease lease_, RpcChannel::Stream stream_,
-         RpcClient::BackendNode* node_, std::string node_name_, std::string service_,
-         std::string method_, const RpcClient::TracePipeline* pipeline_, const trace::Span& span_)
+         RpcClient::BackendNode* node_, ::tinyrpc::governance::AttemptGuard attempt_,
+         std::string node_name_, std::string service_, std::string method_,
+         const RpcClient::TracePipeline* pipeline_, const trace::Span& span_)
         : owner(owner_),
           lease(std::move(lease_)),
           stream(std::move(stream_)),
           node(node_),
+          attempt(std::move(attempt_)),
           node_name(std::move(node_name_)),
           service(std::move(service_)),
           method(std::move(method_)),
@@ -360,6 +365,9 @@ public:
             return selected.error();
         }
         BackendNode* node = selected.value();
+        // The attempt opened by the selection rides with the stream, which is the only thing
+        // that knows how the conversation ended; every refusal below closes it first.
+        governance::AttemptGuard attempt(balancer_.get(), node);
 
         ConnectionPool* pool = find_pool(node);
         if (pool == nullptr) {
@@ -370,7 +378,7 @@ public:
 
         Expected<ConnectionLease> lease = pool->acquire(now_ms);
         if (!lease) {
-            balancer_->report_failure(*node, now_ms);
+            attempt.fail(now_ms);
             emit_span(pipeline, span, service, method, codec::to_rpc_status(lease.error()), node);
             return lease.error();
         }
@@ -395,7 +403,7 @@ public:
             channel->open_stream(service, method, first, timeout_ms);
         if (!opened) {
             if (is_backend_failure(opened.error())) {
-                balancer_->report_failure(*node, now_ms);
+                attempt.fail(now_ms);
                 breaker_.on_failure(now_ms);
             }
             emit_span(pipeline, span, service, method, codec::to_rpc_status(opened.error()), node);
@@ -405,8 +413,8 @@ public:
         // may retire the node while the stream is still open, and the span must still be
         // able to name where the stream went.
         return ClientStream(std::make_unique<ClientStream::Impl>(
-            this, std::move(lease.value()), std::move(opened.value()), node, node->name(),
-            std::string(service), std::string(method), pipeline, span));
+            this, std::move(lease.value()), std::move(opened.value()), node, std::move(attempt),
+            node->name(), std::string(service), std::string(method), pipeline, span));
     }
 
     // The opener a generated client stub wants: same chain, wrapped in the callback shape
@@ -487,6 +495,10 @@ private:
         // Reported before the call, so a rejection after the choice still names the node
         // it was meant for.
         node_out = node;
+        // The selection opened an attempt on this node. The guard is what closes it on every
+        // way out below -- including the ones that never reach the wire -- so a refused call
+        // cannot leave the node looking busy to a strategy that places by load.
+        governance::AttemptGuard attempt(balancer_.get(), node);
 
         ConnectionPool* pool = find_pool(node);
         if (pool == nullptr) {
@@ -498,7 +510,7 @@ private:
         if (!lease) {
             // Local capacity, not backend health: shed the node so traffic can
             // spread to its peers, but leave the shared breaker alone.
-            balancer_->report_failure(*node, now_ms);
+            attempt.fail(now_ms);
             return lease.error();
         }
 
@@ -519,15 +531,16 @@ private:
 
         const Expected<Buffer> response = lease->call(service, method, request, timeout_ms);
         if (response) {
-            balancer_->report_success(*node);
+            attempt.succeed();
             breaker_.on_success();
             return response;
         }
 
         // A rejected request or a missing service/method says nothing about the
-        // node's health, so only backend failures feed the balancer and breaker.
+        // node's health, so only backend failures feed the balancer and breaker; anything
+        // else leaves the guard to close the count without a verdict.
         if (is_backend_failure(response.error())) {
-            balancer_->report_failure(*node, now_ms);
+            attempt.fail(now_ms);
             breaker_.on_failure(now_ms);
         }
         return response;
@@ -886,15 +899,16 @@ TINYRPC_CORE_INLINE void RpcClient::ClientStream::close() {
     }
     detail::RpcClientCore* owner = std::exchange(impl_->owner, nullptr);
     const std::optional<ErrorCode> failure = impl_->stream.failure();
+    const std::uint64_t now_ms = RpcClient::now_millis();
+    // Three ways a stream ends and only two of them are a verdict about the node: the backend
+    // failed, the conversation completed, or the caller walked away mid flight. The third is
+    // settled by the guard's release below, which returns the count without touching health --
+    // a caller that gave up is not evidence against a node.
     if (failure.has_value() && detail::RpcClientCore::is_backend_failure(*failure)) {
-        if (impl_->node != nullptr) {
-            owner->balancer_->report_failure(*impl_->node, RpcClient::now_millis());
-        }
-        owner->breaker_.on_failure(RpcClient::now_millis());
+        impl_->attempt.fail(now_ms);
+        owner->breaker_.on_failure(now_ms);
     } else if (!failure.has_value() && impl_->stream.input_closed()) {
-        if (impl_->node != nullptr) {
-            owner->balancer_->report_success(*impl_->node);
-        }
+        impl_->attempt.succeed();
         owner->breaker_.on_success();
     }
     const codec::RpcStatus status =
