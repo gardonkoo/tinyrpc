@@ -66,6 +66,16 @@ inline constexpr HttpMethod HttpMethod::OPTIONS{"OPTIONS"};
 inline constexpr HttpMethod HttpMethod::TRACE{"TRACE"};
 inline constexpr HttpMethod HttpMethod::CONNECT{"CONNECT"};
 
+// The bounds a peer is allowed to push against. The defaults are the compile time
+// constants, so an existing caller keeps today's behaviour; a deployment that wants a
+// different trade-off between memory and message size passes its own set.
+struct HttpLimits {
+    std::size_t max_request_line_length = HTTP_MAX_REQUEST_LINE_LENGTH;
+    std::size_t max_header_size = HTTP_MAX_HEADER_SIZE;
+    std::size_t max_header_count = HTTP_MAX_HEADER_COUNT;
+    std::size_t max_body_size = HTTP_MAX_BODY_SIZE;
+};
+
 struct HttpRequest {
     HttpMethod method = HttpMethod::GET;
     std::string target;
@@ -192,24 +202,25 @@ inline std::string_view trim(std::string_view text) {
 // Parses one complete HTTP/1.x request. Returns TRUNCATED when the buffer holds
 // only a prefix (caller should read more), and a specific HTTP_* error for a
 // malformed or oversized request, which the server turns into a 4xx response.
-inline Expected<HttpRequest> parse_http_request(BufferView input) {
+inline Expected<HttpRequest> parse_http_request(BufferView input,
+                                                const HttpLimits& limits = HttpLimits{}) {
     const std::string_view text = input.as_string_view();
 
     const std::size_t header_end = text.find("\r\n\r\n");
     if (header_end == std::string_view::npos) {
-        if (text.size() > HTTP_MAX_HEADER_SIZE) {
+        if (text.size() > limits.max_header_size) {
             return ErrorCode::HTTP_HEADER_TOO_LARGE;
         }
         return ErrorCode::TRUNCATED;
     }
-    if (header_end + 4 > HTTP_MAX_HEADER_SIZE) {
+    if (header_end + 4 > limits.max_header_size) {
         return ErrorCode::HTTP_HEADER_TOO_LARGE;
     }
 
     const std::string_view head = text.substr(0, header_end);
     const std::size_t line_end = head.find("\r\n");
     const std::string_view request_line = head.substr(0, line_end);
-    if (request_line.size() > HTTP_MAX_REQUEST_LINE_LENGTH) {
+    if (request_line.size() > limits.max_request_line_length) {
         return ErrorCode::HTTP_MALFORMED_REQUEST;
     }
 
@@ -263,7 +274,7 @@ inline Expected<HttpRequest> parse_http_request(BufferView input) {
         if (line.empty()) {
             continue;
         }
-        if (request.headers.size() >= HTTP_MAX_HEADER_COUNT) {
+        if (request.headers.size() >= limits.max_header_count) {
             return ErrorCode::HTTP_TOO_MANY_HEADERS;
         }
         const std::size_t colon = line.find(':');
@@ -289,7 +300,7 @@ inline Expected<HttpRequest> parse_http_request(BufferView input) {
                     return ErrorCode::HTTP_MALFORMED_REQUEST;
                 }
                 parsed = parsed * 10 + static_cast<std::size_t>(character - '0');
-                if (parsed > HTTP_MAX_BODY_SIZE) {
+                if (parsed > limits.max_body_size) {
                     return ErrorCode::HTTP_BODY_TOO_LARGE;
                 }
             }

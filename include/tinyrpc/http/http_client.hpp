@@ -35,6 +35,9 @@ struct HttpClientOptions {
     // close`, or one whose body length cannot be known in advance, closes the socket and
     // the next request dials again; nothing is ever reused when it is unsafe to.
     bool keep_alive_enabled = true;
+    // Bounds applied to a response: the head and the header count are checked here, and
+    // the body limit is what a caller sizes for its own traffic.
+    HttpLimits limits{};
 };
 
 // One parsed HTTP response handed back to the caller.
@@ -474,7 +477,7 @@ private:
             if (incoming_.as_string_view().find("\r\n\r\n") != std::string_view::npos) {
                 break;
             }
-            if (incoming_.size() > HTTP_MAX_HEADER_SIZE) {
+            if (incoming_.size() > options_.limits.max_header_size) {
                 return ErrorCode::HTTP_HEADER_TOO_LARGE;
             }
             bool peer_closed = false;
@@ -489,6 +492,11 @@ private:
 
         const std::string_view text = incoming_.as_string_view();
         const std::size_t header_end = text.find("\r\n\r\n");
+        // The peek in the loop above only bounds a head that has not finished arriving;
+        // one that did arrive whole still has to fit, or the limit would be advisory.
+        if (header_end + 4 > options_.limits.max_header_size) {
+            return ErrorCode::HTTP_HEADER_TOO_LARGE;
+        }
         const std::string_view head = text.substr(0, header_end);
 
         const std::size_t line_end = head.find("\r\n");
@@ -540,7 +548,7 @@ private:
             if (line.empty()) {
                 continue;
             }
-            if (response.headers.size() >= HTTP_MAX_HEADER_COUNT) {
+            if (response.headers.size() >= options_.limits.max_header_count) {
                 return ErrorCode::HTTP_TOO_MANY_HEADERS;
             }
             const std::size_t colon = line.find(':');
@@ -684,7 +692,7 @@ private:
             if (end != std::string_view::npos) {
                 return incoming_.as_string_view().substr(from, end - from);
             }
-            if (incoming_.size() - from > HTTP_MAX_HEADER_SIZE) {
+            if (incoming_.size() - from > options_.limits.max_header_size) {
                 return ErrorCode::HTTP_MALFORMED_RESPONSE;
             }
             bool peer_closed = false;

@@ -63,6 +63,10 @@ public:
         // Maximum requests served on one reused connection; the response that
         // reaches the limit carries Connection: close.
         std::size_t max_requests_per_connection = HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION;
+        // Bounds applied while parsing a request. The defaults are the compile time
+        // constants; a deployment that serves larger bodies raises `max_body_size` here
+        // instead of rebuilding the library.
+        HttpLimits limits{};
         // Builds the byte stream for an accepted socket. Empty means plain TCP; a
         // record layer installs its own and nothing above it -- parsing, keep-alive,
         // the timing wheel -- learns the difference. The same contract the RPC
@@ -376,7 +380,8 @@ private:
 
         bool process_incoming() {
             while (!closed_ && !incoming_.empty()) {
-                const Expected<HttpRequest> parsed = parse_http_request(incoming_.view());
+                const Expected<HttpRequest> parsed =
+                    parse_http_request(incoming_.view(), server_.options_.limits);
                 if (!parsed.has_value()) {
                     if (parsed.error() == ErrorCode::TRUNCATED) {
                         // Partial request: keep the bytes, wait for the remainder.

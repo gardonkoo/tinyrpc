@@ -561,6 +561,21 @@ TEST(HttpClientEdgeTest, RejectsTargetsThatAreNotAbsolute) {
     EXPECT_EQ(client.get("").error(), ErrorCode::INVALID_ARGUMENT);
 }
 
+TEST(HttpClientEdgeTest, RejectsAResponseHeadAboveTheConfiguredLimit) {
+    std::string reply = "HTTP/1.1 200 OK\r\nX-Pad: ";
+    reply += std::string(200, 'a');
+    reply += "\r\nContent-Length: 0\r\n\r\n";
+    ScriptedServer server(reply);
+    server.start();
+
+    HttpClientOptions options;
+    options.limits.max_header_size = 64;
+    HttpClient client("127.0.0.1", server.port(), options);
+    const auto response = client.get("/");
+    server.join();
+    EXPECT_EQ(response.error(), ErrorCode::HTTP_HEADER_TOO_LARGE);
+}
+
 TEST(HttpClientEdgeTest, SendsTheAsteriskFormForOptions) {
     ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     server.start();

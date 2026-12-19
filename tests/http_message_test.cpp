@@ -53,6 +53,32 @@ TEST(HttpMessageTest, KeepsTheConnectionWhenThePeerAsks) {
     EXPECT_FALSE(defaulted->keep_alive());
 }
 
+TEST(HttpMessageTest, HonoursAConfiguredLimitSet) {
+    // A tightened set rejects what the defaults accept, which is what makes these bounds
+    // a deployment decision rather than a compile time one.
+    tinyrpc::http::HttpLimits tight;
+    tight.max_header_count = 1;
+    tight.max_body_size = 4;
+    tight.max_request_line_length = 16;
+
+    const auto too_many =
+        parse_http_request(tinyrpc::BufferView("GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n"), tight);
+    EXPECT_EQ(too_many.error(), ErrorCode::HTTP_TOO_MANY_HEADERS);
+
+    const auto too_large = parse_http_request(
+        tinyrpc::BufferView("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcde"), tight);
+    EXPECT_EQ(too_large.error(), ErrorCode::HTTP_BODY_TOO_LARGE);
+
+    const auto too_long =
+        parse_http_request(tinyrpc::BufferView("GET /aaaaaaaaaaaaaaaa HTTP/1.1\r\n\r\n"), tight);
+    EXPECT_EQ(too_long.error(), ErrorCode::HTTP_MALFORMED_REQUEST);
+
+    // The same shapes parse once the defaults are back, so the limits above are the only
+    // reason the three calls failed.
+    EXPECT_TRUE(parse("GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n").has_value());
+    EXPECT_TRUE(parse("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcde").has_value());
+}
+
 TEST(HttpMessageTest, ReportsWhyItCannotParseARequest) {
     std::string oversized(static_cast<std::size_t>(tinyrpc::HTTP_MAX_HEADER_SIZE) + 1, 'a');
     std::string long_line(static_cast<std::size_t>(tinyrpc::HTTP_MAX_REQUEST_LINE_LENGTH) + 1, 'a');
