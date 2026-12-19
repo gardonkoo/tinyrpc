@@ -469,6 +469,12 @@ numbers themselves are written down once, in
   stream instead; the callback now checks the settled state first. Stream metrics, the
   audit line and the limiter slot are recorded at settlement rather than when the handler
   eventually returns.
+- The protocol mux no longer closes a refused connection before rolling back the counts it
+  raised for it. `HttpServer::adopt` and `Http2Server::adopt` take the transport by reference
+  and leave it with the caller on a refusal, so `http1_connection_count()` drops and
+  `refused_connection_count()` rises before the peer can observe the close; previously a peer
+  fast enough to read the closed socket could still find the connection counted as adopted,
+  which made `ProtocolMuxAttachTest` fail intermittently under the sanitizers.
 - HTTP/2 header blocks from real gRPC clients decode again. The HPACK decoder treated any
   byte with bit 5 set as a dynamic table size update, so a literal field that indexed a name
   above 31 -- grpc-go sends `user-agent` as `0x7a` -- was read as a resize and the rest of

@@ -610,8 +610,10 @@ for a handshake from holding descriptors for a peer that never starts one.
 Neither server is constructed differently for this: `HttpServer::prepare()` and
 `Http2Server::prepare()` open the pieces a server needs before it owns a socket
 (timing wheel, idle clock), `adopt(transport, preloaded)` takes a connection
-whose first bytes are already read, and `feed()` pushes those bytes into the
-parser. That is the whole seam -- the mux reads four bytes, hands them back to
+whose first bytes are already read -- only an accepted connection takes the
+transport, so a refusal can roll back `http1_connection_count()` /
+`refused_connection_count()` before the socket closes -- and `feed()` pushes those
+bytes into the parser. That is the whole seam -- the mux reads four bytes, hands them back to
 whichever server owns the connection, and gets out of the way.
 
 ALPN had to become visible first. `tls::Session::negotiated_alpn()` reports what

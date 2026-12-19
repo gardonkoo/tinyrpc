@@ -166,7 +166,9 @@ public:
     // bytes it read before deciding -- usually the client preface's first four bytes. The
     // transport arrives past any handshake, and the peer may or may not have finished its
     // preface when this returns.
-    bool adopt(std::unique_ptr<Transport> transport, std::string_view preloaded) {
+    // Same contract as `HttpServer::adopt`: only an accepted connection takes the transport, so
+    // a refusal closes the socket after the caller has rolled back its counters.
+    bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded) {
         if (transport == nullptr) {
             return false;
         }
@@ -182,6 +184,7 @@ public:
         const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             TINYRPC_LOG_DEBUG("http2 reactor add failed fd=%d", raw->fd());
+            transport = connection->release_transport();
             return false;
         }
         connections_.emplace(id, std::move(connection));
@@ -416,6 +419,10 @@ private:
         NativeSocket fd() const override {
             return transport_ != nullptr ? transport_->fd() : INVALID_NATIVE_SOCKET;
         }
+
+        // Hands the transport back so a caller that refused the connection can undo its own
+        // bookkeeping before anything observes the close.
+        std::unique_ptr<Transport> release_transport() noexcept { return std::move(transport_); }
 
         void close() noexcept {
             if (closed_) {
