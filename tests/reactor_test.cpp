@@ -55,7 +55,7 @@ public:
     tinyrpc::NativeSocket fd() const noexcept override { return fd_; }
 
     std::ptrdiff_t read(tinyrpc::MutableBufferView destination) override {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         const int received = ::recv(fd_, reinterpret_cast<char*>(destination.data()),
                                     static_cast<int>(destination.size()), 0);
         return static_cast<std::ptrdiff_t>(received);
@@ -65,7 +65,7 @@ public:
     }
 
     std::ptrdiff_t write(tinyrpc::BufferView source) override {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         const int sent = ::send(fd_, reinterpret_cast<const char*>(source.data()),
                                 static_cast<int>(source.size()), tinyrpc::SEND_NO_SIGNAL_FLAGS);
         return static_cast<std::ptrdiff_t>(sent);

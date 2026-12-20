@@ -154,7 +154,7 @@ endif()
 if(_tinyrpc_io_backend STREQUAL "iocp")
     set(_tinyrpc_io_compile_definitions TINYRPC_IO_IOCP=1)
 else()
-    set(_tinyrpc_io_compile_definitions TINYRPC_IO_POSIX=1)
+    set(_tinyrpc_io_compile_definitions)
     if(_tinyrpc_io_backend STREQUAL "epoll")
         list(APPEND _tinyrpc_io_compile_definitions TINYRPC_REACTOR_EPOLL=1)
     elseif(_tinyrpc_io_backend STREQUAL "kqueue")
@@ -162,6 +162,16 @@ else()
     else()
         list(APPEND _tinyrpc_io_compile_definitions TINYRPC_REACTOR_POLL=1)
     endif()
+endif()
+
+# The socket ABI follows the backend, not the platform: iocp and winpoll speak
+# Winsock, every other backend speaks POSIX file descriptors. It is emitted
+# explicitly so a consumer can switch on the ABI without re-deriving it from the
+# event model, which is exactly the coupling this split removes.
+if(_tinyrpc_io_backend STREQUAL "iocp")
+    list(APPEND _tinyrpc_io_compile_definitions TINYRPC_IO_WINSOCK=1)
+else()
+    list(APPEND _tinyrpc_io_compile_definitions TINYRPC_IO_POSIX=1)
 endif()
 message(STATUS "tinyrpc I/O backend: ${_tinyrpc_io_backend}")
 

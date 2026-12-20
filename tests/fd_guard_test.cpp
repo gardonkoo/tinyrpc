@@ -10,7 +10,7 @@
 namespace {
 
 bool is_closed(tinyrpc::NativeSocket fd) {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     int type = 0;
     int length = static_cast<int>(sizeof(type));
     return ::getsockopt(fd, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) ==

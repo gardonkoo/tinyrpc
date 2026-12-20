@@ -3,7 +3,7 @@
 
 #include "tinyrpc/net/internal/io_backend.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -53,6 +53,6 @@ using WinsockUlong = __ms_u_long;
 using WinsockUlong = u_long;
 #endif
 }  // namespace tinyrpc::net::internal
-#endif  // TINYRPC_IO_IOCP
+#endif  // TINYRPC_IO_WINSOCK
 
 #endif  // TINYRPC_NET_WINSOCK_HEADERS_HPP

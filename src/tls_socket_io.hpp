@@ -11,7 +11,7 @@
 
 namespace tinyrpc::tls::internal {
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 inline void set_errno_from_winsock_error(int error) noexcept {
     switch (error) {
         case WSAEWOULDBLOCK:
@@ -41,7 +41,7 @@ inline void set_errno_from_winsock_error(int error) noexcept {
 // errno so callers can distinguish retryable reads/writes from a broken socket.
 inline std::ptrdiff_t recv_socket_bytes(NativeSocket socket, std::uint8_t* destination,
                                         std::size_t capacity) noexcept {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     const auto* hook = tinyrpc::net::internal::tls_socket_io_hook;
     if (hook != nullptr && hook->recv != nullptr &&
         hook->fd == static_cast<std::uintptr_t>(socket)) {
@@ -53,7 +53,7 @@ inline std::ptrdiff_t recv_socket_bytes(NativeSocket socket, std::uint8_t* desti
     }
 #endif
     const std::ptrdiff_t received = tinyrpc::recv_socket(socket, destination, capacity);
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     if (received < 0) {
         set_errno_from_winsock_error(::WSAGetLastError());
     }
@@ -63,7 +63,7 @@ inline std::ptrdiff_t recv_socket_bytes(NativeSocket socket, std::uint8_t* desti
 
 inline std::ptrdiff_t send_socket_bytes(NativeSocket socket, const std::uint8_t* source,
                                         std::size_t size) noexcept {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     const auto* hook = tinyrpc::net::internal::tls_socket_io_hook;
     if (hook != nullptr && hook->send != nullptr &&
         hook->fd == static_cast<std::uintptr_t>(socket)) {
@@ -75,7 +75,7 @@ inline std::ptrdiff_t send_socket_bytes(NativeSocket socket, const std::uint8_t*
     }
 #endif
     const std::ptrdiff_t sent = tinyrpc::send_socket(socket, source, size);
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     if (sent < 0) {
         set_errno_from_winsock_error(::WSAGetLastError());
     }

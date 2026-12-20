@@ -3,7 +3,7 @@
 
 #include "tinyrpc/net/internal/io_backend.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 #include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <unistd.h>
@@ -11,7 +11,7 @@
 
 namespace tinyrpc {
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 using NativeSocket = SOCKET;
 inline constexpr NativeSocket INVALID_NATIVE_SOCKET = INVALID_SOCKET;
 

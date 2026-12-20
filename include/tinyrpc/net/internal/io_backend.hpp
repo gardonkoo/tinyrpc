@@ -13,17 +13,43 @@
 
 // Build-time I/O backend selection.
 //
-// CMake maps TINYRPC_IO_BACKEND to one of the macros below. A consumer that
-// includes the headers without going through CMake gets the same defaults from
-// the host platform: Linux uses epoll, Apple and BSD families use kqueue, native
-// Windows uses IOCP, and every other POSIX system falls back to poll().
-#if defined(TINYRPC_IO_POSIX) && defined(TINYRPC_IO_IOCP)
-#error "TINYRPC_IO_POSIX and TINYRPC_IO_IOCP are mutually exclusive"
+// Two independent choices are made at configure time and both end up as macros:
+//
+//   * the socket ABI, TINYRPC_IO_POSIX (file descriptors) or TINYRPC_IO_WINSOCK
+//     (Winsock SOCKET handles);
+//   * the event model, either a readiness reactor or the IOCP completion model.
+//
+// The two are orthogonal. IOCP is a completion model over the Winsock ABI; a
+// Winsock readiness poller is the same ABI with a different event model; epoll,
+// kqueue and poll are readiness models over the POSIX ABI. Keeping them separate
+// is what lets one platform build more than one backends without a second copy of
+// the socket layer.
+//
+// A build exposes exactly one ABI. The two differ in handle type, error codes,
+// scatter/gather call shape and buffer lifetime rules, so a translation unit that
+// mixed them would have to branch on every socket call; the split stays a build
+// decision on purpose.
+//
+// CMake maps TINYRPC_IO_BACKEND to these macros. A consumer that includes the
+// headers without going through CMake gets the same defaults from the host
+// platform: Linux uses epoll, Apple and BSD families use kqueue, native Windows
+// uses IOCP, and every other POSIX system falls back to poll().
+#if defined(TINYRPC_IO_POSIX) && defined(TINYRPC_IO_WINSOCK)
+#error \
+    "TINYRPC_IO_POSIX and TINYRPC_IO_WINSOCK are mutually exclusive: one build exposes one socket ABI"
 #endif
 
-#if !defined(TINYRPC_IO_POSIX) && !defined(TINYRPC_IO_IOCP)
+// TINYRPC_IO_IOCP predates the ABI split and still selects the completion event
+// model. Every build that sets it speaks Winsock, so the ABI macro follows it here
+// rather than asking consumers to define both.
+#if defined(TINYRPC_IO_IOCP) && !defined(TINYRPC_IO_WINSOCK)
+#define TINYRPC_IO_WINSOCK 1
+#endif
+
+#if !defined(TINYRPC_IO_POSIX) && !defined(TINYRPC_IO_WINSOCK)
 #if defined(_WIN32) && !defined(__CYGWIN__)
 #define TINYRPC_IO_IOCP 1
+#define TINYRPC_IO_WINSOCK 1
 #else
 #define TINYRPC_IO_POSIX 1
 #endif
@@ -32,6 +58,16 @@
 #if defined(TINYRPC_IO_IOCP) && (defined(TINYRPC_REACTOR_EPOLL) || \
                                  defined(TINYRPC_REACTOR_KQUEUE) || defined(TINYRPC_REACTOR_POLL))
 #error "TINYRPC_IO_IOCP cannot be combined with a readiness reactor selection"
+#endif
+
+// The ABI has to match the event model: nothing drives Winsock handles except the
+// Winsock backends, and the POSIX reactors only understand file descriptors.
+#if defined(TINYRPC_IO_WINSOCK) && !defined(TINYRPC_IO_IOCP)
+#error "TINYRPC_IO_WINSOCK requires a Winsock event model (TINYRPC_IO_IOCP)"
+#endif
+
+#if defined(TINYRPC_IO_POSIX) && defined(TINYRPC_REACTOR_WINPOLL)
+#error "TINYRPC_REACTOR_WINPOLL requires the Winsock ABI (TINYRPC_IO_WINSOCK)"
 #endif
 
 #if defined(TINYRPC_IO_POSIX)

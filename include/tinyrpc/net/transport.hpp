@@ -3,7 +3,7 @@
 
 #include "tinyrpc/net/internal/io_backend.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 #include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <sys/socket.h>
@@ -103,7 +103,7 @@ public:
     explicit PlainTransport(FdGuard socket) : socket_(std::move(socket)) {}
 
     ~PlainTransport() override {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         // Closing a Winsock socket with an outstanding overlapped receive can turn
         // the peer's EOF into a reset; send our FIN while the handle is still ours.
         if (socket_.valid()) {
@@ -115,7 +115,7 @@ public:
     NativeSocket fd() const noexcept override { return socket_.get(); }
 
     std::ptrdiff_t read(MutableBufferView destination) override {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         const int received = ::recv(socket_.get(), reinterpret_cast<char*>(destination.data()),
                                     static_cast<int>(destination.size()), 0);
         return static_cast<std::ptrdiff_t>(received);
@@ -125,7 +125,7 @@ public:
     }
 
     std::ptrdiff_t write(BufferView source) override {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         const int sent = ::send(socket_.get(), reinterpret_cast<const char*>(source.data()),
                                 static_cast<int>(source.size()), tinyrpc::SEND_NO_SIGNAL_FLAGS);
         return static_cast<std::ptrdiff_t>(sent);
@@ -135,7 +135,7 @@ public:
     }
 
     std::ptrdiff_t write_scatter(const BufferView* parts, std::size_t count) override {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         // WSASend takes the whole batch with the same short-write contract as sendmsg:
         // a reply's prefix and body leave in one overlapped-capable call.
         std::ptrdiff_t total = 0;

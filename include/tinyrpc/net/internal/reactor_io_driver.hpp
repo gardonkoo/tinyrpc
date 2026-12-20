@@ -99,7 +99,7 @@ public:
 
 private:
     static IoResult classify_errno() noexcept {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         const int code = last_socket_error();
         switch (code) {
             case WSAEINTR:

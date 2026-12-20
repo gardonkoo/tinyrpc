@@ -692,7 +692,7 @@ ErrorCode failure_of(ScriptedServer& server) {
 
 TEST(HttpConnectErrnoTest, ClassifiesEveryConnectErrno) {
     using tinyrpc::http::detail::classify_connect_errno;
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     EXPECT_EQ(classify_connect_errno(WSAECONNREFUSED), ErrorCode::HTTP_CONNECTION_REFUSED);
     EXPECT_EQ(classify_connect_errno(WSAETIMEDOUT), ErrorCode::CONNECTION_TIMEOUT);
     EXPECT_EQ(classify_connect_errno(WSAEHOSTUNREACH), ErrorCode::ADDRESS_INVALID);

@@ -4,7 +4,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/internal/io_backend.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 #include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <cerrno>
@@ -18,7 +18,7 @@ inline constexpr int NATIVE_SOCKET_ERROR = -1;
 
 // Returns the native socket error code from the most recent failed call.
 inline int last_socket_error() noexcept {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     return ::WSAGetLastError();
 #else
     return errno;
@@ -34,7 +34,7 @@ inline ErrorCode map_socket_error(int error) noexcept {
         return ErrorCode::OK;
     }
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     switch (error) {
         case WSAEWOULDBLOCK:
         case WSAEINPROGRESS:
