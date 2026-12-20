@@ -58,6 +58,23 @@ inline std::size_t weighted_pick(const std::uint64_t* costs, std::size_t cursor,
     return best;
 }
 
+// One accept's answer: the reactor to hand the connection to, and whether the score based pick
+// agreed with the round robin cursor. Returned together because the caller needs both, and
+// because they are two readings of the same numbers rather than two independent decisions.
+struct AcceptPlacement {
+    std::size_t reactor = 0;
+    bool agrees = true;
+};
+
+// The placement rule of one accept. Shadow mode observes the score based pick and keeps the
+// round robin one; weighting follows the score. Expressed here, next to weighted_pick, so the
+// rule is testable from costs alone -- no sockets, no reactor, no server state.
+inline AcceptPlacement place_connection(const std::uint64_t* costs, std::size_t cursor,
+                                        std::size_t count, bool weighted) noexcept {
+    const std::size_t scored = weighted_pick(costs, cursor, count);
+    return {weighted ? scored : cursor, cursor == scored};
+}
+
 }  // namespace tinyrpc::net::internal
 
 #endif  // TINYRPC_NET_ACCEPT_DISPATCHER_HPP

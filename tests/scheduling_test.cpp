@@ -207,6 +207,40 @@ TEST(WeightedPickTest, ClampsACursorOutsideTheEndpointCount) {
     EXPECT_EQ(tinyrpc::net::internal::weighted_pick(costs, 5, 3), 0U);
 }
 
+// The placement rule itself: shadow observes the scored pick and keeps the cursor, weighting
+// follows the pick. Both readings come from the same numbers, which is why the comparison is
+// counted once and keeps its meaning in either mode.
+TEST(AcceptPlacementTest, ShadowKeepsTheCursorAndReportsDisagreement) {
+    const std::uint64_t costs[] = {2, 1};
+    const auto shadow = tinyrpc::net::internal::place_connection(costs, 0, 2, false);
+    EXPECT_EQ(shadow.reactor, 0U);
+    EXPECT_FALSE(shadow.agrees);
+
+    const auto weighted = tinyrpc::net::internal::place_connection(costs, 0, 2, true);
+    EXPECT_EQ(weighted.reactor, 1U);
+    EXPECT_FALSE(weighted.agrees);
+}
+
+// A tie is not a disagreement: the scored pick falls back to the cursor, so a quiet pool reads as
+// fully agreed instead of diverging on every accept.
+TEST(AcceptPlacementTest, ATieAgreesAndStaysOnTheCursor) {
+    const std::uint64_t costs[] = {1, 1, 1};
+    const auto shadow = tinyrpc::net::internal::place_connection(costs, 2, 3, false);
+    EXPECT_EQ(shadow.reactor, 2U);
+    EXPECT_TRUE(shadow.agrees);
+
+    const auto weighted = tinyrpc::net::internal::place_connection(costs, 2, 3, true);
+    EXPECT_EQ(weighted.reactor, 2U);
+    EXPECT_TRUE(weighted.agrees);
+}
+
+// An empty pool still answers: the accept path never has to guard the endpoint count.
+TEST(AcceptPlacementTest, AnEmptyPoolPlacesAtZero) {
+    const auto placement = tinyrpc::net::internal::place_connection(nullptr, 0, 0, true);
+    EXPECT_EQ(placement.reactor, 0U);
+    EXPECT_TRUE(placement.agrees);
+}
+
 // Wiring: a weighted server spreads connections and still answers every one of them.
 TEST(WeightedAcceptTest, SpreadsConnectionsAcrossReactors) {
     auto serve_eight = [](bool weighted) {
@@ -246,6 +280,127 @@ TEST(WeightedAcceptTest, SpreadsConnectionsAcrossReactors) {
     };
     EXPECT_TRUE(serve_eight(false));
     EXPECT_TRUE(serve_eight(true));
+}
+
+// Opens `count` fresh connections one after another, calls Echo on each and keeps them all alive
+// in `channels`. The accept loop's round robin guarantees the share each reactor ends up with,
+// whatever the arrival order, which is what the placement assertions below rely on.
+bool call_echo_in_turn(RpcServer& server, std::size_t count,
+                       std::vector<std::unique_ptr<RpcChannel>>& channels) {
+    for (std::size_t index = 0; index < count; ++index) {
+        auto channel = std::make_unique<RpcChannel>("127.0.0.1", server.port(), 2000);
+        Buffer request;
+        request.append(std::string_view("ping"));
+        if (!channel->call("Echo", "Echo", request.view()).has_value()) {
+            return false;
+        }
+        channels.push_back(std::move(channel));
+    }
+    return true;
+}
+
+// The default server reads no score at all, which the comparison counters prove: they only move
+// on the two non default modes.
+TEST(AcceptShadowTest, TheDefaultModeReadsNoScore) {
+    RpcServer::Options options;
+    RpcServer server(2, options);
+    tinyrpc::metrics::Registry registry;
+    ASSERT_TRUE(server
+                    .register_service("Echo",
+                                      [](std::string_view, BufferView request) {
+                                          return Expected<Buffer>(echo(request));
+                                      })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+    {
+        std::vector<std::unique_ptr<RpcChannel>> channels;
+        ASSERT_TRUE(call_echo_in_turn(server, 4, channels));
+        EXPECT_EQ(server.accept_comparisons(), 0U);
+        EXPECT_EQ(server.accept_divergences(), 0U);
+        server.publish_metrics(registry);
+        const std::string rendered = registry.render();
+        EXPECT_NE(rendered.find("tinyrpc_server_accept_mode{mode=\"round_robin\"}"),
+                  std::string::npos)
+            << rendered;
+        EXPECT_EQ(rendered.find("tinyrpc_rpc_accept_divergence_total"), std::string::npos)
+            << rendered;
+    }
+    server.stop();
+}
+
+// Shadow keeps the round robin placement, counts every accept it scored, and publishes both the
+// load it ranked by and the rule in force. A balanced pool agrees by construction, so the
+// disagreement itself is covered by AcceptPlacementTest instead of being staged over sockets.
+TEST(AcceptShadowTest, ShadowKeepsRoundRobinAndCountsEveryAccept) {
+    RpcServer::Options options;
+    options.accept_shadow = true;
+    RpcServer server(2, options);
+    tinyrpc::metrics::Registry registry;
+    ASSERT_TRUE(server
+                    .register_service("Echo",
+                                      [](std::string_view, BufferView request) {
+                                          return Expected<Buffer>(echo(request));
+                                      })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+    {
+        std::vector<std::unique_ptr<RpcChannel>> channels;
+        ASSERT_TRUE(call_echo_in_turn(server, 4, channels));
+        // Round robin still owns the decision: four accepts, two per reactor.
+        EXPECT_EQ(server.accepted_count(0), 2U);
+        EXPECT_EQ(server.accepted_count(1), 2U);
+        EXPECT_EQ(server.accept_comparisons(), 4U);
+        EXPECT_EQ(server.accept_divergences(), 0U);
+
+        server.publish_metrics(registry);
+        const std::string rendered = registry.render();
+        EXPECT_NE(rendered.find("tinyrpc_server_accept_mode{mode=\"shadow\"}"), std::string::npos)
+            << rendered;
+        // The gauge names the reactor, not only the listening address: every reactor in the
+        // pool answers on one address, so without that label they would render as one series.
+        EXPECT_NE(rendered.find("tinyrpc_server_reactor_load{endpoint="), std::string::npos)
+            << rendered;
+        EXPECT_NE(rendered.find("tinyrpc_rpc_accept_divergence_total{outcome=\"agree\"} 4"),
+                  std::string::npos)
+            << rendered;
+        EXPECT_EQ(rendered.find("outcome=\"diverged\""), std::string::npos) << rendered;
+    }
+    server.stop();
+}
+
+// Weighting already decides by score, so shadow on top of it must neither skip the comparison nor
+// read the scores twice. Weighting keeps the cursor near optimal, so a pool this quiet is moved
+// by nothing: exactly the shape of the two options overlapping.
+TEST(AcceptShadowTest, WeightingKeepsCountingTheComparison) {
+    RpcServer::Options options;
+    options.accept_weighted = true;
+    options.accept_shadow = true;
+    RpcServer server(2, options);
+    tinyrpc::metrics::Registry registry;
+    ASSERT_TRUE(server
+                    .register_service("Echo",
+                                      [](std::string_view, BufferView request) {
+                                          return Expected<Buffer>(echo(request));
+                                      })
+                    .has_value());
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    server.start_background();
+    {
+        std::vector<std::unique_ptr<RpcChannel>> channels;
+        ASSERT_TRUE(call_echo_in_turn(server, 4, channels));
+        EXPECT_EQ(server.accepted_count(0), 2U);
+        EXPECT_EQ(server.accepted_count(1), 2U);
+        EXPECT_EQ(server.accept_comparisons(), 4U);
+        EXPECT_EQ(server.accept_divergences(), 0U);
+
+        server.publish_metrics(registry);
+        const std::string rendered = registry.render();
+        EXPECT_NE(rendered.find("tinyrpc_server_accept_mode{mode=\"weighted\"}"), std::string::npos)
+            << rendered;
+    }
+    server.stop();
 }
 
 // The reply path: an in-place handler encodes into the connection's scratch, and that
