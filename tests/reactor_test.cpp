@@ -16,9 +16,10 @@
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
+#include "tinyrpc/net/internal/socket_error.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
-#if !defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_POSIX)
 #include "tinyrpc/net/internal/wakeup.hpp"
 #endif
 #include "tinyrpc/util/fd_guard.hpp"
@@ -29,17 +30,20 @@ using tinyrpc::DefaultReactor;
 using tinyrpc::EventHandler;
 using tinyrpc::EventMask;
 using tinyrpc::FdGuard;
-#if !defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_POSIX)
 using ::tinyrpc::net::internal::Wakeup;
 #endif
 
-bool wait_readable(int fd, int timeout_ms) {
-    pollfd item{};
+// Portable readiness wait: the compat layer maps it onto poll() or WSAPoll and the
+// socket helpers know which error vocabulary reports EINTR.
+bool wait_readable(tinyrpc::NativeSocket fd, int timeout_ms) {
+    tinyrpc::test::PollFd item{};
     item.fd = fd;
     item.events = POLLIN;
     for (;;) {
         const int ready = tinyrpc::test::poll(&item, 1, timeout_ms);
-        if (ready < 0 && errno == EINTR) {
+        if (ready < 0 &&
+            tinyrpc::socket_error_interrupted(::tinyrpc::net::internal::last_socket_error())) {
             continue;
         }
         return ready > 0 && (item.revents & POLLIN) != 0;
@@ -180,7 +184,7 @@ private:
     std::vector<std::unique_ptr<EchoConnection>> connections_;
 };
 
-#if !defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_POSIX)
 TEST(WakeupTest, NotifyDrainsOnce) {
     ::tinyrpc::net::internal::Wakeup wakeup;
     EXPECT_FALSE(wakeup.valid());

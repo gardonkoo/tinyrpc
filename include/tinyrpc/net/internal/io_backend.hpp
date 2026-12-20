@@ -48,7 +48,11 @@
 
 #if !defined(TINYRPC_IO_POSIX) && !defined(TINYRPC_IO_WINSOCK)
 #if defined(_WIN32) && !defined(__CYGWIN__)
+// Native Windows speaks Winsock either way; IOCP is only the default model, so an
+// explicitly selected Winsock readiness model keeps the ABI and skips the default.
+#if !defined(TINYRPC_REACTOR_WINPOLL)
 #define TINYRPC_IO_IOCP 1
+#endif
 #define TINYRPC_IO_WINSOCK 1
 #else
 #define TINYRPC_IO_POSIX 1
@@ -62,12 +66,19 @@
 
 // The ABI has to match the event model: nothing drives Winsock handles except the
 // Winsock backends, and the POSIX reactors only understand file descriptors.
-#if defined(TINYRPC_IO_WINSOCK) && !defined(TINYRPC_IO_IOCP)
-#error "TINYRPC_IO_WINSOCK requires a Winsock event model (TINYRPC_IO_IOCP)"
+#if defined(TINYRPC_IO_WINSOCK) && !defined(TINYRPC_IO_IOCP) && !defined(TINYRPC_REACTOR_WINPOLL)
+#error \
+    "TINYRPC_IO_WINSOCK requires a Winsock event model (TINYRPC_IO_IOCP or TINYRPC_REACTOR_WINPOLL)"
 #endif
 
 #if defined(TINYRPC_IO_POSIX) && defined(TINYRPC_REACTOR_WINPOLL)
 #error "TINYRPC_REACTOR_WINPOLL requires the Winsock ABI (TINYRPC_IO_WINSOCK)"
+#endif
+
+// The two Winsock event models own the same handles in different ways, so a build
+// cannot offer both at once.
+#if defined(TINYRPC_IO_IOCP) && defined(TINYRPC_REACTOR_WINPOLL)
+#error "TINYRPC_IO_IOCP cannot be combined with TINYRPC_REACTOR_WINPOLL"
 #endif
 
 #if defined(TINYRPC_IO_POSIX)
@@ -97,12 +108,15 @@ enum class IoBackend : std::uint8_t {
     Epoll,
     Kqueue,
     Poll,
+    WinPoll,
     Iocp,
 };
 
 constexpr IoBackend default_io_backend() noexcept {
 #if defined(TINYRPC_IO_IOCP)
     return IoBackend::Iocp;
+#elif defined(TINYRPC_REACTOR_WINPOLL)
+    return IoBackend::WinPoll;
 #elif defined(TINYRPC_REACTOR_EPOLL)
     return IoBackend::Epoll;
 #elif defined(TINYRPC_REACTOR_KQUEUE)
@@ -120,6 +134,8 @@ constexpr const char* io_backend_name(IoBackend backend) noexcept {
             return "kqueue";
         case IoBackend::Poll:
             return "poll";
+        case IoBackend::WinPoll:
+            return "winpoll";
         case IoBackend::Iocp:
             return "iocp";
     }
