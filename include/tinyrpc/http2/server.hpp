@@ -469,15 +469,34 @@ private:
 
         bool closed() const noexcept { return closed_; }
 
+        // True when nothing is outstanding: the preface matched whole, no partial frame left in the
+        // buffer, and no stream still waiting on the peer. Only there may the read budget start a
+        // new window, because only there is the peer's next byte the start of something rather than
+        // the continuation of something it is sending too slowly.
+        bool between_transfers() const {
+            return incoming_.empty() &&
+                   preface_matched_ >= ::tinyrpc::http2::internal::CLIENT_PREFACE.size() &&
+                   streams_.empty();
+        }
+
         bool handle_read() override {
             if (transport_ == nullptr) {
                 return false;
             }
+            // A peer that owes this endpoint nothing is where one transfer ends and the next
+            // begins, so the read budget starts a fresh window there and nowhere else. The idle
+            // sweep cannot cover the rest -- every frame a peer dribbles refreshes
+            // last_activity_ms_ -- and the window must not restart per read either: a peer sending
+            // three bytes of a preface, or one CONTINUATION of a header block, empties the buffer
+            // between bytes and would never be measured.
+            const bool fresh_transfer = between_transfers();
             std::uint8_t chunk[4096];
+            std::size_t received_total = 0;
             for (;;) {
                 const IoResult received =
                     server_.driver_.read(*transport_, MutableBufferView(chunk, sizeof(chunk)));
                 if (received.ok() && received.bytes > 0) {
+                    received_total += static_cast<std::size_t>(received.bytes);
                     last_activity_ms_ = steady_now_ms();
                     incoming_.append(chunk, static_cast<std::size_t>(received.bytes));
                     continue;
@@ -494,6 +513,21 @@ private:
                 }
                 close();
                 return false;
+            }
+            if (received_total != 0) {
+                const std::uint64_t now = governance::edge_now_ms();
+                if (fresh_transfer) {
+                    edge_.restart_read_window(now);
+                }
+                if (edge_.observe_read(received_total, now)) {
+                    // Closed the way the idle sweep closes this peer: nothing complete arrived, so
+                    // no call is left owed an answer, and a GOAWAY would be announcing an endpoint
+                    // to a peer that has not managed to say what it wanted.
+                    TINYRPC_LOG_WARN("http2 connection id=%llu closed: edge policy read budget",
+                                     static_cast<unsigned long long>(id_));
+                    close();
+                    return false;
+                }
             }
             if (!process_frames()) {
                 return false;

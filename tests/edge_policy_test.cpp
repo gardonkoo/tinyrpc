@@ -165,6 +165,41 @@ TEST(EdgeReadProgressTest, StaysQuietWhenDisabledOrBeforeTheGrace) {
     EXPECT_TRUE(policy.read_progress_violated(7, 6000));
 }
 
+// A window spans one transfer. A keep-alive client that answers a reply and comes back later must
+// be judged on what it sends when it comes back: with the cumulative average, a hundred bytes and
+// then forty seconds of silence reads as a few bytes per second, and the budget would close a peer
+// that never misbehaved.
+TEST(EdgeReadProgressTest, RestartsTheWindowBetweenTransfers) {
+    EdgePolicyOptions options = quota_options(4);
+    options.min_read_rate_bytes_per_second = 1000;
+    options.read_progress_grace_ms = 1000;
+    EdgePolicy policy(options);
+    ASSERT_TRUE(policy.admit_connection("10.1.2.3", 7, 0));
+    policy.note_read_progress(7, 200, 1000);
+    policy.restart_read_window(7, 41000);
+    policy.note_read_progress(7, 4000, 41000);
+    // Four kilobytes in the one second the new window has run: far above the floor, and the forty
+    // seconds before it are not part of the question any more.
+    EXPECT_FALSE(policy.read_progress_violated(7, 42000));
+    EXPECT_EQ(policy.slow_clients_closed(), 0U);
+}
+
+// The restart reopens the window, not the question. A peer judged slow once is closed by whoever
+// asked, so a restart that cleared the latch would only matter to a caller that failed to -- and
+// would quietly turn the budget into something a peer can answer by pacing itself once.
+TEST(EdgeReadProgressTest, KeepsTheVerdictAcrossAWindowRestart) {
+    EdgePolicyOptions options = quota_options(4);
+    options.min_read_rate_bytes_per_second = 1000;
+    options.read_progress_grace_ms = 1000;
+    EdgePolicy policy(options);
+    ASSERT_TRUE(policy.admit_connection("10.1.2.3", 7, 0));
+    policy.note_read_progress(7, 1, 1000);
+    EXPECT_TRUE(policy.read_progress_violated(7, 3000));
+    policy.restart_read_window(7, 4000);
+    EXPECT_TRUE(policy.read_progress_violated(7, 4000));
+    EXPECT_EQ(policy.slow_clients_closed(), 1U);
+}
+
 TEST(EdgeEvictionTest, KeepsTheTableBounded) {
     EdgePolicyOptions options = quota_options(1);
     options.max_keys = 2;

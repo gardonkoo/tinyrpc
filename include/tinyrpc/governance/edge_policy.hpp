@@ -181,6 +181,27 @@ public:
         return true;
     }
 
+    // Ends the current read window and starts the next one at the caller's clock reading, so the
+    // average is measured over one transfer rather than over the idle time that separated it from
+    // the previous one. A keep-alive client that answers a reply and comes back a minute later
+    // must not be judged on that minute: its cumulative average would be a handful of bytes per
+    // second and the budget would close a connection that never misbehaved. The latch is left
+    // alone -- a connection already judged slow is closed by whoever asked, and clearing the
+    // verdict here would turn the budget into a suggestion.
+    void restart_read_window(std::uint64_t connection_id, std::uint64_t now_ms) {
+        if (connection_id == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto iterator = connections_.find(connection_id);
+        if (iterator == connections_.end()) {
+            return;
+        }
+        ConnectionState& state = iterator->second;
+        state.bytes_read = 0;
+        state.first_read_ms = now_ms == 0 ? 1 : now_ms;
+    }
+
     // Records bytes the connection has received. The first call starts the progress window;
     // the count is cumulative because the question is the average, not the last read.
     void note_read_progress(std::uint64_t connection_id, std::uint64_t bytes,
@@ -434,6 +455,26 @@ public:
     // True when the connection may start one more request.
     bool admit_request(std::uint64_t now_ms) {
         return !valid() || policy_->admit_request(id_, now_ms);
+    }
+
+    // The peer is between transfers, so the next bytes are judged on their own. Called by a
+    // connection that is about to read the first byte of something new.
+    void restart_read_window(std::uint64_t now_ms) {
+        if (valid()) {
+            policy_->restart_read_window(id_, now_ms);
+        }
+    }
+
+    // Records what one read event brought and answers whether the connection has fallen behind
+    // its read budget. One call for both halves: a caller that notes without judging spends the
+    // work and never learns the verdict, and the two must read the clock once so they agree on
+    // which window they are talking about.
+    bool observe_read(std::uint64_t bytes, std::uint64_t now_ms) {
+        if (!valid()) {
+            return false;
+        }
+        policy_->note_read_progress(id_, bytes, now_ms);
+        return policy_->read_progress_violated(id_, now_ms);
     }
 
 private:

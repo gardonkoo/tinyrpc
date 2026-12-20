@@ -366,7 +366,15 @@ private:
             if (closed_) {
                 return false;
             }
+            // Whether this event opens a transfer or continues one. The answer decides whether the
+            // read budget starts a fresh window: the idle wheel is re-armed by every partial
+            // request below, so a peer that dribbles a header block one byte every few seconds
+            // never reaches its own deadline, and the average over one transfer is the only thing
+            // that can tell it apart from a client on a slow link. A buffer that is empty here
+            // means the last request was consumed whole, i.e. the peer owes us nothing yet.
+            const bool fresh_transfer = incoming_.empty();
             std::uint8_t chunk[4096];
+            std::size_t received_total = 0;
             const std::size_t input_cap = server_.options_.limits.max_pending_input_size;
             for (;;) {
                 // A record layer reports a still-running handshake the same way, so the
@@ -374,6 +382,7 @@ private:
                 const IoResult received =
                     server_.driver_.read(*transport_, MutableBufferView(chunk, sizeof(chunk)));
                 if (received.ok() && received.bytes > 0) {
+                    received_total += static_cast<std::size_t>(received.bytes);
                     incoming_.append(chunk, static_cast<std::size_t>(received.bytes));
                     // One read past the cap is what it takes to know the peer is over it;
                     // reading on would turn the peer's pace into this server's memory.
@@ -394,6 +403,22 @@ private:
                 }
                 finish();
                 return false;
+            }
+            if (received_total != 0) {
+                const std::uint64_t now = governance::edge_now_ms();
+                if (fresh_transfer) {
+                    edge_.restart_read_window(now);
+                }
+                if (edge_.observe_read(received_total, now)) {
+                    // 408 rather than a bare close: the request is unfinished, and "you were too
+                    // slow" is a status the peer can act on. The same exit the other refusals use.
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    TINYRPC_LOG_WARN("http connection id=%llu closed: edge policy read budget",
+                                     static_cast<unsigned long long>(id_));
+                    respond_status(codes::REQUEST_TIMEOUT);
+                    finish();
+                    return false;
+                }
             }
             return process_incoming();
         }

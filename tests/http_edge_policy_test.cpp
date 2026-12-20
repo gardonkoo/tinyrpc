@@ -22,6 +22,7 @@
 #include "tinyrpc/governance/internal/config_apply.hpp"
 #include "tinyrpc/http2/client.hpp"
 #include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
@@ -464,6 +465,218 @@ TEST_F(EdgeSharedPolicyTest, CountsWhatEachAcceptPointAdmitted) {
     EXPECT_TRUE(eventually([this] { return policy_->open_connections() == 1; }));
 }
 
+// The read budget against a real socket. The idle wheel is re-armed by every partial request, so a
+// peer that sends a header block a byte at a time holds the connection for as long as it likes;
+// these cases drive such a client and read what the server did with it.
+class HttpReadProgressTest : public ::testing::Test {
+protected:
+    void SetUp() override { ASSERT_TRUE(reactor_.open().has_value()); }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.reset();
+    }
+
+    void start_server(EdgePolicyOptions options) {
+        policy_ = std::make_shared<EdgePolicy>(options);
+        HttpServer::Options http_options;
+        http_options.edge_policy = policy_;
+        server_ = std::make_unique<HttpServer>(reactor_, http_options);
+        ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    DefaultReactor reactor_;
+    std::shared_ptr<EdgePolicy> policy_;
+    std::unique_ptr<HttpServer> server_;
+    std::thread loop_;
+};
+
+// A budget no honest client on loopback could miss: a hundred kilobytes a second, measured over a
+// window of a tenth of a second.
+EdgePolicyOptions read_budget_options() {
+    EdgePolicyOptions options;
+    // The connection share is off. Every request in these cases comes from the same peer, so a
+    // quota would refuse the second case's socket instead of the pace being measured.
+    options.max_connections_per_peer = 0;
+    options.min_read_rate_bytes_per_second = 100000;
+    options.read_progress_grace_ms = 100;
+    return options;
+}
+
+TEST_F(HttpReadProgressTest, ClosesADribblingRequest) {
+    start_server(read_budget_options());
+
+    auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+    ASSERT_TRUE(socket.has_value());
+    ASSERT_TRUE(eventually([this] { return server_->connection_count() == 1; }));
+
+    // A header block that will never be finished at this pace, one byte every ten milliseconds.
+    const std::string header = "GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ";
+    ASSERT_GT(tinyrpc::test::send_bytes(socket->get(), header.data(), header.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              0);
+    for (int index = 0; index < 60; ++index) {
+        // Stop sending the moment the server says something: a write into a socket the server has
+        // already closed resets the connection and would take the 408 down with it.
+        pollfd ready{};
+        ready.fd = socket->get();
+        ready.events = POLLIN;
+        if (tinyrpc::test::poll(&ready, 1, 0) > 0) {
+            break;
+        }
+        const char filler = 'a';
+        if (tinyrpc::test::send_bytes(socket->get(), &filler, 1, tinyrpc::SEND_NO_SIGNAL_FLAGS) <=
+            0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const std::string answer = drain(socket->get(), 1000);
+    EXPECT_NE(answer.find("408"), std::string::npos) << answer;
+    EXPECT_TRUE(eventually([this] { return policy_->slow_clients_closed() == 1; }));
+    EXPECT_TRUE(eventually([this] { return policy_->open_connections() == 0; }));
+    // Refused for its pace alone: neither of the other two budgets was in play.
+    EXPECT_EQ(policy_->rejected_connections(), 0U);
+    EXPECT_EQ(policy_->rejected_requests(), 0U);
+}
+
+TEST_F(HttpReadProgressTest, AnswersARequestThatArrivesAtOnce) {
+    start_server(read_budget_options());
+
+    auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+    ASSERT_TRUE(socket.has_value());
+    ASSERT_TRUE(eventually([this] { return server_->connection_count() == 1; }));
+    const std::string answer =
+        exchange(socket->get(), "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1000);
+    EXPECT_NE(answer.find("404"), std::string::npos) << answer;
+    EXPECT_EQ(policy_->slow_clients_closed(), 0U);
+}
+
+TEST_F(HttpReadProgressTest, IgnoresThePaceByDefault) {
+    // No budget: the default, and the reason the judgement is opt in -- a client on a slow link is
+    // still worth serving. The connection must survive a pace that the case above closes.
+    EdgePolicyOptions options;
+    options.max_connections_per_peer = 0;
+    start_server(options);
+
+    auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+    ASSERT_TRUE(socket.has_value());
+    ASSERT_TRUE(eventually([this] { return server_->connection_count() == 1; }));
+
+    const std::string header = "GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ";
+    ASSERT_GT(tinyrpc::test::send_bytes(socket->get(), header.data(), header.size(),
+                                        tinyrpc::SEND_NO_SIGNAL_FLAGS),
+              0);
+    for (int index = 0; index < 20; ++index) {
+        const char filler = 'a';
+        (void)tinyrpc::test::send_bytes(socket->get(), &filler, 1, tinyrpc::SEND_NO_SIGNAL_FLAGS);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    // Finishing the request now is the assertion: a closed connection could not answer it.
+    const std::string answer = exchange(socket->get(), "done\r\n\r\n", 1000);
+    EXPECT_NE(answer.find("404"), std::string::npos) << answer;
+    EXPECT_EQ(policy_->slow_clients_closed(), 0U);
+}
+
+// The window is one transfer long. After a reply the peer owes nothing, and the time it spends
+// idle is not part of any average: a keep-alive client that comes back a while later is judged on
+// the request it brings with it.
+TEST_F(HttpReadProgressTest, RestartsTheWindowBetweenRequests) {
+    start_server(read_budget_options());
+
+    auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+    ASSERT_TRUE(socket.has_value());
+    ASSERT_TRUE(eventually([this] { return server_->connection_count() == 1; }));
+
+    const std::string first = exchange(socket->get(), "GET /a HTTP/1.1\r\nHost: x\r\n\r\n", 1000);
+    EXPECT_NE(first.find("404"), std::string::npos) << first;
+    // Longer than the window, so the cumulative average would be a few bytes per second.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    const std::string second =
+        exchange(socket->get(), "GET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1000);
+    EXPECT_NE(second.find("404"), std::string::npos) << second;
+    EXPECT_EQ(second.find("408"), std::string::npos) << second;
+    EXPECT_EQ(policy_->slow_clients_closed(), 0U);
+}
+
+class Http2ReadProgressTest : public ::testing::Test {
+protected:
+    void SetUp() override { ASSERT_TRUE(reactor_.open().has_value()); }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.reset();
+    }
+
+    void start_server(EdgePolicyOptions options) {
+        policy_ = std::make_shared<EdgePolicy>(options);
+        Http2Server::Options h2_options;
+        h2_options.edge_policy = policy_;
+        // No idle sweep: this fixture is about the pace of a peer that is still sending, and the
+        // sweep's own bounds would blur which rule closed the connection.
+        h2_options.idle_timeout_ms = 0;
+        server_ = std::make_unique<Http2Server>(reactor_, h2_options);
+        server_->route("/echo/Echo", [](const GrpcRequest& request) {
+            GrpcReply reply;
+            reply.message = request.message;
+            return reply;
+        });
+        ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    DefaultReactor reactor_;
+    std::shared_ptr<EdgePolicy> policy_;
+    std::unique_ptr<Http2Server> server_;
+    std::thread loop_;
+};
+
+TEST_F(Http2ReadProgressTest, ClosesADribblingPreface) {
+    start_server(read_budget_options());
+
+    auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+    ASSERT_TRUE(socket.has_value());
+    ASSERT_TRUE(eventually([this] { return server_->connection_count() == 1; }));
+
+    // Four bytes of the preface, then one at a time. The bytes stay correct on purpose: a
+    // mismatched preface would be closed by the protocol rule and this case would pass for the
+    // wrong reason.
+    const std::string_view preface = ::tinyrpc::http2::internal::CLIENT_PREFACE;
+    ASSERT_GT(
+        tinyrpc::test::send_bytes(socket->get(), preface.data(), 4, tinyrpc::SEND_NO_SIGNAL_FLAGS),
+        0);
+    for (std::size_t index = 4; index < preface.size(); ++index) {
+        if (tinyrpc::test::send_bytes(socket->get(), preface.data() + index, 1,
+                                      tinyrpc::SEND_NO_SIGNAL_FLAGS) <= 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(eventually([this] { return policy_->slow_clients_closed() == 1; }));
+    EXPECT_TRUE(eventually([this] { return policy_->open_connections() == 0; }));
+}
+
+TEST_F(Http2ReadProgressTest, KeepsAWellBehavedConnection) {
+    start_server(read_budget_options());
+
+    Client client;
+    const auto connected = client.connect("127.0.0.1", server_->port());
+    ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("hi")));
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(result.value().status, GrpcStatus::Ok);
+    EXPECT_EQ(result.value().message, "hi");
+    EXPECT_EQ(policy_->slow_clients_closed(), 0U);
+    EXPECT_TRUE(client.connected());
+}
+
 class AdminEdgeConfigTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -523,6 +736,12 @@ TEST_F(AdminEdgeConfigTest, RendersTheSeededPolicyValues) {
         << rendered;
     EXPECT_NE(rendered.find("\"edge_policy.requests_per_second\":0.000000"), std::string::npos)
         << rendered;
+    // The read budget is off by default, and an operator has to be able to see that before writing
+    // anything: the grace is seeded beside it so the two are read as one setting.
+    EXPECT_NE(rendered.find("\"edge_policy.min_read_rate_bytes_per_second\":0"), std::string::npos)
+        << rendered;
+    EXPECT_NE(rendered.find("\"edge_policy.read_progress_grace_ms\":10000"), std::string::npos)
+        << rendered;
 }
 
 TEST_F(AdminEdgeConfigTest, AdoptsTheKeysThroughTheApplier) {
@@ -532,12 +751,16 @@ TEST_F(AdminEdgeConfigTest, AdoptsTheKeysThroughTheApplier) {
 
     const std::string response = post(
         "{\"edge_policy.enabled\":false,\"edge_policy.max_connections_per_peer\":8,"
-        "\"edge_policy.requests_per_second\":2.5}");
-    EXPECT_NE(response.find("\"adopted\":3"), std::string::npos) << response;
+        "\"edge_policy.requests_per_second\":2.5,"
+        "\"edge_policy.min_read_rate_bytes_per_second\":4096,"
+        "\"edge_policy.read_progress_grace_ms\":2500}");
+    EXPECT_NE(response.find("\"adopted\":5"), std::string::npos) << response;
     // Adopted, not merely stored: the object the server enforces from is what changed.
     EXPECT_FALSE(policy_->enabled());
     EXPECT_EQ(policy_->options().max_connections_per_peer, 8U);
     EXPECT_DOUBLE_EQ(policy_->options().requests_per_second, 2.5);
+    EXPECT_EQ(policy_->options().min_read_rate_bytes_per_second, 4096U);
+    EXPECT_EQ(policy_->options().read_progress_grace_ms, 2500U);
 }
 
 TEST_F(AdminEdgeConfigTest, ReportsAKeyNoAdopterTakes) {
@@ -561,7 +784,11 @@ TEST_F(AdminEdgeConfigTest, RejectsValuesOutsideTheirRange) {
           std::string_view("{\"edge_policy.max_connections_per_peer\":-1}"),
           std::string_view("{\"edge_policy.max_connections_per_peer\":65537}"),
           std::string_view("{\"edge_policy.requests_per_second\":-1}"),
-          std::string_view("{\"edge_policy.requests_per_second\":\"fast\"}")}) {
+          std::string_view("{\"edge_policy.requests_per_second\":\"fast\"}"),
+          std::string_view("{\"edge_policy.min_read_rate_bytes_per_second\":-1}"),
+          std::string_view("{\"edge_policy.min_read_rate_bytes_per_second\":1000000001}"),
+          std::string_view("{\"edge_policy.read_progress_grace_ms\":-1}"),
+          std::string_view("{\"edge_policy.read_progress_grace_ms\":3600001}")}) {
         const std::string response = post(body);
         EXPECT_NE(response.find("400"), std::string::npos) << body;
     }

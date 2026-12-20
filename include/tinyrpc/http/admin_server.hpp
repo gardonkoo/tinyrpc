@@ -469,7 +469,9 @@ public:
                key == "load_balancer.failure_threshold" ||
                key == "load_balancer.isolation_window_ms" || key == "edge_policy.enabled" ||
                key == "edge_policy.max_connections_per_peer" ||
-               key == "edge_policy.requests_per_second";
+               key == "edge_policy.requests_per_second" ||
+               key == "edge_policy.min_read_rate_bytes_per_second" ||
+               key == "edge_policy.read_progress_grace_ms";
     }
 
     static bool is_read_only_key(std::string_view key) noexcept {
@@ -501,6 +503,10 @@ private:
                         std::to_string(current.max_connections_per_peer));
         config_.emplace("edge_policy.requests_per_second",
                         std::to_string(current.requests_per_second));
+        config_.emplace("edge_policy.min_read_rate_bytes_per_second",
+                        std::to_string(current.min_read_rate_bytes_per_second));
+        config_.emplace("edge_policy.read_progress_grace_ms",
+                        std::to_string(current.read_progress_grace_ms));
     }
 
     // Wires the plane's byte stream. A TLS context turns the plane into an HTTPS
@@ -820,6 +826,30 @@ private:
                 return parsed.error();
             }
             if (parsed.value() < 0.0 || parsed.value() > 1.0e6) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            return make_ok();
+        }
+        if (key == "edge_policy.min_read_rate_bytes_per_second") {
+            const auto parsed = value.as_int();
+            if (!parsed) {
+                return parsed.error();
+            }
+            // Zero is the default and means "no read budget": a client on a slow link is still
+            // worth serving, so the judgement is something an operator turns on deliberately.
+            if (parsed.value() < 0 || parsed.value() > 1000000000) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            return make_ok();
+        }
+        if (key == "edge_policy.read_progress_grace_ms") {
+            const auto parsed = value.as_int();
+            if (!parsed) {
+                return parsed.error();
+            }
+            // One hour. A window longer than that is not a read budget any more, it is a promise
+            // to wait -- and the connection it is meant to bound would outlive its usefulness.
+            if (parsed.value() < 0 || parsed.value() > 3600000) {
                 return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
             }
             return make_ok();

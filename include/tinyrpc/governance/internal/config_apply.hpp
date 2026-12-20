@@ -231,13 +231,14 @@ inline void attach_identity_limiter(ConfigApplier& applier,
     });
 }
 
-// Wires the edge policy's three live knobs. Everything goes through the policy's own
+// Wires the edge policy's five live knobs. Everything goes through the policy's own
 // `update`, so a running deployment keeps its buckets and its open connections: raising the
 // per peer quota admits the next connection instead of re-counting the ones already open,
 // and switching the policy off stops the refusals without dropping anybody mid-request.
 //
-// The read progress keys are deliberately absent: they are wired where the read budget is
-// enforced, so this stays the list of knobs something in this build actually adopts.
+// The read budget is here because the policy judges it: the keys reach the same object the
+// read paths ask, so an operator who raises the budget stops the next close rather than
+// waiting for a restart.
 inline void attach_edge_policy(ConfigApplier& applier, std::shared_ptr<EdgePolicy> policy,
                                std::string prefix = "edge_policy.") {
     if (policy == nullptr) {
@@ -287,6 +288,38 @@ inline void attach_edge_policy(ConfigApplier& applier, std::shared_ptr<EdgePolic
                    TINYRPC_LOG_INFO("config version %llu: edge request quota is now %.3f/s",
                                     static_cast<unsigned long long>(version), parsed);
                });
+    applier.on(prefix + "min_read_rate_bytes_per_second", [policy](std::uint64_t version,
+                                                                   std::string_view value) {
+        std::int64_t parsed = 0;
+        if (!parse_config_int(value, parsed) || parsed < 0 || parsed > 1000000000) {
+            TINYRPC_LOG_ERROR(
+                "config version %llu: min_read_rate_bytes_per_second '%s' is not a "
+                "byte count",
+                static_cast<unsigned long long>(version), std::string(value).c_str());
+            return;
+        }
+        EdgePolicyOptions options = policy->options();
+        options.min_read_rate_bytes_per_second = static_cast<std::uint32_t>(parsed);
+        policy->update(options);
+        TINYRPC_LOG_INFO("config version %llu: edge read budget is now %lld B/s",
+                         static_cast<unsigned long long>(version), static_cast<long long>(parsed));
+    });
+    applier.on(prefix + "read_progress_grace_ms", [policy](std::uint64_t version,
+                                                           std::string_view value) {
+        std::int64_t parsed = 0;
+        if (!parse_config_int(value, parsed) || parsed < 0 || parsed > 3600000) {
+            TINYRPC_LOG_ERROR(
+                "config version %llu: read_progress_grace_ms '%s' is not a "
+                "millisecond count",
+                static_cast<unsigned long long>(version), std::string(value).c_str());
+            return;
+        }
+        EdgePolicyOptions options = policy->options();
+        options.read_progress_grace_ms = static_cast<std::uint32_t>(parsed);
+        policy->update(options);
+        TINYRPC_LOG_INFO("config version %llu: edge read window is now %lld ms",
+                         static_cast<unsigned long long>(version), static_cast<long long>(parsed));
+    });
 }
 
 }  // namespace internal
