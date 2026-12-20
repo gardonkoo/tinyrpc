@@ -819,8 +819,7 @@ public:
             acceptor_.reset();
             // A rejected service table leaves the default pool running next to a listener
             // that is about to be rolled back, so both go here.
-            service_pools_.clear();
-            workers_.reset();
+            release_pools();
             rollback_start(started_endpoints);
             return workers.error();
         }
@@ -853,11 +852,16 @@ public:
         ThreadPool::Options pool = options_.workers;
         pool.min_workers = options_.worker_count;
         pool.max_workers = options_.worker_count;
-        workers_ = std::make_unique<ThreadPool>(pool);
-        const Expected<void> started = workers_->start();
+        // Started outside the lock and published under it, so a dispatch either sees no pool at
+        // all or sees one that is already running.
+        auto default_pool = std::make_shared<ThreadPool>(pool);
+        const Expected<void> started = default_pool->start();
         if (!started) {
-            workers_.reset();
             return started.error();
+        }
+        {
+            std::lock_guard<std::mutex> lock(pools_mutex_);
+            workers_ = std::move(default_pool);
         }
         TINYRPC_LOG_INFO("async handler pool ready: %zu worker(s)", options_.worker_count);
         return start_service_pools();
@@ -905,28 +909,51 @@ public:
             // The queue scales with the workers rather than with the default pool: an
             // isolated pool exists to keep one service's backlog from becoming everyone's.
             pool.queue_capacity = entry.second * THREAD_POOL_QUEUE_PER_WORKER;
-            auto service_pool = std::make_unique<ThreadPool>(pool);
+            auto service_pool = std::make_shared<ThreadPool>(pool);
             const Expected<void> started = service_pool->start();
             if (!started) {
                 TINYRPC_LOG_ERROR("service pool for %s failed to start", entry.first.c_str());
-                service_pools_.clear();
+                release_pools();
                 return started.error();
             }
+            std::lock_guard<std::mutex> lock(pools_mutex_);
             service_pools_.emplace(entry.first, std::move(service_pool));
         }
-        TINYRPC_LOG_INFO("isolated %zu service(s) into their own pools", service_pools_.size());
+        std::size_t isolated = 0;
+        {
+            std::lock_guard<std::mutex> lock(pools_mutex_);
+            isolated = service_pools_.size();
+        }
+        TINYRPC_LOG_INFO("isolated %zu service(s) into their own pools", isolated);
         return make_ok();
     }
 
-    // The pool that runs a service's handlers. A service without its own pool shares the
-    // default one, which is what makes adding an entry to the table the only change needed
-    // to isolate it.
-    ThreadPool* workers_for(std::string_view service) const {
+    // Empties both tables under the lock. A caller that already holds a pool keeps it alive
+    // through the shared_ptr it holds, so this is the point where new dispatches stop finding
+    // pools, not the point where running work is pulled out from under them.
+    void release_pools() {
+        std::unordered_map<std::string, std::shared_ptr<ThreadPool>> dropped;
+        {
+            std::lock_guard<std::mutex> lock(pools_mutex_);
+            dropped.swap(service_pools_);
+            workers_.reset();
+        }
+        // `dropped` dies here, outside the lock: a pool destructor joins its threads, and a
+        // worker finishing a task may still want the table for nothing at all -- but it must
+        // never wait for a mutex its own destructor path could hold.
+    }
+
+    // The pool that runs a service's handlers, held for the length of the dispatch. A service
+    // without its own pool shares the default one, which is what makes adding an entry to the
+    // table the only change needed to isolate it. Null means the server has no workers at all,
+    // which a dispatch answers with OVERLOADED.
+    std::shared_ptr<ThreadPool> pool_for(std::string_view service) const {
+        std::lock_guard<std::mutex> lock(pools_mutex_);
         const auto iterator = service_pools_.find(std::string(service));
         if (iterator != service_pools_.end()) {
-            return iterator->second.get();
+            return iterator->second;
         }
-        return workers_.get();
+        return workers_;
     }
 
     // Spawns one thread per owned reactor. No-op in the external reactor mode,
@@ -953,8 +980,7 @@ public:
         // as long as the deadline, and one opened after draining started would never see a
         // message at all.
         cancel_all_streams();
-        service_pools_.clear();
-        workers_.reset();
+        release_pools();
         if (!owns_reactors_) {
             acceptor_.reset();
             for (Endpoint& endpoint : endpoints_) {
@@ -1164,7 +1190,16 @@ public:
     // silently grew. Counters are absolute inside ThreadPool and the registry takes
     // deltas, so the last published value is kept per service.
     void publish_pool_metrics(metrics::Registry& registry) const {
-        for (const auto& entry : service_pools_) {
+        // Copies the table under the lock and reads the pools outside it: a scrape is not a
+        // dispatch path, but it visits the same table the reactor threads visit, and a stop()
+        // on another thread empties it. The shared_ptr keeps a pool alive while its counters are
+        // read, so the numbers are of a pool that existed for the whole scrape.
+        std::unordered_map<std::string, std::shared_ptr<ThreadPool>> pools;
+        {
+            std::lock_guard<std::mutex> lock(pools_mutex_);
+            pools = service_pools_;
+        }
+        for (const auto& entry : pools) {
             const ThreadPool& pool = *entry.second;
             (void)registry.set_gauge(
                 "tinyrpc_rpc_pool_pending", "Async calls waiting in a service's own pool",
@@ -2349,7 +2384,7 @@ private:
                          const std::shared_ptr<StreamHandler>& handler) {
         const std::uint64_t connection_id = state->connection_id;
         const std::uint64_t request_id = state->request_id;
-        ThreadPool* pool = workers_for(state->service);
+        const std::shared_ptr<ThreadPool> pool = pool_for(state->service);
         if (pool == nullptr) {
             (void)drop_stream(connection_id, request_id, ErrorCode::OVERLOADED);
             return;
@@ -3066,7 +3101,7 @@ private:
             }
         };
 
-        ThreadPool* pool = workers_for(state->service);
+        const std::shared_ptr<ThreadPool> pool = pool_for(state->service);
         if (pool == nullptr) {
             refuse_dispatch();
             return false;
@@ -3335,12 +3370,22 @@ private:
     std::vector<std::thread> threads_;
     // Created in start() and stopped before the reactors: a completion that is
     // still queued on a worker must find a running reactor to land on.
-    std::unique_ptr<ThreadPool> workers_;
+    //
+    // Both tables are visited by reactor threads while they dispatch and emptied by stop() on
+    // whichever thread called it, which is why they are shared ownership behind a mutex rather
+    // than unique ownership in the open. A dispatch that has found its pool keeps it alive to
+    // the end of the submit, so emptying the table cancels new work and never pulls a pool out
+    // from under work that is already being handed to it; the mutex covers the visit itself,
+    // because in the external reactor mode the caller drives the reactors and the server cannot
+    // order the clear after their last read.
+    std::shared_ptr<ThreadPool> workers_;
     // Populated only for the services named in Options::service_workers, and only after
-    // start() validated the table. Read on the reactor thread when a frame is dispatched,
-    // where the map is already const: it is filled once in start_workers() and cleared in
-    // stop(). A service that is registered but not isolated keeps using workers_.
-    std::unordered_map<std::string, std::unique_ptr<ThreadPool>> service_pools_;
+    // start() validated the table. A service that is registered but not isolated keeps using
+    // workers_.
+    std::unordered_map<std::string, std::shared_ptr<ThreadPool>> service_pools_;
+    // Guards both of the tables above. Never taken while pool_metrics_mutex_ is held, so a
+    // scrape that visits the pools cannot deadlock against a stop that empties them.
+    mutable std::mutex pools_mutex_;
     // Guards the last published refusal count per service pool. Written by whichever
     // thread serves the admin scrape, so it is not reactor state.
     mutable std::mutex pool_metrics_mutex_;
@@ -3461,7 +3506,9 @@ TINYRPC_CORE_INLINE Expected<void> RpcServer::start_service_pools() {
     return core_->start_service_pools();
 }
 TINYRPC_CORE_INLINE ThreadPool* RpcServer::workers_for(std::string_view service) const {
-    return core_->workers_for(service);
+    // Borrowed for as long as the caller keeps the server: the pool is owned by the server, and
+    // this accessor exists to look at one (a test blocks its queue), not to keep one alive.
+    return core_->pool_for(service).get();
 }
 TINYRPC_CORE_INLINE void RpcServer::start_background() {
     core_->start_background();
