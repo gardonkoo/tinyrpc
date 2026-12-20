@@ -4,12 +4,18 @@
 #include "tinyrpc/net/internal/io_backend.hpp"
 
 // Backend selection is shared with the platform-guarded backend headers: Linux
-// uses epoll/timerfd, Apple and the BSD families use kqueue, and every other
-// POSIX system falls back to poll().
+// uses epoll/timerfd, Apple and the BSD families use kqueue, every other POSIX
+// system falls back to poll(), and Windows offers two models over the same Winsock
+// ABI: IOCP completions and a WSAPoll readiness reactor.
 #if defined(TINYRPC_IO_IOCP)
 #include "tinyrpc/net/internal/iocp_reactor.hpp"
 namespace tinyrpc {
 using DefaultReactor = ::tinyrpc::net::internal::IocpReactor;
+}  // namespace tinyrpc
+#elif defined(TINYRPC_REACTOR_WINPOLL)
+#include "tinyrpc/net/internal/winsock_poll_reactor.hpp"
+namespace tinyrpc {
+using DefaultReactor = ::tinyrpc::net::internal::WinsockPollReactor;
 }  // namespace tinyrpc
 #elif defined(TINYRPC_REACTOR_KQUEUE)
 #include "tinyrpc/net/internal/kqueue_reactor.hpp"

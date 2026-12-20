@@ -3,7 +3,7 @@
 
 #include "tinyrpc/net/internal/io_backend.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 #include "tinyrpc/net/internal/winsock_headers.hpp"
 
 #include <algorithm>
@@ -455,6 +455,6 @@ private:
 
 }  // namespace tinyrpc::net::internal
 
-#endif  // TINYRPC_IO_IOCP
+#endif  // TINYRPC_IO_WINSOCK
 
 #endif  // TINYRPC_NET_WINSOCK_POLL_REACTOR_HPP

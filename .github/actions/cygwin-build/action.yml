@@ -1,9 +1,14 @@
 name: Cygwin build and test
-description: Build the compiled core and run the full Cygwin test suite for one I/O backend, with dependency and ccache caching.
+description: >-
+  Build the compiled core and run the full Cygwin test suite for one I/O backend, with
+  dependency and ccache caching. Requires the shared Cygwin toolchain from
+  .github/actions/cygwin-env in restore mode and takes its root from the `root` input:
+  this action never installs Cygwin itself, so the three backend jobs start from one
+  identical environment and the runner's own tools stay ahead of Cygwin's on PATH.
 
 inputs:
   backend:
-    description: I/O backend to compile in (poll or iocp)
+    description: I/O backend to compile in (poll, winpoll or iocp)
     required: true
   build-dir:
     description: Build directory relative to the workspace
@@ -11,14 +16,25 @@ inputs:
   ccache-key:
     description: Stable suffix that keeps one compiler cache per backend
     required: true
+  root:
+    description: >-
+      Cygwin install root, restored by .github/actions/cygwin-env. Must equal that
+      action's root: Cygwin derives its prefix from bash.exe's own location and is not
+      put on PATH, so the runner's git keeps winning over Cygwin's.
+    required: false
+    default: C:\cygwin64
 
 runs:
   using: composite
   steps:
-    - uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
-      with:
-        packages: cmake make gcc-g++ git python3 ccache perl
-        site: https://cygwin.mirror.constant.com/
+    - name: Check the shared toolchain
+      shell: pwsh
+      run: |
+        $bash = Join-Path '${{ inputs.root }}' 'bin\bash.exe'
+        if (-not (Test-Path $bash)) {
+          throw "$bash missing: run .github/actions/cygwin-env (restore) before this action"
+        }
+        & $bash -lc "uname -o && g++ --version | head -n 1"
 
     - name: Cache fetched dependencies
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -28,6 +44,8 @@ runs:
         restore-keys: |
           deps-${{ runner.os }}-cygwin-${{ inputs.backend }}-
 
+    # One cache per backend: the three jobs run concurrently and a shared key would let
+    # them overwrite each other, because a GitHub cache entry is immutable once written.
     - name: Restore the compiler cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -39,9 +57,11 @@ runs:
     - name: Configure, build and test
       shell: pwsh
       run: |
-        $ws = & cygpath.exe -u $env:GITHUB_WORKSPACE
+        $root = '${{ inputs.root }}'
+        $bash = Join-Path $root 'bin\bash.exe'
+        $ws = & (Join-Path $root 'bin\cygpath.exe') -u $env:GITHUB_WORKSPACE
         $cmd = "set -e; cd '$ws'; export CCACHE_DIR='$ws/.ccache' CCACHE_BASEDIR='$ws' CCACHE_NOHASHDIR=1 CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=include_file_mtime,include_file_ctime CCACHE_MAXSIZE=500M; bash scripts/ci_cygwin.sh --backend '${{ inputs.backend }}' --build-dir '${{ inputs.build-dir }}' --header-only OFF"
-        & bash.exe -lc $cmd
+        & $bash -lc $cmd
 
     - name: Save the compiler cache
       if: github.event_name == 'push'
@@ -55,5 +75,7 @@ runs:
       if: always()
       shell: pwsh
       run: |
-        $ws = & cygpath.exe -u $env:GITHUB_WORKSPACE
-        & bash.exe -lc "cd '$ws'; ccache --show-stats || true"
+        $root = '${{ inputs.root }}'
+        $bash = Join-Path $root 'bin\bash.exe'
+        $ws = & (Join-Path $root 'bin\cygpath.exe') -u $env:GITHUB_WORKSPACE
+        & $bash -lc "cd '$ws'; ccache --show-stats || true"

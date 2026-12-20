@@ -16,6 +16,10 @@
 namespace tinyrpc::net::internal {
 
 // Builds the EventLoop implementation selected for this platform.
+//
+// IOCP is a completion model and needs its own loop. Every readiness backend,
+// including the Winsock one selected by TINYRPC_REACTOR_WINPOLL, is served by
+// ReactorEventLoop over DefaultReactor, so the upper layers see one seam.
 inline std::unique_ptr<EventLoop> make_default_event_loop() {
 #if defined(TINYRPC_IO_IOCP)
     return std::make_unique<IocpEventLoop>();

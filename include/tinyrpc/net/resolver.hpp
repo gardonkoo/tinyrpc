@@ -4,7 +4,7 @@
 #include "tinyrpc/net/internal/io_backend.hpp"
 #include "tinyrpc/net/internal/winsock.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 #include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <netdb.h>
@@ -135,7 +135,7 @@ public:
                 case EAI_MEMORY:
                     return ErrorCode::RESOURCE_EXHAUSTED;
                 default:
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
                     TINYRPC_LOG_WARN("resolver failed for %s:%u: %s", name.c_str(), port,
                                      ::gai_strerrorA(status));
 #else

@@ -32,9 +32,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "${backend}" in
-    poll|iocp) ;;
+    poll|winpoll|iocp) ;;
     *)
-        echo "unsupported Cygwin backend: ${backend} (expected poll or iocp)" >&2
+        echo "unsupported Cygwin backend: ${backend} (expected poll, winpoll or iocp)" >&2
         exit 2
         ;;
 esac

@@ -43,6 +43,17 @@ using tinyrpc::rpc::RpcServer;
 constexpr std::size_t BENCHMARK_CONCURRENT_PAYLOAD_SIZE = 256;
 constexpr std::uint32_t BENCHMARK_CALL_TIMEOUT_MS = 5000;
 
+// The server this file measures is the transport, not the policy in front of it. The governance
+// defaults shed a peer at PEER_LIMIT_RATE_PER_SECOND with a burst of PEER_LIMIT_BURST, which a
+// loopback channel answering tens of thousands of calls a second exceeds on every iteration:
+// every call then comes back RESOURCE_EXHAUSTED, the refusal path logs one line per call, and the
+// number says nothing about the event loop. The limiter has its own tests; here it is in the way.
+RpcServer::Options benchmark_server_options() {
+    RpcServer::Options options;
+    options.use_peer_limit = false;
+    return options;
+}
+
 // One loopback server per benchmark process: reactor(s) on their own threads,
 // a raw echo service that returns the request payload unchanged.
 class EchoServer {
@@ -51,14 +62,15 @@ public:
     // uses the RpcServer reactor pool, which accepts on one listener and
     // dispatches round-robin.
     explicit EchoServer(std::size_t reactors = 1) {
+        const auto options = benchmark_server_options();
         if (reactors <= 1) {
             reactor_ = std::make_unique<DefaultReactor>();
             if (!reactor_->open().has_value()) {
                 return;
             }
-            server_ = std::make_unique<RpcServer>(*reactor_);
+            server_ = std::make_unique<RpcServer>(*reactor_, options);
         } else {
-            server_ = std::make_unique<RpcServer>(reactors);
+            server_ = std::make_unique<RpcServer>(reactors, options);
             if (server_->reactor_count() != reactors) {
                 return;
             }

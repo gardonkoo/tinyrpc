@@ -1,4 +1,4 @@
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 // Parse the bundled Winsock headers before any POSIX system header. On Cygwin
 // OpenSSL's <sys/time.h> pulls in sys/select.h, whose select() prototype then
 // conflicts with the w32api Winsock declaration included later by socket.hpp.

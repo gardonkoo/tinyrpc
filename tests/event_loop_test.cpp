@@ -42,6 +42,9 @@ TEST(EventLoopTest, DefaultBackendMatchesPlatform) {
 #if defined(TINYRPC_IO_IOCP)
     EXPECT_EQ(::tinyrpc::net::internal::default_io_backend(),
               ::tinyrpc::net::internal::IoBackend::Iocp);
+#elif defined(TINYRPC_REACTOR_WINPOLL)
+    EXPECT_EQ(::tinyrpc::net::internal::default_io_backend(),
+              ::tinyrpc::net::internal::IoBackend::WinPoll);
 #elif defined(TINYRPC_REACTOR_EPOLL)
     EXPECT_EQ(::tinyrpc::net::internal::default_io_backend(),
               ::tinyrpc::net::internal::IoBackend::Epoll);
@@ -52,6 +55,18 @@ TEST(EventLoopTest, DefaultBackendMatchesPlatform) {
     EXPECT_EQ(::tinyrpc::net::internal::default_io_backend(),
               ::tinyrpc::net::internal::IoBackend::Poll);
 #endif
+}
+
+// Every backend value must report its own CMake name: the name is what shows up in
+// logs and in the "-DTINYRPC_IO_BACKEND=" round trip, so a missing case silently
+// turns a diagnostic into "unknown". This runs in every build, unlike the platform
+// expectation above.
+TEST(EventLoopTest, EveryBackendHasItsOwnName) {
+    EXPECT_STREQ(::tinyrpc::net::internal::io_backend_name(IoBackend::Epoll), "epoll");
+    EXPECT_STREQ(::tinyrpc::net::internal::io_backend_name(IoBackend::Kqueue), "kqueue");
+    EXPECT_STREQ(::tinyrpc::net::internal::io_backend_name(IoBackend::Poll), "poll");
+    EXPECT_STREQ(::tinyrpc::net::internal::io_backend_name(IoBackend::WinPoll), "winpoll");
+    EXPECT_STREQ(::tinyrpc::net::internal::io_backend_name(IoBackend::Iocp), "iocp");
 }
 
 TEST(EventLoopTest, OpensIdempotentlyAndRejectsInvalidRequests) {

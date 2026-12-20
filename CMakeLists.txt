@@ -105,8 +105,8 @@ option(TINYRPC_ENABLE_REFLECTION "Build the built-in reflection service" ON)
 #both, and docs/compiled_core.md records why the default moved.
 option(TINYRPC_HEADER_ONLY "Inline every implementation instead of building libtinyrpc.a" OFF)
 set(TINYRPC_IO_BACKEND "auto" CACHE STRING
-    "I/O backend: auto | epoll | kqueue | poll | iocp")
-set_property(CACHE TINYRPC_IO_BACKEND PROPERTY STRINGS auto epoll kqueue poll iocp)
+    "I/O backend: auto | epoll | kqueue | poll | winpoll | iocp")
+set_property(CACHE TINYRPC_IO_BACKEND PROPERTY STRINGS auto epoll kqueue poll winpoll iocp)
 set(TINYRPC_IWYU_RESOURCE_DIR "" CACHE PATH
     "clang resource directory for include-what-you-use (auto-detected when empty)")
 set(TINYRPC_IWYU_MAPPING_DIR "" CACHE PATH
@@ -135,9 +135,9 @@ else()
     set(_tinyrpc_io_backend "${TINYRPC_IO_BACKEND}")
 endif()
 
-if(NOT _tinyrpc_io_backend MATCHES "^(epoll|kqueue|poll|iocp)$")
+if(NOT _tinyrpc_io_backend MATCHES "^(epoll|kqueue|poll|winpoll|iocp)$")
     message(FATAL_ERROR
-        "TINYRPC_IO_BACKEND must be auto, epoll, kqueue, poll, or iocp (got '${TINYRPC_IO_BACKEND}')")
+        "TINYRPC_IO_BACKEND must be auto, epoll, kqueue, poll, winpoll, or iocp (got '${TINYRPC_IO_BACKEND}')")
 endif()
 if(_tinyrpc_io_backend STREQUAL "epoll" AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "TINYRPC_IO_BACKEND=epoll requires Linux")
@@ -146,22 +146,40 @@ if(_tinyrpc_io_backend STREQUAL "kqueue"
    AND NOT (APPLE OR CMAKE_SYSTEM_NAME MATCHES "^(FreeBSD|NetBSD|OpenBSD|DragonFly)$"))
     message(FATAL_ERROR "TINYRPC_IO_BACKEND=kqueue requires macOS or a BSD system")
 endif()
-if(_tinyrpc_io_backend STREQUAL "iocp"
+if(_tinyrpc_io_backend MATCHES "^(iocp|winpoll)$"
    AND NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "CYGWIN"))
-    message(FATAL_ERROR "TINYRPC_IO_BACKEND=iocp requires native Windows or Cygwin")
+    message(FATAL_ERROR
+        "TINYRPC_IO_BACKEND=${_tinyrpc_io_backend} requires native Windows or Cygwin")
 endif()
 
 if(_tinyrpc_io_backend STREQUAL "iocp")
     set(_tinyrpc_io_compile_definitions TINYRPC_IO_IOCP=1)
 else()
-    set(_tinyrpc_io_compile_definitions TINYRPC_IO_POSIX=1)
+    set(_tinyrpc_io_compile_definitions)
     if(_tinyrpc_io_backend STREQUAL "epoll")
         list(APPEND _tinyrpc_io_compile_definitions TINYRPC_REACTOR_EPOLL=1)
     elseif(_tinyrpc_io_backend STREQUAL "kqueue")
         list(APPEND _tinyrpc_io_compile_definitions TINYRPC_REACTOR_KQUEUE=1)
+    elseif(_tinyrpc_io_backend STREQUAL "winpoll")
+        list(APPEND _tinyrpc_io_compile_definitions TINYRPC_REACTOR_WINPOLL=1)
     else()
         list(APPEND _tinyrpc_io_compile_definitions TINYRPC_REACTOR_POLL=1)
     endif()
+endif()
+
+# The socket ABI follows the backend, not the platform: iocp and winpoll speak
+# Winsock, every other backend speaks POSIX file descriptors. It is emitted
+# explicitly so a consumer can switch on the ABI without re-deriving it from the
+# event model, which is exactly the coupling this split removes. The same choice
+# is kept in a variable because link dependencies follow the ABI as well: the
+# Winsock import library is needed by every backend that speaks SOCKET, not only
+# by iocp.
+if(_tinyrpc_io_backend MATCHES "^(iocp|winpoll)$")
+    list(APPEND _tinyrpc_io_compile_definitions TINYRPC_IO_WINSOCK=1)
+    set(_tinyrpc_io_winsock_abi TRUE)
+else()
+    list(APPEND _tinyrpc_io_compile_definitions TINYRPC_IO_POSIX=1)
+    set(_tinyrpc_io_winsock_abi FALSE)
 endif()
 message(STATUS "tinyrpc I/O backend: ${_tinyrpc_io_backend}")
 
@@ -365,7 +383,10 @@ target_compile_features(tinyrpc ${_tinyrpc_core_scope} cxx_std_17)
 #library on every platform where it is a separate link target.
 target_link_libraries(tinyrpc ${_tinyrpc_core_scope} Threads::Threads)
 target_compile_definitions(tinyrpc ${_tinyrpc_core_scope} ${_tinyrpc_io_compile_definitions})
-if(_tinyrpc_io_backend STREQUAL "iocp")
+#The Winsock import library is an ABI dependency, not an event-model one: winpoll
+#resolves the same error-mapping imports as iocp, so keying this on the driver
+#would link iocp and leave winpoll with undefined `__imp_WSAGetLastError`.
+if(_tinyrpc_io_winsock_abi)
     target_link_libraries(tinyrpc ${_tinyrpc_core_scope} ws2_32)
 endif()
 

@@ -69,7 +69,7 @@ namespace detail {
 // timed out and unreachable/invalid peers distinguishable instead of collapsing
 // everything into SOCKET_IO_ERROR.
 inline ErrorCode classify_connect_errno(int err) noexcept {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     switch (err) {
         case WSAECONNREFUSED:
             return ErrorCode::HTTP_CONNECTION_REFUSED;
@@ -471,7 +471,7 @@ private:
         }
 
         int error = 0;
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         int length = static_cast<int>(sizeof(error));
         if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) != 0) {
             return ErrorCode::SOCKET_IO_ERROR;

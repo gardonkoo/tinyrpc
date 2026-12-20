@@ -3,7 +3,7 @@
 
 #include "tinyrpc/net/internal/io_backend.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 #include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <arpa/inet.h>
@@ -44,9 +44,10 @@ inline constexpr int SEND_NO_SIGNAL_FLAGS = 0;
 
 // Switches a socket to non-blocking mode; every reactor managed socket needs it.
 inline Expected<void> set_nonblocking(NativeSocket fd) {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     ::tinyrpc::net::internal::WinsockUlong mode = 1;
-    if (::ioctlsocket(fd, FIONBIO, &mode) == ::tinyrpc::net::internal::NATIVE_SOCKET_ERROR) {
+    if (::ioctlsocket(fd, ::tinyrpc::net::internal::WINSOCK_FIONBIO, &mode) ==
+        ::tinyrpc::net::internal::NATIVE_SOCKET_ERROR) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
     return make_ok();
@@ -66,7 +67,7 @@ inline Expected<void> set_nonblocking(NativeSocket fd) {
 // close-on-exec and, on systems that need it, immune to SIGPIPE. Winsock
 // sockets are non-inheritable when created by default and have no SIGPIPE.
 inline Expected<void> prepare_socket(NativeSocket fd) {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     return set_nonblocking(fd);
 #else
     if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
@@ -88,7 +89,7 @@ inline Expected<void> prepare_socket(NativeSocket fd) {
 
 // Creates an unconnected IPv4 TCP socket with the project's default flags.
 inline Expected<FdGuard> create_tcp_socket() {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     if (!::tinyrpc::net::internal::ensure_winsock().has_value()) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
@@ -131,7 +132,7 @@ inline bool can_dial(std::string_view ip, std::uint16_t port) {
 // colon form for IPv6, with no port.
 inline std::string peer_text(NativeSocket fd) {
     sockaddr_storage storage{};
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     int length = static_cast<int>(sizeof(storage));
     if (::getpeername(fd, reinterpret_cast<sockaddr*>(&storage), &length) != 0) {
         return std::string();
@@ -177,7 +178,7 @@ inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t 
     const NativeSocket fd = guard.get();
 
     int reuse = 1;
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     // Windows SO_REUSEADDR lets a second process bind an active port; exclusive
     // binding keeps "address already in use" a real error there.
     if (::setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&reuse),
@@ -201,7 +202,7 @@ inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t 
 
 // Accepts one pending connection as a non-blocking socket.
 inline Expected<FdGuard> accept_socket(NativeSocket listener_fd) {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     const SOCKET fd = ::accept(listener_fd, nullptr, nullptr);
     if (fd == INVALID_SOCKET) {
         return ErrorCode::SOCKET_IO_ERROR;
@@ -255,7 +256,7 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
         return guard;
     }
     const int connect_error = ::tinyrpc::net::internal::last_socket_error();
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     if (connect_error != WSAEWOULDBLOCK && connect_error != WSAEINPROGRESS) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
@@ -300,7 +301,7 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
 // Reads back the local port of a bound socket, useful when binding port 0.
 inline Expected<std::uint16_t> bound_port(NativeSocket fd) {
     sockaddr_in address{};
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     int length = static_cast<int>(sizeof(address));
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
         return ErrorCode::SOCKET_IO_ERROR;
@@ -316,7 +317,7 @@ inline Expected<std::uint16_t> bound_port(NativeSocket fd) {
 
 // Platform-neutral classification of the last socket error.
 inline bool socket_error_would_block(int error) noexcept {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS;
 #else
     return error == EAGAIN || error == EWOULDBLOCK || error == EINPROGRESS;
@@ -324,7 +325,7 @@ inline bool socket_error_would_block(int error) noexcept {
 }
 
 inline bool socket_error_interrupted(int error) noexcept {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     return error == WSAEINTR;
 #else
     return error == EINTR;
@@ -332,7 +333,7 @@ inline bool socket_error_interrupted(int error) noexcept {
 }
 
 inline bool socket_error_reset(int error) noexcept {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     return error == WSAECONNRESET || error == WSAECONNABORTED || error == WSAENOTCONN;
 #else
     return error == ECONNRESET || error == ECONNABORTED || error == EPIPE;
@@ -343,7 +344,7 @@ inline bool socket_error_reset(int error) noexcept {
 // EINTR is retried internally so callers only distinguish deadline from failure.
 inline int wait_socket_ready(NativeSocket fd, bool readable, bool writable,
                              int timeout_ms) noexcept {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     // WSAPoll does not reliably report a failed non-blocking connect; select()
     // reports it through exceptfds and works for ordinary readiness too.
     const int bounded = timeout_ms < 0 ? 0 : timeout_ms;
@@ -392,7 +393,7 @@ inline int wait_socket_ready(NativeSocket fd, bool readable, bool writable,
 
 inline std::ptrdiff_t recv_socket(NativeSocket fd, std::uint8_t* destination,
                                   std::size_t capacity) {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     const int received =
         ::recv(fd, reinterpret_cast<char*>(destination), static_cast<int>(capacity), 0);
     return static_cast<std::ptrdiff_t>(received);
@@ -402,7 +403,7 @@ inline std::ptrdiff_t recv_socket(NativeSocket fd, std::uint8_t* destination,
 }
 
 inline std::ptrdiff_t send_socket(NativeSocket fd, const std::uint8_t* source, std::size_t size) {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     const int sent = ::send(fd, reinterpret_cast<const char*>(source), static_cast<int>(size),
                             SEND_NO_SIGNAL_FLAGS);
     return static_cast<std::ptrdiff_t>(sent);
@@ -420,7 +421,7 @@ inline Expected<std::size_t> read_available(NativeSocket fd, std::uint8_t* buffe
     }
     std::size_t total = 0;
     for (;;) {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         const int received = ::recv(fd, reinterpret_cast<char*>(buffer + total),
                                     static_cast<int>(capacity - total), 0);
         if (received > 0) {

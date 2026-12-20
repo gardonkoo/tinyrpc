@@ -16,9 +16,10 @@
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
+#include "tinyrpc/net/internal/socket_error.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
-#if !defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_POSIX)
 #include "tinyrpc/net/internal/wakeup.hpp"
 #endif
 #include "tinyrpc/util/fd_guard.hpp"
@@ -29,17 +30,20 @@ using tinyrpc::DefaultReactor;
 using tinyrpc::EventHandler;
 using tinyrpc::EventMask;
 using tinyrpc::FdGuard;
-#if !defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_POSIX)
 using ::tinyrpc::net::internal::Wakeup;
 #endif
 
-bool wait_readable(int fd, int timeout_ms) {
-    pollfd item{};
+// Portable readiness wait: the compat layer maps it onto poll() or WSAPoll and the
+// socket helpers know which error vocabulary reports EINTR.
+bool wait_readable(tinyrpc::NativeSocket fd, int timeout_ms) {
+    tinyrpc::test::PollFd item{};
     item.fd = fd;
     item.events = POLLIN;
     for (;;) {
         const int ready = tinyrpc::test::poll(&item, 1, timeout_ms);
-        if (ready < 0 && errno == EINTR) {
+        if (ready < 0 &&
+            tinyrpc::socket_error_interrupted(::tinyrpc::net::internal::last_socket_error())) {
             continue;
         }
         return ready > 0 && (item.revents & POLLIN) != 0;
@@ -55,7 +59,7 @@ public:
     tinyrpc::NativeSocket fd() const noexcept override { return fd_; }
 
     std::ptrdiff_t read(tinyrpc::MutableBufferView destination) override {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         const int received = ::recv(fd_, reinterpret_cast<char*>(destination.data()),
                                     static_cast<int>(destination.size()), 0);
         return static_cast<std::ptrdiff_t>(received);
@@ -65,7 +69,7 @@ public:
     }
 
     std::ptrdiff_t write(tinyrpc::BufferView source) override {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
         const int sent = ::send(fd_, reinterpret_cast<const char*>(source.data()),
                                 static_cast<int>(source.size()), tinyrpc::SEND_NO_SIGNAL_FLAGS);
         return static_cast<std::ptrdiff_t>(sent);
@@ -180,7 +184,7 @@ private:
     std::vector<std::unique_ptr<EchoConnection>> connections_;
 };
 
-#if !defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_POSIX)
 TEST(WakeupTest, NotifyDrainsOnce) {
     ::tinyrpc::net::internal::Wakeup wakeup;
     EXPECT_FALSE(wakeup.valid());
@@ -372,6 +376,34 @@ TEST(ReactorTest, HangupBitReportsPeerClose) {
 
     EXPECT_EQ(watcher.reads.load(std::memory_order_relaxed), 1);
     EXPECT_EQ(watcher.errors.load(std::memory_order_relaxed), 0);
+}
+
+// Posting from another thread is the path that has to wake a parked loop, and each
+// backend implements the wake differently: eventfd or a self-pipe on POSIX,
+// WSAPoll over a loopback socket pair on winpoll, PostQueuedCompletionStatus on
+// iocp. A lost wake shows up here as a hung join rather than as a flaky timeout
+// somewhere else.
+TEST(ReactorTest, PostFromAnotherThreadRunsOnTheLoop) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    std::atomic<bool> ran{false};
+    std::atomic<bool> finished{false};
+    std::thread loop([&reactor, &finished] {
+        (void)reactor.run();
+        finished.store(true, std::memory_order_release);
+    });
+
+    // Let the loop reach its wait before posting, so the wake path is exercised
+    // instead of the task being picked up by the first iteration.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    reactor.post([&ran, &reactor] {
+        ran.store(true, std::memory_order_release);
+        reactor.stop();
+    });
+    loop.join();
+
+    EXPECT_TRUE(ran.load(std::memory_order_acquire));
+    EXPECT_TRUE(finished.load(std::memory_order_acquire));
 }
 
 TEST(ReactorTest, RejectsInvalidTimers) {

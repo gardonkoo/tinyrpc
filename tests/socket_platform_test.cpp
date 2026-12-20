@@ -7,7 +7,7 @@
 #include "tinyrpc/net/internal/winsock.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 #include "tinyrpc/net/internal/winsock_headers.hpp"
 #else
 #include <fcntl.h>
@@ -20,7 +20,7 @@ using tinyrpc::ErrorCode;
 using tinyrpc::SocketHandle;
 
 TEST(SocketHandleTest, ClosesOwnedHandleOnDestructionAndSupportsMoveAndRelease) {
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     ASSERT_TRUE(::tinyrpc::net::internal::ensure_winsock().has_value());
     const tinyrpc::NativeSocket raw = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     ASSERT_NE(raw, INVALID_SOCKET);
@@ -49,7 +49,7 @@ TEST(SocketHandleTest, ClosesOwnedHandleOnDestructionAndSupportsMoveAndRelease) 
         EXPECT_TRUE(moved.valid());
     }
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     int type = 0;
     int length = static_cast<int>(sizeof(type));
     EXPECT_EQ(::getsockopt(raw, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length),
@@ -65,7 +65,7 @@ TEST(SocketHandleTest, ClosesOwnedHandleOnDestructionAndSupportsMoveAndRelease) 
 TEST(SocketErrorTest, MapsPlatformErrorsToFrameworkCodes) {
     EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(0), ErrorCode::OK);
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAEWOULDBLOCK), ErrorCode::WOULD_BLOCK);
     EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAEINPROGRESS), ErrorCode::WOULD_BLOCK);
     EXPECT_EQ(::tinyrpc::net::internal::map_socket_error(WSAEINTR), ErrorCode::IO_ERROR);
@@ -105,7 +105,7 @@ TEST(WinsockTest, EnsureWinsockIsIdempotentAndScopeOwnsStartup) {
     ::tinyrpc::net::internal::WinsockScope scope;
     ASSERT_TRUE(scope.open().has_value());
     ASSERT_TRUE(scope.open().has_value());
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
     EXPECT_TRUE(scope.started());
     scope.reset();
     EXPECT_FALSE(scope.started());

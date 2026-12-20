@@ -1,0 +1,81 @@
+name: Cygwin environment
+description: >-
+  Provide the one Cygwin toolchain every Cygwin job shares. `install` fills a cached
+  install root on a cold cache and reuses it afterwards; `restore` requires that root
+  to be present and only validates it. The root is an absolute path that consumers pass
+  to `cygwin-build`, because bash.exe derives its own prefix from where it lives and the
+  runner's own tools must keep winning on PATH.
+
+inputs:
+  mode:
+    description: >-
+      install — populate the cached root when it is missing (the first job of the run);
+      restore — fail unless the cached root is available (every backend job)
+    required: false
+    default: restore
+  root:
+    description: Absolute install root. Must be identical in every job that shares the cache.
+    required: false
+    default: C:\cygwin64
+  packages:
+    description: Cygwin packages; changing this invalidates the cached snapshot by design.
+    required: false
+    default: cmake make gcc-g++ git python3 ccache perl
+  site:
+    description: Cygwin download site.
+    required: false
+    default: https://cygwin.mirror.constant.com/
+
+outputs:
+  cache-hit:
+    description: '"true" when the restored root came from the cache instead of an install.'
+    value: ${{ steps.env.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    # The key covers this file, which carries the package list and the site, so a
+    # changed toolchain gets a new snapshot instead of a half-upgraded tree.
+    - name: Restore the cached Cygwin root
+      id: env
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.root }}
+        key: cygwin-env-${{ runner.os }}-${{ hashFiles('.github/actions/cygwin-env/action.yml') }}
+        lookup-only: false
+
+    - name: Install Cygwin into the shared root
+      if: inputs.mode == 'install' && steps.env.outputs.cache-hit != 'true'
+      uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
+      with:
+        packages: ${{ inputs.packages }}
+        site: ${{ inputs.site }}
+        install-dir: ${{ inputs.root }}
+
+    # Saved from this job rather than from a post-step so the backend jobs, which
+    # start only after this one finishes, are guaranteed to find the snapshot.
+    - name: Publish the freshly installed root
+      if: inputs.mode == 'install' && steps.env.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.root }}
+        key: cygwin-env-${{ runner.os }}-${{ hashFiles('.github/actions/cygwin-env/action.yml') }}
+
+    - name: Fail when a backend job cannot find the shared root
+      if: inputs.mode == 'restore' && steps.env.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        throw "no cached Cygwin root at '${{ inputs.root }}'; the windows-cygwin-env job must populate it for this ref"
+
+    # Cygwin is deliberately not put on PATH: bash.exe derives its prefix from its own
+    # location, so consumers only need the absolute root, while a Cygwin bin directory
+    # in front of the runner's own would make post steps call Cygwin's git against a
+    # workspace it refuses as dubious ownership.
+    - name: Check the install root
+      shell: pwsh
+      run: |
+        $bash = Join-Path '${{ inputs.root }}' 'bin\bash.exe'
+        if (-not (Test-Path $bash)) {
+          throw "bash.exe missing under '${{ inputs.root }}'; the snapshot did not restore"
+        }
+        Write-Host "cygwin root: ${{ inputs.root }} (cache-hit=${{ steps.env.outputs.cache-hit }})"

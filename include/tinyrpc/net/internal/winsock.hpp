@@ -5,14 +5,14 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/net/internal/io_backend.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 #include <mutex>
 #include "tinyrpc/net/internal/winsock_headers.hpp"
 #endif
 
 namespace tinyrpc::net::internal {
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 // Owns one WSAStartup/WSACleanup pair. Winsock owns process-wide state, so this
 // guard is intentionally small and may be instantiated by tests or embedders
 // that want deterministic cleanup on shutdown.

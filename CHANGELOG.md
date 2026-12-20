@@ -12,7 +12,13 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
-
+- The Winsock readiness poller is a selectable backend (#111): `-DTINYRPC_IO_BACKEND=winpoll`
+  builds the `WSAPoll` reactor that already existed but was reachable only as the former
+  native-Windows default, so a Windows or Cygwin build can choose readiness (`winpoll`) or
+  completions (`iocp`) from the same source. `IoBackend` gained `WinPoll`,
+  `default_io_backend()` and `io_backend_name()` report it, and a test pins every backend
+  name so a rename cannot drift. Cygwin CI builds all three backends (`poll`, `winpoll`,
+  `iocp`) as required checks from one cached Cygwin installation.
 - HTTP/1.1 message semantics (#112): the method travels as a token instead of a
   `GET`/`POST` enum, so `get/head/post/put/patch/del/options` and
   `request(method_token, ...)` reach the wire verbatim and `OPTIONS *` is expressible;
@@ -391,6 +397,14 @@ numbers themselves are written down once, in
   [`docs/http_admin_api.md`](docs/http_admin_api.md).
 
 ### Changed
+- The socket ABI is derived from the backend selection instead of being inferred from
+  whichever backend happened to be on (#111). `TINYRPC_IO_WINSOCK` marks a build whose
+  sockets are Winsock `SOCKET` handles and `TINYRPC_IO_POSIX` marks a build whose sockets
+  are file descriptors; the event model (`TINYRPC_IO_IOCP` or one of the readiness
+  reactors) is orthogonal, and mixing the two ABIs, or asking for an ABI with no event
+  model, is a compile error instead of a link error. The Winsock ioctl codes became scoped
+  constants instead of `#undef`/`#define FIONBIO`, and `TINYRPC_IO_IOCP` no longer doubles as
+  the socket-ABI switch, so Winsock code stops compiling into builds that cannot use it.
 - What the runtime wires by default is now stated in one place, and two defaults moved.
   `RpcServer::Options` builds and installs the peer limiter itself (`use_peer_limit`, with
   `peer_limit` carrying its knobs), so a server built from the plain options sheds a

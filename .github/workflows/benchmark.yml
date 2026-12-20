@@ -47,12 +47,15 @@ jobs:
         run: bash scripts/build.sh bench
 
       - name: Measure against the baseline
+        # A ceiling on the step, because a wedged measurement otherwise stays silent until the
+        # job's own hour runs out, and the log then says nothing about which binary stalled.
+        timeout-minutes: 15
         run: |
-          python3 scripts/bench_gate.py run \
+          python3 -u scripts/bench_gate.py run \
             --tree build/gcc/bench \
             --report bench-report.json \
             --summary "$GITHUB_STEP_SUMMARY"
-          python3 scripts/bench_gate.py check --report bench-report.json
+          python3 -u scripts/bench_gate.py check --report bench-report.json
 
       - name: Upload the benchmark report
         if: always()

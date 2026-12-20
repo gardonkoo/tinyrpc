@@ -3,7 +3,7 @@
 
 #include "tinyrpc/net/internal/io_backend.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +43,6 @@ private:
 
 }  // namespace tinyrpc::net::internal
 
-#endif  // defined(TINYRPC_IO_IOCP)
+#endif  // defined(TINYRPC_IO_WINSOCK)
 
 #endif  // TINYRPC_NET_INTERNAL_TLS_SOCKET_IO_HOOK_HPP

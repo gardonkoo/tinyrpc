@@ -10,7 +10,7 @@
 #include "tinyrpc/net/internal/winsock.hpp"
 #include "tinyrpc/net/socket.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 #if defined(__CYGWIN__)
 #include <unistd.h>
 #else
@@ -25,7 +25,7 @@ using ssize_t = SSIZE_T;
 
 namespace tinyrpc::test {
 
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
 using PollFd = WSAPOLLFD;
 
 inline int poll(PollFd* descriptors, std::size_t count, int timeout_ms) {
@@ -177,7 +177,7 @@ inline void close_socket(NativeSocket& fd) {
 }
 
 inline long process_id() {
-#if defined(TINYRPC_IO_IOCP) && !defined(__CYGWIN__)
+#if defined(TINYRPC_IO_WINSOCK) && !defined(__CYGWIN__)
     return static_cast<long>(::_getpid());
 #else
     return static_cast<long>(::getpid());

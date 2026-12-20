@@ -106,7 +106,7 @@ public:
                 return ErrorCode::CONNECTION_TIMEOUT;
             }
             int error = 0;
-#if defined(TINYRPC_IO_IOCP)
+#if defined(TINYRPC_IO_WINSOCK)
             int length = static_cast<int>(sizeof(error));
             if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) !=
                     0 ||

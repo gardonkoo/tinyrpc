@@ -3,7 +3,9 @@
 
 #include "tinyrpc/net/internal/io_backend.hpp"
 
-#if defined(TINYRPC_IO_IOCP)
+#include <cstdint>
+
+#if defined(TINYRPC_IO_WINSOCK)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -36,12 +38,6 @@
 
 #if defined(__CYGWIN__)
 #undef gethostname
-// winsock2.h derives these ioctl codes with sizeof(u_long). On Cygwin LP64
-// u_long is 8 bytes, while the Winsock ABI expects the 32-bit Windows codes.
-#undef FIONBIO
-#define FIONBIO 0x8004667e
-#undef FIONREAD
-#define FIONREAD 0x4004667f
 #endif
 
 namespace tinyrpc::net::internal {
@@ -52,7 +48,25 @@ using WinsockUlong = __ms_u_long;
 #else
 using WinsockUlong = u_long;
 #endif
+
+static_assert(sizeof(WinsockUlong) == sizeof(std::uint32_t),
+              "Winsock takes 32-bit u_long arguments under both ABIs");
+
+// winsock2.h builds its ioctl codes with sizeof(u_long), so on Cygwin LP64 FIONBIO
+// and FIONREAD come out as 64-bit-derived values while the Winsock ABI expects the
+// 32-bit Windows codes. Redefining the macros fixed the call but handed the wrong
+// spelling to every other header in the translation unit, so the correct values live
+// here as scoped constants and only the call sites that need them use them.
+//
+// The code is a 32-bit bit pattern, not a magnitude: 0x8004667e has no positive int
+// spelling, and `ioctlsocket` takes the code as `int` on Cygwin but as `long` on the
+// Windows SDK. Both parameters are 32 bits wide, so the pattern is read out once as
+// the signed value and passed through unchanged at the call sites.
+inline constexpr std::uint32_t WINSOCK_FIONBIO_BITS = 0x8004667eu;
+inline constexpr int WINSOCK_FIONBIO = static_cast<int>(WINSOCK_FIONBIO_BITS);
+static_assert(static_cast<std::uint32_t>(WINSOCK_FIONBIO) == WINSOCK_FIONBIO_BITS,
+              "the signed spelling must keep the ioctl code's 32 bits intact");
 }  // namespace tinyrpc::net::internal
-#endif  // TINYRPC_IO_IOCP
+#endif  // TINYRPC_IO_WINSOCK
 
 #endif  // TINYRPC_NET_WINSOCK_HEADERS_HPP
