@@ -12,6 +12,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -19,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -98,6 +100,14 @@ public:
         // the same object serves HTTP/1 and the mux, so a peer cannot buy a second share by
         // speaking a different version.
         std::shared_ptr<governance::EdgePolicy> edge_policy{};
+        // Where a handler runs. Empty -- the default -- keeps it on the reactor thread, which is
+        // fast and allocation free and exactly what the bridge onto an in-process service wants:
+        // a handler that cannot block. Set it to a started pool and one blocking call costs a
+        // worker instead of every connection on that reactor. A pool that was never started is
+        // not a reason to fall back silently; the call is shed and counted, because a
+        // configuration mistake that turns back into a blocking reactor is the one thing this
+        // knob exists to prevent.
+        std::shared_ptr<ThreadPool> handler_pool{};
     };
 
     explicit Http2Server(Reactor& reactor) : Http2Server(reactor, Options{}) {}
@@ -147,6 +157,7 @@ public:
     }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
+        open_offload_gate();
         const Expected<void> prepared = prepare();
         if (!prepared) {
             return prepared.error();
@@ -234,6 +245,7 @@ public:
 
     // Reactor thread only, or after the loop has stopped: it unregisters descriptors.
     void stop() {
+        close_offload_gate();
         if (acceptor_ != nullptr) {
             (void)driver_.remove(acceptor_->fd());
             acceptor_.reset();
@@ -314,7 +326,44 @@ public:
 
     std::size_t route_count() const noexcept { return routes_.size(); }
 
+    // Calls that ran on the configured pool rather than the reactor thread, replies that came
+    // back too late to have anywhere to go, and calls shed because the pool would not take them.
+    // Together they say whether the pool is doing the work and whether it is the right size.
+    std::uint64_t offloaded_call_count() const noexcept {
+        return offloaded_calls_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t dropped_reply_count() const noexcept {
+        return dropped_replies_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t shed_call_count() const noexcept {
+        return shed_calls_.load(std::memory_order_relaxed);
+    }
+
 private:
+    // The question a worker asks before it reaches into the server: is this endpoint still here?
+    // A handler on a pool can finish after its connection closed, after drain() and after stop(),
+    // and the reply then has nowhere to go. The worker posts under this lock, the reactor writes
+    // the reply under it, and stop() closes it -- so "the server is gone" is decided in one place
+    // rather than inferred from three timestamps that move independently.
+    struct OffloadGate {
+        std::mutex mutex;
+        bool alive = true;
+    };
+
+    void close_offload_gate() {
+        std::lock_guard<std::mutex> lock(offload_gate_->mutex);
+        offload_gate_->alive = false;
+    }
+
+    // A stopped server is not a server that refused every call: start() reopens what stop() closed,
+    // so a start/stop/start cycle offloads exactly as before.
+    void open_offload_gate() {
+        std::lock_guard<std::mutex> lock(offload_gate_->mutex);
+        offload_gate_->alive = true;
+    }
+
     // The handler for one path: exact first, then the longest prefix, then nothing. Called on
     // the reactor thread, where the route tables are the only writers' neighbour.
     const Handler* resolve(std::string_view path) const {
@@ -473,6 +522,23 @@ private:
         drop_connection(id);
     }
 
+    // Reactor thread. A call that ran on the pool comes back here to be written, and by then the
+    // stream may be gone: the peer reset it, or the connection closed while the handler was still
+    // running. The answer then has nobody to go to, and saying so out loud is better than writing
+    // a frame about a call that no longer exists.
+    void on_offloaded_reply(std::uint64_t connection_id, std::uint32_t stream_id,
+                            const GrpcReply& reply, bool threw) {
+        if (threw) {
+            errors_.fetch_add(1, std::memory_order_relaxed);
+        }
+        const auto connection = connections_.find(connection_id);
+        if (connection == connections_.end() || connection->second->closed()) {
+            dropped_replies_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        connection->second->deliver_reply(stream_id, reply);
+    }
+
     class Acceptor : public EventHandler {
     public:
         Acceptor(FdGuard fd, std::function<bool()> on_accept)
@@ -562,6 +628,25 @@ private:
         }
 
         bool closed() const noexcept { return closed_; }
+
+        // Reactor thread only. The pool's reply path arrives here: the server looks the connection
+        // up by id and hands the answer over, and this decides whether the stream it was started
+        // for is still there to be answered. A read batch flushes its own frames once it is done,
+        // and this is not inside one -- a posted task runs between batches -- so the answer is
+        // pushed out here instead of waiting for the next frame the peer happens to send.
+        void deliver_reply(std::uint32_t stream_id, const GrpcReply& reply) {
+            write_reply(stream_id, reply);
+            if (closed_ || outgoing_.empty()) {
+                return;
+            }
+            if (!flush()) {
+                close();
+                return;
+            }
+            if (out_offset_ < outgoing_.size()) {
+                reactor_modify_write();
+            }
+        }
 
         // True while this endpoint waits for the acknowledgement of a keepalive probe. One at a
         // time is enough: a second probe is only worth sending once the first has been answered or
@@ -1424,22 +1509,88 @@ private:
             for (const auto& entry : found->second.metadata) {
                 request.metadata.push_back(HeaderField{entry.first, entry.second});
             }
-            GrpcReply reply;
-            try {
-                reply = (*handler)(request);
-            } catch (const std::exception& error) {
-                server_.errors_.fetch_add(1, std::memory_order_relaxed);
-                TINYRPC_LOG_ERROR("http2 handler %s threw: %s", request.path.c_str(), error.what());
-                write_trailers_only(stream_id, GrpcStatus::Internal, "handler threw an exception");
-                return;
-            } catch (...) {
-                server_.errors_.fetch_add(1, std::memory_order_relaxed);
-                TINYRPC_LOG_ERROR("http2 handler %s threw an unknown exception",
-                                  request.path.c_str());
-                write_trailers_only(stream_id, GrpcStatus::Internal, "handler threw an exception");
+            begin_call(stream_id, handler, std::move(request));
+        }
+
+        // Runs the handler, or hands it to the pool, and answers the stream either way. The
+        // request is a value of its own by now, so nothing here reads the connection's buffers
+        // once the call may be running on another thread.
+        void begin_call(std::uint32_t stream_id, const Handler* handler, GrpcRequest request) {
+            const auto pool = server_.options_.handler_pool;
+            if (pool == nullptr) {
+                bool threw = false;
+                const GrpcReply reply = run_handler(*handler, request, threw);
+                if (threw) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                }
+                write_reply(stream_id, reply);
                 return;
             }
-            write_reply(stream_id, reply);
+            // The connection id rather than a pointer: the reply comes back through the server,
+            // which looks the connection up again and finds nothing if it has since gone. Calls in
+            // flight share the peer's max_concurrent_streams share, so a connection cannot hold
+            // more handlers than it has streams.
+            const std::uint64_t connection_id = id_;
+            Http2Server* server = &server_;
+            const std::shared_ptr<OffloadGate> gate = server_.offload_gate_;
+            const auto submitted = pool->submit(
+                [server, gate, connection_id, stream_id, handler, request = std::move(request)] {
+                    // A throwing handler is answered like any other refusal -- as a status rather
+                    // than an exception escaping into a worker's loop -- and the reply travels back
+                    // the same way a successful one does, so nothing writes to a socket from here.
+                    bool threw = false;
+                    const GrpcReply reply = run_handler(*handler, request, threw);
+                    std::lock_guard<std::mutex> lock(gate->mutex);
+                    if (!gate->alive) {
+                        return;
+                    }
+                    // The write belongs to the reactor: it owns the connection table, the output
+                    // buffer and the HPACK encoder. This task only hands the answer over, and the
+                    // throw is counted there too, because this thread must not reach into the
+                    // server to bump a counter it may already have outlived.
+                    server->driver_.post([server, gate, connection_id, stream_id, threw, reply] {
+                        std::lock_guard<std::mutex> held(gate->mutex);
+                        if (!gate->alive) {
+                            return;
+                        }
+                        server->on_offloaded_reply(connection_id, stream_id, reply, threw);
+                    });
+                });
+            if (!submitted.has_value()) {
+                server_.shed_calls_.fetch_add(1, std::memory_order_relaxed);
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_WARN(
+                    "http2 connection id=%llu stream %u shed: handler pool refused the call (%s)",
+                    static_cast<unsigned long long>(connection_id), stream_id,
+                    std::string(to_string(submitted.error())).c_str());
+                write_trailers_only(stream_id, GrpcStatus::ResourceExhausted,
+                                    "the endpoint is shedding calls");
+                return;
+            }
+            server_.offloaded_calls_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        // One handler call, on whichever thread runs it. The try/catch is the boundary that keeps
+        // a throwing handler from taking that thread down with it, and it answers with a status
+        // rather than a throw for the same reason: on a worker there is no stream to write to.
+        // `threw` is reported out instead of counted here, because this may run on a connection
+        // that has already been closed.
+        static GrpcReply run_handler(const Handler& handler, const GrpcRequest& request,
+                                     bool& threw) {
+            try {
+                return handler(request);
+            } catch (const std::exception& error) {
+                threw = true;
+                TINYRPC_LOG_ERROR("http2 handler %s threw: %s", request.path.c_str(), error.what());
+            } catch (...) {
+                threw = true;
+                TINYRPC_LOG_ERROR("http2 handler %s threw an unknown exception",
+                                  request.path.c_str());
+            }
+            GrpcReply refused;
+            refused.status = GrpcStatus::Internal;
+            refused.status_message = "handler threw an exception";
+            return refused;
         }
 
         // Reply metadata is a handler's claim that each entry is a valid header field. One
@@ -1481,6 +1632,23 @@ private:
                 write_trailers_only(stream_id, reply.status, reply.status_message);
                 return;
             }
+            // The stream is looked up before anything is encoded, because a reply can arrive after
+            // the peer reset the stream -- a handler that ran on the pool outlives the stream it
+            // was started for -- and a HEADERS frame for a stream this endpoint no longer has
+            // would be a frame about a call that no longer exists.
+            if (closed_) {
+                return;
+            }
+            const auto found = streams_.find(stream_id);
+            if (found == streams_.end()) {
+                server_.dropped_replies_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            Stream& stream = found->second;
+            if (stream.trailers_sent) {
+                server_.dropped_replies_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             std::vector<std::pair<std::string, std::string>> headers{
                 {":status", "200"},
                 {"content-type", std::string(GRPC_CONTENT_TYPE)},
@@ -1491,12 +1659,6 @@ private:
             ::tinyrpc::http2::internal::append_frame(
                 outgoing_, ::tinyrpc::http2::internal::FrameType::Headers,
                 ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, block);
-
-            const auto found = streams_.find(stream_id);
-            if (found == streams_.end()) {
-                return;
-            }
-            Stream& stream = found->second;
             stream.pending = encode_grpc_message(BufferView(reply.message));
             stream.trailers = grpc_trailers(reply.status, reply.status_message);
             flush_stream(stream_id, stream);
@@ -1727,6 +1889,12 @@ private:
     std::atomic<std::uint64_t> errors_{0};
     std::atomic<std::uint64_t> probes_sent_{0};
     std::atomic<std::uint64_t> probe_timeouts_{0};
+    // A shared pointer rather than a member, so a task already queued on the pool can hold the gate
+    // open long enough to find out that the server is gone, instead of reading freed memory to ask.
+    std::shared_ptr<OffloadGate> offload_gate_ = std::make_shared<OffloadGate>();
+    std::atomic<std::uint64_t> offloaded_calls_{0};
+    std::atomic<std::uint64_t> dropped_replies_{0};
+    std::atomic<std::uint64_t> shed_calls_{0};
     std::atomic<bool> draining_{false};
     std::atomic<bool> shutdown_started_{false};
 };

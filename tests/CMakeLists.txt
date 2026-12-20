@@ -97,6 +97,7 @@ add_executable(tinyrpc_tests
     http2_conformance_test.cpp
     http2_client_test.cpp
     http2_keepalive_probe_test.cpp
+    http2_handler_pool_test.cpp
     tls_transport_test.cpp
     option_bounds_test.cpp
     examples_config_test.cpp

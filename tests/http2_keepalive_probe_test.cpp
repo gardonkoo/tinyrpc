@@ -10,14 +10,14 @@
 
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 
+#include "server_harness.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/server.hpp"
-#include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -25,11 +25,9 @@
 namespace {
 
 using tinyrpc::BufferView;
-using tinyrpc::DefaultReactor;
 using tinyrpc::NativeSocket;
-using tinyrpc::http2::GrpcReply;
-using tinyrpc::http2::GrpcRequest;
 using tinyrpc::http2::Http2Server;
+using tinyrpc::test::ServerHarness;
 
 namespace h2 = ::tinyrpc::http2::internal;
 
@@ -150,50 +148,36 @@ private:
 
 class Http2KeepaliveProbeTest : public ::testing::Test {
 protected:
-    void SetUp() override { ASSERT_TRUE(reactor_.open().has_value()); }
-
-    void TearDown() override {
-        reactor_.stop();
-        if (loop_.joinable()) {
-            loop_.join();
-        }
-        server_.reset();
-    }
-
     void start_server(std::uint32_t probe_ms, std::uint32_t probe_timeout_ms,
                       std::uint32_t idle_ms) {
-        Http2Server::Options options;
-        options.keepalive_probe_ms = probe_ms;
-        options.keepalive_probe_timeout_ms = probe_timeout_ms;
-        options.idle_timeout_ms = idle_ms;
-        server_ = std::make_unique<Http2Server>(reactor_, options);
-        server_->route("/echo/Echo", [](const GrpcRequest& request) {
-            GrpcReply reply;
-            reply.message = request.message;
-            return reply;
-        });
-        ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
-        loop_ = std::thread([this] { (void)reactor_.run(); });
+        ServerHarness::Config config;
+        config.server.keepalive_probe_ms = probe_ms;
+        config.server.keepalive_probe_timeout_ms = probe_timeout_ms;
+        config.server.idle_timeout_ms = idle_ms;
+        config.configure = [](Http2Server& server) { ::tinyrpc::test::route_echo(server); };
+        ASSERT_TRUE(harness_.start(std::move(config)).has_value());
     }
+
+    Http2Server& server() { return harness_.server(); }
 
     // Connects and completes the handshake, so the cases below differ only in how the peer
     // behaves once the connection is live. The guard is handed back rather than the bare handle:
     // it owns the descriptor, and every case needs it open for the whole of the test.
     tinyrpc::FdGuard connect_raw() {
-        auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+        auto socket = tinyrpc::connect_tcp("127.0.0.1", harness_.port(), 1000);
         EXPECT_TRUE(socket.has_value());
         if (!socket.has_value()) {
             return tinyrpc::FdGuard();
         }
         RawPeer peer(socket->get());
         EXPECT_TRUE(peer.handshake());
-        EXPECT_TRUE(eventually([this] { return server_->connection_count() == 1; }));
+        EXPECT_TRUE(eventually([this] { return server().connection_count() == 1; }));
         return std::move(*socket);
     }
 
-    DefaultReactor reactor_;
-    std::unique_ptr<Http2Server> server_;
-    std::thread loop_;
+    // The harness stops the reactor and joins it before it tears the server down, which is the
+    // only order that does not leave the loop dispatching into a destroyed connection.
+    ServerHarness harness_;
 };
 
 TEST_F(Http2KeepaliveProbeTest, ProbesAQuietConnectionThatAnswers) {
@@ -206,9 +190,9 @@ TEST_F(Http2KeepaliveProbeTest, ProbesAQuietConnectionThatAnswers) {
     // of them happened.
     (void)peer.pump(600, true);
 
-    EXPECT_GE(server_->probes_sent(), 3U);
-    EXPECT_EQ(server_->probe_timeouts(), 0U);
-    EXPECT_EQ(server_->connection_count(), 1U);
+    EXPECT_GE(server().probes_sent(), 3U);
+    EXPECT_EQ(server().probe_timeouts(), 0U);
+    EXPECT_EQ(server().connection_count(), 1U);
 }
 
 TEST_F(Http2KeepaliveProbeTest, ClosesAPeerThatStopsAnswering) {
@@ -221,8 +205,8 @@ TEST_F(Http2KeepaliveProbeTest, ClosesAPeerThatStopsAnswering) {
     // the endpoint's side of the wire.
     (void)peer.pump(150, false);
 
-    EXPECT_TRUE(eventually([this] { return server_->probe_timeouts() == 1; }));
-    EXPECT_TRUE(eventually([this] { return server_->connection_count() == 0; }));
+    EXPECT_TRUE(eventually([this] { return server().probe_timeouts() == 1; }));
+    EXPECT_TRUE(eventually([this] { return server().connection_count() == 0; }));
 
     bool closed = false;
     (void)peer.pump(1500, false, &closed);
@@ -240,9 +224,9 @@ TEST_F(Http2KeepaliveProbeTest, KeepsAQuietConnectionOffTheIdleSweep) {
     RawPeer peer(socket.get());
     (void)peer.pump(900, true);
 
-    EXPECT_EQ(server_->connection_count(), 1U);
-    EXPECT_EQ(server_->probe_timeouts(), 0U);
-    EXPECT_GE(server_->probes_sent(), 3U);
+    EXPECT_EQ(server().connection_count(), 1U);
+    EXPECT_EQ(server().probe_timeouts(), 0U);
+    EXPECT_GE(server().probes_sent(), 3U);
 }
 
 TEST_F(Http2KeepaliveProbeTest, LeavesTheIdleSweepToItselfWhenProbingIsOff) {
@@ -254,9 +238,9 @@ TEST_F(Http2KeepaliveProbeTest, LeavesTheIdleSweepToItselfWhenProbingIsOff) {
     RawPeer peer(socket.get());
     (void)peer.pump(200, true);
 
-    EXPECT_TRUE(eventually([this] { return server_->connection_count() == 0; }));
-    EXPECT_EQ(server_->probes_sent(), 0U);
-    EXPECT_EQ(server_->probe_timeouts(), 0U);
+    EXPECT_TRUE(eventually([this] { return server().connection_count() == 0; }));
+    EXPECT_EQ(server().probes_sent(), 0U);
+    EXPECT_EQ(server().probe_timeouts(), 0U);
 
     bool closed = false;
     (void)peer.pump(1500, true, &closed);
