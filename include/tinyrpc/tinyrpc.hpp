@@ -25,6 +25,7 @@
 #include "tinyrpc/governance/load_balancer.hpp"
 #include "tinyrpc/governance/peer_limiter.hpp"
 #include "tinyrpc/governance/rate_limiter.hpp"
+#include "tinyrpc/governance/runtime_config_binder.hpp"
 #include "tinyrpc/http/admin_server.hpp"
 #include "tinyrpc/http/http_client.hpp"
 #include "tinyrpc/http/http_message.hpp"

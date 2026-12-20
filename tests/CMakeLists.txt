@@ -112,6 +112,7 @@ add_executable(tinyrpc_tests
     identity_limiter_test.cpp
     scheduling_test.cpp
     config_apply_test.cpp
+    runtime_config_binder_test.cpp
     admin_readiness_test.cpp
     dns_registry_test.cpp
     fault_injection_test.cpp)
