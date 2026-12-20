@@ -11,6 +11,7 @@
 
 #include "collecting_exporter.hpp"
 #include "tinyrpc/codec/frame.hpp"
+#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
@@ -29,6 +30,7 @@ using tinyrpc::rpc::ConnectionBudget;
 using tinyrpc::rpc::RpcClient;
 using tinyrpc::rpc::RpcClientOptions;
 using tinyrpc::rpc::RpcServer;
+using tinyrpc::rpc::shared_connection_budget;
 
 class RpcClientTest : public ::testing::Test {
 protected:
@@ -277,6 +279,70 @@ TEST_F(RpcClientTest, BudgetCapsChannelsAcrossNodes) {
     ASSERT_FALSE(second_node.has_value());
     EXPECT_EQ(second_node.error(), ErrorCode::RESOURCE_EXHAUSTED);
     EXPECT_EQ(budget->live_count(), 1U);
+}
+
+// A client built with default options charges against the process ceiling, so the channels
+// every part of the process holds sum to one number instead of one number per client.
+TEST_F(RpcClientTest, ADefaultClientSharesTheProcessWideBudget) {
+    RpcClient client;
+    const std::shared_ptr<ConnectionBudget> budget = client.connection_budget();
+    ASSERT_NE(budget, nullptr);
+    EXPECT_EQ(budget, shared_connection_budget());
+    EXPECT_EQ(budget->max_connections(), tinyrpc::CLIENT_DEFAULT_CONNECTION_BUDGET);
+}
+
+// Saying no leaves the per node cap as the only limit, and the process ceiling is untouched
+// by the channels this client opens.
+TEST_F(RpcClientTest, TurningTheSharedBudgetOffLeavesOnlyThePerNodeCap) {
+    RpcClientOptions options;
+    options.use_shared_budget = false;
+    const std::size_t before = shared_connection_budget()->live_count();
+
+    RpcClient client(options);
+    EXPECT_EQ(client.connection_budget(), nullptr);
+    ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
+
+    const Buffer request = make_payload("ping");
+    ASSERT_TRUE(client.call("Echo", "Echo", request.view()).has_value());
+    EXPECT_EQ(shared_connection_budget()->live_count(), before);
+}
+
+// An explicit budget wins over the flag, because naming a ceiling and joining the process one
+// are two answers to the same question and the explicit answer is the one the caller meant.
+TEST_F(RpcClientTest, AnExplicitBudgetWinsOverTheProcessWideOne) {
+    auto budget = std::make_shared<ConnectionBudget>(7);
+    RpcClientOptions options;
+    options.budget = budget;
+    const std::size_t before = shared_connection_budget()->live_count();
+
+    RpcClient client(options);
+    EXPECT_EQ(client.connection_budget(), budget);
+    EXPECT_EQ(budget->max_connections(), 7U);
+    ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
+
+    const Buffer request = make_payload("ping");
+    ASSERT_TRUE(client.call("Echo", "Echo", request.view()).has_value());
+    EXPECT_EQ(budget->live_count(), 1U);
+    EXPECT_EQ(shared_connection_budget()->live_count(), before);
+}
+
+// Two clients count against one ceiling: the second channel is charged to the same process
+// total, and both slots go back when the clients die.
+TEST_F(RpcClientTest, TwoClientsCountAgainstOneCeiling) {
+    const std::size_t before = shared_connection_budget()->live_count();
+    {
+        RpcClient first;
+        RpcClient second;
+        ASSERT_EQ(first.connection_budget(), second.connection_budget());
+        ASSERT_TRUE(first.add_node("first", "127.0.0.1", server_.port()).has_value());
+        ASSERT_TRUE(second.add_node("second", "127.0.0.1", server_.port()).has_value());
+
+        const Buffer request = make_payload("ping");
+        ASSERT_TRUE(first.call("Echo", "Echo", request.view()).has_value());
+        ASSERT_TRUE(second.call("Echo", "Echo", request.view()).has_value());
+        EXPECT_EQ(shared_connection_budget()->live_count(), before + 2);
+    }
+    EXPECT_EQ(shared_connection_budget()->live_count(), before);
 }
 
 TEST_F(RpcClientTest, RejectsBalancerReplacementAfterNodesExist) {

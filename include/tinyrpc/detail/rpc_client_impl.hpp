@@ -98,7 +98,14 @@ public:
           balancer_(make_balancer(options_)),
           breaker_(options_.breaker),
           limiter_(options_.rate_per_second, options_.burst_capacity),
-          limiter_enabled_(options_.rate_per_second > 0.0 && options_.burst_capacity > 0.0) {}
+          limiter_enabled_(options_.rate_per_second > 0.0 && options_.burst_capacity > 0.0) {
+        // A client that names no ceiling joins the process one, so that the sum of the
+        // channels every client in this process holds stays bounded. An explicit budget wins,
+        // and saying no leaves the per node cap as the only limit.
+        if (options_.budget == nullptr && options_.use_shared_budget) {
+            options_.budget = shared_connection_budget();
+        }
+    }
 
     RpcClientCore(const RpcClientCore&) = delete;
     RpcClientCore& operator=(const RpcClientCore&) = delete;
@@ -227,6 +234,11 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return draining_.size();
     }
+
+    // The ceiling this client charges against. Read from the options that were resolved at
+    // construction, so it answers the same for the life of the client even though the pools
+    // are created one add_node() at a time.
+    std::shared_ptr<ConnectionBudget> connection_budget() const { return options_.budget; }
 
     // Replaces the built-in strategy. Only valid before the first add_node(),
     // because the balancer owns the node objects the pool table points at.
@@ -946,6 +958,9 @@ TINYRPC_CORE_INLINE std::size_t RpcClient::live_connection_count() const {
 }
 TINYRPC_CORE_INLINE std::size_t RpcClient::draining_node_count() const {
     return core_->draining_node_count();
+}
+TINYRPC_CORE_INLINE std::shared_ptr<ConnectionBudget> RpcClient::connection_budget() const {
+    return core_->connection_budget();
 }
 TINYRPC_CORE_INLINE Expected<void> RpcClient::set_balancer(std::unique_ptr<LoadBalancer> balancer) {
     return core_->set_balancer(std::move(balancer));

@@ -71,6 +71,12 @@ struct RpcClientOptions {
     // Optional process wide channel ceiling, shared with the other pools of the
     // same process.
     std::shared_ptr<ConnectionBudget> budget;
+    // Whether this client joins the process wide ceiling by default. On, because the point
+    // of the ceiling is that clients built by different parts of a process cannot together
+    // exhaust the descriptor budget, which only holds if they are on unless asked otherwise.
+    // Set false to run with no ceiling beyond the per node cap; an explicit `budget` always
+    // wins over this flag.
+    bool use_shared_budget = true;
 };
 
 // Client side facade that composes the governance components the framework
@@ -121,6 +127,12 @@ public:
     std::size_t live_connection_count() const;
 
     std::size_t draining_node_count() const;
+
+    // The ceiling this client's pools charge against: the shared process budget unless the
+    // options named one or turned sharing off, in which case this is null and only the per
+    // node cap applies. Exposed so an operator can read how much of the process budget this
+    // client is holding without reaching into the pools.
+    std::shared_ptr<ConnectionBudget> connection_budget() const;
 
     // Replaces the built-in strategy. Only valid before the first add_node(),
     // because the balancer owns the node objects the pool table points at.
