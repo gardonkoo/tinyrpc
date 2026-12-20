@@ -57,15 +57,20 @@ protected:
 };
 
 TEST_F(Http2KeepaliveProbeTest, ProbesAQuietConnectionThatAnswers) {
-    start_server(100, 100, 5000);
+    // The probe timeout is several ticks wide on purpose: the probe rides the 100 ms idle tick, so
+    // a peer that answers promptly can still land one tick after the probe went out. At 100 ms the
+    // answer and the deadline share a boundary, and on a loaded runner that boundary is a coin
+    // toss. The strict deadline has its own case below, at the value it is about.
+    start_server(100, 500, 5000);
     auto socket = connect_raw();
     ASSERT_TRUE(socket.valid());
 
     RawH2Peer peer(socket.get());
-    // Long enough for several intervals: the point is that the probes keep coming, not that one
-    // of them happened.
-    (void)peer.pump(600, true);
-
+    // Several probes, and the wait is on the count rather than on a fixed window: an answer resets
+    // the quiet clock, so the next probe is one or two ticks later and a 600 ms pump put "at least
+    // three" on the scheduler's mercy -- it yielded five probes on an idle machine and two when the
+    // rest of the suite was sharing the box.
+    EXPECT_TRUE(peer.pump_until([this] { return server().probes_sent() >= 3U; }));
     EXPECT_GE(server().probes_sent(), 3U);
     EXPECT_EQ(server().probe_timeouts(), 0U);
     EXPECT_EQ(server().connection_count(), 1U);
@@ -93,15 +98,19 @@ TEST_F(Http2KeepaliveProbeTest, KeepsAQuietConnectionOffTheIdleSweep) {
     // The idle timeout is shorter than the stretch this case covers on purpose: a peer that
     // answers every probe is saying it is there, so the sweep starts over from the answer and
     // never fires. "Keepalive" has to mean the connection stays, not that it is closed later.
-    start_server(100, 100, 300);
+    // The probe timeout is again several ticks wide; the sweep, not the deadline, is the clock
+    // this case is about.
+    start_server(100, 500, 300);
     auto socket = connect_raw();
     ASSERT_TRUE(socket.valid());
 
     RawH2Peer peer(socket.get());
+    // The stretch stays a stretch -- three idle timeouts of quiet, all answered -- and only the
+    // count of probes waits on the counter, for the reason given in the case above.
     (void)peer.pump(900, true);
-
     EXPECT_EQ(server().connection_count(), 1U);
     EXPECT_EQ(server().probe_timeouts(), 0U);
+    EXPECT_TRUE(peer.pump_until([this] { return server().probes_sent() >= 3U; }));
     EXPECT_GE(server().probes_sent(), 3U);
 }
 
