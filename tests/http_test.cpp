@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -913,6 +914,109 @@ TEST_F(SmallInputCapTest, RefusesAHeaderBlockPastTheCap) {
     EXPECT_EQ(reply.status, 431);
     EXPECT_FALSE(reply.keep_alive);
     EXPECT_TRUE(wait_eof(socket->get(), 2000));
+}
+
+// A handler is the least trusted code on the reactor thread: it runs behind a catch-all, so a
+// throw costs one 500 instead of the whole process, and the answer it starts is paid back in
+// the server's in-flight count on every path -- handler, refusal or error alike.
+class HttpHandlerFailureTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        (void)server_.route(HttpMethod::GET, "/alpha", [](const HttpRequest&) {
+            HttpResponse response;
+            response.body = "alpha-body";
+            return response;
+        });
+        (void)server_.route(HttpMethod::GET, "/boom", [](const HttpRequest&) -> HttpResponse {
+            throw std::runtime_error("handler gave up");
+        });
+        (void)server_.route(HttpMethod::GET, "/odd",
+                            [](const HttpRequest&) -> HttpResponse { throw 42; });
+        ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.stop();
+    }
+
+    ~HttpHandlerFailureTest() override = default;
+
+    Expected<FdGuard> connect() { return tinyrpc::connect_tcp("127.0.0.1", server_.port(), 1000); }
+
+    DefaultReactor reactor_;
+    HttpServer server_{reactor_};
+    std::thread loop_;
+};
+
+TEST_F(HttpHandlerFailureTest, Answers500WhenAHandlerThrows) {
+    auto socket = connect();
+    ASSERT_TRUE(socket.has_value());
+    ReplyReader reader(socket->get());
+    const std::uint64_t errors_before = server_.error_count();
+
+    ASSERT_TRUE(write_all(socket->get(), "GET /boom HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+
+    const HttpReply reply = reader.read(2000);
+    ASSERT_FALSE(reply.eof);
+    EXPECT_EQ(reply.status, 500);
+    // A handler that failed half way through has state of its own, so this connection is not
+    // reused even though the request asked for keep-alive.
+    EXPECT_FALSE(reply.keep_alive);
+    EXPECT_TRUE(wait_eof(socket->get(), 2000));
+    EXPECT_GT(server_.error_count(), errors_before);
+
+    // The throw did not escape into the reactor: the same server still answers.
+    auto second = connect();
+    ASSERT_TRUE(second.has_value());
+    ReplyReader second_reader(second->get());
+    ASSERT_TRUE(write_all(second->get(), "GET /alpha HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    EXPECT_EQ(second_reader.read(2000).status, 200);
+}
+
+TEST_F(HttpHandlerFailureTest, Answers500WhenAHandlerThrowsSomethingElse) {
+    auto socket = connect();
+    ASSERT_TRUE(socket.has_value());
+    ReplyReader reader(socket->get());
+
+    ASSERT_TRUE(write_all(socket->get(), "GET /odd HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+
+    const HttpReply reply = reader.read(2000);
+    ASSERT_FALSE(reply.eof);
+    EXPECT_EQ(reply.status, 500);
+    EXPECT_FALSE(reply.keep_alive);
+    EXPECT_TRUE(wait_eof(socket->get(), 2000));
+}
+
+// One decrement per answer, whatever produced it. An answer that was never counted would
+// wrap the unsigned total on the way down, and drain() would wait for a reply nobody owes.
+TEST_F(HttpHandlerFailureTest, KeepsTheInFlightCountBalancedForEveryAnswer) {
+    auto socket = connect();
+    ASSERT_TRUE(socket.has_value());
+    ReplyReader reader(socket->get());
+
+    const auto answer_to = [&](const std::string& request) {
+        EXPECT_TRUE(write_all(socket->get(), request));
+        return reader.read(2000).status;
+    };
+    EXPECT_EQ(answer_to("GET /alpha HTTP/1.1\r\nHost: localhost\r\n\r\n"), 200);
+    EXPECT_EQ(answer_to("GET /nowhere HTTP/1.1\r\nHost: localhost\r\n\r\n"), 404);
+    EXPECT_EQ(answer_to("POST /alpha HTTP/1.1\r\nHost: localhost\r\n\r\n"), 405);
+    EXPECT_EQ(answer_to("OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n"), 200);
+
+    auto doomed = connect();
+    ASSERT_TRUE(doomed.has_value());
+    ReplyReader doomed_reader(doomed->get());
+    ASSERT_TRUE(write_all(doomed->get(), "GET /boom HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    EXPECT_EQ(doomed_reader.read(2000).status, 500);
+    EXPECT_TRUE(wait_eof(doomed->get(), 2000));
+
+    EXPECT_EQ(server_.active_requests(), 0U);
 }
 
 class SilentServer {

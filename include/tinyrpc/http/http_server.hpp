@@ -432,27 +432,7 @@ private:
                     return false;
                 }
 
-                const bool keep_alive =
-                    server_.options_.keep_alive_enabled && request.keep_alive() &&
-                    requests_on_connection_ < server_.options_.max_requests_per_connection;
-                HttpResponse response = server_.dispatch(request);
-                pending_response_ = true;
-                outgoing_ = response.serialize(request.minor_version, keep_alive,
-                                               request.method != HttpMethod::HEAD);
-                out_offset_ = 0;
-                wants_keep_alive_ = keep_alive;
-
-                if (!flush()) {
-                    finish();
-                    return false;
-                }
-                if (out_offset_ < outgoing_.size() || pending_output() > 0) {
-                    reactor_modify_write();
-                    return true;
-                }
-                complete_response();
-                if (!keep_alive) {
-                    finish();
+                if (!serve(request)) {
                     return false;
                 }
                 // Reused connection: loop to parse any pipelined leftover bytes.
@@ -461,6 +441,57 @@ private:
             // connection is not retired just for having been busy earlier.
             pipelined_answered_ = 0;
             server_.arm_idle_timer(id_);
+            return true;
+        }
+
+        // Answers one parsed request and reports whether the connection stays open. The
+        // handler runs behind a catch-all: a handler that throws must not take down the
+        // reactor thread and every other connection on it. A throwing handler gets one 500
+        // and loses keep-alive, because half of its own state may be gone.
+        bool serve(const HttpRequest& request) {
+            const bool keep_alive =
+                server_.options_.keep_alive_enabled && request.keep_alive() &&
+                requests_on_connection_ < server_.options_.max_requests_per_connection;
+            // Counted from here until the answer is out, so drain() waits for what the peer
+            // is still owed rather than for what a handler happens to be doing.
+            server_.active_requests_.fetch_add(1, std::memory_order_acq_rel);
+            response_counted_ = true;
+
+            HttpResponse response;
+            bool threw = false;
+            try {
+                response = server_.dispatch(request);
+            } catch (const std::exception& error) {
+                TINYRPC_LOG_ERROR("http handler threw: %s", error.what());
+                threw = true;
+            } catch (...) {
+                TINYRPC_LOG_ERROR("http handler threw an exception that is not a std::exception");
+                threw = true;
+            }
+            if (threw) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                response = server_.reply(codes::INTERNAL_SERVER_ERROR);
+            }
+            const bool stay_open = keep_alive && !threw;
+            pending_response_ = true;
+            outgoing_ = response.serialize(request.minor_version, stay_open,
+                                           request.method != HttpMethod::HEAD);
+            out_offset_ = 0;
+            wants_keep_alive_ = stay_open;
+
+            if (!flush()) {
+                finish();
+                return false;
+            }
+            if (out_offset_ < outgoing_.size() || pending_output() > 0) {
+                reactor_modify_write();
+                return true;
+            }
+            complete_response();
+            if (!stay_open) {
+                finish();
+                return false;
+            }
             return true;
         }
 
@@ -555,6 +586,12 @@ private:
                 return;
             }
             pending_response_ = false;
+            if (!response_counted_) {
+                return;
+            }
+            // One answer, one decrement: a path that answered without counting -- a refusal,
+            // a parse error -- must not pay back a count it never took.
+            response_counted_ = false;
             server_.note_request_finished();
         }
 
@@ -572,6 +609,8 @@ private:
         bool wants_keep_alive_ = false;
         bool closed_ = false;
         bool pending_response_ = false;
+        // Whether this connection holds an answer counted in the server's in-flight total.
+        bool response_counted_ = false;
     };
 
     // A status plus its default text: the reason phrase is what a bare 404 or 405 body says,
@@ -643,7 +682,6 @@ private:
             const auto& methods = route_entry->second;
             const auto handler = methods.find(token);
             if (handler != methods.end()) {
-                active_requests_.fetch_add(1, std::memory_order_acq_rel);
                 return handler->second(request);
             }
             // An explicit HEAD route was looked up above and wins; without one, HEAD is the
@@ -651,7 +689,6 @@ private:
             if (token == HttpMethod::HEAD.token) {
                 const auto get_handler = methods.find(std::string(HttpMethod::GET.token));
                 if (get_handler != methods.end()) {
-                    active_requests_.fetch_add(1, std::memory_order_acq_rel);
                     return get_handler->second(request);
                 }
             }
