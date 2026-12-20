@@ -73,6 +73,15 @@ public:
         // them open until the peer closes them, which is what a test wants and a deployment
         // behind a load balancer with its own idle timeout can afford.
         std::uint32_t idle_timeout_ms = HTTP2_IDLE_TIMEOUT_SECONDS * 1000U;
+        // A connection quiet for this long is asked to prove it is still there, with a PING, and
+        // closed if the acknowledgement does not come back within keepalive_probe_timeout_ms.
+        // Zero -- the default -- leaves the idle sweep as the only answer, which cannot tell a
+        // peer that died from one that has nothing to say: a half open socket waits out the whole
+        // idle timeout, and a quiet client that is perfectly alive loses its connection to it.
+        std::uint32_t keepalive_probe_ms = 0;
+        // How long a probe may stay unanswered. Kept below a sane idle timeout so a dead peer is
+        // reclaimed by the probe rather than by the sweep it was meant to spare.
+        std::uint32_t keepalive_probe_timeout_ms = HTTP2_KEEPALIVE_PROBE_TIMEOUT_MS;
         // Length of one frame budget window (HTTP2_FRAME_BUDGET_WINDOW_MS). A test
         // shortens it to watch a window roll over.
         std::uint32_t frame_budget_window_ms = HTTP2_FRAME_BUDGET_WINDOW_MS;
@@ -163,11 +172,12 @@ public:
         return make_ok();
     }
 
-    // The idle clock, for a server whose socket someone else accepts (ProtocolMux). A zero
-    // idle timeout is a configuration, not a missing step, so this succeeds and creates
-    // nothing in that case. Idempotent.
+    // The idle clock, also the clock the keepalive probes ride on. A server with neither an idle
+    // timeout nor a probe interval is a configuration, not a missing step, so this succeeds and
+    // creates nothing in that case. Idempotent.
     Expected<void> prepare() {
-        if (clock_ != nullptr || options_.idle_timeout_ms == 0) {
+        if (clock_ != nullptr ||
+            (options_.idle_timeout_ms == 0 && options_.keepalive_probe_ms == 0)) {
             return make_ok();
         }
         auto clock = std::make_unique<::tinyrpc::net::internal::PeriodicTimer>(
@@ -292,6 +302,16 @@ public:
         return live_connections_.load(std::memory_order_relaxed);
     }
 
+    // Keepalive probes this endpoint has sent, and how many of them a peer failed to answer.
+    // The pair is what tells an operator whether the probe interval is doing anything at all.
+    std::uint64_t probes_sent() const noexcept {
+        return probes_sent_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t probe_timeouts() const noexcept {
+        return probe_timeouts_.load(std::memory_order_relaxed);
+    }
+
     std::size_t route_count() const noexcept { return routes_.size(); }
 
 private:
@@ -322,22 +342,52 @@ private:
                                               .count());
     }
 
-    // One tick of the idle clock. A sweep rather than a timer per connection: an HTTP/2
-    // connection is long lived and there are few of them, so comparing one timestamp each
-    // costs less than the bookkeeping a pending timer per connection would need.
+    // One tick of the idle clock, and of the keepalive probes that ride on it. A sweep rather than
+    // a timer per connection: an HTTP/2 connection is long lived and there are few of them, so
+    // comparing one timestamp each costs less than the bookkeeping a pending timer per connection
+    // would need.
+    //
+    // The two questions are asked in one pass and answered in the order that decides them: a probe
+    // that has gone unanswered is a dead peer and goes first, a quiet connection is asked next, and
+    // the idle sweep runs last over whatever the first two left. A connection already past its idle
+    // timeout is not probed -- the probe would only cost a round trip before the same close.
     void on_tick() {
-        if (options_.idle_timeout_ms == 0) {
+        const bool probing = options_.keepalive_probe_ms != 0;
+        if (!probing && options_.idle_timeout_ms == 0) {
             return;
         }
         const std::uint64_t now = steady_now_ms();
+        std::vector<std::uint64_t> dead;
+        std::vector<std::uint64_t> to_probe;
         std::vector<std::uint64_t> expired;
         for (const auto& entry : connections_) {
-            if (entry.second->closed()) {
+            const H2Connection& connection = *entry.second;
+            if (connection.closed()) {
                 continue;
             }
-            if (now - entry.second->last_activity_ms() >= options_.idle_timeout_ms) {
+            const std::uint64_t quiet_ms = now - connection.last_activity_ms();
+            if (options_.idle_timeout_ms != 0 && quiet_ms >= options_.idle_timeout_ms) {
                 expired.push_back(entry.first);
+                continue;
             }
+            if (!probing) {
+                continue;
+            }
+            if (connection.probe_in_flight()) {
+                if (now - connection.probe_sent_ms() >= options_.keepalive_probe_timeout_ms) {
+                    dead.push_back(entry.first);
+                }
+                continue;
+            }
+            if (quiet_ms >= options_.keepalive_probe_ms) {
+                to_probe.push_back(entry.first);
+            }
+        }
+        for (const std::uint64_t id : dead) {
+            on_probe_timeout(id);
+        }
+        for (const std::uint64_t id : to_probe) {
+            probe(id);
         }
         for (const std::uint64_t id : expired) {
             on_idle_timeout(id);
@@ -358,7 +408,10 @@ private:
         }
     }
 
-    void on_idle_timeout(std::uint64_t id) {
+    // Takes a connection out of the live set: the map entry goes, the descriptor is unregistered,
+    // then the socket closes. Dropped from the map before the socket goes, so a peer that observes
+    // EOF does not still see the connection in connection_count().
+    void drop_connection(std::uint64_t id) {
         const auto iterator = connections_.find(id);
         if (iterator == connections_.end()) {
             return;
@@ -368,15 +421,56 @@ private:
             live_connections_.fetch_sub(1, std::memory_order_relaxed);
             return;
         }
-        TINYRPC_LOG_INFO("http2 connection id=%llu idle timeout after %u ms",
-                         static_cast<unsigned long long>(id), options_.idle_timeout_ms);
-        // Dropped from the map before the socket closes, so a peer that observes EOF does not
-        // still see the connection in connection_count().
         auto owned = std::move(iterator->second);
         connections_.erase(iterator);
         live_connections_.fetch_sub(1, std::memory_order_relaxed);
         (void)driver_.remove(owned->fd());
         owned->close();
+    }
+
+    void on_idle_timeout(std::uint64_t id) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end() || iterator->second->closed()) {
+            drop_connection(id);
+            return;
+        }
+        TINYRPC_LOG_INFO("http2 connection id=%llu idle timeout after %u ms",
+                         static_cast<unsigned long long>(id), options_.idle_timeout_ms);
+        drop_connection(id);
+    }
+
+    // Sends the probe, or gives up on the connection if the write itself fails: a peer whose socket
+    // no longer takes nine bytes is gone for the same reason a silent one is.
+    void probe(std::uint64_t id) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end()) {
+            return;
+        }
+        H2Connection& connection = *iterator->second;
+        if (connection.closed() || connection.probe_in_flight()) {
+            return;
+        }
+        if (!connection.send_probe(steady_now_ms())) {
+            TINYRPC_LOG_WARN("http2 connection id=%llu closed: keepalive probe could not be sent",
+                             static_cast<unsigned long long>(id));
+            drop_connection(id);
+            return;
+        }
+        probes_sent_.fetch_add(1, std::memory_order_relaxed);
+        TINYRPC_LOG_DEBUG("http2 connection id=%llu probed after %u ms of quiet",
+                          static_cast<unsigned long long>(id), options_.keepalive_probe_ms);
+    }
+
+    void on_probe_timeout(std::uint64_t id) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end() || iterator->second->closed()) {
+            drop_connection(id);
+            return;
+        }
+        probe_timeouts_.fetch_add(1, std::memory_order_relaxed);
+        TINYRPC_LOG_WARN("http2 connection id=%llu closed: keepalive probe unanswered after %u ms",
+                         static_cast<unsigned long long>(id), options_.keepalive_probe_timeout_ms);
+        drop_connection(id);
     }
 
     class Acceptor : public EventHandler {
@@ -468,6 +562,50 @@ private:
         }
 
         bool closed() const noexcept { return closed_; }
+
+        // True while this endpoint waits for the acknowledgement of a keepalive probe. One at a
+        // time is enough: a second probe is only worth sending once the first has been answered or
+        // given up on, and the payload then identifies the answer without a sequence number.
+        bool probe_in_flight() const noexcept { return probe_in_flight_; }
+
+        std::uint64_t probe_sent_ms() const noexcept { return probe_sent_ms_; }
+
+        // Queues one PING carrying this connection's id and reports whether the bytes were taken.
+        // A peer whose socket accepts nothing is gone for the same reason a silent one is, so the
+        // caller treats a false here as the end of the connection.
+        bool send_probe(std::uint64_t now_ms) {
+            std::array<std::uint8_t, 8> payload{};
+            std::memcpy(payload.data(), &id_, payload.size());
+            outgoing_ += ::tinyrpc::http2::internal::make_ping(false, payload);
+            probe_in_flight_ = true;
+            probe_sent_ms_ = now_ms;
+            if (!flush()) {
+                return false;
+            }
+            if (out_offset_ < outgoing_.size()) {
+                reactor_modify_write();
+            }
+            return true;
+        }
+
+        // The peer answered a PING. Only the one this endpoint sent counts, and only while it is
+        // outstanding: an acknowledgement of a probe already given up on must not resurrect a
+        // connection, and a peer's own round trip is not evidence about this one.
+        void on_ping_ack(BufferView payload) {
+            if (!probe_in_flight_ || payload.size() != 8) {
+                return;
+            }
+            std::array<std::uint8_t, 8> expected{};
+            std::memcpy(expected.data(), &id_, expected.size());
+            if (std::memcmp(payload.data(), expected.data(), expected.size()) != 0) {
+                return;
+            }
+            probe_in_flight_ = false;
+            // A probe answered is the peer saying it is still there, so the idle sweep starts from
+            // this moment. That is what makes the probe a keepalive rather than a warning: a quiet
+            // client that answers keeps its connection, a dead one loses it to the probe timeout.
+            last_activity_ms_ = steady_now_ms();
+        }
 
         // True when nothing is outstanding: the preface matched whole, no partial frame left in the
         // buffer, and no stream still waiting on the peer. Only there may the read budget start a
@@ -877,6 +1015,9 @@ private:
                                        "PING without eight bytes");
             }
             if (::tinyrpc::http2::internal::has_flag(frame, ::tinyrpc::http2::internal::FLAG_ACK)) {
+                // The answer to a probe, if this endpoint is waiting for one. Acknowledgements that
+                // are not ours cost nothing here and are exempt from the frame budget above.
+                on_ping_ack(payload);
                 return true;
             }
             std::array<std::uint8_t, 8> echoed{};
@@ -1484,6 +1625,11 @@ private:
         bool header_block_open_ = false;
         bool preface_done_ = false;
         bool closed_ = false;
+        // The keepalive probe this endpoint is waiting on, if any: set when the PING goes out,
+        // cleared when the matching acknowledgement arrives. A connection has at most one in
+        // flight, which is why the acknowledgement needs no sequence number of its own.
+        bool probe_in_flight_ = false;
+        std::uint64_t probe_sent_ms_ = 0;
         // The frame budget of RFC 9113 section 10.5: counters for the frames that cost
         // more to answer than to send, restarted every frame_budget_window_ms.
         std::uint64_t budget_window_start_ms_ = steady_now_ms();
@@ -1579,6 +1725,8 @@ private:
     std::atomic<std::size_t> open_streams_{0};
     std::atomic<std::uint64_t> requests_{0};
     std::atomic<std::uint64_t> errors_{0};
+    std::atomic<std::uint64_t> probes_sent_{0};
+    std::atomic<std::uint64_t> probe_timeouts_{0};
     std::atomic<bool> draining_{false};
     std::atomic<bool> shutdown_started_{false};
 };

@@ -476,6 +476,10 @@ inline constexpr std::size_t HTTP2_MAX_STREAM_BODY_SIZE = 6U * 1024U * 1024U;
 inline constexpr std::size_t GRPC_MAX_MESSAGE_SIZE = 4U * 1024U * 1024U;
 // Idle gap after which a connection with no open stream is closed.
 inline constexpr std::uint32_t HTTP2_IDLE_TIMEOUT_SECONDS = 60;
+// How long a keepalive probe waits for its acknowledgement before the peer is taken for dead.
+// Ten seconds is longer than a congested path takes to return nine bytes and far shorter than
+// any idle timeout worth configuring, so a dead peer is reclaimed long before the sweep looks.
+inline constexpr std::uint32_t HTTP2_KEEPALIVE_PROBE_TIMEOUT_MS = 10000;
 
 // ---------------------------------------------------------------------------
 // Runtime component limits
