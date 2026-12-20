@@ -1,6 +1,8 @@
 #ifndef TINYRPC_NET_TLS_CONFIG_HPP
 #define TINYRPC_NET_TLS_CONFIG_HPP
 
+#include <algorithm>
+#include <array>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -32,6 +34,24 @@ inline constexpr std::string_view VERIFY_PEER = "verify_peer";
 inline constexpr std::string_view MIN_VERSION = "min_version";
 inline constexpr std::string_view ALPN = "alpn";
 inline constexpr std::string_view SERVER_NAME = "server_name";
+
+// Every key the section accepts. Anything else in `[tls]` is refused by name: a misspelled
+// `certificate_chn` would otherwise leave `certificate_chain` empty and quietly change what
+// the process does. No other section does this -- the INI dialect carries no schema -- but a
+// section that decides whether traffic is encrypted can afford to be the exception.
+inline constexpr std::array<std::string_view, 11> KNOWN_KEYS = {
+    ENABLED,
+    PROVIDER,
+    ROLE,
+    CERTIFICATE_CHAIN,
+    PRIVATE_KEY,
+    TRUSTED_CA,
+    REQUIRE_CLIENT_CERTIFICATE,
+    VERIFY_PEER,
+    MIN_VERSION,
+    ALPN,
+    SERVER_NAME,
+};
 
 }  // namespace keys
 
@@ -95,11 +115,26 @@ inline Expected<std::vector<std::string>> parse_alpn(std::string_view text) {
 // checked whether or not `enabled` is true, so a section that could not be honoured is
 // refused at startup rather than on the day someone flips the switch; only the presence
 // checks follow the switch, because a disabled section has no material to demand.
+//
+// A key the section does not know is a startup error, not a comment. Everything else in this
+// project ignores unknown keys because the INI dialect carries no schema; here the key list
+// is exhaustive and `keys::KNOWN_KEYS` is the list.
 inline Expected<TlsSettings> parse_tls_settings(const config::IniDocument& document,
                                                 std::string_view section = keys::SECTION) {
     TlsSettings settings;
     if (!document.has_section(section)) {
         return settings;
+    }
+
+    for (const std::string& name : document.key_names(section)) {
+        if (std::find(keys::KNOWN_KEYS.begin(), keys::KNOWN_KEYS.end(), name) ==
+            keys::KNOWN_KEYS.end()) {
+            TINYRPC_LOG_ERROR(
+                "[tls] unknown key '%s'; the section accepts %zu keys, listed in "
+                "tinyrpc/net/tls/config.hpp",
+                name.c_str(), keys::KNOWN_KEYS.size());
+            return ErrorCode::CONFIG_PARSE_ERROR;
+        }
     }
 
     if (document.has_key(section, keys::ENABLED)) {

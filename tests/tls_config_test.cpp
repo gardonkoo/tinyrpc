@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,12 @@ TlsSettings parse_or_fail(const std::string& text) {
         return {};
     }
     const auto settings = parse_tls_settings(document.value());
+    EXPECT_TRUE(settings.has_value()) << tinyrpc::to_string(settings.error());
+    return settings.has_value() ? settings.value() : TlsSettings{};
+}
+
+TlsSettings parse_or_fail_document(const IniDocument& document) {
+    const auto settings = parse_tls_settings(document);
     EXPECT_TRUE(settings.has_value()) << tinyrpc::to_string(settings.error());
     return settings.has_value() ? settings.value() : TlsSettings{};
 }
@@ -194,6 +201,46 @@ TEST(TlsConfigTest, RefusesAnEmptyProvider) {
     const auto disabled_settings = parse_tls_settings(disabled.value());
     ASSERT_FALSE(disabled_settings.has_value());
     EXPECT_EQ(disabled_settings.error(), ErrorCode::CONFIG_PARSE_ERROR);
+}
+TEST(TlsConfigTest, RefusesAKeyItDoesNotKnow) {
+    const auto document =
+        IniDocument::parse("[tls]\nenabled = true\ncertificate_chn = c.pem\nprivate_key = c.key\n");
+    ASSERT_TRUE(document.has_value());
+    const auto settings = parse_tls_settings(document.value());
+    ASSERT_FALSE(settings.has_value());
+    EXPECT_EQ(settings.error(), ErrorCode::CONFIG_PARSE_ERROR);
+}
+
+TEST(TlsConfigTest, RefusesACaseTypoOfAKnownKey) {
+    // The dialect lowercases section and key names, so this reaches the resolver spelled
+    // `enabled` -- what it must not do is silently keep the default.
+    const auto document = IniDocument::parse("[tls]\nenable = true\n");
+    ASSERT_TRUE(document.has_value());
+    const auto settings = parse_tls_settings(document.value());
+    ASSERT_FALSE(settings.has_value());
+    EXPECT_EQ(settings.error(), ErrorCode::CONFIG_PARSE_ERROR);
+}
+
+TEST(TlsConfigTest, RefusesADuplicatedSectionKey) {
+    const auto document = IniDocument::parse(
+        "[tls]\nenabled = true\ncertificate_chain = a.pem\ncertificate_chain = b.pem\n"
+        "private_key = c.key\n");
+    ASSERT_TRUE(document.has_value());
+    const TlsSettings settings = parse_or_fail_document(document.value());
+    EXPECT_EQ(settings.options.certificate_chain, "b.pem");
+}
+
+TEST(TlsConfigTest, KnowsExactlyTheKeysItResolves) {
+    const auto document = IniDocument::parse(DOCUMENTED_SERVER);
+    ASSERT_TRUE(document.has_value());
+    const std::vector<std::string> names = document->key_names(tinyrpc::tls::keys::SECTION);
+    EXPECT_EQ(names.size(), 7U);
+    for (const std::string& name : names) {
+        EXPECT_NE(std::find(tinyrpc::tls::keys::KNOWN_KEYS.begin(),
+                            tinyrpc::tls::keys::KNOWN_KEYS.end(), name),
+                  tinyrpc::tls::keys::KNOWN_KEYS.end())
+            << name;
+    }
 }
 
 }  // namespace
