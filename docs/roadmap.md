@@ -67,7 +67,8 @@ being listed here.
   `Transport`, so a plain socket and a TLS session differ only in the factory;
   `TINYRPC_ENABLE_TLS` (on by default; OFF links neither library) builds both the
   OpenSSL and mbedTLS adapters through `net/tls/internal/provider_abi.h` and selects
-  one at runtime with `TINYRPC_TLS_PROVIDER`; `verify_peer`,
+  one at runtime with the `provider` key of the startup INI's `[tls]` section;
+  `verify_peer`,
   `require_client_certificate` and `peer_identity()` are available, and
   `tls::make_transport_factory` serves the RPC channel, the RPC server, the HTTP
   client and the admin plane. No header outside `net/tls/` names either library.

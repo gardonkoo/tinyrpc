@@ -11,6 +11,13 @@ numbers themselves are written down once, in
 
 ## [Unreleased]
 
+### Removed
+- The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and
+  `tls::tls_settings_from_environment()` are gone, with no compatibility layer: the
+  `[tls]` section of the startup INI is the only way to enable TLS, choose a backend or
+  name material, so what a process trusts is in the same file as every other deployment
+  decision instead of in whatever environment the launcher happened to set.
+
 ### Added
 - The Winsock readiness poller is a selectable backend (#111): `-DTINYRPC_IO_BACKEND=winpoll`
   builds the `WSAPoll` reactor that already existed but was reachable only as the former

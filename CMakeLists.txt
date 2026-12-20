@@ -545,7 +545,8 @@ if(TINYRPC_ENABLE_TLS)
 #Every backend that this build compiles gets a strong declaration in the registry, so the
 #linker extracts its archive member and the provider is present in the binary. TLS is one
 #capability rather than a backend menu: enabling it always builds both OpenSSL and mbedTLS,
-#and which one runs is decided at run time by TINYRPC_TLS_PROVIDER.
+#and which one runs is decided at run time by the `provider` key of the `[tls]` section
+#(docs/config_spec.md), not by a compile-time selector.
     add_library(tinyrpc_tls STATIC src/tls_registry.cpp)
     add_library(tinyrpc::tls ALIAS tinyrpc_tls)
     tinyrpc_apply_build_options(tinyrpc_tls)
