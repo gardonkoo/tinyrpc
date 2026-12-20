@@ -29,6 +29,21 @@ numbers themselves are written down once, in
   translation unit compiles. Documented in
   [`docs/http_protocol.md`](docs/http_protocol.md) and
   [`docs/http_usage.md`](docs/http_usage.md).
+- HTTP/1.1 server semantics (#113): the server routes on the method token instead of a
+  `GET`/`POST` fallback, so `HEAD` is answered from the `GET` route with the body
+  suppressed, a known path under another method answers 405 with a deduplicated `Allow`,
+  `OPTIONS` on a path and `OPTIONS *` advertise what the table actually serves, and an
+  unknown path stays 404. A bodyless status (1xx/204/205/304) carries neither a body nor
+  a `Content-Type`, and a 205 advertises `Content-Length: 0`. Statuses are an
+  `HttpStatus{code, phrase}` from one `codes` table rather than a bare integer. A
+  connection is bounded twice through `HttpLimits`: `max_pending_input_size` caps what it
+  may buffer while a request is incomplete and `max_pipelined_requests` caps how far the
+  server runs ahead of a peer that pipelines faster than it reads, answered 431 and 503
+  respectively (413 for a declared body over the cap, 400 for a malformed message). A
+  handler that throws is caught at the dispatch boundary: one 500, that connection
+  closed, the reactor and its other connections untouched. A connection now ends through
+  a single path that cancels its timer, unregisters its descriptor and retires it from
+  the live set, so `connection_count()` drops the moment a peer sees EOF.
 - RPC call lifecycle guarantees: every call settles exactly once at its terminal state —
   the handler's answer, an admission or interceptor refusal, a queue refusal, a caller
   cancel, a peer close, a `shutdown(grace)` retirement or the deadline — and the winner
@@ -483,6 +498,14 @@ numbers themselves are written down once, in
 
 ### Fixed
 
+- A throwing HTTP handler no longer takes the server with it, and the server's count of
+  answers in flight is balanced again: only handler-served requests were counted while
+  every answer paid one back, so a 404 or an `OPTIONS` request wrapped the unsigned total
+  and `drain()` waited out its whole grace period for responses nobody owed.
+- An HTTP connection that ended was unregistered from the reactor but left in the
+  connection map until some later accept ran the reaper, so `connection_count()` kept
+  reporting a peer that had already seen EOF; the idle timer and `stop()` also
+  unregistered the same descriptor twice. Teardown is now one path per connection.
 - `ClientStream::close()` hands the connection and the attempt back. Closing a stream
   settles its outcome once, returns the pooled lease and spends the handle, so `valid()`
   turns false and a later `send()`/`recv()`/`finish()` answers `CONNECTION_CLOSED`
