@@ -15,6 +15,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -148,7 +149,12 @@ public:
             return make_ok();
         }
         auto clock = std::make_unique<::tinyrpc::net::internal::PeriodicTimer>(
-            driver_, TIMER_WHEEL_TICK_MS, [this] { wheel_.advance(now_ms()); });
+            driver_, TIMER_WHEEL_TICK_MS, [this] {
+                wheel_.advance(now_ms());
+                // Reached at the top of a tick, never inside a connection callback: the
+                // objects retired since the last one have no handler on the stack any more.
+                reap_retired();
+            });
         if (!clock->valid()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
@@ -203,10 +209,10 @@ public:
         clock_.reset();
         wheel_.clear();
         for (auto& entry : connections_) {
-            (void)driver_.remove(entry.second->fd());
             entry.second->close();
         }
         connections_.clear();
+        retired_.clear();
         live_connections_.store(0, std::memory_order_relaxed);
         port_ = 0;
     }
@@ -251,7 +257,8 @@ public:
 
     std::uint64_t error_count() const noexcept { return errors_.load(std::memory_order_relaxed); }
 
-    // Safe to read from any thread; the map itself is reactor-thread owned.
+    // Open sockets, counted when accepted and dropped the moment one ends, so a peer that has
+    // already seen EOF is not still here. Safe to read from any thread.
     std::size_t connection_count() const noexcept {
         return live_connections_.load(std::memory_order_relaxed);
     }
@@ -297,6 +304,9 @@ private:
         // bookkeeping before anything observes the close.
         std::unique_ptr<Transport> release_transport() noexcept { return std::move(transport_); }
 
+        // The only place a registration is undone, so it is undone once: the timer first (its
+        // tick would otherwise look for a connection that is gone), then the descriptor while
+        // it is still open, then the transport that owns it.
         void close() noexcept {
             if (timer_id_ != 0) {
                 server_.wheel_.cancel(timer_id_);
@@ -321,6 +331,9 @@ private:
         }
 
         bool handle_read() override {
+            if (closed_) {
+                return false;
+            }
             std::uint8_t chunk[4096];
             const std::size_t input_cap = server_.options_.limits.max_pending_input_size;
             for (;;) {
@@ -354,6 +367,9 @@ private:
         }
 
         bool handle_write() override {
+            if (closed_) {
+                return false;
+            }
             if (!flush()) {
                 finish();
                 return false;
@@ -370,7 +386,12 @@ private:
             return process_incoming();
         }
 
-        void handle_error() override { finish(); }
+        void handle_error() override {
+            if (closed_) {
+                return;
+            }
+            finish();
+        }
 
         // Bytes that arrived before this connection existed, from a listener that read them to
         // learn which protocol the peer speaks. They go through the same path a socket read
@@ -566,17 +587,15 @@ private:
             }
         }
 
+        // The one way a connection ends: pay back the answer it owed, then hand it to the
+        // server to retire. Retiring here rather than at the next accept is what makes
+        // connection_count() drop the moment the peer is gone. Idempotent.
         void finish() noexcept {
+            if (closed_) {
+                return;
+            }
             complete_response();
-            if (timer_id_ != 0) {
-                server_.wheel_.cancel(timer_id_);
-                timer_id_ = 0;
-            }
-            if (transport_ != nullptr && is_valid_native_socket(transport_->fd())) {
-                (void)server_.driver_.remove(transport_->fd());
-            }
-            transport_.reset();
-            closed_ = true;
+            server_.retire(id_);
         }
 
         // Marks the response of the current request as written, so a draining
@@ -734,19 +753,14 @@ private:
         }
         HttpConnection& connection = *iterator->second;
         if (connection.closed()) {
-            connections_.erase(iterator);
-            live_connections_.fetch_sub(1, std::memory_order_relaxed);
+            retire(id);
             return;
         }
         TINYRPC_LOG_INFO("http connection id=%llu idle timeout after %u ms",
                          static_cast<unsigned long long>(id), options_.keep_alive_idle_timeout_ms);
-        // Drop the map entry before closing the socket: a peer that observes
-        // EOF must not still see the connection in connection_count().
-        auto owned = std::move(iterator->second);
-        connections_.erase(iterator);
-        live_connections_.fetch_sub(1, std::memory_order_relaxed);
-        (void)driver_.remove(owned->fd());
-        owned->close();
+        // Retiring drops the map entry and unregisters the descriptor before the socket goes,
+        // so a peer that observes EOF does not still see the connection in connection_count().
+        retire(id);
     }
 
     bool accept_pending() {
@@ -756,6 +770,7 @@ private:
             if (!result.ok() || !accepted.valid()) {
                 if (result.would_block()) {
                     reap_closed();
+                    reap_retired();
                     return true;
                 }
                 if (result.interrupted()) {
@@ -792,6 +807,26 @@ private:
         }
     }
 
+    // Takes a connection out of the live set: the map entry goes now, the descriptor goes
+    // through close(), and the object itself waits in `retired_`. Deferred destruction is not
+    // politeness -- the usual caller is the connection's own callback, and freeing the object
+    // whose handler is on the stack would pull the floor out from under it.
+    void retire(std::uint64_t id) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end()) {
+            return;
+        }
+        auto owned = std::move(iterator->second);
+        connections_.erase(iterator);
+        live_connections_.fetch_sub(1, std::memory_order_relaxed);
+        owned->close();
+        retired_.push_back(std::move(owned));
+    }
+
+    // Destroys the connections retirement set aside. Only from a point that no connection
+    // callback can be running: the timer tick, an accept, or stop().
+    void reap_retired() { retired_.clear(); }
+
     void reap_closed() {
         for (auto iterator = connections_.begin(); iterator != connections_.end();) {
             if (!iterator->second->closed()) {
@@ -820,6 +855,9 @@ private:
     std::uint16_t port_ = 0;
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, std::unique_ptr<HttpConnection>> connections_;
+    // Connections taken out of the map whose destructor still has to wait for the callback
+    // that retired them to return.
+    std::vector<std::unique_ptr<HttpConnection>> retired_;
     // Mirrors connections_.size() for readers outside the reactor thread.
     std::atomic<std::size_t> live_connections_{0};
     // One entry per path, one handler per method token on that path. Two levels rather than

@@ -1019,6 +1019,150 @@ TEST_F(HttpHandlerFailureTest, KeepsTheInFlightCountBalancedForEveryAnswer) {
     EXPECT_EQ(server_.active_requests(), 0U);
 }
 
+// A connection leaves the server's live set the moment it ends, not the next time an accept
+// happens to run: connection_count() is what drain(), the admin plane and these tests read,
+// and a peer that already saw EOF must not still be in it.
+bool wait_for_connections(HttpServer& server, std::size_t expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    for (;;) {
+        if (server.connection_count() == expected) {
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+HttpServer::Options short_idle_options() {
+    HttpServer::Options options;
+    options.keep_alive_idle_timeout_ms = 150;
+    return options;
+}
+
+class HttpConnectionRetireTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        register_alpha_route(server_);
+        ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.stop();
+    }
+
+    ~HttpConnectionRetireTest() override = default;
+
+    Expected<FdGuard> connect() { return tinyrpc::connect_tcp("127.0.0.1", server_.port(), 1000); }
+
+    DefaultReactor reactor_;
+    HttpServer server_{reactor_};
+    std::thread loop_;
+};
+
+class ShortIdleRetireTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        register_alpha_route(server_);
+        ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.stop();
+    }
+
+    ~ShortIdleRetireTest() override = default;
+
+    Expected<FdGuard> connect() { return tinyrpc::connect_tcp("127.0.0.1", server_.port(), 1000); }
+
+    DefaultReactor reactor_;
+    HttpServer server_{reactor_, short_idle_options()};
+    std::thread loop_;
+};
+
+// No second connection is opened on purpose: reaping that waits for the next accept is the
+// behaviour being fixed, and a helper connection would hide it.
+TEST_F(HttpConnectionRetireTest, DropsTheCountWhenThePeerHangsUp) {
+    auto socket = connect();
+    ASSERT_TRUE(socket.has_value());
+    ReplyReader reader(socket->get());
+
+    ASSERT_TRUE(write_all(socket->get(),
+                          "GET /alpha HTTP/1.1\r\nConnection: close\r\nHost: localhost\r\n\r\n"));
+    EXPECT_EQ(reader.read(2000).status, 200);
+    EXPECT_TRUE(wait_eof(socket->get(), 2000));
+
+    EXPECT_TRUE(wait_for_connections(server_, 0));
+}
+
+TEST_F(HttpConnectionRetireTest, CountsOnlyConnectionsThatAreOpen) {
+    auto first = connect();
+    auto second = connect();
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(wait_for_connections(server_, 2));
+
+    ReplyReader first_reader(first->get());
+    ASSERT_TRUE(write_all(first->get(),
+                          "GET /alpha HTTP/1.1\r\nConnection: close\r\nHost: localhost\r\n\r\n"));
+    EXPECT_EQ(first_reader.read(2000).status, 200);
+    EXPECT_TRUE(wait_eof(first->get(), 2000));
+    EXPECT_TRUE(wait_for_connections(server_, 1));
+
+    ReplyReader second_reader(second->get());
+    ASSERT_TRUE(write_all(second->get(), "GET /alpha HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    const HttpReply reply = second_reader.read(2000);
+    EXPECT_EQ(reply.status, 200);
+    EXPECT_TRUE(reply.keep_alive);
+}
+
+// The idle timer is the only thing that can end this connection, and it has to leave the
+// live set exactly once: a double unregister would deregister whatever reused the number.
+TEST_F(ShortIdleRetireTest, ClosesOnceWhenTheIdleTimerFires) {
+    auto socket = connect();
+    ASSERT_TRUE(socket.has_value());
+    ASSERT_TRUE(wait_for_connections(server_, 1));
+
+    EXPECT_TRUE(wait_eof(socket->get(), 2000));
+    EXPECT_TRUE(wait_for_connections(server_, 0));
+
+    auto next = connect();
+    ASSERT_TRUE(next.has_value());
+    ReplyReader reader(next->get());
+    ASSERT_TRUE(write_all(next->get(), "GET /alpha HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    EXPECT_EQ(reader.read(2000).status, 200);
+}
+
+// Descriptors are reused by the kernel as soon as they close, so a retirement that keeps
+// addressing one by number eventually addresses somebody else's socket. Connecting in a
+// loop makes the reuse happen for real instead of leaving it as a theory.
+TEST_F(HttpConnectionRetireTest, SurvivesAReusedDescriptorAfterManyRetirements) {
+    for (int round = 0; round < 32; ++round) {
+        auto socket = connect();
+        ASSERT_TRUE(socket.has_value()) << "round " << round;
+        ReplyReader reader(socket->get());
+        ASSERT_TRUE(write_all(
+            socket->get(), "GET /alpha HTTP/1.1\r\nConnection: close\r\nHost: localhost\r\n\r\n"))
+            << "round " << round;
+        ASSERT_EQ(reader.read(2000).status, 200) << "round " << round;
+        ASSERT_TRUE(wait_eof(socket->get(), 2000)) << "round " << round;
+        ASSERT_TRUE(wait_for_connections(server_, 0)) << "round " << round;
+    }
+}
+
 class SilentServer {
 public:
     explicit SilentServer(std::chrono::milliseconds hold) : hold_(hold) {
