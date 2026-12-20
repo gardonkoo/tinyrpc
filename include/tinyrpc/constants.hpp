@@ -587,6 +587,17 @@ inline constexpr double PEER_LIMIT_RATE_PER_SECOND = 200.0;
 inline constexpr double PEER_LIMIT_BURST = 400.0;
 inline constexpr std::size_t PEER_LIMIT_MAX_IN_FLIGHT_PER_CONNECTION = 64;
 
+// The edge policy a server installs on its accept and read paths. The connection quota is per
+// aggregated peer because the global cap answers a different question: that one bounds the
+// process, this one bounds one caller. The table is bounded for the same reason the peer
+// limiter's is -- its key is chosen by the peer.
+inline constexpr std::size_t EDGE_MAX_KEYS = 4096;
+inline constexpr std::size_t EDGE_MAX_CONNECTIONS_PER_PEER = 256;
+// Long enough for a client on a slow link to look different from one that has started a
+// request and walked away, short enough that the walked-away socket does not keep its quota
+// for a minute.
+inline constexpr std::uint32_t EDGE_READ_PROGRESS_GRACE_MS = 10000;
+
 // One bucket per caller identity. The identity is whatever the auth link resolved, so the
 // map is bounded for the same reason the peer map is: the key comes from the caller. The
 // rate sits below the per peer rate on purpose -- a peer is a network, an identity is one

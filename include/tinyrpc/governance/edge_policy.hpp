@@ -1,0 +1,342 @@
+#ifndef TINYRPC_GOVERNANCE_EDGE_POLICY_HPP
+#define TINYRPC_GOVERNANCE_EDGE_POLICY_HPP
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <tuple>
+
+#include "tinyrpc/constants.hpp"
+#include "tinyrpc/governance/peer_limiter.hpp"
+#include "tinyrpc/governance/rate_limiter.hpp"
+
+namespace tinyrpc::governance {
+
+// Milliseconds on the monotonic clock. The server paths need the same clock the token
+// buckets already use, and they must not reach into the RPC layer for it: wall clock steps
+// would hand a peer a fresh burst every time the machine's clock is corrected.
+inline std::uint64_t edge_now_ms() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+struct EdgePolicyOptions {
+    // Open connections one aggregated peer may hold. 0 disables the quota, which leaves the
+    // server's global cap as the only bound -- that cap bounds the process, this bounds one
+    // caller, and a caller is a block of addresses rather than a socket.
+    std::size_t max_connections_per_peer = EDGE_MAX_CONNECTIONS_PER_PEER;
+    // New connections one peer may open per second. 0 disables the accept rate: it is off by
+    // default because the right value depends on how a deployment's clients reconnect, and a
+    // guessed rate either does nothing or locks out a client that is merely restarting.
+    double accept_rate_per_second = 0.0;
+    // How many new connections may arrive at once. 0 means one second's worth of the rate.
+    double accept_burst = 0.0;
+    // Requests one connection may start per second. 0 disables the quota: the per-connection
+    // input cap already bounds memory, and this bounds how often a client may ask.
+    double requests_per_second = 0.0;
+    // How many requests may arrive at once. 0 means one second's worth of the rate.
+    double request_burst = 0.0;
+    // Read progress: after its first byte a connection must average this many bytes per
+    // second over `read_progress_grace_ms`. 0 disables the budget, which is the default
+    // because a legitimate client may sit on a slow link and still be worth serving.
+    std::uint32_t min_read_rate_bytes_per_second = 0;
+    std::uint32_t read_progress_grace_ms = EDGE_READ_PROGRESS_GRACE_MS;
+    // Bounded table. The key is chosen by the peer, so the map is bounded for the same reason
+    // the peer limiter's is: an unbounded map keyed by something a peer picks is how a limiter
+    // becomes the leak it was meant to prevent.
+    std::size_t max_keys = EDGE_MAX_KEYS;
+};
+
+// One policy for every accept-and-read path, so HTTP/1, HTTP/2 and the native RPC listener do
+// not grow three divergent answers to "is this caller too loud".
+//
+// It answers three questions the global connection cap cannot:
+//   * connections: how many sockets one aggregated peer (a /24 or a /64, see peer_key) holds;
+//   * requests: how fast one connection asks;
+//   * progress: whether a connection that has started a request keeps sending it.
+//
+// The accounting is deliberately per connection id rather than per socket: the caller owns
+// the id, and a released id must not be able to keep quota. Every method is safe to call from
+// several reactors; the critical sections are map lookups and a few arithmetic operations.
+class EdgePolicy {
+public:
+    explicit EdgePolicy(EdgePolicyOptions options = EdgePolicyOptions{})
+        : options_(normalize(options)) {}
+
+    EdgePolicy(const EdgePolicy&) = delete;
+    EdgePolicy& operator=(const EdgePolicy&) = delete;
+
+    // True when the peer may hold one more open connection.
+    //
+    // Idempotent per id: a connection admitted twice is charged once, so a caller that
+    // re-checks on its way through cannot eat its own quota. An empty peer or an id of 0 is
+    // not counted -- there is nothing to charge, and inventing a key would merge every
+    // uncounted caller into one bucket.
+    bool admit_connection(std::string_view peer, std::uint64_t connection_id,
+                          std::uint64_t now_ms) {
+        if (connection_id == 0) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (connections_.find(connection_id) != connections_.end()) {
+            return true;
+        }
+        const std::string key = peer_key(peer);
+        if (key.empty()) {
+            return true;
+        }
+        PeerState& state = peer_state_locked(key, now_ms);
+        if (options_.max_connections_per_peer != 0 &&
+            state.open >= options_.max_connections_per_peer) {
+            ++rejected_connections_;
+            return false;
+        }
+        if (options_.accept_rate_per_second > 0.0 && !state.accepts.try_acquire(now_ms)) {
+            ++rejected_connections_;
+            return false;
+        }
+        ++state.open;
+        connections_.emplace(std::piecewise_construct, std::forward_as_tuple(connection_id),
+                             std::forward_as_tuple(key, options_));
+        ++open_connections_;
+        return true;
+    }
+
+    // Gives back what admit_connection() charged. Called once per admitted connection, on
+    // every path that ends it: a release that is skipped leaves the peer's quota ratcheting
+    // shut and a second release of the same id is a no-op rather than a negative count.
+    void release_connection(std::uint64_t connection_id) {
+        if (connection_id == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto iterator = connections_.find(connection_id);
+        if (iterator == connections_.end()) {
+            return;
+        }
+        const auto peer = peers_.find(iterator->second.key);
+        if (peer != peers_.end() && peer->second.open > 0) {
+            --peer->second.open;
+        }
+        connections_.erase(iterator);
+        --open_connections_;
+    }
+
+    // True when the connection may start one more request. A connection the policy never
+    // admitted is not charged: an in-process dispatch has no socket to protect.
+    bool admit_request(std::uint64_t connection_id, std::uint64_t now_ms) {
+        if (connection_id == 0) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (options_.requests_per_second <= 0.0) {
+            return true;
+        }
+        const auto iterator = connections_.find(connection_id);
+        if (iterator == connections_.end()) {
+            return true;
+        }
+        if (!iterator->second.requests.try_acquire(now_ms)) {
+            ++rejected_requests_;
+            return false;
+        }
+        return true;
+    }
+
+    // Records bytes the connection has received. The first call starts the progress window;
+    // the count is cumulative because the question is the average, not the last read.
+    void note_read_progress(std::uint64_t connection_id, std::uint64_t bytes,
+                            std::uint64_t now_ms) {
+        if (connection_id == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto iterator = connections_.find(connection_id);
+        if (iterator == connections_.end()) {
+            return;
+        }
+        if (iterator->second.first_read_ms == 0) {
+            // The window starts at 1 rather than 0 so "no byte yet" and "first byte at the
+            // clock's origin" cannot be confused for one another.
+            iterator->second.first_read_ms = now_ms == 0 ? 1 : now_ms;
+        }
+        iterator->second.bytes_read += bytes;
+    }
+
+    // True when the connection has had its grace period and is still slower than the budget.
+    //
+    // The verdict is latched: once a connection is judged slow it stays slow, so a caller that
+    // asks twice closes it once and a late burst of bytes does not buy it another window.
+    bool read_progress_violated(std::uint64_t connection_id, std::uint64_t now_ms) {
+        if (connection_id == 0) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (options_.min_read_rate_bytes_per_second == 0) {
+            return false;
+        }
+        const auto iterator = connections_.find(connection_id);
+        if (iterator == connections_.end()) {
+            return false;
+        }
+        ConnectionState& state = iterator->second;
+        if (state.slow) {
+            return true;
+        }
+        if (state.first_read_ms == 0 || now_ms <= state.first_read_ms) {
+            return false;
+        }
+        const std::uint64_t elapsed_ms = now_ms - state.first_read_ms;
+        if (elapsed_ms < options_.read_progress_grace_ms) {
+            return false;
+        }
+        const double rate =
+            static_cast<double>(state.bytes_read) * 1000.0 / static_cast<double>(elapsed_ms);
+        if (rate >= static_cast<double>(options_.min_read_rate_bytes_per_second)) {
+            return false;
+        }
+        state.slow = true;
+        ++slow_clients_closed_;
+        return true;
+    }
+
+    // Adopted from the admin plane when an operator changes a limit at runtime. The buckets
+    // keep their tokens, so a change of limit is a change of limit rather than a fresh burst
+    // for everybody; the next refill clamps to the new ceiling.
+    void update(EdgePolicyOptions options) {
+        EdgePolicyOptions next = normalize(options);
+        std::lock_guard<std::mutex> lock(mutex_);
+        options_ = next;
+        for (auto& entry : peers_) {
+            entry.second.accepts.set_rate_per_second(next.accept_rate_per_second);
+            entry.second.accepts.set_burst_capacity(next.accept_burst);
+        }
+        for (auto& entry : connections_) {
+            entry.second.requests.set_rate_per_second(next.requests_per_second);
+            entry.second.requests.set_burst_capacity(next.request_burst);
+        }
+    }
+
+    std::uint64_t rejected_connections() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return rejected_connections_;
+    }
+
+    std::uint64_t rejected_requests() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return rejected_requests_;
+    }
+
+    std::uint64_t slow_clients_closed() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return slow_clients_closed_;
+    }
+
+    std::size_t open_connections() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return open_connections_;
+    }
+
+    std::size_t tracked_peers() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return peers_.size();
+    }
+
+    const EdgePolicyOptions& options() const noexcept { return options_; }
+
+private:
+    struct PeerState {
+        explicit PeerState(const EdgePolicyOptions& options)
+            : accepts(options.accept_rate_per_second, options.accept_burst) {}
+
+        std::size_t open = 0;
+        std::uint64_t last_used_ms = 0;
+        TokenBucketRateLimiter accepts;
+    };
+
+    struct ConnectionState {
+        ConnectionState(std::string peer_key_value, const EdgePolicyOptions& options)
+            : key(std::move(peer_key_value)),
+              requests(options.requests_per_second, options.request_burst) {}
+
+        std::string key;
+        TokenBucketRateLimiter requests;
+        std::uint64_t bytes_read = 0;
+        std::uint64_t first_read_ms = 0;
+        bool slow = false;
+    };
+
+    static EdgePolicyOptions normalize(EdgePolicyOptions options) {
+        if (options.max_keys == 0) {
+            options.max_keys = 1;
+        }
+        if (options.accept_rate_per_second < 0.0) {
+            options.accept_rate_per_second = 0.0;
+        }
+        if (options.requests_per_second < 0.0) {
+            options.requests_per_second = 0.0;
+        }
+        if (options.accept_rate_per_second > 0.0 && options.accept_burst <= 0.0) {
+            options.accept_burst = options.accept_rate_per_second;
+        }
+        if (options.requests_per_second > 0.0 && options.request_burst <= 0.0) {
+            options.request_burst = options.requests_per_second;
+        }
+        if (options.min_read_rate_bytes_per_second != 0 && options.read_progress_grace_ms == 0) {
+            options.read_progress_grace_ms = 1;
+        }
+        return options;
+    }
+
+    PeerState& peer_state_locked(const std::string& key, std::uint64_t now_ms) {
+        auto iterator = peers_.find(key);
+        if (iterator == peers_.end()) {
+            if (peers_.size() >= options_.max_keys) {
+                evict_lru_locked();
+            }
+            iterator = peers_
+                           .emplace(std::piecewise_construct, std::forward_as_tuple(key),
+                                    std::forward_as_tuple(options_))
+                           .first;
+        }
+        iterator->second.last_used_ms = now_ms;
+        return iterator->second;
+    }
+
+    // Drops the least recently seen peer that holds no open connection. A peer with sockets
+    // still open is not evictable: forgetting its count would let a caller that is over quota
+    // buy itself back by making the table wrap around.
+    void evict_lru_locked() {
+        auto oldest = peers_.end();
+        for (auto iterator = peers_.begin(); iterator != peers_.end(); ++iterator) {
+            if (iterator->second.open != 0) {
+                continue;
+            }
+            if (oldest == peers_.end() ||
+                iterator->second.last_used_ms < oldest->second.last_used_ms) {
+                oldest = iterator;
+            }
+        }
+        if (oldest != peers_.end()) {
+            peers_.erase(oldest);
+        }
+    }
+
+    mutable std::mutex mutex_;
+    EdgePolicyOptions options_;
+    std::map<std::string, PeerState> peers_;
+    std::map<std::uint64_t, ConnectionState> connections_;
+    std::uint64_t rejected_connections_ = 0;
+    std::uint64_t rejected_requests_ = 0;
+    std::uint64_t slow_clients_closed_ = 0;
+    std::size_t open_connections_ = 0;
+};
+
+}  // namespace tinyrpc::governance
+
+#endif  // TINYRPC_GOVERNANCE_EDGE_POLICY_HPP

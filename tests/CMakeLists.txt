@@ -103,6 +103,7 @@ add_executable(tinyrpc_tests
     authorization_test.cpp
     audit_log_test.cpp
     audit_admin_test.cpp
+    edge_policy_test.cpp
     peer_limiter_test.cpp
     identity_limiter_test.cpp
     scheduling_test.cpp
