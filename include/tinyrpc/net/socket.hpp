@@ -46,7 +46,8 @@ inline constexpr int SEND_NO_SIGNAL_FLAGS = 0;
 inline Expected<void> set_nonblocking(NativeSocket fd) {
 #if defined(TINYRPC_IO_WINSOCK)
     ::tinyrpc::net::internal::WinsockUlong mode = 1;
-    if (::ioctlsocket(fd, FIONBIO, &mode) == ::tinyrpc::net::internal::NATIVE_SOCKET_ERROR) {
+    if (::ioctlsocket(fd, ::tinyrpc::net::internal::WINSOCK_FIONBIO, &mode) ==
+        ::tinyrpc::net::internal::NATIVE_SOCKET_ERROR) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
     return make_ok();
