@@ -71,6 +71,20 @@ public:
     EdgePolicy(const EdgePolicy&) = delete;
     EdgePolicy& operator=(const EdgePolicy&) = delete;
 
+    // Master switch, so an operator can stop the refusals without rebuilding the object and
+    // without dropping the connections already counted. While it is off nothing is admitted
+    // or charged and nothing is judged slow; a release still gives back whatever an earlier
+    // admit took, because a connection admitted before the switch must not keep quota forever.
+    void set_enabled(bool enabled) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        enabled_ = enabled;
+    }
+
+    bool enabled() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return enabled_;
+    }
+
     // True when the peer may hold one more open connection.
     //
     // Idempotent per id: a connection admitted twice is charged once, so a caller that
@@ -83,6 +97,9 @@ public:
             return true;
         }
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!enabled_) {
+            return true;
+        }
         if (connections_.find(connection_id) != connections_.end()) {
             return true;
         }
@@ -134,6 +151,9 @@ public:
             return true;
         }
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!enabled_) {
+            return true;
+        }
         if (options_.requests_per_second <= 0.0) {
             return true;
         }
@@ -156,6 +176,9 @@ public:
             return;
         }
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!enabled_) {
+            return;
+        }
         const auto iterator = connections_.find(connection_id);
         if (iterator == connections_.end()) {
             return;
@@ -177,7 +200,7 @@ public:
             return false;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        if (options_.min_read_rate_bytes_per_second == 0) {
+        if (!enabled_ || options_.min_read_rate_bytes_per_second == 0) {
             return false;
         }
         const auto iterator = connections_.find(connection_id);
@@ -329,6 +352,9 @@ private:
 
     mutable std::mutex mutex_;
     EdgePolicyOptions options_;
+    // On by default: a policy is created to be enforced, and the deployment that does not want
+    // one simply never installs it.
+    bool enabled_ = true;
     std::map<std::string, PeerState> peers_;
     std::map<std::uint64_t, ConnectionState> connections_;
     std::uint64_t rejected_connections_ = 0;

@@ -86,6 +86,7 @@ add_executable(tinyrpc_tests
     http_client_test.cpp
     http_server_route_test.cpp
     http_bodyless_test.cpp
+    http_edge_policy_test.cpp
     admin_server_config_test.cpp
     admin_server_lifecycle_test.cpp
     admin_identity_test.cpp

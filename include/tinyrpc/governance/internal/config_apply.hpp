@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "tinyrpc/governance/circuit_breaker.hpp"
+#include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/governance/identity_limiter.hpp"
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/log/logger.hpp"
@@ -228,6 +229,64 @@ inline void attach_identity_limiter(ConfigApplier& applier,
         TINYRPC_LOG_INFO("config version %llu: identity table holds at most %lld keys",
                          static_cast<unsigned long long>(version), static_cast<long long>(parsed));
     });
+}
+
+// Wires the edge policy's three live knobs. Everything goes through the policy's own
+// `update`, so a running deployment keeps its buckets and its open connections: raising the
+// per peer quota admits the next connection instead of re-counting the ones already open,
+// and switching the policy off stops the refusals without dropping anybody mid-request.
+//
+// The read progress keys are deliberately absent: they are wired where the read budget is
+// enforced, so this stays the list of knobs something in this build actually adopts.
+inline void attach_edge_policy(ConfigApplier& applier, std::shared_ptr<EdgePolicy> policy,
+                               std::string prefix = "edge_policy.") {
+    if (policy == nullptr) {
+        return;
+    }
+    applier.on(prefix + "enabled", [policy](std::uint64_t version, std::string_view value) {
+        const std::string text = parse_config_text(value);
+        if (text != "true" && text != "false") {
+            TINYRPC_LOG_ERROR("config version %llu: edge policy enabled '%s' is not a boolean",
+                              static_cast<unsigned long long>(version), std::string(value).c_str());
+            return;
+        }
+        const bool enabled = text == "true";
+        policy->set_enabled(enabled);
+        TINYRPC_LOG_INFO("config version %llu: edge policy is now %s",
+                         static_cast<unsigned long long>(version), enabled ? "on" : "off");
+    });
+    applier.on(prefix + "max_connections_per_peer", [policy](std::uint64_t version,
+                                                             std::string_view value) {
+        std::int64_t parsed = 0;
+        if (!parse_config_int(value, parsed) || parsed < 0) {
+            TINYRPC_LOG_ERROR(
+                "config version %llu: max_connections_per_peer '%s' is not a "
+                "non-negative integer",
+                static_cast<unsigned long long>(version), std::string(value).c_str());
+            return;
+        }
+        EdgePolicyOptions options = policy->options();
+        options.max_connections_per_peer = static_cast<std::size_t>(parsed);
+        policy->update(options);
+        TINYRPC_LOG_INFO("config version %llu: edge per peer connection quota is now %lld",
+                         static_cast<unsigned long long>(version), static_cast<long long>(parsed));
+    });
+    applier.on(prefix + "requests_per_second",
+               [policy](std::uint64_t version, std::string_view value) {
+                   double parsed = 0.0;
+                   if (!parse_config_double(value, parsed) || parsed < 0.0) {
+                       TINYRPC_LOG_ERROR(
+                           "config version %llu: requests_per_second '%s' is not a "
+                           "non-negative number",
+                           static_cast<unsigned long long>(version), std::string(value).c_str());
+                       return;
+                   }
+                   EdgePolicyOptions options = policy->options();
+                   options.requests_per_second = parsed;
+                   policy->update(options);
+                   TINYRPC_LOG_INFO("config version %llu: edge request quota is now %.3f/s",
+                                    static_cast<unsigned long long>(version), parsed);
+               });
 }
 
 }  // namespace internal
