@@ -76,6 +76,12 @@ BENCH_FLAGS = (
     "--benchmark_report_aggregates_only=true",
 )
 
+# Every binary here finishes in tens of seconds, so a measurement still running after this long
+# is wedged and waiting longer says nothing about the code. Naming the binary that overran is
+# the point: without a ceiling a stall reaches CI as a job that goes quiet until the runner is
+# taken away, which reads as an infrastructure failure and hides the case that hung.
+BENCH_TIMEOUT_SECONDS = 300
+
 # google-benchmark picks a time unit per benchmark and scales the value into it, so the same
 # benchmark reports 0.9 in one run and 900 in the next when it lands on either side of a
 # boundary. Nothing is comparable until that unit is applied, which is why the report carries
@@ -138,9 +144,21 @@ def binary_directory(tree: str) -> str | None:
 
 
 def measure_binary(path: str) -> dict[str, dict[str, float]]:
-    completed = subprocess.run(
-        [path, *BENCH_FLAGS], capture_output=True, text=True, check=False
-    )
+    try:
+        completed = subprocess.run(
+            [path, *BENCH_FLAGS],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=BENCH_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            f"bench_gate: {os.path.basename(path)} ran longer than "
+            f"{BENCH_TIMEOUT_SECONDS}s and was stopped",
+            file=sys.stderr,
+        )
+        return {}
     if completed.returncode != 0:
         print(f"bench_gate: {path} exited {completed.returncode}", file=sys.stderr)
         print(completed.stdout[-4000:], file=sys.stderr)
@@ -183,6 +201,9 @@ def command_run(args: argparse.Namespace) -> int:
     report: dict[str, dict[str, float]] = {}
     for binary in BENCH_BINARIES:
         path = os.path.join(directory, binary)
+        # Flushed as it goes: the table below only appears once every binary has been measured,
+        # and a job log that shows which one it is on is what makes a stall readable.
+        print(f"bench_gate: measuring {binary}", flush=True)
         measured = measure_binary(path)
         if not measured:
             return fail(f"{binary} produced no measurements")
