@@ -14,6 +14,10 @@
 
 namespace tinyrpc::rpc {
 
+// The slot the built-in peer shed fills. The server refuses to wire its own limiter into a
+// chain that already carries this name, so a hand-wired one and the default cannot both run.
+inline constexpr char PEER_LIMIT_LINK_NAME[] = "governance.peer_limit";
+
 // Milliseconds on the monotonic clock, which is what a token bucket needs: wall clock
 // steps would hand a peer a fresh burst every time NTP corrects the machine.
 inline std::uint64_t peer_now_ms() {
@@ -28,9 +32,9 @@ inline std::uint64_t peer_now_ms() {
 // Placed after auth and authorisation so a shed peer is one that has already been
 // identified -- an unauthenticated flood is refused more cheaply by those links, and this
 // one is for the caller that is who it says it is and is still too loud.
-inline Interceptor make_peer_limit_interceptor(
+inline InterceptorLink make_peer_limit_interceptor(
     std::shared_ptr<governance::PeerRateLimiter> limiter) {
-    return
+    Interceptor link =
         [limiter = std::move(limiter)](CallContext& context, const Next& next) -> Expected<Buffer> {
             if (!limiter->allow_peer(context.peer, peer_now_ms())) {
                 return ErrorCode::RESOURCE_EXHAUSTED;
@@ -63,6 +67,8 @@ inline Interceptor make_peer_limit_interceptor(
             }
             return next();
         };
+    // Admission only: this link refuses or passes the call on, and never touches the reply.
+    return InterceptorLink{PEER_LIMIT_LINK_NAME, std::move(link), false};
 }
 
 }  // namespace tinyrpc::rpc

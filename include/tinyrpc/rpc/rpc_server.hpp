@@ -16,9 +16,13 @@
 #include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/governance/identity_limiter.hpp"
+#include "tinyrpc/governance/peer_limiter.hpp"
 #include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
+#include "tinyrpc/rpc/identity_limit.hpp"
+#include "tinyrpc/rpc/peer_limit.hpp"
 #include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -187,6 +191,24 @@ public:
         // Policy links that see every routed request before it reaches a handler.
         InterceptorChain interceptors;
 
+        // Whether the server owns the per peer shed. On by default: it exists for the peer
+        // that has stopped behaving, and a server that ships without it is the one that finds
+        // out under load. The link is appended after the caller's own links, so an auth link
+        // added first still refuses before this one spends a bucket token.
+        bool use_peer_limit = true;
+        governance::PeerLimitOptions peer_limit{};
+
+        // Per identity shedding. Off by default, because it only means something once an auth
+        // link resolves an identity: a call without one is charged against its peer bucket at
+        // this limiter's tighter rate, so switching it on without auth is the same knob as
+        // halving the peer budget under another name.
+        bool use_identity_limit = false;
+        governance::IdentityLimitOptions identity_limit{};
+
+        // Either of the two above whose slot the caller already filled in `interceptors` is
+        // refused by start(): two limiters in one chain each see half the traffic and shed at
+        // twice the intended rate, which is not a configuration any deployment means.
+        
         // Payload compression, null when this server sends and accepts plain
         // payloads only.
         std::shared_ptr<const codec::Compressor> compressor;

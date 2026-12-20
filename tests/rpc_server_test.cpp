@@ -2824,6 +2824,10 @@ TEST(RpcServerInterceptorTest, PeerLimitHoldsConnectionSlotUntilCallFinishes) {
 
     RpcServer::Options options;
     options.worker_count = 2;
+    // This case wires its own limiter to watch the connection slot, so the server must not
+    // add a second one: two buckets over one stream would each see half the calls and this
+    // assertion about the in-flight cap would be measuring the wrong limiter.
+    options.use_peer_limit = false;
     options.interceptors.add(tinyrpc::rpc::make_peer_limit_interceptor(limiter));
     RpcServer server(reactor, std::move(options));
     ASSERT_TRUE(server

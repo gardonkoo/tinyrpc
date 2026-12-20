@@ -440,6 +440,9 @@ public:
     // External reactor mode with an async handler pool.
     explicit RpcServerCore(Reactor& reactor, Options options) : options_(std::move(options)) {
         interceptors_ = options_.interceptors;
+        if (!wire_resource_limits()) {
+            return;
+        }
         Endpoint endpoint;
         endpoint.reactor = &reactor;
         endpoint.counters = std::make_unique<EndpointCounters>();
@@ -470,6 +473,9 @@ public:
     explicit RpcServerCore(std::size_t reactor_count, Options options)
         : options_(std::move(options)), owns_reactors_(true) {
         interceptors_ = options_.interceptors;
+        if (!wire_resource_limits()) {
+            return;
+        }
         if (reactor_count == 0 || reactor_count > SERVER_MAX_ENDPOINT_COUNT) {
             failed_ = true;
             return;
@@ -659,7 +665,50 @@ public:
             });
     }
 
+    // Adds a server owned link to the chain unless the caller already filled that slot.
+    // Refusing rather than skipping is deliberate: silently keeping both limiters would run
+    // two buckets over one traffic stream, and silently dropping the caller's would change
+    // behaviour the caller asked for. Neither is a guess worth making at startup.
+    bool add_governed_link(InterceptorLink link) {
+        const std::string slot = link.name;
+        if (interceptors_.has(slot)) {
+            TINYRPC_LOG_ERROR(
+                "interceptor slot %s is already wired; remove that link or turn the built-in "
+                "one off in Options",
+                slot.c_str());
+            wire_error_ = ErrorCode::ALREADY_EXISTS;
+            return false;
+        }
+        interceptors_.add(std::move(link));
+        return true;
+    }
+
+    // Wires the limiters the standard options ask for. Called from both constructors right
+    // after the caller's chain is copied, and appends, so the caller's links stay outermost:
+    // an auth link that refuses first costs a peer no bucket token.
+    bool wire_resource_limits() {
+        if (options_.use_peer_limit) {
+            peer_limiter_ = std::make_shared<governance::PeerRateLimiter>(options_.peer_limit);
+            if (!add_governed_link(make_peer_limit_interceptor(peer_limiter_))) {
+                return false;
+            }
+        }
+        if (options_.use_identity_limit) {
+            identity_limiter_ =
+                std::make_shared<governance::IdentityRateLimiter>(options_.identity_limit);
+            if (!add_governed_link(make_identity_limit_interceptor(identity_limiter_))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     Expected<void> start(std::string_view ip, std::uint16_t port) {
+        // Checked before the failed_ flag so a misconfiguration is reported as itself rather
+        // than as a socket error the operator would go looking for in the wrong place.
+        if (wire_error_ != ErrorCode::OK) {
+            return wire_error_;
+        }
         if (failed_ || endpoints_.empty()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
@@ -2710,17 +2759,26 @@ private:
         const bool timed = metrics_.load(std::memory_order_acquire) != nullptr;
         const auto started = Clock::now();
 
-        // With no interceptor attached nobody can rewrite the payload, so an in-place
-        // handler can encode into the connection's scratch and the capacity survives to the
-        // next request. With a chain the buffer belongs to the chain: a link may replace
-        // what reaches the peer, and reusing a buffer a link has already swapped out is
-        // not something the server can promise.
+        // A chain of admission links cannot rewrite the payload, so an in-place handler still
+        // encodes into the connection's scratch and the capacity survives to the next request.
+        // The links run first, which is what keeps the server's own shed in force on this path
+        // too: the tail writes into the scratch and answers with an empty buffer, because here
+        // the reply is the scratch, not the value the chain returns.
         if (entry->in_place_handler != nullptr && entry->handler == nullptr &&
-            interceptors_.empty()) {
+            !interceptors_.rewrites_payload()) {
             Buffer& out = connection.reply_scratch();
             out.clear();
-            const Expected<void> encoded = except_guard(
-                [&]() { return (*entry->in_place_handler)(method_name, frame.payload, out); },
+            const Expected<Buffer> served = except_guard(
+                [&]() -> Expected<Buffer> {
+                    return interceptors_.invoke(call, [&]() -> Expected<Buffer> {
+                        const Expected<void> encoded =
+                            (*entry->in_place_handler)(method_name, frame.payload, out);
+                        if (!encoded) {
+                            return encoded.error();
+                        }
+                        return Buffer{};
+                    });
+                },
                 [&](const char* what) {
                     TINYRPC_LOG_ERROR("request id=%llu %.*s.%.*s threw: %s%s",
                                       frame.header.request_id,
@@ -2731,15 +2789,18 @@ private:
                 });
             const double handler_seconds =
                 timed ? std::chrono::duration<double>(Clock::now() - started).count() : 0.0;
-            if (!encoded) {
+            if (!served) {
                 note_failure(counters);
                 TINYRPC_LOG_WARN("request id=%llu %.*s.%.*s failed: %s%s", frame.header.request_id,
                                  static_cast<int>(service_name.size()), service_name.data(),
                                  static_cast<int>(method_name.size()), method_name.data(),
-                                 std::string(tinyrpc::to_string(encoded.error())).c_str(),
+                                 std::string(tinyrpc::to_string(served.error())).c_str(),
                                  codec::trace_log_fields(metadata).c_str());
+                // A handler that threw may have written part of a reply before it did, and the
+                // caller never sees that: the scratch must not carry it into the next request.
+                out.clear();
                 return send_reply(connection, endpoint, frame,
-                                  codec::to_rpc_status(encoded.error()), BufferView{}, true,
+                                  codec::to_rpc_status(served.error()), BufferView{}, true,
                                   handler_seconds, span);
             }
             TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served in place (%zu bytes)%s",
@@ -3200,6 +3261,9 @@ private:
     Options options_;
     bool owns_reactors_ = false;
     bool failed_ = false;
+    // Why the chain could not be wired, kept so start() can report the configuration mistake
+    // itself instead of a socket error. OK means the chain is exactly what Options asked for.
+    ErrorCode wire_error_ = ErrorCode::OK;
     std::uint16_t port_ = 0;
     // Shared listener of the reactor pool, registered on the first reactor.
     std::unique_ptr<tinyrpc::detail::AcceptHandler> acceptor_;
@@ -3256,6 +3320,11 @@ private:
     // Copied out of Options at construction: the chain is read on every request and
     // never mutated afterwards, so a request pays a vector walk and no lock.
     InterceptorChain interceptors_;
+    // Built here, not read from Options, so the buckets live exactly as long as the server
+    // that admits against them. Null when the corresponding option is off, which is also how
+    // a scrape tells "not wired" from "wired and idle".
+    std::shared_ptr<governance::PeerRateLimiter> peer_limiter_;
+    std::shared_ptr<governance::IdentityRateLimiter> identity_limiter_;
     // A stream ends on whichever worker ran it, and an operator may replace the sink at
     // runtime; a short mutex is enough for both and this is not a per message path.
     mutable std::mutex stream_audit_mutex_;
