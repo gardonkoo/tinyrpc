@@ -98,26 +98,65 @@ jobs:
           [ -n "${test_binary}" ] || { echo "::error::tinyrpc_tests.exe not found"; exit 1; }
           bash scripts/check_providers.sh "${test_binary}"
 
+  # Cygwin gets one toolchain and three backends. This job only fills the cached
+  # install root; the backend jobs below run in parallel and restore it, so the
+  # package download happens once per toolchain version instead of once per job.
+  windows-cygwin-env:
+    name: windows / cygwin (toolchain snapshot)
+    if: inputs.code
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cygwin-env
+        with:
+          mode: install
+
   windows-cygwin:
     name: windows / cygwin (poll reactor)
     if: inputs.code
+    needs: windows-cygwin-env
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cygwin-env
+        with:
+          mode: restore
       - uses: ./.github/actions/cygwin-build
         with:
           backend: poll
           build-dir: build/cygwin
           ccache-key: poll
 
-  windows-cygwin-iocp:
-    name: windows / cygwin (iocp backend)
-    if: inputs.code && inputs.tier == 'full'
+  windows-cygwin-winpoll:
+    name: windows / cygwin (winpoll reactor)
+    if: inputs.code
+    needs: windows-cygwin-env
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cygwin-env
+        with:
+          mode: restore
+      - uses: ./.github/actions/cygwin-build
+        with:
+          backend: winpoll
+          build-dir: build/cygwin-winpoll
+          ccache-key: winpoll
+
+  windows-cygwin-iocp:
+    name: windows / cygwin (iocp backend)
+    if: inputs.code
+    needs: windows-cygwin-env
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cygwin-env
+        with:
+          mode: restore
       - uses: ./.github/actions/cygwin-build
         with:
           backend: iocp

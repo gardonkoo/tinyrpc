@@ -28,11 +28,15 @@ them unconditionally. CI and build-system changes force the full tier.
 
 - `.github/workflows/ci-linux.yml` — Linux test matrices, macOS, FreeBSD, Solaris,
   Ubuntu 22.04 and CentOS Stream 9 containers, header-only build.
-- `.github/workflows/ci-windows.yml` — MSVC, MinGW UCRT64, and Cygwin poll/IOCP.
-  Cygwin uses `.github/actions/cygwin-build`, which builds the compiled core
-  (`TINYRPC_HEADER_ONLY=OFF`), restores/saves dependency and ccache entries per
-  backend, and runs `ctest --parallel`. The same job shape is ready for the winpoll
-  backend when #111 adds it.
+- `.github/workflows/ci-windows.yml` — MSVC, MinGW UCRT64, and the three Cygwin
+  backends (`poll`, `winpoll`, `iocp`). `windows-cygwin-env` installs Cygwin once into a
+  fixed root (`C:\cygwin64`) and publishes it as a cache entry keyed on the package list;
+  the three backend jobs restore that same root in parallel instead of installing again,
+  then run `.github/actions/cygwin-build`, which builds the compiled core
+  (`TINYRPC_HEADER_ONLY=OFF`), restores/saves dependency and ccache entries per backend,
+  and runs `ctest --parallel`. All three Cygwin checks are required on a pull request;
+  `iocp` is no longer full-tier only, because the shared root keeps the parallel wall
+  clock close to a single leg.
 - `.github/workflows/ci-quality.yml` — version, format, standalone headers, IWYU,
   clang-tidy, coverage (full tier), fuzz smoke/full, focused fault-injection cases.
 - `.github/workflows/ci-packaging.yml` — installed package, Conan, vcpkg, system
