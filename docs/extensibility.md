@@ -46,7 +46,7 @@ All SPIs in this document share these rules:
 | Area | Public contract | How it is supplied | Status |
 | --- | --- | --- | --- |
 | Transport | `tinyrpc::Transport` (`net/transport.hpp`) | `ConnectionManager::Options::transport_factory`, `RpcChannel::set_transport_factory`, HTTP/HTTP2/ProtocolMux server options | Shipped (`PlainTransport`, `TlsTransport`) |
-| I/O backend | `Reactor`, `IoDriver`, `EventHandler` (`net/reactor.hpp`, `net/io_driver.hpp`) | Build-time `TINYRPC_IO_BACKEND` (`auto`, `epoll`, `kqueue`, `poll`, `iocp`) | Shipped backends; compile-time seam, not a runtime plug-in |
+| I/O backend | `Reactor`, `IoDriver`, `EventHandler` (`net/reactor.hpp`, `net/io_driver.hpp`) | Build-time `TINYRPC_IO_BACKEND` (`auto`, `epoll`, `kqueue`, `poll`, `winpoll`, `iocp`) | Shipped backends; compile-time seam, not a runtime plug-in |
 | Compression | `codec::Compressor` (`codec/compression.hpp`), `compress::Provider` table (`compress/registry.hpp`) | Compile-time provider table plus runtime `CompressionOptions` | Shipped; compile-time extension |
 | Discovery | `registry::Registry` (`registry/registry.hpp`), `Resolver` and `AsyncResolver::LookupFn` (`net/resolver.hpp`, `net/async_resolver.hpp`) | `RpcClient::set_registry`, `DnsRegistry::open(..., ResolveFn)` | Shipped; custom `Registry` implementations |
 | Load balancing | `governance::LoadBalancer` and its strategies, `governance::BackendNode`, `governance::AttemptGuard` (`governance/load_balancer.hpp`) | `RpcClient::set_balancer` | Shipped; thread-safe to share, `pick()` runs under the table lock |
@@ -96,8 +96,10 @@ Reference implementations: `PlainTransport` and `tls::TlsTransport` (via
 `net/io_driver.hpp` (`IoDriver`, `IoStatus`, `IoResult`).
 
 The shipped backends are selected at build time with `TINYRPC_IO_BACKEND`:
-`auto` selects the platform default; explicit values are `epoll`, `kqueue`, `poll` and
-`iocp`. This is a compile-time integration seam for the framework's I/O state machines,
+`auto` selects the platform default; explicit values are `epoll`, `kqueue`, `poll`,
+`winpoll` and `iocp`. The first three are POSIX file-descriptor builds, the last two are
+Winsock builds; see `docs/cross_platform.md` for the ABI/event-model matrix. This is a
+compile-time integration seam for the framework's I/O state machines,
 not a runtime plug-in registry.
 
 Contract:

@@ -89,16 +89,36 @@ The Windows platform layer and the upper network seam are in place and covered b
   mapping (`socket_error.hpp`).
 - `IocpEventLoop` (completion port, timer queue, wake-up) and
   `IocpCompletionDriver` (`WSARecv` / `WSASend` / `AcceptEx` / `ConnectEx`).
-- The generic `EventLoop` facade selects IOCP on native Windows; Cygwin defaults
-  to the POSIX `poll` reactor and can opt into IOCP with `-DTINYRPC_IO_BACKEND=iocp`
-  (Cygwin's native Winsock headers and `ws2_32` are used for that backend).
+- The backend choice is two build-time decisions, not one: the socket ABI
+  (`TINYRPC_IO_POSIX` for file descriptors, `TINYRPC_IO_WINSOCK` for `SOCKET`
+  handles) and the event model (`TINYRPC_IO_IOCP` completions, or one readiness
+  reactor out of `TINYRPC_REACTOR_EPOLL`, `TINYRPC_REACTOR_KQUEUE`,
+  `TINYRPC_REACTOR_POLL`, `TINYRPC_REACTOR_WINPOLL`). CMake maps
+  `-DTINYRPC_IO_BACKEND=` onto both, so the socket layer never has to ask which
+  event model is running.
+
+  | `-DTINYRPC_IO_BACKEND=` | socket ABI | event model | platforms |
+  | --- | --- | --- | --- |
+  | `auto` | host default | host default | any supported platform |
+  | `epoll` | POSIX fds | `EpollReactor` | Linux |
+  | `kqueue` | POSIX fds | `KqueueReactor` | macOS, FreeBSD/NetBSD/OpenBSD/DragonFly |
+  | `poll` | POSIX fds | `PollReactor` | every POSIX platform, and the Cygwin default |
+  | `winpoll` | Winsock | `WinsockPollReactor` | native Windows, Cygwin |
+  | `iocp` | Winsock | `IocpReactor` / `IocpEventLoop` | native Windows, Cygwin |
+
+  Native Windows defaults to `iocp`. Cygwin defaults to `poll` and can opt into
+  `iocp` or `winpoll`; both use Cygwin's bundled w32api Winsock headers and link
+  `ws2_32`. One build exposes exactly one ABI - mixing file descriptors and Winsock
+  handles in a translation unit is a compile error, as is an ABI without a matching
+  event model.
 - `IoDriver` / `IoResult` / `IoStatus` (`net/io_driver.hpp`) give the network state
   machines a platform-neutral vocabulary for bytes moved, would-block, interruption,
   peer close, fatal errors, readiness registration, timers and posted tasks.
-- `NativeSocket` is `int` on POSIX and `SOCKET` on IOCP builds. `Reactor`,
+- `NativeSocket` is `int` on POSIX builds and `SOCKET` on Winsock builds (iocp and
+  winpoll alike). `Reactor`,
   `EventHandler`, `IoDriver` and `Transport` all use it, and the POSIX and Winsock
   implementations classify socket errors through the same helpers in `socket.hpp`.
-- `ReactorIoDriver` (`net/reactor_io_driver.hpp`) is the readiness implementation over
+- `ReactorIoDriver` (`net/internal/reactor_io_driver.hpp`) is the readiness implementation over
   a `Reactor` and owns platform error translation. `IoDriverHolder` keeps the existing
   `Reactor&` constructors working while callers pass an `IoDriver&`; when the reactor
   itself exposes an `IoDriver` through `Reactor::io_driver()`, it uses that driver
@@ -108,23 +128,29 @@ The Windows platform layer and the upper network seam are in place and covered b
   accept and posted tasks through the driver seam. `RpcServer` reaches the seam through
   its `ConnectionManager` and its owned `DefaultReactor` resolves to `IocpReactor` on
   native Windows.
-- `IocpIoDriver` (`net/iocp_io_driver.hpp`) implements `IoDriver` over
+- `IocpIoDriver` (`net/internal/iocp_io_driver.hpp`) implements `IoDriver` over
   `IocpEventLoop` and `IocpCompletionDriver`: `AcceptEx` prepares accepted sockets,
   `WSARecv` delivers read completions, `WSASend` drains a bounded driver-owned write
   queue, and timers run on the loop timer queue. `IocpReactor`
-  (`net/iocp_reactor.hpp`) exposes that completion path through the existing `Reactor`
+  (`net/internal/iocp_reactor.hpp`) exposes that completion path through the existing `Reactor`
   facade, so `RpcServer` and `ConnectionManager` run their server data path on IOCP
   completions instead of `WSAPoll` readiness.
 - `socket.hpp`, `PlainTransport` (including `WSASend` scatter writes), the TCP
   resolver, the HTTP/1 and HTTP/2 clients, and all accept loops use the shared
   `NativeSocket` helpers instead of POSIX headers or `errno` directly.
-- `WinsockPollReactor` (`net/winsock_poll_reactor.hpp`) remains available as an
-  explicit `WSAPoll` readiness reactor, but is no longer the native Windows
-  `DefaultReactor`; the default upper-layer runtime uses the IOCP completion driver.
+- `WinsockPollReactor` (`net/internal/winsock_poll_reactor.hpp`) is the `WSAPoll`
+  readiness model over Winsock, selectable with `-DTINYRPC_IO_BACKEND=winpoll`. It
+  keeps the same level-triggered edge latch as `PollReactor` and wakes a parked loop
+  through a loopback socket pair instead of `Wakeup`, which is POSIX-only. It is not
+  the native Windows default, and the reasons are properties of `WSAPoll`: it cannot
+  report a failed non-blocking connect, so `wait_socket_ready()` falls back to
+  `select()` on Winsock, and a readiness build has no driver-owned buffers, so the
+  TLS hook path that `IocpIoDriver` uses is unused there. Use `iocp` when completions
+  matter; use `winpoll` to keep one readiness-driven data path on every platform.
 - CI jobs build the compiled core archive and run the full `tinyrpc_tests` gtest suite
   together with `tinyrpc_platform_tests` and the end-to-end `tinyrpc_windows_smoke` RPC
-  roundtrip with MSVC, MinGW (UCRT64) and Cygwin (both the default poll backend and
-  the opt-in IOCP backend). The tests reach
+  roundtrip with MSVC, MinGW (UCRT64) and all three Cygwin backends (`poll`, `winpoll`,
+  `iocp`), which share one cached Cygwin installation. The tests reach
   sockets through `tests/test_socket_compat.hpp`, so the same suite runs on POSIX and
   Windows. All tinyrpc libraries remain static; the TLS provider ABI intentionally has no
   DLL export macros.
