@@ -41,6 +41,7 @@ public tinyrpc/idl/message_stream.hpp
 public tinyrpc/idl/parser.hpp
 public tinyrpc/idl/schema.hpp
 public tinyrpc/log/logger.hpp
+public tinyrpc/log/interval_log_gate.hpp
 public tinyrpc/memory/memory_pool.hpp
 public tinyrpc/metrics/exemplar.hpp
 public tinyrpc/metrics/otlp_pusher.hpp

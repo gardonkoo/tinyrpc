@@ -41,6 +41,7 @@
 #include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/idl/parser.hpp"
 #include "tinyrpc/idl/schema.hpp"
+#include "tinyrpc/log/interval_log_gate.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/memory/memory_pool.hpp"
 #include "tinyrpc/metrics/exemplar.hpp"
