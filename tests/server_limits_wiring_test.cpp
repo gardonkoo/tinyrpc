@@ -15,6 +15,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/identity_limiter.hpp"
 #include "tinyrpc/governance/peer_limiter.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/peer_limit.hpp"
@@ -77,6 +78,13 @@ public:
     }
 
     std::uint16_t port() const { return server_.port(); }
+
+    // Forwarded rather than exposing the server, so a case cannot reach past the fixture and
+    // tear the reactor down out of order.
+    void set_metrics(tinyrpc::metrics::Registry* registry) { server_.set_metrics(registry); }
+    void publish_metrics(tinyrpc::metrics::Registry& registry) const {
+        server_.publish_metrics(registry);
+    }
 
 private:
     DefaultReactor reactor_;
@@ -173,6 +181,60 @@ TEST(ServerLimitsWiringTest, TheIdentityLimitStaysOffUntilAsked) {
     const auto shed = call_once(asked.port(), "third");
     ASSERT_FALSE(shed.has_value());
     EXPECT_EQ(shed.error(), ErrorCode::OVERLOADED);
+}
+
+TEST(ServerLimitsWiringTest, AShedPeerShowsUpInTheScrape) {
+    // The refusal already reaches the caller as a status, but a status says "some capacity
+    // code refused this" and nothing about which. The shed counter is the answer to "was it
+    // the peer bucket, and was it the rate or the in-flight cap".
+    tinyrpc::metrics::Registry registry;
+    RpcServer::Options options;
+    options.peer_limit = tight_peer_bucket();
+    WiredServer server(std::move(options));
+    ASSERT_TRUE(server.listen());
+    server.set_metrics(&registry);
+
+    EXPECT_TRUE(call_once(server.port(), "first").has_value());
+    EXPECT_TRUE(call_once(server.port(), "second").has_value());
+    ASSERT_FALSE(call_once(server.port(), "third").has_value());
+
+    server.publish_metrics(registry);
+    const std::string rendered = registry.render();
+    EXPECT_NE(rendered.find("tinyrpc_rpc_peer_shed_total{reason=\"rate\"} 1"), std::string::npos)
+        << rendered;
+}
+
+TEST(ServerLimitsWiringTest, TheWiredGaugeTellsOffFromIdle) {
+    // A counter cannot answer this: a shed that is off and a shed that has not fired both
+    // report zero. Both links are reported either way, so the zero is a statement.
+    tinyrpc::metrics::Registry registry;
+    RpcServer::Options off;
+    off.use_peer_limit = false;
+    WiredServer quiet(std::move(off));
+    ASSERT_TRUE(quiet.listen());
+    quiet.set_metrics(&registry);
+    quiet.publish_metrics(registry);
+    const std::string quiet_scrape = registry.render();
+    EXPECT_NE(quiet_scrape.find("tinyrpc_rpc_governance_builtin_wired{link=\"governance.peer_"
+                                "limit\"} 0"),
+              std::string::npos)
+        << quiet_scrape;
+    // The identity link is off by default, so its zero is reported too rather than omitted.
+    EXPECT_NE(quiet_scrape.find("tinyrpc_rpc_governance_builtin_wired{link=\"governance.identity_"
+                                "limit\"} 0"),
+              std::string::npos)
+        << quiet_scrape;
+
+    tinyrpc::metrics::Registry wired_registry;
+    RpcServer::Options wired;
+    WiredServer shedder(std::move(wired));
+    ASSERT_TRUE(shedder.listen());
+    shedder.set_metrics(&wired_registry);
+    shedder.publish_metrics(wired_registry);
+    EXPECT_NE(wired_registry.render().find("tinyrpc_rpc_governance_builtin_wired{link=\"governance."
+                                           "peer_limit\"} 1"),
+              std::string::npos)
+        << wired_registry.render();
 }
 
 TEST(ServerLimitsWiringTest, AHandWiredPeerLimitAndTheDefaultWiringAreRefusedAtStart) {

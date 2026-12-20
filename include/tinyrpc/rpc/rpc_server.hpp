@@ -20,8 +20,8 @@
 #include "tinyrpc/governance/peer_limiter.hpp"
 #include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
-#include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/identity_limit.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/peer_limit.hpp"
 #include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/sampler.hpp"
@@ -208,7 +208,7 @@ public:
         // Either of the two above whose slot the caller already filled in `interceptors` is
         // refused by start(): two limiters in one chain each see half the traffic and shed at
         // twice the intended rate, which is not a configuration any deployment means.
-        
+
         // Payload compression, null when this server sends and accepts plain
         // payloads only.
         std::shared_ptr<const codec::Compressor> compressor;

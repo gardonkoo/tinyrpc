@@ -185,6 +185,36 @@ TEST_F(ConnectionPoolTest, SharedBudgetCapsChannelsAcrossPools) {
     EXPECT_EQ(budget->live_count(), 1U);
 }
 
+TEST_F(ConnectionPoolTest, RefusalsAreCountedOnlyWhenTheBudgetIsTheReason) {
+    // Two different caps can refuse a new channel, and an operator deciding whether to raise
+    // the budget or to look at one node needs them apart. The budget keeps its own count so
+    // that "refused_count() is zero" means the process wide cap was never the reason.
+    auto budget = std::make_shared<tinyrpc::rpc::ConnectionBudget>(1);
+    ConnectionPoolOptions tight;
+    tight.max_connections = 1;
+    ConnectionPool limited("127.0.0.1", server_.port(), tight);
+    ConnectionPool shared("127.0.0.1", server_.port());
+    ASSERT_TRUE(limited.set_budget(budget));
+    ASSERT_TRUE(shared.set_budget(budget));
+    EXPECT_EQ(budget->refused_count(), 0U);
+
+    {
+        auto first = limited.acquire(0);
+        ASSERT_TRUE(first.has_value());
+        // This pool is out of its own slots, which is not a budget refusal.
+        const auto node_full = limited.acquire(0);
+        ASSERT_FALSE(node_full.has_value());
+        EXPECT_EQ(node_full.error(), ErrorCode::RESOURCE_EXHAUSTED);
+        EXPECT_EQ(budget->refused_count(), 0U);
+
+        // This one had a free node slot and was stopped by the shared budget.
+        const auto process_full = shared.acquire(0);
+        ASSERT_FALSE(process_full.has_value());
+        EXPECT_EQ(process_full.error(), ErrorCode::RESOURCE_EXHAUSTED);
+        EXPECT_EQ(budget->refused_count(), 1U);
+    }
+}
+
 TEST_F(ConnectionPoolTest, BudgetCoversChannelsThatPredateIt) {
     auto budget = std::make_shared<tinyrpc::rpc::ConnectionBudget>(2);
     ConnectionPool pool("127.0.0.1", server_.port());

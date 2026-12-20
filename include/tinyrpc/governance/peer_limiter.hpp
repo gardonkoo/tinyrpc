@@ -10,8 +10,15 @@
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/governance/rate_limiter.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 
 namespace tinyrpc::governance {
+
+// Why a call was shed, as a label value rather than a number: an operator reading a scrape
+// should not have to learn that 0 means the block was too loud and 1 means one socket was
+// holding too much.
+inline constexpr char PEER_SHED_REASON_RATE[] = "rate";
+inline constexpr char PEER_SHED_REASON_IN_FLIGHT[] = "in_flight";
 
 // Turns a peer address into the key connections are counted under.
 //
@@ -193,6 +200,40 @@ public:
 
     const PeerLimitOptions& options() const noexcept { return options_; }
 
+    // Publishes the two shed totals. Same shape as the identity limiter: the counters here are
+    // absolute and the registry only takes deltas, so the last published values are kept and
+    // two scrapes in a row report the same total instead of doubling it.
+    //
+    // `reason` is what separates the two, and they answer different questions: rate is "this
+    // block is sending too much", in_flight is "this one socket is holding too many unanswered
+    // calls". An operator looking at a single number could not tell a noisy neighbour from a
+    // slow handler, which is the only reason the split is worth its cardinality.
+    void publish_metrics(metrics::Registry& registry) {
+        std::uint64_t peers = 0;
+        std::uint64_t connections = 0;
+        std::uint64_t peer_delta = 0;
+        std::uint64_t connection_delta = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            peers = rejected_peers_;
+            connections = rejected_connections_;
+            peer_delta = peers - published_peers_;
+            connection_delta = connections - published_connections_;
+            published_peers_ = peers;
+            published_connections_ = connections;
+        }
+        if (peer_delta != 0) {
+            (void)registry.add_counter("tinyrpc_rpc_peer_shed_total",
+                                       "Calls refused by the per peer shed",
+                                       {{"reason", PEER_SHED_REASON_RATE}}, peer_delta);
+        }
+        if (connection_delta != 0) {
+            (void)registry.add_counter("tinyrpc_rpc_peer_shed_total",
+                                       "Calls refused by the per peer shed",
+                                       {{"reason", PEER_SHED_REASON_IN_FLIGHT}}, connection_delta);
+        }
+    }
+
 private:
     struct Bucket {
         Bucket(double rate, double burst) : limiter(rate, burst) {}
@@ -228,6 +269,9 @@ private:
     std::map<std::uint64_t, std::size_t> in_flight_;
     std::uint64_t rejected_peers_ = 0;
     std::uint64_t rejected_connections_ = 0;
+    // Last values handed to a registry, so a scrape reports a delta and not a growing total.
+    std::uint64_t published_peers_ = 0;
+    std::uint64_t published_connections_ = 0;
 };
 
 }  // namespace tinyrpc::governance

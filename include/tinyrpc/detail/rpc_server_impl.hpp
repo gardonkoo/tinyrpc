@@ -665,6 +665,31 @@ public:
             });
     }
 
+    // What the governance links did since the last scrape. The limiters own the only exact
+    // count; this asks them for the delta and adds the two gauges.
+    //
+    // The gauges exist because a counter cannot answer "is the shed off or just idle": both
+    // report zero. Both links are always reported, so a zero is a statement and not an
+    // absence. The name says "builtin" because that is all it can know: a caller that wired
+    // its own limiter by hand is invisible here, which is the one case the duplicate check in
+    // start() exists for.
+    void publish_governance_metrics(metrics::Registry& registry) const {
+        (void)registry.set_gauge(
+            "tinyrpc_rpc_governance_builtin_wired",
+            "Whether the server wired this governance link itself (0 means off or caller owned)",
+            {{"link", rpc::PEER_LIMIT_LINK_NAME}}, peer_limiter_ != nullptr ? 1.0 : 0.0);
+        (void)registry.set_gauge(
+            "tinyrpc_rpc_governance_builtin_wired",
+            "Whether the server wired this governance link itself (0 means off or caller owned)",
+            {{"link", rpc::IDENTITY_LIMIT_LINK_NAME}}, identity_limiter_ != nullptr ? 1.0 : 0.0);
+        if (peer_limiter_ != nullptr) {
+            peer_limiter_->publish_metrics(registry);
+        }
+        if (identity_limiter_ != nullptr) {
+            identity_limiter_->publish_metrics(registry);
+        }
+    }
+
     // Adds a server owned link to the chain unless the caller already filled that slot.
     // Refusing rather than skipping is deliberate: silently keeping both limiters would run
     // two buckets over one traffic stream, and silently dropping the caller's would change
@@ -1075,6 +1100,7 @@ public:
                                  static_cast<double>(endpoints_.size()));
         (void)registry.set_gauge("tinyrpc_server_services", "Registered services",
                                  static_cast<double>(service_count()));
+        publish_governance_metrics(registry);
         // Streams that waited for window credit since the last scrape. The send path only
         // bumps an atomic, so the delta is taken here where the registry is in hand.
         const std::uint64_t stalls = window_stalls_.load(std::memory_order_relaxed);
@@ -2799,9 +2825,8 @@ private:
                 // A handler that threw may have written part of a reply before it did, and the
                 // caller never sees that: the scratch must not carry it into the next request.
                 out.clear();
-                return send_reply(connection, endpoint, frame,
-                                  codec::to_rpc_status(served.error()), BufferView{}, true,
-                                  handler_seconds, span);
+                return send_reply(connection, endpoint, frame, codec::to_rpc_status(served.error()),
+                                  BufferView{}, true, handler_seconds, span);
             }
             TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served in place (%zu bytes)%s",
                               frame.header.request_id, static_cast<int>(service_name.size()),

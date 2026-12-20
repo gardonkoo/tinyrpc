@@ -45,6 +45,17 @@ namespace tinyrpc::http {
 // and the operator who needs the first should not have to hold a secret that can do the third.
 enum class AdminRole { Viewer, Operator, Admin };
 
+// How a POST /admin/config ended, as label values. Named rather than written at each return
+// so the three places that record an attempt cannot drift into three spellings of one outcome.
+inline constexpr char CONFIG_OUTCOME_APPLIED[] = "applied";
+// The binder looked at the snapshot and turned it down: a policy decision, and the state the
+// plane was in before the request is exactly the state after it.
+inline constexpr char CONFIG_OUTCOME_REFUSED[] = "refused";
+// The request never reached the binder: bad json, an unknown or read only key, a value out of
+// range. Kept apart from refused because the operator's next move differs -- fix the request
+// rather than argue with the policy.
+inline constexpr char CONFIG_OUTCOME_INVALID[] = "invalid";
+
 inline const char* admin_role_name(AdminRole role) noexcept {
     switch (role) {
         case AdminRole::Viewer:
@@ -232,6 +243,7 @@ public:
             if (refresher_) {
                 refresher_(registry_);
             }
+            publish_config_metrics();
             HttpResponse response;
             response.content_type = "text/plain; version=0.0.4; charset=utf-8";
             response.body = registry_.render();
@@ -1151,33 +1163,77 @@ private:
         return response;
     }
 
+    // The version the process has adopted, refreshed on every scrape rather than written at
+    // each apply: the gauge then reads the same number /admin/config reports, and a scrape
+    // taken right after a restart does not depend on an apply having happened.
+    void publish_config_metrics() {
+        std::uint64_t version = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            version = version_;
+        }
+        (void)registry_.set_gauge("tinyrpc_admin_config_version",
+                                  "Configuration version the process has adopted",
+                                  static_cast<double>(version));
+    }
+
+    // One attempt, by outcome. Three values and no more: "applied" advanced the version,
+    // "refused" reached the binder and was turned down, "invalid" never got that far. They
+    // are separate because the reaction differs -- a refused key is a policy decision, an
+    // invalid one is a typo -- and collapsing them would hide which is happening.
+    void note_config_attempt(const char* outcome) {
+        (void)registry_.add_counter("tinyrpc_admin_config_apply_total",
+                                    "POST /admin/config attempts by outcome",
+                                    {{"outcome", outcome}}, 1);
+    }
+
+    // A POST that is answered 400 before anything is staged or written. Audited for the same
+    // reason the binder's refusal is: the operator who typed it needs to find the attempt,
+    // and "nothing happened" is exactly the case where an empty audit log looks like the
+    // request never arrived.
+    HttpResponse refuse_config(const Caller& caller, std::string message) {
+        note_config_attempt(CONFIG_OUTCOME_INVALID);
+        audit::Sink sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sink = audit_sink_;
+        }
+        if (sink) {
+            audit::Record record;
+            record.service = "admin";
+            record.method = "POST /admin/config";
+            record.caller = audit_caller(caller);
+            record.scope = "admin.config";
+            record.detail = "invalid=" + message + audit_role(caller);
+            record.outcome = ErrorCode::INVALID_ARGUMENT;
+            sink(record);
+        }
+        HttpResponse response;
+        response.content_type = "application/json";
+        response.status = codes::BAD_REQUEST;
+        response.body = "{\"error\":\"" + json_escape(message) + "\"}";
+        return response;
+    }
+
     HttpResponse apply_config(const HttpRequest& request, const Caller& caller) {
         HttpResponse response;
         response.content_type = "application/json";
         const Expected<config::JsonValue> parsed = config::JsonParser::parse(request.body);
         if (!parsed.has_value() || !parsed.value().is_object()) {
-            response.status = codes::BAD_REQUEST;
-            response.body = "{\"error\":\"invalid json object\"}";
-            return response;
+            return refuse_config(caller, "invalid json object");
         }
 
         std::map<std::string, std::string> staged;
         for (const auto& [fst, snd] : *parsed.value().object_items()) {
             if (is_read_only_key(fst)) {
-                response.status = codes::BAD_REQUEST;
-                response.body = "{\"error\":\"read only key: " + json_escape(fst) + "\"}";
-                return response;
+                return refuse_config(caller, "read only key: " + fst);
             }
             if (!is_allowed_key(fst)) {
-                response.status = codes::BAD_REQUEST;
-                response.body = "{\"error\":\"unknown key: " + json_escape(fst) + "\"}";
-                return response;
+                return refuse_config(caller, "unknown key: " + fst);
             }
             if (const Expected<void> valid = validate_value(fst, snd); !valid.has_value()) {
-                response.status = codes::BAD_REQUEST;
-                response.body = "{\"error\":\"invalid value for " + json_escape(fst) + ": " +
-                                std::string(tinyrpc::to_string(valid.error())) + "\"}";
-                return response;
+                return refuse_config(caller, "invalid value for " + fst + ": " +
+                                                 std::string(tinyrpc::to_string(valid.error())));
             }
             staged[fst] = normalize_value(snd);
         }
@@ -1213,6 +1269,7 @@ private:
                     record.outcome = ErrorCode::INVALID_ARGUMENT;
                     refusal_sink(record);
                 }
+                note_config_attempt(CONFIG_OUTCOME_REFUSED);
                 response.status = codes::BAD_REQUEST;
                 response.body = "{\"error\":\"config refused\",\"key\":\"" +
                                 json_escape(rejection.key) + "\",\"reason\":\"" +
@@ -1279,6 +1336,8 @@ private:
             sink(record);
         }
 
+        note_config_attempt(CONFIG_OUTCOME_APPLIED);
+        publish_config_metrics();
         response.body = "{\"version\":" + std::to_string(version) +
                         ",\"applied\":" + std::to_string(staged.size()) +
                         ",\"adopted\":" + std::to_string(bound_applied + adopted.adopted) +
