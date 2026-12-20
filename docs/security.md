@@ -179,7 +179,9 @@ route requires, `404` for unknown paths.
 - **Mitigation**: the server and HTTP admin each enforce a global
   connection cap of 65536; peers accepted past the cap are rejected
   immediately and counted in the rejected counter. The listener keeps
-  running.
+  running. A peer that stays under the cap is still bounded per network
+  block by the built-in peer limiter (see §6 item 3), which is on unless
+  `RpcServer::Options::use_peer_limit` is cleared.
 
 ### 4.5 Configuration interface abuse
 
@@ -193,7 +195,11 @@ route requires, `404` for unknown paths.
   - High-risk keys (listen port, frame size, endpoint, RPC frame cap) are
     read-only and answered `400`.
   - The applied snapshot is versioned, and changes are delivered through a
-    single change callback.
+    single change callback; when a `RuntimeConfigBinder` is attached, its
+    two passes make a snapshot all-or-nothing across components, and every
+    attempt (applied, refused, invalid) lands in
+    `tinyrpc_admin_config_apply_total{outcome=…}` while a refusal or an
+    invalid body also leaves an audit line naming the key.
   - The read routes need `viewer`, `POST /admin/config` needs `operator` and
     `POST /admin/drain` needs `admin`, so the credential that reads the
     configuration is not the one that writes it. `start()` refuses an address
@@ -278,7 +284,7 @@ tree and what it does not cover — so neither half is mistaken for the other:
    browser can reach the port; and admin identities are not connected to RPC call
    identity, so a `viewer` token says nothing about which callers may call which
    service.
-3. **Per-peer and per-identity quotas ship, and neither is installed for you.**
+3. **Per-peer and per-identity quotas ship, and only one of them is installed for you.**
    `governance::PeerRateLimiter` keys a bucket by network block — IPv4 reduced to its
    /24 and IPv6 to its /64, so a client that opens a hundred sockets is still one
    peer — with a 200/s refill, a burst of 400, an LRU bound of 4096 keys and 64 in
@@ -286,19 +292,30 @@ tree and what it does not cover — so neither half is mistaken for the other:
    identity the auth link resolved (100/s, burst 200, 4096 keys), and charges a call
    with no identity to its peer key instead, so a deployment without auth does not gain
    a second unlimited path. Both are interceptors —
-   `make_peer_limit_interceptor`, `make_identity_limit_interceptor` — added to
-   `RpcServer::Options::interceptors`; a deployment that adds neither keeps the 65536
-   connection cap as its only global bound. The identity quota's three knobs are the
-   `rate_limiter.identity_*` keys; the peer limiter's are constructor options with no
-   config key, and the standalone token bucket behind `rate_limiter.rate_per_second` is
-   a third shed, per deployment rather than per peer. What is still missing: nothing
-   throttles `accept()` itself, so a SYN flood is answered by the kernel backlog and the
-   connection cap rather than by a rate; there is no minimum read rate for an
-   accepted-but-slow connection (the idle wheel reaps it, it does not accelerate it);
-   and the identity key is whatever the auth link wrote, so that quota is only as
-   trustworthy as the link. (A client-side `ConnectionBudget` caps the summed outbound
-   channels across pools, which is a different concern: it protects the local process's
-   file descriptors, not the server from a peer.)
+   `make_peer_limit_interceptor`, `make_identity_limit_interceptor` — and the standard
+   `RpcServer::Options` wires the peer one itself: `use_peer_limit` is on by default
+   and `peer_limit` carries its four knobs, so a server built from the plain options
+   sheds a flooding peer without the application adding a link. `use_identity_limit`
+   is off by default and `identity_limit` carries its knobs, because with no auth link
+   in front the identity limiter falls back to the peer key at its own tighter 100/s:
+   turning it on by default would halve the peer budget for every deployment that
+   never asked for it. A deployment that hand-wires either limiter into
+   `Options::interceptors` while leaving the built-in switch on is refused at
+   `start()` with `ALREADY_EXISTS` naming the slot, rather than running two buckets
+   that both hold capacity — set the switch off to keep the hand-wired one.
+   The identity quota's three knobs are also the `rate_limiter.identity_*` keys; the
+   peer limiter's are constructor options with no config key, and the standalone token
+   bucket behind `rate_limiter.rate_per_second` is a third shed, per deployment rather
+   than per peer. Refusals are visible: `tinyrpc_rpc_peer_shed_total{reason=…}` splits
+   rate from in-flight because the two are fixed differently,
+   `tinyrpc_rpc_identity_shed_total` counts the identity shed, and
+   `tinyrpc_rpc_governance_builtin_wired{link=…}` reports whether the runtime wired
+   each link, the zero included. What is still missing: nothing throttles `accept()`
+   itself, so a SYN flood is answered by the kernel backlog and the connection cap
+   rather than by a rate; there is no minimum read rate for an accepted-but-slow
+   connection (the idle wheel reaps it, it does not accelerate it); and the identity
+   key is whatever the auth link wrote, so that quota is only as trustworthy as the
+   link.
 4. **Handler isolation is opt-in, and a deadline does not preempt a handler.**
    `RpcServer::Options::worker_count` (default `0`) moves async handlers to a
    bounded pool, and `service_workers` gives a named service a pool of its own,
@@ -324,17 +341,24 @@ tree and what it does not cover — so neither half is mistaken for the other:
    bits when a connection opens or re-negotiates, and nothing sends a periodic
    probe, so a half-open peer is noticed by the idle deadline or a failed write
    rather than by a keepalive timeout.
-6. **Dynamic config is not auto-applied to existing components.** A valid
-   POST only updates the admin snapshot and invokes the change callback.
-   Already-constructed circuit breakers, limiters and balancers do not
-   adopt new values unless the callback reconfigures them. `RpcClient` exposes
-   `balancer()`, `breaker()` and `limiter()` precisely so that callback can
-   reach the live objects, but the wiring itself is still the caller's job.
-7. **No global client-side connection cap by default.** Pools are capped per
-   backend node. `ConnectionBudget` provides an opt-in process-wide ceiling that
-   several pools can share, but it is not attached unless the caller passes one
-   to `ConnectionPool::set_budget()` or `RpcClientOptions::budget`, and it
-   accounts for the channels a pool already holds when it is attached.
+6. **Dynamic config reaches the live objects only through a binder the caller fills
+   in.** A valid POST updates the admin snapshot and invokes the change callback; the
+   binder (`governance::RuntimeConfigBinder`, attached through
+   `AdminServerOptions::config_binder`) is what turns that callback into a two-pass
+   apply — every `check` first, then the commits in phase order — so a refused snapshot
+   leaves every component on the value it already had. `RpcClient` exposes `balancer()`,
+   `breaker()` and `limiter()` precisely so the entries can reach the live objects, but
+   the entries themselves are still the caller's job: the runtime does not enumerate a
+   client's breakers and register them. A key with neither a binder entry nor an
+   applier adopter stays snapshot-only.
+7. **A client-side connection cap is on by default, and it is process wide.** Every
+   `RpcClient` pool charges against `shared_connection_budget()` (256 channels,
+   `CLIENT_DEFAULT_CONNECTION_BUDGET`) unless `RpcClientOptions::budget` names another
+   one or `use_shared_budget` is set false, and the per node cap still applies under it.
+   A budget attached after channels are open charges them, so the two views never
+   disagree. `ConnectionBudget::refused_count()` counts the refusals the budget itself
+   caused, which is what makes a process wide squeeze distinguishable from one pool
+   exhausting its own node cap.
 8. **No sandboxing of decoded payloads.** Decoded messages and buffers are
    ordinary in-process memory; there is no isolate, seccomp policy or
    resource cgroup around untrusted peers.

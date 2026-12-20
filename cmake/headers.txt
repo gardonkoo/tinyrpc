@@ -24,6 +24,7 @@ public tinyrpc/governance/identity_limiter.hpp
 public tinyrpc/governance/load_balancer.hpp
 public tinyrpc/governance/peer_limiter.hpp
 public tinyrpc/governance/rate_limiter.hpp
+public tinyrpc/governance/runtime_config_binder.hpp
 public tinyrpc/http/admin_server.hpp
 public tinyrpc/http/http_client.hpp
 public tinyrpc/http/http_message.hpp

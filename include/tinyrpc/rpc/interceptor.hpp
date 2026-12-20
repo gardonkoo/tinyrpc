@@ -117,11 +117,65 @@ using Next = std::function<Expected<Buffer>()>;
 // after `next` returns, which is how a link observes an outcome.
 using Interceptor = std::function<Expected<Buffer>(CallContext&, const Next&)>;
 
+// A link plus the slot it fills. Two parties filling the same slot is a configuration
+// mistake rather than an ordering choice: two peer buckets each see half the traffic and
+// shed at twice the intended rate. The name is what lets the server tell "the caller
+// already wired this" from "the caller wired something of its own", which a bare
+// std::function cannot express.
+struct InterceptorLink {
+    // Reserved names live next to the factories that fill them. Empty means the caller
+    // wrote this link by hand: there is no slot to collide with.
+    std::string name;
+    Interceptor link;
+    // Whether this link may see or replace the handler's reply. Admission links refuse or
+    // pass through and never touch the payload, which is what lets the server keep serving an
+    // in-place handler into the connection's scratch buffer: it can hand the chain an empty
+    // reply and the scratch survives to the next request. Conservative by default, because a
+    // link that does rewrite the reply and is mistaken for one that does not would hand the
+    // peer bytes the link meant to change.
+    bool rewrites_payload = true;
+
+    // A link handed to add(Interceptor) keeps working; the name is dropped with the
+    // wrapper, and so is the duplicate check, which is why wiring goes through add().
+    operator Interceptor() const { return link; }
+};
+
 // Order is the order links are added: the first added runs outermost, so an auth link
 // added first refuses before a rate limit link spends a slot on the call.
 class InterceptorChain {
 public:
-    void add(Interceptor link) { links_.push_back(std::move(link)); }
+    // A bare link says nothing about what it does with the reply, so it is taken to be able
+    // to replace it.
+    void add(Interceptor link) {
+        links_.push_back(std::move(link));
+        rewrites_payload_ = true;
+    }
+
+    // Adds a link under its slot name, which is what has() answers about afterwards.
+    void add(InterceptorLink link) {
+        names_.push_back(std::move(link.name));
+        links_.push_back(std::move(link.link));
+        rewrites_payload_ = rewrites_payload_ || link.rewrites_payload;
+    }
+
+    // Whether any link may replace the handler's reply. False means every link only admits,
+    // so the server can keep writing an in-place handler's reply into the connection's scratch
+    // rather than a fresh buffer per call.
+    bool rewrites_payload() const noexcept { return rewrites_payload_; }
+
+    // Whether a link already fills this slot. Used by the server to refuse wiring a second
+    // limiter into a chain that already carries one.
+    bool has(std::string_view name) const {
+        if (name.empty()) {
+            return false;
+        }
+        for (const std::string& filled : names_) {
+            if (filled == name) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     bool empty() const noexcept { return links_.empty(); }
 
@@ -187,6 +241,12 @@ private:
     }
 
     std::vector<Interceptor> links_;
+    // The slot names filled so far, in addition order. A link added as a bare Interceptor
+    // contributes nothing here: it fills no slot, so nothing can collide with it.
+    std::vector<std::string> names_;
+    // Starts false in the sense that matters: an empty chain and a chain of admission links
+    // both leave the reply to the handler.
+    bool rewrites_payload_ = false;
 };
 
 // One credential this server accepts and the name it resolves to. The name is what ends

@@ -361,7 +361,9 @@ inline constexpr std::size_t REFLECTION_MAX_RESPONSE_BYTES = 64U * 1024U;
 inline constexpr std::size_t CLIENT_MAX_INFLIGHT_PER_CONNECTION = 64;
 inline constexpr std::uint32_t CLIENT_CONNECTION_IDLE_TIMEOUT_MS = 30000;
 // Default process wide ceiling on pooled client channels. A per node cap alone
-// cannot bound the socket count of a client that fans out to many nodes.
+// cannot bound the socket count of a client that fans out to many nodes. Four nodes' worth:
+// enough for a client across a small cluster, small enough that a process at this ceiling is
+// still far inside a default descriptor limit.
 inline constexpr std::size_t CLIENT_DEFAULT_CONNECTION_BUDGET = CLIENT_MAX_CONNECTION_PER_NODE * 4;
 
 // ---------------------------------------------------------------------------

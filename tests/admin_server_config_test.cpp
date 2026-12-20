@@ -10,9 +10,11 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
+#include "tinyrpc/audit/audit_log.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
@@ -223,6 +225,43 @@ TEST_F(AdminConfigTest, AppliesEveryAllowedKindAndRendersIt) {
     EXPECT_NE(rendered.find("\"rate_limiter.rate_per_second\":2.500000"), std::string::npos);
     // A JSON integer stays an integer, so burst renders without a fraction.
     EXPECT_NE(rendered.find("\"rate_limiter.burst\":3"), std::string::npos);
+}
+
+TEST_F(AdminConfigTest, CountsEachAttemptByOutcomeAndPublishesTheVersion) {
+    // The two things an operator watching a scrape needs: how many attempts the plane saw, and
+    // which one of them moved the version. An apply and a refusal must not look alike there.
+    const std::string applied = post("{\"log.level\":\"debug\"}");
+    ASSERT_NE(applied.find("200"), std::string::npos) << applied;
+    const std::string invalid = post("{\"not.a.key\":1}");
+    ASSERT_NE(invalid.find("400"), std::string::npos) << invalid;
+
+    const std::string metrics = http_exchange(
+        admin_->port(), "GET /metrics HTTP/1.0\r\nAuthorization: Bearer s3cret\r\n\r\n");
+    EXPECT_NE(metrics.find("tinyrpc_admin_config_apply_total{outcome=\"applied\"} 1"),
+              std::string::npos)
+        << metrics;
+    EXPECT_NE(metrics.find("tinyrpc_admin_config_apply_total{outcome=\"invalid\"} 1"),
+              std::string::npos)
+        << metrics;
+    EXPECT_EQ(metrics.find("outcome=\"refused\""), std::string::npos) << metrics;
+    // One apply ran, so the adopted version is 1 and the refusal did not touch it.
+    EXPECT_NE(metrics.find("tinyrpc_admin_config_version 1"), std::string::npos) << metrics;
+}
+
+TEST_F(AdminConfigTest, AnInvalidAttemptIsAuditedEvenThoughNothingWasWritten) {
+    // "Nothing happened" is exactly the case where an empty audit log looks like a request
+    // that never arrived, so the 400 leaves a trace naming the key the operator typed.
+    std::vector<tinyrpc::audit::Record> records;
+    admin_->set_audit_sink(
+        [&records](const tinyrpc::audit::Record& record) { records.push_back(record); });
+
+    ASSERT_NE(post("{\"not.a.key\":1}").find("400"), std::string::npos);
+
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].scope, "admin.config");
+    EXPECT_NE(records[0].detail.find("invalid="), std::string::npos) << records[0].detail;
+    EXPECT_NE(records[0].detail.find("not.a.key"), std::string::npos) << records[0].detail;
+    EXPECT_EQ(records[0].outcome, tinyrpc::ErrorCode::INVALID_ARGUMENT);
 }
 
 }  // namespace

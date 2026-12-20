@@ -49,6 +49,12 @@ public:
 
     std::size_t live_count() const noexcept { return live_.load(std::memory_order_relaxed); }
 
+    // Refusals since construction. This is the only place a refusal means the process wide
+    // budget and not a per node cap, so the count is kept here rather than at each caller: a
+    // pool that hit its own max_connections refuses without touching this number, and an
+    // operator reading it is asking precisely "am I out of process, or out of one node".
+    std::size_t refused_count() const noexcept { return refused_.load(std::memory_order_relaxed); }
+
     // Reserves `count` slots at once; either all of them are reserved or none.
     bool try_acquire(std::size_t count = 1) noexcept {
         if (count == 0) {
@@ -60,6 +66,7 @@ public:
                 return true;
             }
         }
+        refused_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
@@ -70,7 +77,25 @@ public:
 private:
     std::size_t max_;
     std::atomic<std::size_t> live_{0};
+    std::atomic<std::size_t> refused_{0};
 };
+
+// The budget every client in this process shares unless it says otherwise.
+//
+// A per node cap only bounds one backend. A client that fans out to several nodes, and a
+// process that builds several clients, only meet that sum of caps at the file descriptor
+// limit -- which is the failure this exists to prevent. Sharing one instance by default is
+// what makes the number a property of the process rather than of each client.
+//
+// The object is deliberately never destroyed: a client may outlive main (a static of its
+// own, a test fixture torn down after the runner returns), and a budget torn down first
+// would be read after its lifetime. One allocation, process lifetime, no destruction order
+// to get right.
+inline std::shared_ptr<ConnectionBudget> shared_connection_budget() {
+    static const std::shared_ptr<ConnectionBudget>& budget = *new std::shared_ptr<ConnectionBudget>(
+        std::make_shared<ConnectionBudget>(CLIENT_DEFAULT_CONNECTION_BUDGET));
+    return budget;
+}
 
 class ConnectionPool;
 

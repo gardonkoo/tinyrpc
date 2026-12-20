@@ -391,6 +391,27 @@ numbers themselves are written down once, in
   [`docs/http_admin_api.md`](docs/http_admin_api.md).
 
 ### Changed
+- What the runtime wires by default is now stated in one place, and two defaults moved.
+  `RpcServer::Options` builds and installs the peer limiter itself (`use_peer_limit`, with
+  `peer_limit` carrying its knobs), so a server built from the plain options sheds a
+  flooding peer instead of leaving the 65536 connection cap as its only bound; the
+  identity limiter stays off (`use_identity_limit`) because with no auth link in front it
+  falls back to the peer key at its own tighter 100/s, which would halve the peer budget
+  by default. Hand-wiring either limiter while the built-in switch is on is refused at
+  `start()` with `ALREADY_EXISTS` naming the slot instead of running two buckets.
+  `RpcClient` pools charge the process-wide `shared_connection_budget()` unless a budget
+  is named or `use_shared_budget` is cleared, and `ConnectionBudget::refused_count()`
+  separates a budget refusal from a per node one.
+  `governance::RuntimeConfigBinder` is what makes `POST /admin/config` all-or-nothing:
+  every key's `check` runs before any `commit`, commits run in `ConfigPhase` order, and a
+  refused snapshot leaves the version and every component unchanged. Refusals and invalid
+  bodies are audited and counted
+  (`tinyrpc_admin_config_apply_total{outcome=…}`, `tinyrpc_admin_config_version`), the
+  governance sheds are published (`tinyrpc_rpc_peer_shed_total{reason=…}`,
+  `tinyrpc_rpc_identity_shed_total`), and
+  `tinyrpc_rpc_governance_builtin_wired{link=…}` reports whether each built-in link is
+  installed, the zero included. Documented in
+  [`docs/config_spec.md`](docs/config_spec.md) and [`docs/security.md`](docs/security.md).
 - `governance::LoadBalancer` is safe to share between threads: one mutex guards the node
   table and the strategy state, and node health, latency and attempt counters are atomic,
   so a selection may be settled on a thread other than the one that made it. `pick()` is

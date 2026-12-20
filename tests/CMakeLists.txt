@@ -88,6 +88,9 @@ add_executable(tinyrpc_tests
     http_bodyless_test.cpp
     http_edge_policy_test.cpp
     admin_server_config_test.cpp
+    admin_runtime_binder_test.cpp
+    admin_live_config_test.cpp
+    server_limits_wiring_test.cpp
     admin_server_lifecycle_test.cpp
     admin_identity_test.cpp
     http2_frame_test.cpp
@@ -112,6 +115,7 @@ add_executable(tinyrpc_tests
     identity_limiter_test.cpp
     scheduling_test.cpp
     config_apply_test.cpp
+    runtime_config_binder_test.cpp
     admin_readiness_test.cpp
     dns_registry_test.cpp
     fault_injection_test.cpp)
