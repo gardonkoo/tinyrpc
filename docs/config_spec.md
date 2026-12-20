@@ -215,10 +215,33 @@ effect.
   revision. `docs/http_admin_api.md` lists older, tighter ranges
   (threshold 1..1000, window 1..600000, limiter 1..1000000); the code's
   wider ranges are the runtime contract here.
-- A valid change is stored in the admin snapshot; the only way a governed
-  component actually adopts the new value is the registered change callback
-  (`set_change_callback`). The base revision does not automatically push
-  updated breaker / limiter / balancer settings onto existing instances.
+- A valid change is stored in the admin snapshot whether or not anything
+  adopts it. Pushing the new value onto a live component takes one of two
+  things, and the binder is the one that makes a snapshot behave as a unit.
+- `governance::RuntimeConfigBinder` (`runtime_config_binder.hpp`) is driven by
+  `AdminServerOptions::config_binder`. It holds one `RuntimeConfigEntry` per
+  key, each split into a pure `check` and a `commit`, and applies a POST in
+  two passes: every key's `check` runs first, then the commits run in
+  `ConfigPhase` order (`LIMIT`, then `GUARD`, then `PLACEMENT`, registration
+  order inside a phase). A snapshot with one bad key therefore changes
+  nothing at all, and no component is ever judged by a value the process has
+  not adopted yet — a bucket widens before a breaker is armed, and both move
+  before anything that only consumes them.
+- A `check` that returns a reason turns the POST into `400`
+  (`{"error":"config refused","key":…,"reason":…,"version":…}`) with the
+  version unchanged, so a refused snapshot is not a version bump. The refusal
+  is audited (`scope=admin.config`) and counted, which is the only trace an
+  otherwise no-op request leaves.
+- Keys the binder does not claim fall through to the `ConfigApplier`
+  registered with `set_change_callback`, as before. Registering both a binder
+  entry and an applier adopter for the same key is refused at start rather
+  than resolved by order.
+- `RpcServer` publishes what its own wiring did: `tinyrpc_rpc_peer_shed_total`
+  and `tinyrpc_rpc_identity_shed_total` by reason,
+  `tinyrpc_rpc_governance_builtin_wired{link=…}` as a gauge that reports the
+  zero too, and on the admin side `tinyrpc_admin_config_apply_total{outcome=…}`
+  with `tinyrpc_admin_config_version`. See `docs/security.md` §3.4 for the
+  default wiring these describe.
 - The admin endpoint has no built-in authentication or authorization; it is
   meant to be bound to `127.0.0.1`. See `docs/security.md` for the full
   threat model and known gaps.
