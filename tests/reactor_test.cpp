@@ -378,6 +378,34 @@ TEST(ReactorTest, HangupBitReportsPeerClose) {
     EXPECT_EQ(watcher.errors.load(std::memory_order_relaxed), 0);
 }
 
+// Posting from another thread is the path that has to wake a parked loop, and each
+// backend implements the wake differently: eventfd or a self-pipe on POSIX,
+// WSAPoll over a loopback socket pair on winpoll, PostQueuedCompletionStatus on
+// iocp. A lost wake shows up here as a hung join rather than as a flaky timeout
+// somewhere else.
+TEST(ReactorTest, PostFromAnotherThreadRunsOnTheLoop) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    std::atomic<bool> ran{false};
+    std::atomic<bool> finished{false};
+    std::thread loop([&reactor, &finished] {
+        (void)reactor.run();
+        finished.store(true, std::memory_order_release);
+    });
+
+    // Let the loop reach its wait before posting, so the wake path is exercised
+    // instead of the task being picked up by the first iteration.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    reactor.post([&ran, &reactor] {
+        ran.store(true, std::memory_order_release);
+        reactor.stop();
+    });
+    loop.join();
+
+    EXPECT_TRUE(ran.load(std::memory_order_acquire));
+    EXPECT_TRUE(finished.load(std::memory_order_acquire));
+}
+
 TEST(ReactorTest, RejectsInvalidTimers) {
     DefaultReactor reactor;
     CloseWatcher watcher(tinyrpc::INVALID_NATIVE_SOCKET);
