@@ -101,6 +101,7 @@ Counters exported by `RpcServer::set_metrics`:
 | `tinyrpc_rpc_failures_total` | counter | `endpoint` | Frames answered with a non-OK status |
 | `tinyrpc_rpc_method_requests_total` | counter | `service`, `method` | Requests per registered service and method |
 | `tinyrpc_rpc_status_total` | counter | `endpoint`, `status` | Responses by final `RpcStatus` (`ok`, `method_not_found`, `overloaded`, ...) |
+| `tinyrpc_rpc_accept_divergence_total` | counter | `outcome` | Accepted connections whose score based placement agreed with (`agree`) or differed from (`diverged`) round robin; published as deltas, and empty unless the server runs in `shadow` or `weighted` accept mode |
 
 Histograms exported by `RpcServer::set_metrics`:
 
@@ -114,7 +115,9 @@ Histograms exported by `RpcServer::set_metrics`:
 process, or one server and one separate admin-only deployment, do not collide in
 an aggregated scrape. The per method families do not carry it: `endpoints *
 methods` series is unbounded in practice, which is why the per listener latency
-slice is its own histogram instead.
+slice is its own histogram instead. Every reactor of one server answers on the
+same address, so `endpoint` cannot tell them apart; the per reactor split comes
+from `tinyrpc_server_reactor_load`, which carries a `reactor` index as well.
 
 `tinyrpc_rpc_queue_seconds` has a sample only for async requests: it times the
 wait between the frame being submitted to the worker pool and a worker picking it
@@ -143,6 +146,8 @@ Gauges exported by `RpcServer::publish_metrics`:
 | `tinyrpc_server_endpoint_active_connections` | gauge | `endpoint` | Live connections per listener |
 | `tinyrpc_server_active_connections` | gauge | none | Live connections across all reactors |
 | `tinyrpc_server_reactors` | gauge | none | Reactor threads in the pool |
+| `tinyrpc_server_reactor_load` | gauge | `endpoint`, `reactor` | Connections plus `RPC_ACCEPT_STREAM_WEIGHT` live streams: the cost a weighted accept ranks by |
+| `tinyrpc_server_accept_mode` | gauge | `mode` | `round_robin`, `shadow` or `weighted`: the rule the accept side currently applies |
 | `tinyrpc_server_services` | gauge | none | Registered services |
 
 ### `GET /admin/config`

@@ -20,6 +20,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
@@ -77,6 +78,11 @@ public:
         // the timing wheel -- learns the difference. The same contract the RPC
         // connection manager already takes, so a TLS context plugs in unchanged.
         std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory{};
+        // Counts what one caller may hold and how fast one connection may ask. Null -- the
+        // default -- means no policy at all: the global connection cap stays the only bound,
+        // which is exactly the behaviour this option did not exist to change. A policy is
+        // what turns "the process has a ceiling" into "one caller has a share".
+        std::shared_ptr<governance::EdgePolicy> edge_policy{};
     };
 
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
@@ -170,7 +176,12 @@ public:
     // accepted: on a refusal the caller still holds it, so it can roll back the bookkeeping it
     // raised before the socket closes. Closing first would let the peer observe the refusal
     // while the mux still reported the connection as adopted.
-    bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded) {
+    //
+    // `edge` is the charge the caller already took for this socket, handed over so the
+    // connection releases it when it ends. Re-admitting here would charge the same socket
+    // twice; an empty handle means the accept point counted nothing, and nothing is released.
+    bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded,
+               governance::EdgeConnection edge = {}) {
         if (transport == nullptr || clock_ == nullptr) {
             return false;
         }
@@ -178,7 +189,8 @@ public:
             return false;
         }
         const std::uint64_t id = next_id_++;
-        auto connection = std::make_unique<HttpConnection>(*this, id, std::move(transport));
+        auto connection =
+            std::make_unique<HttpConnection>(*this, id, std::move(transport), std::move(edge));
         HttpConnection* raw = connection.get();
         const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
@@ -273,6 +285,18 @@ public:
         options_.max_requests_per_connection = max_requests;
     }
 
+    // Installs the policy that counts connections per peer and requests per connection. A
+    // connection keeps the policy it was admitted under, so swapping this while the server runs
+    // is safe: the old connections give their quota back to the old policy and new ones start
+    // against the new one.
+    void set_edge_policy(std::shared_ptr<governance::EdgePolicy> policy) noexcept {
+        options_.edge_policy = std::move(policy);
+    }
+
+    std::shared_ptr<governance::EdgePolicy> edge_policy() const noexcept {
+        return options_.edge_policy;
+    }
+
 private:
     friend class HttpConnection;
 
@@ -293,8 +317,9 @@ private:
 
     class HttpConnection : public EventHandler {
     public:
-        HttpConnection(HttpServer& server, std::uint64_t id, std::unique_ptr<Transport> transport)
-            : server_(server), id_(id), transport_(std::move(transport)) {}
+        HttpConnection(HttpServer& server, std::uint64_t id, std::unique_ptr<Transport> transport,
+                       governance::EdgeConnection edge)
+            : server_(server), id_(id), transport_(std::move(transport)), edge_(std::move(edge)) {}
 
         NativeSocket fd() const override {
             return transport_ != nullptr ? transport_->fd() : INVALID_NATIVE_SOCKET;
@@ -308,6 +333,13 @@ private:
         // tick would otherwise look for a connection that is gone), then the descriptor while
         // it is still open, then the transport that owns it.
         void close() noexcept {
+            if (closed_) {
+                return;
+            }
+            // The quota comes back first: everything below only unregisters, and a policy that
+            // is told about the release after the descriptor is gone would be told about a
+            // connection nobody can point at any more.
+            edge_.release();
             if (timer_id_ != 0) {
                 server_.wheel_.cancel(timer_id_);
                 timer_id_ = 0;
@@ -334,7 +366,15 @@ private:
             if (closed_) {
                 return false;
             }
+            // Whether this event opens a transfer or continues one. The answer decides whether the
+            // read budget starts a fresh window: the idle wheel is re-armed by every partial
+            // request below, so a peer that dribbles a header block one byte every few seconds
+            // never reaches its own deadline, and the average over one transfer is the only thing
+            // that can tell it apart from a client on a slow link. A buffer that is empty here
+            // means the last request was consumed whole, i.e. the peer owes us nothing yet.
+            const bool fresh_transfer = incoming_.empty();
             std::uint8_t chunk[4096];
+            std::size_t received_total = 0;
             const std::size_t input_cap = server_.options_.limits.max_pending_input_size;
             for (;;) {
                 // A record layer reports a still-running handshake the same way, so the
@@ -342,6 +382,7 @@ private:
                 const IoResult received =
                     server_.driver_.read(*transport_, MutableBufferView(chunk, sizeof(chunk)));
                 if (received.ok() && received.bytes > 0) {
+                    received_total += static_cast<std::size_t>(received.bytes);
                     incoming_.append(chunk, static_cast<std::size_t>(received.bytes));
                     // One read past the cap is what it takes to know the peer is over it;
                     // reading on would turn the peer's pace into this server's memory.
@@ -362,6 +403,22 @@ private:
                 }
                 finish();
                 return false;
+            }
+            if (received_total != 0) {
+                const std::uint64_t now = governance::edge_now_ms();
+                if (fresh_transfer) {
+                    edge_.restart_read_window(now);
+                }
+                if (edge_.observe_read(received_total, now)) {
+                    // 408 rather than a bare close: the request is unfinished, and "you were too
+                    // slow" is a status the peer can act on. The same exit the other refusals use.
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    TINYRPC_LOG_WARN("http connection id=%llu closed: edge policy read budget",
+                                     static_cast<unsigned long long>(id_));
+                    respond_status(codes::REQUEST_TIMEOUT);
+                    finish();
+                    return false;
+                }
             }
             return process_incoming();
         }
@@ -449,6 +506,19 @@ private:
                 if (pipelined_answered_ > server_.options_.limits.max_pipelined_requests) {
                     server_.errors_.fetch_add(1, std::memory_order_relaxed);
                     respond_status(codes::SERVICE_UNAVAILABLE);
+                    finish();
+                    return false;
+                }
+
+                // The same answer the pipelining cap gives, one step earlier in the reasoning:
+                // a connection asking faster than its share is not handed another answer. 429
+                // rather than 503 because the share, not the server, is what ran out, and the
+                // connection closes so the peer cannot keep refilling the queue it just lost.
+                if (!edge_.admit_request(governance::edge_now_ms())) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    TINYRPC_LOG_WARN("http connection id=%llu refused: edge policy request quota",
+                                     static_cast<unsigned long long>(id_));
+                    respond_status(codes::TOO_MANY_REQUESTS);
                     finish();
                     return false;
                 }
@@ -617,6 +687,10 @@ private:
         HttpServer& server_;
         std::uint64_t id_;
         std::unique_ptr<Transport> transport_;
+        // The admitted connection this socket was charged as, kept per connection rather than
+        // read from the server so that a policy swapped in mid-flight cannot be handed the
+        // release of a connection it never admitted. Empty when nothing was charged for it.
+        governance::EdgeConnection edge_;
         Buffer incoming_;
         std::string outgoing_;
         std::size_t out_offset_ = 0;
@@ -783,6 +857,20 @@ private:
                 continue;
             }
             const std::uint64_t id = next_id_++;
+            // Before the transport: a peer over its share is refused while the descriptor is
+            // still a plain accepted socket, so no record layer is built for a connection that
+            // is not going to be served. `continue` drops the FdGuard, which closes it.
+            governance::EdgeConnection edge;
+            if (options_.edge_policy != nullptr) {
+                const std::string peer = tinyrpc::peer_text(accepted.get());
+                edge =
+                    governance::admit_edge(options_.edge_policy, peer, governance::edge_now_ms());
+                if (!edge.valid()) {
+                    TINYRPC_LOG_WARN("http connection from %s refused: edge policy quota",
+                                     peer.empty() ? "unknown" : peer.c_str());
+                    continue;
+                }
+            }
             std::unique_ptr<Transport> transport;
             if (options_.transport_factory) {
                 transport = options_.transport_factory(std::move(accepted));
@@ -792,7 +880,8 @@ private:
             if (transport == nullptr) {
                 continue;
             }
-            auto connection = std::make_unique<HttpConnection>(*this, id, std::move(transport));
+            auto connection =
+                std::make_unique<HttpConnection>(*this, id, std::move(transport), std::move(edge));
             const auto added = driver_.add(connection->fd(), connection.get(),
                                            EventMask::READABLE | EventMask::EDGE);
             if (!added.has_value()) {

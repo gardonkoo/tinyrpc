@@ -20,6 +20,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/circuit_breaker.hpp"
+#include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/governance/identity_limiter.hpp"
 #include "tinyrpc/governance/load_balancer.hpp"
 #include "tinyrpc/governance/peer_limiter.hpp"

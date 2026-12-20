@@ -18,6 +18,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/server.hpp"
@@ -68,6 +69,11 @@ public:
         // -- or a handshake that never finishes -- holds a descriptor otherwise, and the mux
         // has no request to time out on its behalf.
         std::uint32_t decision_timeout_ms = HTTP2_IDLE_TIMEOUT_SECONDS * 1000U;
+        // The policy an undecided connection is counted against, held from accept to handover.
+        // Empty means the mux counts nothing and leaves the version servers to police their own
+        // sockets; one shared with them is the only way a peer cannot spend its share twice by
+        // opening sockets that never say which version they speak.
+        std::shared_ptr<governance::EdgePolicy> edge_policy{};
     };
 
     explicit ProtocolMux(Reactor& reactor) : ProtocolMux(reactor, Options{}) {}
@@ -90,6 +96,17 @@ public:
     void use_http1(HttpServer& server) noexcept { http1_ = &server; }
 
     void use_http2(http2::Http2Server& server) noexcept { http2_ = &server; }
+
+    // Installs the policy a connection is counted against from accept to handover, and which
+    // the handover passes on. The version servers normally hold the same object, so one peer's
+    // sockets and calls all land in one table.
+    void set_edge_policy(std::shared_ptr<governance::EdgePolicy> policy) noexcept {
+        options_.edge_policy = std::move(policy);
+    }
+
+    std::shared_ptr<governance::EdgePolicy> edge_policy() const noexcept {
+        return options_.edge_policy;
+    }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
         if (http1_ == nullptr && http2_ == nullptr) {
@@ -210,8 +227,12 @@ private:
     class Pending : public EventHandler {
     public:
         Pending(ProtocolMux& mux, std::uint64_t id, std::unique_ptr<Transport> transport,
-                std::uint64_t deadline_ms)
-            : mux_(mux), id_(id), transport_(std::move(transport)), deadline_ms_(deadline_ms) {}
+                std::uint64_t deadline_ms, governance::EdgeConnection edge)
+            : mux_(mux),
+              id_(id),
+              transport_(std::move(transport)),
+              edge_(std::move(edge)),
+              deadline_ms_(deadline_ms) {}
 
         NativeSocket fd() const override {
             return transport_ != nullptr ? transport_->fd() : INVALID_NATIVE_SOCKET;
@@ -229,6 +250,9 @@ private:
 
         void close() noexcept {
             transport_.reset();
+            // A socket that never reached a server gives its connection share back here, so a
+            // peer that opens and abandons sockets cannot spend the share it never used.
+            edge_.release();
             closed_ = true;
         }
 
@@ -335,22 +359,27 @@ private:
             (void)mux_.driver_.remove(fd());
             const std::string preloaded(buffer_.view().as_string_view());
             std::unique_ptr<Transport> transport = std::move(transport_);
+            // The charge travels with the socket: the server releases it when the connection
+            // ends, and a handover that is refused gives it back through the parameter's own
+            // destructor. Releasing it here as well would let one socket return two shares.
             if (decision == Decision::Http2) {
-                return mux_.hand_to_http2(std::move(transport), preloaded);
+                return mux_.hand_to_http2(std::move(transport), preloaded, std::move(edge_));
             }
-            return mux_.hand_to_http1(std::move(transport), preloaded);
+            return mux_.hand_to_http1(std::move(transport), preloaded, std::move(edge_));
         }
 
         ProtocolMux& mux_;
         std::uint64_t id_;
         std::unique_ptr<Transport> transport_;
+        governance::EdgeConnection edge_;
         Buffer buffer_;
         std::uint64_t deadline_ms_ = 0;
         bool resolved_ = false;
         bool closed_ = false;
     };
 
-    bool hand_to_http1(std::unique_ptr<Transport> transport, std::string_view preloaded) {
+    bool hand_to_http1(std::unique_ptr<Transport> transport, std::string_view preloaded,
+                       governance::EdgeConnection edge) {
         if (http1_ == nullptr) {
             refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -360,7 +389,7 @@ private:
         http1_connection_count_.fetch_add(1, std::memory_order_relaxed);
         // A refused adopt() leaves `transport` with us, so the count is rolled back before the
         // socket closes: a peer that sees the refusal never finds the connection counted.
-        if (!http1_->adopt(transport, preloaded)) {
+        if (!http1_->adopt(transport, preloaded, std::move(edge))) {
             http1_connection_count_.fetch_sub(1, std::memory_order_relaxed);
             refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -368,7 +397,8 @@ private:
         return true;
     }
 
-    bool hand_to_http2(std::unique_ptr<Transport> transport, std::string_view preloaded) {
+    bool hand_to_http2(std::unique_ptr<Transport> transport, std::string_view preloaded,
+                       governance::EdgeConnection edge) {
         if (http2_ == nullptr) {
             refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -377,7 +407,7 @@ private:
         // returns, so the counter has to be visible first.
         http2_connection_count_.fetch_add(1, std::memory_order_relaxed);
         // Same ordering as HTTP/1: roll back the count before the refused socket closes.
-        if (!http2_->adopt(transport, preloaded)) {
+        if (!http2_->adopt(transport, preloaded, std::move(edge))) {
             http2_connection_count_.fetch_sub(1, std::memory_order_relaxed);
             refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -399,6 +429,20 @@ private:
                 TINYRPC_LOG_WARN("http mux connection limit reached");
                 continue;
             }
+            // Before the transport, because a record layer's handshake is work: a peer over its
+            // share is refused while the descriptor is still a bare accepted socket. `continue`
+            // drops the FdGuard, which closes it.
+            governance::EdgeConnection edge;
+            if (options_.edge_policy != nullptr) {
+                const std::string peer = tinyrpc::peer_text(accepted.get());
+                edge = governance::admit_edge(options_.edge_policy, peer, steady_now_ms());
+                if (!edge.valid()) {
+                    TINYRPC_LOG_WARN("http mux connection from %s refused: edge policy quota",
+                                     peer.empty() ? "unknown" : peer.c_str());
+                    refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+            }
             std::unique_ptr<Transport> transport;
             if (options_.transport_factory) {
                 transport = options_.transport_factory(std::move(accepted));
@@ -412,7 +456,8 @@ private:
             const std::uint64_t id = next_id_++;
             auto connection = std::make_unique<Pending>(
                 *this, id, std::move(transport),
-                steady_now_ms() + static_cast<std::uint64_t>(options_.decision_timeout_ms));
+                steady_now_ms() + static_cast<std::uint64_t>(options_.decision_timeout_ms),
+                std::move(edge));
             Pending* raw = connection.get();
             const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
             if (!added.has_value()) {

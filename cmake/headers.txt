@@ -19,6 +19,7 @@ public tinyrpc/constants.hpp
 public tinyrpc/error_code.hpp
 public tinyrpc/expected.hpp
 public tinyrpc/governance/circuit_breaker.hpp
+public tinyrpc/governance/edge_policy.hpp
 public tinyrpc/governance/identity_limiter.hpp
 public tinyrpc/governance/load_balancer.hpp
 public tinyrpc/governance/peer_limiter.hpp
@@ -90,6 +91,7 @@ internal tinyrpc/compress/internal/lz4_compressor.hpp
 internal tinyrpc/compress/internal/zstd_compressor.hpp
 internal tinyrpc/governance/internal/config_apply.hpp
 internal tinyrpc/http2/internal/frame.hpp
+internal tinyrpc/http2/internal/grpc_timeout.hpp
 internal tinyrpc/http2/internal/headers.hpp
 internal tinyrpc/http2/internal/hpack.hpp
 public tinyrpc/idl/field_type.hpp

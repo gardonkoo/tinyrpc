@@ -22,6 +22,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/governance/internal/config_apply.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
@@ -112,6 +113,14 @@ struct AdminServerOptions {
     // not draining", which is what separates a probe that should restart the pod from
     // one that should only take it out of rotation.
     std::function<bool()> readiness;
+
+    // The edge policy the public plane is enforcing, if the application installed one.
+    //
+    // Read only, and only at construction: GET /admin/config starts empty and grows one key per
+    // POST, so without this the switch an operator is looking for would be invisible until they
+    // already knew its name. Seeding copies the values that are in force; the write path stays
+    // the applier's, so this pointer never becomes a second writer.
+    std::shared_ptr<governance::EdgePolicy> edge_policy;
 };
 
 // Admin API on top of HttpServer:
@@ -175,6 +184,7 @@ public:
         readiness_ = options_.readiness;
         identities_ =
             std::make_shared<const std::vector<AdminIdentity>>(initial_identities(options_));
+        seed_edge_policy_defaults();
         register_route(HttpMethod::GET, "/health", [this](const HttpRequest& request) {
             Caller caller;
             if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
@@ -457,7 +467,11 @@ public:
                key == "rate_limiter.burst" || key == "rate_limiter.identity_rate_per_second" ||
                key == "rate_limiter.identity_burst" || key == "rate_limiter.identity_max_keys" ||
                key == "load_balancer.failure_threshold" ||
-               key == "load_balancer.isolation_window_ms";
+               key == "load_balancer.isolation_window_ms" || key == "edge_policy.enabled" ||
+               key == "edge_policy.max_connections_per_peer" ||
+               key == "edge_policy.requests_per_second" ||
+               key == "edge_policy.min_read_rate_bytes_per_second" ||
+               key == "edge_policy.read_progress_grace_ms";
     }
 
     static bool is_read_only_key(std::string_view key) noexcept {
@@ -471,6 +485,29 @@ private:
     // keeps a typo from parking an instance in a draining state for days.
     static constexpr long long DRAIN_DEFAULT_GRACE_MS = 5000;
     static constexpr long long DRAIN_MAX_GRACE_MS = 300000;
+
+    // Publishes the edge policy's current values into the snapshot, so GET /admin/config
+    // answers "what is this instance enforcing" rather than "nothing, until someone POSTs".
+    // Only absent keys are filled: a value an operator already set, and the policy has already
+    // adopted, is not overwritten by the seed.
+    void seed_edge_policy_defaults() {
+        const std::shared_ptr<governance::EdgePolicy> policy = options_.edge_policy;
+        if (policy == nullptr) {
+            return;
+        }
+        const governance::EdgePolicyOptions current = policy->options();
+        const bool enabled = policy->enabled();
+        std::lock_guard<std::mutex> lock(mutex_);
+        config_.emplace("edge_policy.enabled", enabled ? "true" : "false");
+        config_.emplace("edge_policy.max_connections_per_peer",
+                        std::to_string(current.max_connections_per_peer));
+        config_.emplace("edge_policy.requests_per_second",
+                        std::to_string(current.requests_per_second));
+        config_.emplace("edge_policy.min_read_rate_bytes_per_second",
+                        std::to_string(current.min_read_rate_bytes_per_second));
+        config_.emplace("edge_policy.read_progress_grace_ms",
+                        std::to_string(current.read_progress_grace_ms));
+    }
 
     // Wires the plane's byte stream. A TLS context turns the plane into an HTTPS
     // endpoint without any route, parser or keep-alive rule changing underneath it.
@@ -761,6 +798,58 @@ private:
             // The table is memory an operator hands out; the ceiling keeps one typo from
             // turning a quota into an allocation the process cannot back.
             if (parsed.value() < 1 || parsed.value() > 65536) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            return make_ok();
+        }
+        if (key == "edge_policy.enabled") {
+            if (!value.is_bool()) {
+                return ErrorCode::CONFIG_TYPE_MISMATCH;
+            }
+            return make_ok();
+        }
+        if (key == "edge_policy.max_connections_per_peer") {
+            const auto parsed = value.as_int();
+            if (!parsed) {
+                return parsed.error();
+            }
+            // Zero is accepted on purpose: it is how an operator says "no per peer quota" while
+            // keeping the policy installed for its other knobs.
+            if (parsed.value() < 0 || parsed.value() > 65536) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            return make_ok();
+        }
+        if (key == "edge_policy.requests_per_second") {
+            const auto parsed = value.as_double();
+            if (!parsed) {
+                return parsed.error();
+            }
+            if (parsed.value() < 0.0 || parsed.value() > 1.0e6) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            return make_ok();
+        }
+        if (key == "edge_policy.min_read_rate_bytes_per_second") {
+            const auto parsed = value.as_int();
+            if (!parsed) {
+                return parsed.error();
+            }
+            // Zero is the default and means "no read budget": a client on a slow link is still
+            // worth serving, so the judgement is something an operator turns on deliberately.
+            if (parsed.value() < 0 || parsed.value() > 1000000000) {
+                return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+            }
+            return make_ok();
+        }
+        if (key == "edge_policy.read_progress_grace_ms") {
+            const auto parsed = value.as_int();
+            if (!parsed) {
+                return parsed.error();
+            }
+            // One hour. A window longer than that is not a read budget any more, it is a promise
+            // to wait -- and the connection it is meant to bound would outlive its usefulness.
+            if (parsed.value() < 0 || parsed.value() > 3600000) {
                 return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
             }
             return make_ok();

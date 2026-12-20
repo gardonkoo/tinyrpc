@@ -170,6 +170,13 @@ public:
         // Where a newly accepted connection lands when the server owns several reactors.
         bool accept_weighted = false;
 
+        // Scores every reactor on each accept, compares the score based pick with the round
+        // robin one and reports the difference, while still placing by round robin. It is how
+        // an operator reads whether a pool wants weighting before switching it on. Setting it
+        // together with accept_weighted is allowed but redundant: weighting already decides by
+        // score, and the same comparison is counted there without reading the scores twice.
+        bool accept_shadow = false;
+
         // Span pipeline. An exporter is what switches tracing on.
         std::shared_ptr<trace::Exporter> exporter;
 
@@ -287,6 +294,14 @@ public:
     std::uint64_t accepted_count(std::size_t index) const noexcept;
 
     std::uint64_t accepted_count() const noexcept;
+
+    // Accepted connections where the score based placement was known, and how many of those
+    // landed on (or would have landed on) a different reactor than round robin picked. Both
+    // stay zero unless accept_weighted or accept_shadow is set, so a default server pays
+    // neither the score reads nor the counters.
+    std::uint64_t accept_comparisons() const noexcept;
+
+    std::uint64_t accept_divergences() const noexcept;
 
 private:
     std::unique_ptr<detail::RpcServerCore> core_;

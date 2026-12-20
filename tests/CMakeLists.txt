@@ -86,6 +86,7 @@ add_executable(tinyrpc_tests
     http_client_test.cpp
     http_server_route_test.cpp
     http_bodyless_test.cpp
+    http_edge_policy_test.cpp
     admin_server_config_test.cpp
     admin_server_lifecycle_test.cpp
     admin_identity_test.cpp
@@ -95,6 +96,9 @@ add_executable(tinyrpc_tests
     http2_server_test.cpp
     http2_conformance_test.cpp
     http2_client_test.cpp
+    http2_keepalive_probe_test.cpp
+    http2_handler_pool_test.cpp
+    http2_call_deadline_test.cpp
     tls_transport_test.cpp
     option_bounds_test.cpp
     examples_config_test.cpp
@@ -103,6 +107,7 @@ add_executable(tinyrpc_tests
     authorization_test.cpp
     audit_log_test.cpp
     audit_admin_test.cpp
+    edge_policy_test.cpp
     peer_limiter_test.cpp
     identity_limiter_test.cpp
     scheduling_test.cpp

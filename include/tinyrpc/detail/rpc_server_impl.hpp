@@ -711,6 +711,24 @@ public:
             ++started_endpoints;
         }
 
+        // Resolved here rather than per accept: the placement decision is made once, and a
+        // restart starts from zero comparisons so a scrape never sees a negative delta.
+        if (options_.accept_weighted) {
+            accept_mode_ = AcceptMode::WEIGHTED;
+        } else if (options_.accept_shadow) {
+            accept_mode_ = AcceptMode::SHADOW;
+        } else {
+            accept_mode_ = AcceptMode::ROUND_ROBIN;
+        }
+        if (options_.accept_weighted && options_.accept_shadow) {
+            TINYRPC_LOG_WARN(
+                "accept_shadow is redundant with accept_weighted: the comparison is counted "
+                "against the round robin cursor either way");
+        }
+        accept_comparisons_.store(0, std::memory_order_relaxed);
+        accept_divergences_.store(0, std::memory_order_relaxed);
+        published_accept_comparisons_.store(0, std::memory_order_relaxed);
+        published_accept_divergences_.store(0, std::memory_order_relaxed);
         accept_dispatcher_ = ::tinyrpc::net::internal::AcceptDispatcher(endpoints_.size());
         acceptor_ = std::make_unique<tinyrpc::detail::AcceptHandler>(
             *endpoints_[0].reactor, std::move(*listener), [this] { return accept_round_robin(); });
@@ -980,7 +998,8 @@ public:
     // HTTP admin server from its /metrics handler.
     void publish_metrics(metrics::Registry& registry) const {
         std::uint64_t live = 0;
-        for (const Endpoint& endpoint : endpoints_) {
+        for (std::size_t index = 0; index < endpoints_.size(); ++index) {
+            const Endpoint& endpoint = endpoints_[index];
             const std::uint64_t endpoint_live = endpoint.manager->connection_count();
             live += endpoint_live;
             if (endpoint.counters->endpoint.empty()) {
@@ -992,6 +1011,14 @@ public:
                                      "Live server connections per listening endpoint",
                                      {{"endpoint", endpoint.counters->endpoint}},
                                      static_cast<double>(endpoint_live));
+            // What a weighted dispatcher ranks by, beside what round robin actually did. The
+            // reactor label is what tells the reactors apart: every one of them shares the
+            // listening address, so the endpoint alone would name them all the same.
+            (void)registry.set_gauge(
+                "tinyrpc_server_reactor_load",
+                "Connection and stream load a weighted dispatcher ranks by",
+                {{"endpoint", endpoint.counters->endpoint}, {"reactor", std::to_string(index)}},
+                static_cast<double>(endpoint_score(index)));
         }
         (void)registry.set_gauge("tinyrpc_server_active_connections", "Live server connections",
                                  static_cast<double>(live));
@@ -1007,6 +1034,42 @@ public:
         if (stalls != seen) {
             (void)registry.add_counter("tinyrpc_rpc_stream_window_stalls_total",
                                        "Stream sends that waited for window credit", stalls - seen);
+        }
+        // Which placement rule is in force, as a label so a scrape does not have to know that
+        // a number stands for a mode. It also answers "why are the divergence counters zero"
+        // without reading the source: round robin never compares.
+        const char* mode = "round_robin";
+        if (accept_mode_ == AcceptMode::SHADOW) {
+            mode = "shadow";
+        } else if (accept_mode_ == AcceptMode::WEIGHTED) {
+            mode = "weighted";
+        }
+        (void)registry.set_gauge("tinyrpc_server_accept_mode",
+                                 "How the accept side places a new connection", {{"mode", mode}},
+                                 1.0);
+        // How often the score based placement agreed with round robin since the last scrape.
+        // The accept thread only bumps atomics, so the deltas are taken here, next to the
+        // registry that consumes them.
+        const std::uint64_t comparisons = accept_comparisons_.load(std::memory_order_relaxed);
+        const std::uint64_t compared =
+            published_accept_comparisons_.exchange(comparisons, std::memory_order_relaxed);
+        const std::uint64_t divergences = accept_divergences_.load(std::memory_order_relaxed);
+        const std::uint64_t moved = divergences - published_accept_divergences_.exchange(
+                                                      divergences, std::memory_order_relaxed);
+        const std::uint64_t agreed = comparisons - compared - moved;
+        if (agreed != 0) {
+            (void)registry.add_counter(
+                "tinyrpc_rpc_accept_divergence_total",
+                "Accepted connections whose scored placement agreed with, or differed from, "
+                "round robin",
+                {{"outcome", "agree"}}, agreed);
+        }
+        if (moved != 0) {
+            (void)registry.add_counter(
+                "tinyrpc_rpc_accept_divergence_total",
+                "Accepted connections whose scored placement agreed with, or differed from, "
+                "round robin",
+                {{"outcome", "diverged"}}, moved);
         }
         publish_pool_metrics(registry);
     }
@@ -1061,7 +1124,22 @@ public:
         return total;
     }
 
+    // Accepts where the score based placement was known, and how many of those differed from
+    // the round robin answer. Zero on a default server, where no score is ever read.
+    std::uint64_t accept_comparisons() const noexcept {
+        return accept_comparisons_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t accept_divergences() const noexcept {
+        return accept_divergences_.load(std::memory_order_relaxed);
+    }
+
 private:
+    // How the accept side places a connection, resolved once from Options in start(). One
+    // value instead of two independent flags keeps "weighting wins over shadow" expressed in
+    // a single place and leaves the accept path reading a byte instead of re-deciding.
+    enum class AcceptMode : std::uint8_t { ROUND_ROBIN, SHADOW, WEIGHTED };
+
     using MetricSeries = metrics::Registry::Series;
 
     // Per (service, method) handles, resolved on first use on this endpoint's
@@ -1556,8 +1634,13 @@ private:
     // filled alternately and the decision stays reproducible on a quiet server. Weighting
     // only decides where a new connection goes: a connection already adopted is never moved,
     // because moving it would mean draining and re-shaking its state.
+    //
+    // The score based pick is also what shadow mode reports: it takes the same cursor,
+    // compares the two answers and keeps the round robin one, so an operator can read how far
+    // a pool is from wanting weighting before switching it on. Both non default modes read the
+    // scores once per accept; the default path never touches them.
     std::size_t next_endpoint() {
-        if (!options_.accept_weighted) {
+        if (accept_mode_ == AcceptMode::ROUND_ROBIN) {
             return accept_dispatcher_.next();
         }
         // The cursor is taken once and also breaks ties, so endpoints of equal cost are
@@ -1569,7 +1652,20 @@ private:
         for (std::size_t index = 0; index < endpoints_.size(); ++index) {
             costs[index] = endpoint_score(index);
         }
-        return net::internal::weighted_pick(costs.data(), cursor, endpoints_.size());
+        const net::internal::AcceptPlacement placement = net::internal::place_connection(
+            costs.data(), cursor, endpoints_.size(), accept_mode_ == AcceptMode::WEIGHTED);
+        note_accept_placement(placement.agrees);
+        return placement.reactor;
+    }
+
+    // Counts one accept where the scored placement was known. Only the accept thread writes
+    // these, so a relaxed read-modify-write avoids the exclusive monitor that a contended
+    // fetch_add would need on aarch64; the scrape reads them the same way.
+    void note_accept_placement(bool agrees) noexcept {
+        bump(accept_comparisons_);
+        if (!agrees) {
+            bump(accept_divergences_);
+        }
     }
 
     std::uint64_t endpoint_score(std::size_t index) const {
@@ -3108,6 +3204,16 @@ private:
     // Shared listener of the reactor pool, registered on the first reactor.
     std::unique_ptr<tinyrpc::detail::AcceptHandler> acceptor_;
     ::tinyrpc::net::internal::AcceptDispatcher accept_dispatcher_{1};
+    // Resolved in start() from the two accept options; the accept path reads it instead of
+    // deciding per connection which rule applies.
+    AcceptMode accept_mode_ = AcceptMode::ROUND_ROBIN;
+    // Accepts where the scored placement was compared with round robin, and how many of those
+    // differed. The accept thread is the only writer; the scrape reads them and keeps the
+    // published values beside them, because the registry takes deltas.
+    std::atomic<std::uint64_t> accept_comparisons_{0};
+    std::atomic<std::uint64_t> accept_divergences_{0};
+    mutable std::atomic<std::uint64_t> published_accept_comparisons_{0};
+    mutable std::atomic<std::uint64_t> published_accept_divergences_{0};
     std::vector<Endpoint> endpoints_;
     std::vector<std::thread> threads_;
     // Created in start() and stopped before the reactors: a completion that is
@@ -3279,6 +3385,12 @@ TINYRPC_CORE_INLINE std::uint64_t RpcServer::accepted_count(std::size_t index) c
 }
 TINYRPC_CORE_INLINE std::uint64_t RpcServer::accepted_count() const noexcept {
     return core_->accepted_count();
+}
+TINYRPC_CORE_INLINE std::uint64_t RpcServer::accept_comparisons() const noexcept {
+    return core_->accept_comparisons();
+}
+TINYRPC_CORE_INLINE std::uint64_t RpcServer::accept_divergences() const noexcept {
+    return core_->accept_divergences();
 }
 
 // NOLINTEND(misc-definitions-in-headers)

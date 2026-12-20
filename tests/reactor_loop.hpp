@@ -1,7 +1,9 @@
 #ifndef TINYRPC_TESTS_REACTOR_LOOP_HPP
 #define TINYRPC_TESTS_REACTOR_LOOP_HPP
 
+#include <functional>
 #include <thread>
+#include <utility>
 
 #include "tinyrpc/net/default_reactor.hpp"
 
@@ -15,8 +17,15 @@ namespace tinyrpc::test {
 // nothing about what went wrong. An object whose destructor joins cannot be skipped.
 class ReactorLoop {
 public:
-    explicit ReactorLoop(DefaultReactor& reactor)
-        : reactor_(reactor), thread_([&reactor] { (void)reactor.run(); }) {}
+    // `first` runs on the loop's own thread before it parks in the reactor, for the state that
+    // has to be published from that thread -- the id a case compares a handler's thread against.
+    explicit ReactorLoop(DefaultReactor& reactor, std::function<void()> first = {})
+        : reactor_(reactor), thread_([&reactor, first = std::move(first)] {
+              if (first) {
+                  first();
+              }
+              (void)reactor.run();
+          }) {}
     ~ReactorLoop() { stop(); }
 
     ReactorLoop(const ReactorLoop&) = delete;
