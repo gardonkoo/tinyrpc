@@ -1,9 +1,11 @@
-// The edge policy at the HTTP/1 boundary: a peer past its connection share is refused before a
-// transport is built for it, a connection past its request share gets one 429 and is closed,
-// and the admin plane both reports and changes those values at runtime.
+// The edge policy at the boundaries that accept a socket: HTTP/1, HTTP/2 and the mux that hands
+// one over to either. A peer past its connection share is refused before a transport is built
+// for it, a connection past its request share gets one refusal and is closed or shed, and the
+// admin plane both reports and changes those values at runtime.
 #include "test_socket_compat.hpp"
 #include "tinyrpc/http/admin_server.hpp"
 #include "tinyrpc/http/http_server.hpp"
+#include "tinyrpc/http/protocol_mux.hpp"
 
 #include <cerrno>  // IWYU pragma: keep
 
@@ -18,12 +20,17 @@
 
 #include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/governance/internal/config_apply.hpp"
+#include "tinyrpc/http2/client.hpp"
+#include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
 
+using tinyrpc::BufferView;
 using tinyrpc::DefaultReactor;
 using tinyrpc::NativeSocket;
 using tinyrpc::governance::ConfigApplier;
@@ -32,6 +39,12 @@ using tinyrpc::governance::EdgePolicyOptions;
 using tinyrpc::http::AdminServer;
 using tinyrpc::http::AdminServerOptions;
 using tinyrpc::http::HttpServer;
+using tinyrpc::http::ProtocolMux;
+using tinyrpc::http2::Client;
+using tinyrpc::http2::GrpcReply;
+using tinyrpc::http2::GrpcRequest;
+using tinyrpc::http2::GrpcStatus;
+using tinyrpc::http2::Http2Server;
 using tinyrpc::metrics::Registry;
 
 // Waits for a condition the reactor thread publishes. Every assertion in this file is about
@@ -189,6 +202,266 @@ TEST_F(HttpEdgeQuotaTest, AnswersOneTooManyRequestsWith429AndCloses) {
     // it open would only let it queue the next one.
     EXPECT_NE(answer.find("Connection: close"), std::string::npos) << answer;
     EXPECT_EQ(policy_->rejected_requests(), 1U);
+}
+
+class Http2EdgeQuotaTest : public ::testing::Test {
+protected:
+    void SetUp() override { ASSERT_TRUE(reactor_.open().has_value()); }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.reset();
+    }
+
+    void start_server(EdgePolicyOptions options) {
+        policy_ = std::make_shared<EdgePolicy>(options);
+        Http2Server::Options h2_options;
+        h2_options.edge_policy = policy_;
+        // No idle sweep: these cases end their connections themselves, and a sweep would close
+        // the silent socket a case is holding open on purpose.
+        h2_options.idle_timeout_ms = 0;
+        server_ = std::make_unique<Http2Server>(reactor_, h2_options);
+        server_->route("/echo/Echo", [](const GrpcRequest& request) {
+            GrpcReply reply;
+            reply.message = request.message;
+            return reply;
+        });
+        ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    DefaultReactor reactor_;
+    std::shared_ptr<EdgePolicy> policy_;
+    std::unique_ptr<Http2Server> server_;
+    std::thread loop_;
+};
+
+TEST_F(Http2EdgeQuotaTest, RefusesTheConnectionPastThePeerShare) {
+    EdgePolicyOptions options;
+    options.max_connections_per_peer = 2;
+    start_server(options);
+
+    auto first = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+    auto second = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(eventually([this] { return server_->connection_count() == 2; }));
+
+    auto third = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+    ASSERT_TRUE(third.has_value());
+    // Nothing is served on it, not even our SETTINGS: the refusal happens while the descriptor
+    // is still a bare accepted socket, so the peer reads EOF.
+    EXPECT_TRUE(drain(third->get(), 500).empty());
+    EXPECT_EQ(policy_->rejected_connections(), 1U);
+    EXPECT_EQ(server_->connection_count(), 2U);
+    EXPECT_EQ(policy_->open_connections(), 2U);
+}
+
+TEST_F(Http2EdgeQuotaTest, GivesTheQuotaBackWhenTheConnectionEnds) {
+    EdgePolicyOptions options;
+    options.max_connections_per_peer = 1;
+    start_server(options);
+
+    {
+        auto first = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+        ASSERT_TRUE(first.has_value());
+        ASSERT_TRUE(eventually([this] { return policy_->open_connections() == 1; }));
+    }
+    // The release happens in close(), so it does not wait for the accept that would reap the
+    // erased connection out of the server's own map.
+    ASSERT_TRUE(eventually([this] { return policy_->open_connections() == 0; }));
+
+    auto second = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+    ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(eventually([this] { return policy_->open_connections() == 1; }));
+    EXPECT_EQ(policy_->rejected_connections(), 0U);
+}
+
+TEST_F(Http2EdgeQuotaTest, ShedsOneTooManyCallsWithResourceExhausted) {
+    EdgePolicyOptions options;
+    // The connection share is off: this case is about the call share, and a peer quota would
+    // refuse the connection instead of the call.
+    options.max_connections_per_peer = 0;
+    options.requests_per_second = 0.5;
+    options.request_burst = 1.0;
+    start_server(options);
+
+    Client client;
+    const auto connected = client.connect("127.0.0.1", server_->port());
+    ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
+    const auto accepted = client.unary("/echo/Echo", BufferView(std::string_view("one")));
+    ASSERT_TRUE(accepted.has_value()) << tinyrpc::to_string(accepted.error());
+    EXPECT_EQ(accepted.value().status, GrpcStatus::Ok);
+
+    const auto shed = client.unary("/echo/Echo", BufferView(std::string_view("two")));
+    ASSERT_TRUE(shed.has_value()) << tinyrpc::to_string(shed.error());
+    // A gRPC status rather than a reset: the call never ran, the peer is owed that answer, and
+    // RESOURCE_EXHAUSTED is the one that says it may be retried somewhere else.
+    EXPECT_EQ(shed.value().status, GrpcStatus::ResourceExhausted);
+    EXPECT_EQ(policy_->rejected_requests(), 1U);
+    // The connection survives. Only the HTTP/1 path closes on a spent request share, because
+    // there a refusal cannot be told apart from a pipelining burst on the same connection.
+    EXPECT_TRUE(client.connected());
+}
+
+class MuxEdgeQuotaTest : public ::testing::Test {
+protected:
+    void SetUp() override { ASSERT_TRUE(reactor_.open().has_value()); }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        mux_.reset();
+        http2_.reset();
+        http1_.reset();
+    }
+
+    // One policy for the listener and both version servers. A peer that spends its share on
+    // sockets which never say which version they speak must not find that share again once one
+    // of them does, so the mux counts from accept to handover and the handover moves the charge.
+    void start_mux(EdgePolicyOptions options, std::uint32_t decision_timeout_ms = 60000) {
+        policy_ = std::make_shared<EdgePolicy>(options);
+        http1_ = std::make_unique<HttpServer>(reactor_);
+        http1_->set_edge_policy(policy_);
+        Http2Server::Options h2_options;
+        h2_options.edge_policy = policy_;
+        h2_options.idle_timeout_ms = 0;
+        http2_ = std::make_unique<Http2Server>(reactor_, h2_options);
+        http2_->route("/echo/Echo", [](const GrpcRequest& request) {
+            GrpcReply reply;
+            reply.message = request.message;
+            return reply;
+        });
+        ProtocolMux::Options mux_options;
+        mux_options.edge_policy = policy_;
+        mux_options.decision_timeout_ms = decision_timeout_ms;
+        mux_ = std::make_unique<ProtocolMux>(reactor_, mux_options);
+        mux_->use_http1(*http1_);
+        mux_->use_http2(*http2_);
+        ASSERT_TRUE(mux_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    DefaultReactor reactor_;
+    std::shared_ptr<EdgePolicy> policy_;
+    std::unique_ptr<HttpServer> http1_;
+    std::unique_ptr<Http2Server> http2_;
+    std::unique_ptr<ProtocolMux> mux_;
+    std::thread loop_;
+};
+
+TEST_F(MuxEdgeQuotaTest, RefusesTheUndecidedConnectionPastThePeerShare) {
+    EdgePolicyOptions options;
+    options.max_connections_per_peer = 2;
+    start_mux(options);
+
+    // Silent sockets: they are exactly what the mux would otherwise hold until its decision
+    // deadline, which is a whole minute of one descriptor each.
+    auto first = tinyrpc::connect_tcp("127.0.0.1", mux_->port(), 1000);
+    auto second = tinyrpc::connect_tcp("127.0.0.1", mux_->port(), 1000);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(eventually([this] { return mux_->pending_count() == 2; }));
+    ASSERT_TRUE(eventually([this] { return policy_->open_connections() == 2; }));
+
+    auto third = tinyrpc::connect_tcp("127.0.0.1", mux_->port(), 1000);
+    ASSERT_TRUE(third.has_value());
+    EXPECT_TRUE(drain(third->get(), 500).empty());
+    EXPECT_EQ(policy_->rejected_connections(), 1U);
+    EXPECT_EQ(mux_->pending_count(), 2U);
+}
+
+TEST_F(MuxEdgeQuotaTest, HandsTheChargeOverInsteadOfCountingItTwice) {
+    EdgePolicyOptions options;
+    options.max_connections_per_peer = 4;
+    start_mux(options);
+
+    Client client;
+    const auto connected = client.connect("127.0.0.1", mux_->port());
+    ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("hi")));
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(result.value().message, "hi");
+
+    EXPECT_TRUE(eventually([this] { return mux_->pending_count() == 0; }));
+    EXPECT_EQ(mux_->http2_connection_count(), 1U);
+    // One socket, one charge: the handover moved the accounting rather than admitting again.
+    EXPECT_EQ(policy_->open_connections(), 1U);
+
+    client.close();
+    EXPECT_TRUE(eventually([this] { return policy_->open_connections() == 0; }));
+}
+
+TEST_F(MuxEdgeQuotaTest, GivesTheShareBackWhenTheDecisionTimesOut) {
+    EdgePolicyOptions options;
+    options.max_connections_per_peer = 4;
+    start_mux(options, 200);
+
+    auto silent = tinyrpc::connect_tcp("127.0.0.1", mux_->port(), 1000);
+    ASSERT_TRUE(silent.has_value());
+    ASSERT_TRUE(eventually([this] { return policy_->open_connections() == 1; }));
+    // The deadline drops the socket and the share with it: a peer cannot accumulate descriptors
+    // by never speaking.
+    EXPECT_TRUE(eventually([this] { return policy_->open_connections() == 0; }, 5000));
+    EXPECT_GE(mux_->refused_connection_count(), 1U);
+    EXPECT_EQ(mux_->pending_count(), 0U);
+}
+
+// Two servers, one policy. The regression this guards: each server numbers its own sockets from
+// one, so an id chosen by the caller collides in the policy's table, the second admit reads as
+// "already charged", and the second peer's socket is free -- while its release pays off the
+// first peer's debt. The ids come from the policy, so the table cannot be shared by accident.
+class EdgeSharedPolicyTest : public ::testing::Test {
+protected:
+    void SetUp() override { ASSERT_TRUE(reactor_.open().has_value()); }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        http2_.reset();
+        http1_.reset();
+    }
+
+    DefaultReactor reactor_;
+    std::shared_ptr<EdgePolicy> policy_;
+    std::unique_ptr<HttpServer> http1_;
+    std::unique_ptr<Http2Server> http2_;
+    std::thread loop_;
+};
+
+TEST_F(EdgeSharedPolicyTest, CountsWhatEachAcceptPointAdmitted) {
+    EdgePolicyOptions options;
+    options.max_connections_per_peer = 4;
+    policy_ = std::make_shared<EdgePolicy>(options);
+
+    http1_ = std::make_unique<HttpServer>(reactor_);
+    http1_->set_edge_policy(policy_);
+    Http2Server::Options h2_options;
+    h2_options.edge_policy = policy_;
+    h2_options.idle_timeout_ms = 0;
+    http2_ = std::make_unique<Http2Server>(reactor_, h2_options);
+    ASSERT_TRUE(http1_->start("127.0.0.1", 0).has_value());
+    ASSERT_TRUE(http2_->start("127.0.0.1", 0).has_value());
+    loop_ = std::thread([this] { (void)reactor_.run(); });
+
+    auto over_http1 = tinyrpc::connect_tcp("127.0.0.1", http1_->port(), 1000);
+    ASSERT_TRUE(over_http1.has_value());
+    ASSERT_TRUE(eventually([this] { return http1_->connection_count() == 1; }));
+    {
+        auto over_http2 = tinyrpc::connect_tcp("127.0.0.1", http2_->port(), 1000);
+        ASSERT_TRUE(over_http2.has_value());
+        ASSERT_TRUE(eventually([this] { return http2_->connection_count() == 1; }));
+        // Two sockets, two charges. With caller-chosen ids this would read as one.
+        EXPECT_EQ(policy_->open_connections(), 2U);
+    }
+    EXPECT_TRUE(eventually([this] { return policy_->open_connections() == 1; }));
 }
 
 class AdminEdgeConfigTest : public ::testing::Test {

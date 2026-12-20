@@ -176,7 +176,12 @@ public:
     // accepted: on a refusal the caller still holds it, so it can roll back the bookkeeping it
     // raised before the socket closes. Closing first would let the peer observe the refusal
     // while the mux still reported the connection as adopted.
-    bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded) {
+    //
+    // `edge` is the charge the caller already took for this socket, handed over so the
+    // connection releases it when it ends. Re-admitting here would charge the same socket
+    // twice; an empty handle means the accept point counted nothing, and nothing is released.
+    bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded,
+               governance::EdgeConnection edge = {}) {
         if (transport == nullptr || clock_ == nullptr) {
             return false;
         }
@@ -184,11 +189,8 @@ public:
             return false;
         }
         const std::uint64_t id = next_id_++;
-        // Admitted by whoever accepted the socket: a mux already decided the peer may have it,
-        // so re-checking here would charge the same connection twice. The policy still goes in,
-        // because the per request quota and the release have to reach the same table.
         auto connection =
-            std::make_unique<HttpConnection>(*this, id, std::move(transport), options_.edge_policy);
+            std::make_unique<HttpConnection>(*this, id, std::move(transport), std::move(edge));
         HttpConnection* raw = connection.get();
         const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
@@ -316,11 +318,8 @@ private:
     class HttpConnection : public EventHandler {
     public:
         HttpConnection(HttpServer& server, std::uint64_t id, std::unique_ptr<Transport> transport,
-                       std::shared_ptr<governance::EdgePolicy> edge_policy)
-            : server_(server),
-              id_(id),
-              transport_(std::move(transport)),
-              edge_policy_(std::move(edge_policy)) {}
+                       governance::EdgeConnection edge)
+            : server_(server), id_(id), transport_(std::move(transport)), edge_(std::move(edge)) {}
 
         NativeSocket fd() const override {
             return transport_ != nullptr ? transport_->fd() : INVALID_NATIVE_SOCKET;
@@ -340,9 +339,7 @@ private:
             // The quota comes back first: everything below only unregisters, and a policy that
             // is told about the release after the descriptor is gone would be told about a
             // connection nobody can point at any more.
-            if (edge_policy_ != nullptr) {
-                edge_policy_->release_connection(id_);
-            }
+            edge_.release();
             if (timer_id_ != 0) {
                 server_.wheel_.cancel(timer_id_);
                 timer_id_ = 0;
@@ -492,8 +489,7 @@ private:
                 // a connection asking faster than its share is not handed another answer. 429
                 // rather than 503 because the share, not the server, is what ran out, and the
                 // connection closes so the peer cannot keep refilling the queue it just lost.
-                if (edge_policy_ != nullptr &&
-                    !edge_policy_->admit_request(id_, governance::edge_now_ms())) {
+                if (!edge_.admit_request(governance::edge_now_ms())) {
                     server_.errors_.fetch_add(1, std::memory_order_relaxed);
                     TINYRPC_LOG_WARN("http connection id=%llu refused: edge policy request quota",
                                      static_cast<unsigned long long>(id_));
@@ -666,10 +662,10 @@ private:
         HttpServer& server_;
         std::uint64_t id_;
         std::unique_ptr<Transport> transport_;
-        // The policy this connection was admitted under, kept per connection rather than read
-        // from the server so that a policy swapped in mid-flight cannot be handed the release
-        // of a connection it never admitted.
-        std::shared_ptr<governance::EdgePolicy> edge_policy_;
+        // The admitted connection this socket was charged as, kept per connection rather than
+        // read from the server so that a policy swapped in mid-flight cannot be handed the
+        // release of a connection it never admitted. Empty when nothing was charged for it.
+        governance::EdgeConnection edge_;
         Buffer incoming_;
         std::string outgoing_;
         std::size_t out_offset_ = 0;
@@ -839,9 +835,12 @@ private:
             // Before the transport: a peer over its share is refused while the descriptor is
             // still a plain accepted socket, so no record layer is built for a connection that
             // is not going to be served. `continue` drops the FdGuard, which closes it.
+            governance::EdgeConnection edge;
             if (options_.edge_policy != nullptr) {
                 const std::string peer = tinyrpc::peer_text(accepted.get());
-                if (!options_.edge_policy->admit_connection(peer, id, governance::edge_now_ms())) {
+                edge =
+                    governance::admit_edge(options_.edge_policy, peer, governance::edge_now_ms());
+                if (!edge.valid()) {
                     TINYRPC_LOG_WARN("http connection from %s refused: edge policy quota",
                                      peer.empty() ? "unknown" : peer.c_str());
                     continue;
@@ -856,8 +855,8 @@ private:
             if (transport == nullptr) {
                 continue;
             }
-            auto connection = std::make_unique<HttpConnection>(*this, id, std::move(transport),
-                                                               options_.edge_policy);
+            auto connection =
+                std::make_unique<HttpConnection>(*this, id, std::move(transport), std::move(edge));
             const auto added = driver_.add(connection->fd(), connection.get(),
                                            EventMask::READABLE | EventMask::EDGE);
             if (!added.has_value()) {

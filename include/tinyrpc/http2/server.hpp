@@ -22,6 +22,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/headers.hpp"
@@ -84,6 +85,10 @@ public:
             ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
         std::uint32_t connection_window_size =
             ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
+        // The policy one peer's sockets and calls are counted against. Empty means no policy:
+        // the same object serves HTTP/1 and the mux, so a peer cannot buy a second share by
+        // speaking a different version.
+        std::shared_ptr<governance::EdgePolicy> edge_policy{};
     };
 
     explicit Http2Server(Reactor& reactor) : Http2Server(reactor, Options{}) {}
@@ -118,6 +123,18 @@ public:
             }
         }
         prefix_routes_.emplace_back(std::move(prefix), std::move(handler));
+    }
+
+    // Installs the policy that counts connections per peer and calls per connection. A
+    // connection keeps the handle it was admitted as, so swapping this while the server runs is
+    // safe: the old connections give their quota back to the policy that took it and new ones
+    // start against the new one.
+    void set_edge_policy(std::shared_ptr<governance::EdgePolicy> policy) noexcept {
+        options_.edge_policy = std::move(policy);
+    }
+
+    std::shared_ptr<governance::EdgePolicy> edge_policy() const noexcept {
+        return options_.edge_policy;
     }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
@@ -167,8 +184,11 @@ public:
     // transport arrives past any handshake, and the peer may or may not have finished its
     // preface when this returns.
     // Same contract as `HttpServer::adopt`: only an accepted connection takes the transport, so
-    // a refusal closes the socket after the caller has rolled back its counters.
-    bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded) {
+    // a refusal closes the socket after the caller has rolled back its counters. `edge` is the
+    // charge the caller already took for this socket, handed over so the connection releases it
+    // when it ends; re-admitting here would charge one socket twice.
+    bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded,
+               governance::EdgeConnection edge = {}) {
         if (transport == nullptr) {
             return false;
         }
@@ -179,7 +199,8 @@ public:
             return false;
         }
         const std::uint64_t id = next_id_++;
-        auto connection = std::make_unique<H2Connection>(*this, id, std::move(transport));
+        auto connection =
+            std::make_unique<H2Connection>(*this, id, std::move(transport), std::move(edge));
         H2Connection* raw = connection.get();
         const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
@@ -396,10 +417,12 @@ private:
 
     class H2Connection : public EventHandler {
     public:
-        H2Connection(Http2Server& server, std::uint64_t id, std::unique_ptr<Transport> transport)
+        H2Connection(Http2Server& server, std::uint64_t id, std::unique_ptr<Transport> transport,
+                     governance::EdgeConnection edge)
             : server_(server),
               id_(id),
               transport_(std::move(transport)),
+              edge_(std::move(edge)),
               connection_recv_window_(
                   static_cast<std::int64_t>(server.options_.connection_window_size)) {
             TINYRPC_LOG_DEBUG("http2 connection id=%llu accepted",
@@ -434,6 +457,9 @@ private:
                 server_.open_streams_.fetch_sub(streams_.size(), std::memory_order_acq_rel);
                 streams_.clear();
             }
+            // The quota comes back before the descriptor goes: a peer that has spent its share
+            // on connections nobody can point at any more is a peer locked out for good.
+            edge_.release();
             if (transport_ != nullptr && is_valid_native_socket(transport_->fd())) {
                 (void)server_.driver_.remove(transport_->fd());
             }
@@ -1170,6 +1196,18 @@ private:
                 return;
             }
             server_.requests_.fetch_add(1, std::memory_order_relaxed);
+            // The request share, answered the way this endpoint answers every other refusal of
+            // a complete call: a gRPC status rather than a reset, because the peer is owed a
+            // reason and RESOURCE_EXHAUSTED is the one that says the call never ran and may be
+            // retried elsewhere. The stream ends with the trailers, like the size refusal below.
+            if (!edge_.admit_request(steady_now_ms())) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_WARN("http2 connection id=%llu refused: edge policy request quota",
+                                 static_cast<unsigned long long>(id_));
+                write_trailers_only(stream_id, GrpcStatus::ResourceExhausted,
+                                    "the endpoint is shedding calls");
+                return;
+            }
             // The server's own verdict on size, independent of the prefix parser: the stream
             // budget is larger than the message budget, so a body can legitimately reach here
             // with more bytes than one message may carry, and the answer must not depend on a
@@ -1385,6 +1423,9 @@ private:
         Http2Server& server_;
         std::uint64_t id_;
         std::unique_ptr<Transport> transport_;
+        // The admitted connection this socket was charged as, kept per connection so a policy
+        // swapped in mid-flight cannot be handed the release of a connection it never admitted.
+        governance::EdgeConnection edge_;
         Buffer incoming_;
         std::string outgoing_;
         std::size_t out_offset_ = 0;
@@ -1438,6 +1479,20 @@ private:
                 continue;
             }
             const std::uint64_t id = next_id_++;
+            // Before the transport, as on the HTTP/1 path: a peer over its share is refused
+            // while the descriptor is still a bare accepted socket, so no record layer is built
+            // for a connection that will never be served. `continue` drops the FdGuard.
+            governance::EdgeConnection edge;
+            if (options_.edge_policy != nullptr) {
+                const std::string peer = tinyrpc::peer_text(accepted.get());
+                edge =
+                    governance::admit_edge(options_.edge_policy, peer, governance::edge_now_ms());
+                if (!edge.valid()) {
+                    TINYRPC_LOG_WARN("http2 connection from %s refused: edge policy quota",
+                                     peer.empty() ? "unknown" : peer.c_str());
+                    continue;
+                }
+            }
             std::unique_ptr<Transport> transport;
             if (options_.transport_factory) {
                 transport = options_.transport_factory(std::move(accepted));
@@ -1447,7 +1502,8 @@ private:
             if (transport == nullptr) {
                 continue;
             }
-            auto connection = std::make_unique<H2Connection>(*this, id, std::move(transport));
+            auto connection =
+                std::make_unique<H2Connection>(*this, id, std::move(transport), std::move(edge));
             H2Connection* raw = connection.get();
             const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
             if (!added.has_value()) {

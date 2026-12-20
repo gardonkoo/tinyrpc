@@ -1,14 +1,17 @@
 #ifndef TINYRPC_GOVERNANCE_EDGE_POLICY_HPP
 #define TINYRPC_GOVERNANCE_EDGE_POLICY_HPP
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/governance/peer_limiter.hpp"
@@ -60,9 +63,10 @@ struct EdgePolicyOptions {
 //   * requests: how fast one connection asks;
 //   * progress: whether a connection that has started a request keeps sending it.
 //
-// The accounting is deliberately per connection id rather than per socket: the caller owns
-// the id, and a released id must not be able to keep quota. Every method is safe to call from
-// several reactors; the critical sections are map lookups and a few arithmetic operations.
+// The accounting is deliberately per connection id rather than per socket: the id is handed
+// out by allocate_connection_id() and a released id must not be able to keep quota. Every
+// method is safe to call from several reactors; the critical sections are map lookups and a
+// few arithmetic operations.
 class EdgePolicy {
 public:
     explicit EdgePolicy(EdgePolicyOptions options = EdgePolicyOptions{})
@@ -83,6 +87,15 @@ public:
     bool enabled() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return enabled_;
+    }
+
+    // The id an admitted connection is counted under. It comes from here rather than from a
+    // caller's own counter because one policy is shared by several accept points -- HTTP/1,
+    // HTTP/2 and whatever a mux hands over -- and two servers numbering their sockets from one
+    // would collide in the table below. A collision is read as "already charged": the second
+    // peer gets its connection for free and its release pays off the first peer's debt.
+    std::uint64_t allocate_connection_id() noexcept {
+        return next_connection_id_.fetch_add(1, std::memory_order_relaxed);
     }
 
     // True when the peer may hold one more open connection.
@@ -355,6 +368,8 @@ private:
     // On by default: a policy is created to be enforced, and the deployment that does not want
     // one simply never installs it.
     bool enabled_ = true;
+    // Never returns the id of an existing connection, whatever the calling server or reactor.
+    std::atomic<std::uint64_t> next_connection_id_{1};
     std::map<std::string, PeerState> peers_;
     std::map<std::uint64_t, ConnectionState> connections_;
     std::uint64_t rejected_connections_ = 0;
@@ -362,6 +377,84 @@ private:
     std::uint64_t slow_clients_closed_ = 0;
     std::size_t open_connections_ = 0;
 };
+
+// One admitted socket, from the accept point to whatever finally closes it.
+//
+// It carries the policy instead of leaving each caller to remember which one admitted it, so a
+// release always lands on the table the charge was taken from: two servers given different
+// instances cannot pay each other's debt, and a handle dropped on any path -- a refused reactor
+// registration, a handover that never happened, a shutdown sweep -- gives the quota back through
+// its destructor. Move-only, because two owners of one charge would release it twice; moving
+// leaves the source empty so a later close() there is a no-op rather than a second release.
+class EdgeConnection {
+public:
+    EdgeConnection() = default;
+    EdgeConnection(std::shared_ptr<EdgePolicy> policy, std::uint64_t id) noexcept
+        : policy_(std::move(policy)), id_(id) {}
+
+    EdgeConnection(const EdgeConnection&) = delete;
+    EdgeConnection& operator=(const EdgeConnection&) = delete;
+
+    EdgeConnection(EdgeConnection&& other) noexcept
+        : policy_(std::move(other.policy_)), id_(other.id_) {
+        other.id_ = 0;
+    }
+
+    EdgeConnection& operator=(EdgeConnection&& other) noexcept {
+        if (this != &other) {
+            release();
+            policy_ = std::move(other.policy_);
+            id_ = other.id_;
+            other.id_ = 0;
+        }
+        return *this;
+    }
+
+    ~EdgeConnection() { release(); }
+
+    // An admitted connection. A peer whose quota was full gets an empty handle, which is how
+    // the accept points tell "refused" from "admitted but not counted": a server running
+    // without a policy, or one admitted while the policy was switched off, holds an id that the
+    // table does not know, and every method below treats that as nothing to charge.
+    bool valid() const noexcept { return policy_ != nullptr && id_ != 0; }
+
+    std::uint64_t id() const noexcept { return id_; }
+
+    const std::shared_ptr<EdgePolicy>& policy() const noexcept { return policy_; }
+
+    // Idempotent: the destructor releases too, and a close() that ran first must not leave a
+    // second release for it to perform.
+    void release() noexcept {
+        if (policy_ != nullptr && id_ != 0) {
+            policy_->release_connection(id_);
+        }
+        id_ = 0;
+    }
+
+    // True when the connection may start one more request.
+    bool admit_request(std::uint64_t now_ms) {
+        return !valid() || policy_->admit_request(id_, now_ms);
+    }
+
+private:
+    std::shared_ptr<EdgePolicy> policy_;
+    std::uint64_t id_ = 0;
+};
+
+// The idiom every accept path uses: take an id from the policy, ask, and come back with either
+// an admitted connection or an empty handle. An empty handle means refused and the reason is
+// already in the policy's counters; the caller closes the socket it still owns.
+inline EdgeConnection admit_edge(const std::shared_ptr<EdgePolicy>& policy, std::string_view peer,
+                                 std::uint64_t now_ms) {
+    if (policy == nullptr) {
+        return EdgeConnection{};
+    }
+    const std::uint64_t id = policy->allocate_connection_id();
+    if (!policy->admit_connection(peer, id, now_ms)) {
+        return EdgeConnection{};
+    }
+    return EdgeConnection{policy, id};
+}
 
 }  // namespace tinyrpc::governance
 
