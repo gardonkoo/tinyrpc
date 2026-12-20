@@ -427,6 +427,20 @@ duration. A tie falls back to the round robin cursor, so the spread stays
 reproducible. Only accept is weighted: an established connection is never moved.
 The default is `false`, which keeps the previous behaviour.
 
+`Options::accept_shadow = true` scores the pool on every accept and counts how
+often that pick differs from the round robin one, while still placing by round
+robin. It exists to answer one question before switching weighting on: how far is
+this pool from wanting it. Read `accept_comparisons()` and `accept_divergences()`,
+or `tinyrpc_rpc_accept_divergence_total{outcome=...}` from a scrape. A ratio near
+zero means round robin already spreads the load and weighting would buy nothing but
+a score read per accept; a ratio that keeps climbing means peers cluster on the
+reactors the cursor keeps feeding. `tinyrpc_server_reactor_load{endpoint,reactor}`
+is the same cost weighting ranks by, so a change can be read back instead of
+guessed at. Setting both options is allowed and redundant: weighting is the
+authority, and the comparison is still counted -- against the cursor -- so the ratio
+then reads how much weighting moved, rather than dropping to zero and looking like a
+server that placed nothing.
+
 #### Replies without a second buffer
 
 `register_in_place_service` (and the generated `dispatch_into` /

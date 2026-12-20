@@ -362,6 +362,33 @@ numbers themselves are written down once, in
   the two refuses, or an atomic that stops being lock-free on one of them, is a defect for
   half the callers. The dependency and ccache keys name the architecture, so the two legs run
   the same steps without handing each other object bytes.
+- Server edge protection and runtime isolation (#117): one `governance::EdgePolicy` owns the
+  questions a global connection cap cannot answer -- how many sockets one aggregated peer may
+  hold, how fast one connection may ask, and whether a connection that started a request keeps
+  sending it -- and `admit_edge()` is the single admission path, so HTTP/1 and HTTP/2 do not grow
+  two divergent answers. The policy is opt in: a master switch keeps every refusal off, the
+  quotas are separate (`max_connections_per_peer`, an accept rate that is off by default because
+  the right value depends on how a deployment's clients reconnect, `requests_per_second`,
+  `min_read_rate_bytes_per_second` with `read_progress_grace_ms`), the peer key table is bounded
+  by `EDGE_MAX_KEYS`, and every knob is an `edge_policy.*` key the admin server allows and seeds
+  so a value can be changed without a rebuild. HTTP/1 admits a peer before a transport exists,
+  answers a refused request with 429 and closes a connection that stops making read progress with
+  408; HTTP/2 admits at the connection, sheds a call with trailers `RESOURCE_EXHAUSTED` instead of
+  dropping the socket, and closes a connection that stalls mid frame. A quiet HTTP/2 connection is
+  now asked whether it is still there: one `PING`, and `HTTP2_KEEPALIVE_PROBE_TIMEOUT_MS` of grace
+  before it is closed. Handlers leave the reactor: `Options::handler_pool` runs a gRPC handler on
+  a worker, `deliver_reply` flushes what the worker produced, and `offloaded_call_count`,
+  `dropped_reply_count` and `shed_call_count` say what became of each call. A call can carry a
+  deadline its handler can see and the reactor can enforce -- `grpc-timeout` is parsed into a
+  budget, `Options::default_call_deadline_ms` supplies one when the peer sent none, and
+  `CallContext::cancelled()` / `remaining_ms()` let a handler stop early while the reactor answers
+  `DEADLINE_EXCEEDED` and drops whatever arrives after the fact. Placement is now observable
+  rather than guessed: `Options::accept_shadow` scores the pool per accept and counts how often
+  that pick differs from the round robin one while still placing by round robin, and
+  `tinyrpc_server_reactor_load` / `tinyrpc_server_accept_mode` /
+  `tinyrpc_rpc_accept_divergence_total` publish the decision. Documented in
+  [`docs/rpc_usage.md`](docs/rpc_usage.md) and
+  [`docs/http_admin_api.md`](docs/http_admin_api.md).
 
 ### Changed
 - `governance::LoadBalancer` is safe to share between threads: one mutex guards the node
