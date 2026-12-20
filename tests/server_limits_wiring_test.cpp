@@ -5,12 +5,14 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 
+#include "test_log_capture.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/identity_limiter.hpp"
@@ -263,6 +265,92 @@ TEST(ServerLimitsWiringTest, AHandWiredPeerLimitAndTheDefaultWiringAreRefusedAtS
     const Expected<void> started = server.start("127.0.0.1", 0);
     ASSERT_FALSE(started.has_value());
     EXPECT_EQ(started.error(), ErrorCode::ALREADY_EXISTS);
+}
+
+// How many times needle appears in text.
+std::size_t count_occurrences(const std::string& text, std::string_view needle) {
+    std::size_t total = 0;
+    for (std::size_t at = text.find(needle); at != std::string::npos;
+         at = text.find(needle, at + needle.size())) {
+        ++total;
+    }
+    return total;
+}
+
+// The numbers carried by the rolled-up lines the gate writes: the digits that follow needle.
+std::uint64_t rolled_up_total(const std::string& text, std::string_view needle) {
+    std::uint64_t total = 0;
+    for (std::size_t at = text.find(needle); at != std::string::npos;
+         at = text.find(needle, at + needle.size())) {
+        total += std::strtoull(text.c_str() + at + needle.size(), nullptr, 10);
+    }
+    return total;
+}
+
+TEST(ServerLimitsWiringTest, AFloodOfRefusalsCostsAWindowOfLinesNotACall) {
+    // A shed fires once per call, so a line per refusal means a line per call -- that is what
+    // filled the CI runner's memory when the benchmark met a shedding server. The gate keeps the
+    // first refusal of each window and reports the rest as a count, so the accounting here is
+    // total: the lines that survived plus the counts that were rolled up are every refusal that
+    // happened. Nothing is lost, only moved out of the per call path.
+    tinyrpc::test::LogSinkGuard capture("shed-flood");
+    ASSERT_TRUE(capture.ok());
+
+    RpcServer::Options options;
+    options.use_peer_limit = true;
+    PeerLimitOptions bucket = tight_peer_bucket();
+    bucket.burst = 8.0;
+    // One token per hundred seconds: a case that cracks a second open under a sanitizer or a
+    // coverage build cannot be handed a refill, so the count of served calls stays eight and
+    // the accounting below stays exact. The wall clock is not part of this assertion.
+    bucket.rate_per_second = 0.01;
+    options.peer_limit = bucket;
+
+    int refused = 0;
+    {
+        WiredServer server(std::move(options));
+        ASSERT_TRUE(server.listen());
+        for (int attempt = 0; attempt < 120; ++attempt) {
+            if (!call_once(server.port(), "flood").has_value()) {
+                ++refused;
+            }
+        }
+    }
+    ASSERT_GE(refused, 110) << "eight tokens to start, and a refill far too slow to matter";
+
+    const std::string text = capture.text();
+    const std::size_t lines = count_occurrences(text, "failed: RESOURCE_EXHAUSTED");
+    const std::uint64_t rolled = rolled_up_total(text, "refused request: ");
+    EXPECT_LE(lines, 2U) << "one line per window, and this case spans at most two:\n" << text;
+    EXPECT_EQ(static_cast<std::uint64_t>(lines) + rolled, static_cast<std::uint64_t>(refused))
+        << "every refusal is either a line or part of a count:\n"
+        << text;
+}
+
+TEST(ServerLimitsWiringTest, AFailureThatIsNotACapacityRefusalKeepsALinePerCall) {
+    // The other half of the rule: a defect is not traffic. Five calls that fail for the same
+    // reason are five lines, because the deployment has to be able to count them without
+    // guessing what a window hid.
+    tinyrpc::test::LogSinkGuard capture("defect-lines");
+    ASSERT_TRUE(capture.ok());
+
+    WiredServer server(RpcServer::Options{});
+    ASSERT_TRUE(server.listen());
+
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        RpcChannel channel("127.0.0.1", server.port(), 2000);
+        Buffer request;
+        request.append(std::string_view("body"));
+        const Expected<Buffer> reply = channel.call("Echo", "Missing", request.view());
+        ASSERT_FALSE(reply.has_value());
+        ASSERT_EQ(reply.error(), ErrorCode::METHOD_NOT_FOUND);
+    }
+
+    const std::string text = capture.text();
+    EXPECT_EQ(count_occurrences(text, "failed: METHOD_NOT_FOUND"), 5U) << text;
+    EXPECT_EQ(count_occurrences(text, "refused request:"), 0U)
+        << "nothing was refused for capacity, so nothing is rolled up:\n"
+        << text;
 }
 
 }  // namespace
