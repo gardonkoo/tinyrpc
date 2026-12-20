@@ -406,13 +406,17 @@ numbers themselves are written down once, in
   constants instead of `#undef`/`#define FIONBIO`, and `TINYRPC_IO_IOCP` no longer doubles as
   the socket-ABI switch, so Winsock code stops compiling into builds that cannot use it.
 - What the runtime wires by default is now stated in one place, and two defaults moved.
-  `RpcServer::Options` builds and installs the peer limiter itself (`use_peer_limit`, with
-  `peer_limit` carrying its knobs), so a server built from the plain options sheds a
-  flooding peer instead of leaving the 65536 connection cap as its only bound; the
-  identity limiter stays off (`use_identity_limit`) because with no auth link in front it
-  falls back to the peer key at its own tighter 100/s, which would halve the peer budget
-  by default. Hand-wiring either limiter while the built-in switch is on is refused at
-  `start()` with `ALREADY_EXISTS` naming the slot instead of running two buckets.
+  `RpcServer::Options` can build and install the peer limiter itself (`use_peer_limit`,
+  with `peer_limit` carrying its knobs), so a deployment that knows the rate it can
+  serve gets a shed without adding a link; both limiters are off by default, because a
+  budget is a capacity decision the library cannot make for its embedder — a single
+  loopback connection reached 5.1 million calls a second in `bm_unary_echo_pipelined`
+  while the shipped bucket refills at 200/s, so a default that sheds refuses clients
+  doing their job (#144). The identity limiter stays off for its own reason: with no
+  auth link in front it falls back to the peer key at its own tighter 100/s, which would
+  halve the peer budget by default. Hand-wiring either limiter while the built-in
+  switch is on is refused at `start()` with `ALREADY_EXISTS` naming the slot instead of
+  running two buckets.
   `RpcClient` pools charge the process-wide `shared_connection_budget()` unless a budget
   is named or `use_shared_budget` is cleared, and `ConnectionBudget::refused_count()`
   separates a budget refusal from a per node one.

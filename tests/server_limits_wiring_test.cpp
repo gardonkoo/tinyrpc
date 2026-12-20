@@ -122,6 +122,7 @@ IdentityLimitOptions tight_identity_bucket() {
 
 TEST(ServerLimitsWiringTest, APeerOverItsBucketIsShed) {
     RpcServer::Options options;
+    options.use_peer_limit = true;
     options.peer_limit = tight_peer_bucket();
     WiredServer server(std::move(options));
     ASSERT_TRUE(server.listen());
@@ -189,6 +190,7 @@ TEST(ServerLimitsWiringTest, AShedPeerShowsUpInTheScrape) {
     // the peer bucket, and was it the rate or the in-flight cap".
     tinyrpc::metrics::Registry registry;
     RpcServer::Options options;
+    options.use_peer_limit = true;
     options.peer_limit = tight_peer_bucket();
     WiredServer server(std::move(options));
     ASSERT_TRUE(server.listen());
@@ -227,6 +229,7 @@ TEST(ServerLimitsWiringTest, TheWiredGaugeTellsOffFromIdle) {
 
     tinyrpc::metrics::Registry wired_registry;
     RpcServer::Options wired;
+    wired.use_peer_limit = true;
     WiredServer shedder(std::move(wired));
     ASSERT_TRUE(shedder.listen());
     shedder.set_metrics(&wired_registry);
@@ -242,6 +245,7 @@ TEST(ServerLimitsWiringTest, AHandWiredPeerLimitAndTheDefaultWiringAreRefusedAtS
     // configured rate, so the server refuses the combination instead of picking one silently.
     auto limiter = std::make_shared<PeerRateLimiter>(PeerLimitOptions{});
     RpcServer::Options options;
+    options.use_peer_limit = true;
     options.interceptors.add(make_peer_limit_interceptor(limiter));
 
     DefaultReactor reactor;

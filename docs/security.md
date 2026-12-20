@@ -179,9 +179,9 @@ route requires, `404` for unknown paths.
 - **Mitigation**: the server and HTTP admin each enforce a global
   connection cap of 65536; peers accepted past the cap are rejected
   immediately and counted in the rejected counter. The listener keeps
-  running. A peer that stays under the cap is still bounded per network
-  block by the built-in peer limiter (see §6 item 3), which is on unless
-  `RpcServer::Options::use_peer_limit` is cleared.
+  running. A peer that stays under the cap is bounded per network block by
+  the built-in peer limiter (see §6 item 3) only once a deployment turns
+  `RpcServer::Options::use_peer_limit` on and gives it a budget it can serve.
 
 ### 4.5 Configuration interface abuse
 
@@ -293,13 +293,17 @@ tree and what it does not cover — so neither half is mistaken for the other:
    with no identity to its peer key instead, so a deployment without auth does not gain
    a second unlimited path. Both are interceptors —
    `make_peer_limit_interceptor`, `make_identity_limit_interceptor` — and the standard
-   `RpcServer::Options` wires the peer one itself: `use_peer_limit` is on by default
-   and `peer_limit` carries its four knobs, so a server built from the plain options
-   sheds a flooding peer without the application adding a link. `use_identity_limit`
-   is off by default and `identity_limit` carries its knobs, because with no auth link
-   in front the identity limiter falls back to the peer key at its own tighter 100/s:
-   turning it on by default would halve the peer budget for every deployment that
-   never asked for it. A deployment that hand-wires either limiter into
+   `RpcServer::Options` can wire the peer one itself: setting `use_peer_limit` installs
+   it, with `peer_limit` carrying its four knobs. It is off by default, for the same
+   reason `use_identity_limit` is: a budget is a capacity decision, and the library
+   cannot know the capacity of the process embedding it. The shipped numbers are far
+   below what one peer reaches — a single loopback connection moved 5.1 million calls a
+   second in `bm_unary_echo_pipelined` on the machine `bench/baseline.json` was recorded
+   on — so a default that sheds refuses clients that are doing their job. A deployment
+   that knows its own ceiling turns the switch on and sets the rate; `use_identity_limit`
+   stays off because with no auth link in front the identity limiter falls back to the
+   peer key at its own tighter 100/s, which would halve the peer budget for every
+   deployment that never asked for it. A deployment that hand-wires either limiter into
    `Options::interceptors` while leaving the built-in switch on is refused at
    `start()` with `ALREADY_EXISTS` naming the slot, rather than running two buckets
    that both hold capacity — set the switch off to keep the hand-wired one.
