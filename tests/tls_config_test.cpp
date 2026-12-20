@@ -242,5 +242,17 @@ TEST(TlsConfigTest, KnowsExactlyTheKeysItResolves) {
             << name;
     }
 }
+TEST(TlsConfigTest, LoadsTheExampleServerConfig) {
+    // The block in examples/server.ini is commented out except for the switch, which is the
+    // shape a reader is most likely to copy: it has to parse, and it has to mean "off".
+    const auto document =
+        IniDocument::load_file(std::string(TINYRPC_SOURCE_DIR) + "/examples/server.ini");
+    ASSERT_TRUE(document.has_value()) << tinyrpc::to_string(document.error());
+    const TlsSettings settings = parse_or_fail_document(document.value());
+
+    EXPECT_FALSE(settings.enabled);
+    EXPECT_EQ(settings.provider, "openssl");
+    EXPECT_EQ(settings.options.role, Role::Server);
+}
 
 }  // namespace

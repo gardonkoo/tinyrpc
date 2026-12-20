@@ -152,7 +152,51 @@ Notes:
   for the batch knobs: those numbers describe a queue, and zero of them is a
   configuration error rather than a request for the default.
 
-### 2.7 HTTP server keep-alive (programmatic interface only)
+### 2.7 TLS section `[tls]`
+
+Sample file: `examples/server.ini`. Parsed by `tinyrpc::tls::parse_tls_settings`
+(`include/tinyrpc/net/tls/config.hpp`) into `TlsSettings`, the same struct the
+programmatic interface takes. The section is optional — a document without it
+is a plain TCP listener with the defaults below.
+
+| Key | Type | Default | Range / notes | Component |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | The switch. Off means the listener is plain TCP: nothing is advertised on the port and no material is read | `TlsSettings::enabled` |
+| `provider` | string | `openssl` | A name from `available_providers()`; must not be empty | `TlsSettings::provider` |
+| `role` | string | `server` | `server` \| `client` | `Options::role` |
+| `certificate_chain` | string | none | PEM chain; required for an enabled `server`, unused by a client | `Options::certificate_chain` |
+| `private_key` | string | none | PEM private key; required for an enabled `server`, unused by a client | `Options::private_key` |
+| `trusted_ca` | string | none | PEM trust anchors; required for a `client` that verifies, unused by a server | `Options::trusted_ca` |
+| `require_client_certificate` | bool | `false` | Server only: demand a certificate from the peer | `Options::require_client_certificate` |
+| `verify_peer` | bool | `true` | Client only: check the peer's chain against `trusted_ca` | `Options::verify_peer` |
+| `min_version` | string | `1.2` | `1.2` \| `1.3`; refused at startup if the backend cannot reach it | `Options::min_version` |
+| `alpn` | string | empty | Comma separated protocol names, most wanted first. Empty entries are refused; the value is capped by `INI_MAX_VALUE_LENGTH` | `Options::alpn` |
+| `server_name` | string | empty | Client only: the name sent in SNI and checked against the certificate | `Options::server_name` |
+
+Notes:
+
+- **A key this section does not know is an error.** Every other section ignores
+  keys it does not read, because the INI dialect carries no schema; `[tls]`
+  cannot afford that tolerance, since a misspelled `certificate_chn` would leave
+  `certificate_chain` empty and change what the process does without saying so.
+  The refused key is named in the log and the error is `CONFIG_PARSE_ERROR`. The
+  exhaustive list is `tinyrpc::tls::keys::KNOWN_KEYS`.
+- Values are validated whether or not `enabled` is true, so a section that could
+  not be honoured is refused at startup rather than on the day someone flips the
+  switch. Only the presence checks follow the switch: an enabled `server` needs
+  `certificate_chain` and `private_key`, and a `client` with `verify_peer = true`
+  needs `trusted_ca`; a missing one is `CONFIG_KEY_NOT_FOUND`. A disabled section
+  therefore needs no material, which is what keeps a commented-out block startable.
+- An unparsable boolean, an unknown `role` or `min_version`, an empty `provider`
+  and an empty `alpn` entry are all `CONFIG_PARSE_ERROR`, whether or not the
+  switch is on. Values are never silently replaced by their default.
+- The section is the only source of these settings. There is no environment
+  variable and no `POST /admin/config` key for them: what a process trusts is a
+  deployment decision, and it belongs in the same file as the rest of them.
+- `handshake_timeout_ms` has no key yet (`RPC_TLS_HANDSHAKE_TIMEOUT_MS` is the
+  only value); it stays on `Options` for callers that build the struct directly.
+
+### 2.8 HTTP server keep-alive (programmatic interface only)
 
 The HTTP server's keep-alive behaviour has **no static INI key and no dynamic
 admin key**. It is configured entirely through the `HttpServer` programmatic
