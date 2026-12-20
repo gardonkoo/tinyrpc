@@ -34,6 +34,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from xml.sax.saxutils import escape
 from typing import Any
 
@@ -81,6 +82,12 @@ BENCH_FLAGS = (
 # the point: without a ceiling a stall reaches CI as a job that goes quiet until the runner is
 # taken away, which reads as an infrastructure failure and hides the case that hung.
 BENCH_TIMEOUT_SECONDS = 300
+
+# How much of a failed binary's diagnostics is kept. A child that logs per request can write
+# hundreds of megabytes a second -- the refusal path does exactly that once a limiter sheds the
+# traffic -- and holding all of it would take the runner down with it. Only the tail is read
+# back, and how much was dropped is printed so the volume itself is visible.
+DIAGNOSTIC_TAIL_BYTES = 64 * 1024
 
 # google-benchmark picks a time unit per benchmark and scales the value into it, so the same
 # benchmark reports 0.9 in one run and 900 in the next when it lands on either side of a
@@ -143,27 +150,44 @@ def binary_directory(tree: str) -> str | None:
     return None
 
 
+def diagnostics_tail(handle: Any) -> str:
+    """The last DIAGNOSTIC_TAIL_BYTES of a spilled diagnostic file, with a line saying so."""
+    handle.flush()
+    handle.seek(0, os.SEEK_END)
+    total = handle.tell()
+    handle.seek(max(0, total - DIAGNOSTIC_TAIL_BYTES))
+    tail = handle.read().decode("utf-8", "replace")
+    if total > DIAGNOSTIC_TAIL_BYTES:
+        return f"[last {DIAGNOSTIC_TAIL_BYTES} of {total} bytes]\n{tail}"
+    return tail
+
+
 def measure_binary(path: str) -> dict[str, dict[str, float]]:
-    try:
-        completed = subprocess.run(
-            [path, *BENCH_FLAGS],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=BENCH_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
-        print(
-            f"bench_gate: {os.path.basename(path)} ran longer than "
-            f"{BENCH_TIMEOUT_SECONDS}s and was stopped",
-            file=sys.stderr,
-        )
-        return {}
-    if completed.returncode != 0:
-        print(f"bench_gate: {path} exited {completed.returncode}", file=sys.stderr)
-        print(completed.stdout[-4000:], file=sys.stderr)
-        print(completed.stderr[-4000:], file=sys.stderr)
-        return {}
+    # Diagnostics go to a file rather than a pipe: the tail is what a failure needs, and a child
+    # that logs per request would otherwise have its whole output held in memory here.
+    with tempfile.TemporaryFile() as diagnostics:
+        try:
+            completed = subprocess.run(
+                [path, *BENCH_FLAGS],
+                stdout=subprocess.PIPE,
+                stderr=diagnostics,
+                text=True,
+                check=False,
+                timeout=BENCH_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                f"bench_gate: {os.path.basename(path)} ran longer than "
+                f"{BENCH_TIMEOUT_SECONDS}s and was stopped",
+                file=sys.stderr,
+            )
+            print(diagnostics_tail(diagnostics), file=sys.stderr)
+            return {}
+        if completed.returncode != 0:
+            print(f"bench_gate: {path} exited {completed.returncode}", file=sys.stderr)
+            print(completed.stdout[-DIAGNOSTIC_TAIL_BYTES:], file=sys.stderr)
+            print(diagnostics_tail(diagnostics), file=sys.stderr)
+            return {}
     try:
         document = json.loads(completed.stdout)
     except json.JSONDecodeError as error:
