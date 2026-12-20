@@ -191,11 +191,16 @@ public:
         // Policy links that see every routed request before it reaches a handler.
         InterceptorChain interceptors;
 
-        // Whether the server owns the per peer shed. On by default: it exists for the peer
-        // that has stopped behaving, and a server that ships without it is the one that finds
-        // out under load. The link is appended after the caller's own links, so an auth link
-        // added first still refuses before this one spends a bucket token.
-        bool use_peer_limit = true;
+        // Whether the server owns the per peer shed. Off by default: the budget is a capacity
+        // decision, and a library cannot know the capacity of the process embedding it. The
+        // shipped numbers are three orders of magnitude below what one peer reaches when
+        // nothing stands in its way -- a single loopback connection in
+        // `bm_unary_echo_pipelined` moved 5.1 million calls a second on the machine
+        // `bench/baseline.json` was recorded on -- so a default that sheds is a default that
+        // refuses a client doing its job. Turn it on and tune `peer_limit` to the rate the
+        // deployment can serve; the link is appended after the caller's own links, so an auth
+        // link added first still refuses before this one spends a bucket token.
+        bool use_peer_limit = false;
         governance::PeerLimitOptions peer_limit{};
 
         // Per identity shedding. Off by default, because it only means something once an auth

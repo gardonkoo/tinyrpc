@@ -495,6 +495,12 @@ inline constexpr std::size_t LOG_MAX_MESSAGE_LENGTH = 1024;
 inline constexpr std::size_t LOG_BATCH_FLUSH_COUNT = 256;
 inline constexpr std::uint32_t LOG_FLUSH_INTERVAL_MS = 200;
 inline constexpr std::size_t LOG_MAX_FILE_SIZE = 64U * 1024U * 1024U;
+// How long one aggregated diagnostic line covers. A refused call or a dropped stream is
+// worth a line, but a peer flooding at a million a second turns that into a line per call:
+// one benchmark run against a shedding server wrote 1.6 GB of stderr in 40 seconds and the
+// CI runner was killed by it. One line per second per reason keeps the first occurrence, the
+// shape of the flood and the count, and costs a handful of lines a minute under a flood.
+inline constexpr std::uint32_t DIAGNOSTIC_LOG_INTERVAL_MS = 1000;
 
 inline constexpr std::size_t TIMER_WHEEL_SLOT_COUNT = 512;  // power of two
 inline constexpr std::uint32_t TIMER_WHEEL_TICK_MS = 100;

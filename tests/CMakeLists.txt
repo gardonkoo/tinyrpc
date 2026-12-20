@@ -40,6 +40,7 @@ add_executable(tinyrpc_tests
     idl_stream_test.cpp
     log_test.cpp
     log_edge_test.cpp
+    interval_log_gate_test.cpp
     thread_pool_test.cpp
     memory_pool_test.cpp
     reactor_test.cpp
