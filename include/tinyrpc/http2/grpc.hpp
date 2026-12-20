@@ -1,8 +1,12 @@
 #ifndef TINYRPC_HTTP2_GRPC_HPP
 #define TINYRPC_HTTP2_GRPC_HPP
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -209,6 +213,59 @@ inline std::string encode_grpc_message(BufferView message) {
     return out;
 }
 
+// What a handler may ask about the call it is running, and the one part of that call which
+// changes while it runs. A deadline cannot take a handler off its thread -- on a pool the thread
+// belongs to the next call the moment this one stops looking -- so the deadline reaches a long
+// handler through here: it reads remaining_ms(), or polls cancelled(), and returns. The endpoint
+// answers the stream at the deadline whether or not the handler ever looked.
+//
+// Sharing it is what makes that safe: the reactor gives up on a call whose deadline passed while
+// its handler still runs, and the request the handler holds must keep the state alive rather than
+// point at a stream that has been erased.
+class CallContext {
+public:
+    CallContext() = default;
+
+    CallContext(const CallContext&) = delete;
+    CallContext& operator=(const CallContext&) = delete;
+
+    // True once the call stopped being worth finishing: the peer reset the stream, its connection
+    // closed, or the deadline passed and the endpoint answered in the handler's place.
+    bool cancelled() const noexcept { return cancelled_.load(std::memory_order_acquire); }
+
+    // Milliseconds until the deadline, floored at zero, or empty when this call has none -- the
+    // case for a peer that sent no `grpc-timeout` and an endpoint with no fallback configured.
+    std::optional<std::int64_t> remaining_ms() const noexcept {
+        const std::uint64_t deadline = deadline_ms_.load(std::memory_order_acquire);
+        if (deadline == 0) {
+            return std::nullopt;
+        }
+        const std::uint64_t now = now_ms();
+        return deadline > now ? static_cast<std::int64_t>(deadline - now) : 0;
+    }
+
+    bool has_deadline() const noexcept { return deadline_ms_.load(std::memory_order_acquire) != 0; }
+
+private:
+    // The endpoint's two moves, and only its own: arming the deadline when the call is dispatched,
+    // and declaring the call over when the stream or the connection goes. A handler that could
+    // cancel its own call would only be telling itself, so these stay out of reach.
+    friend class Http2Server;
+
+    explicit CallContext(std::uint64_t deadline_ms) : deadline_ms_(deadline_ms) {}
+
+    void cancel() noexcept { cancelled_.store(true, std::memory_order_release); }
+
+    static std::uint64_t now_ms() noexcept {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+    }
+
+    std::atomic<std::uint64_t> deadline_ms_{0};
+    std::atomic<bool> cancelled_{false};
+};
+
 // One call, as the handler sees it. `path` is the raw `:path` value, so a handler that
 // serves `/tinyrpc.Echo/Once` can dispatch on it; `message` is the payload with the prefix
 // already removed.
@@ -216,6 +273,10 @@ struct GrpcRequest {
     std::string path;
     std::string message;
     std::vector<HeaderField> metadata;
+    // Empty when the call has no deadline: the handler then has nothing to observe and nothing
+    // extra was allocated for it, which is the shape an inline handler was before deadlines
+    // existed.
+    std::shared_ptr<CallContext> context;
 };
 
 // What the handler answers. A non-OK status with an empty message is a Trailers-Only reply;

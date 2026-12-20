@@ -27,6 +27,7 @@
 #include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
+#include "tinyrpc/http2/internal/grpc_timeout.hpp"
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/log/logger.hpp"
@@ -108,6 +109,11 @@ public:
         // configuration mistake that turns back into a blocking reactor is the one thing this
         // knob exists to prevent.
         std::shared_ptr<ThreadPool> handler_pool{};
+        // The deadline a call gets when the peer sends no `grpc-timeout`. Zero -- the default --
+        // means such a call has none, exactly as before, and nothing is armed for it. A peer that
+        // does send `grpc-timeout` always gets its deadline honoured, whatever this says: that
+        // header is part of the protocol, not a knob.
+        std::uint32_t default_call_deadline_ms = 0;
     };
 
     explicit Http2Server(Reactor& reactor) : Http2Server(reactor, Options{}) {}
@@ -183,12 +189,23 @@ public:
         return make_ok();
     }
 
-    // The idle clock, also the clock the keepalive probes ride on. A server with neither an idle
-    // timeout nor a probe interval is a configuration, not a missing step, so this succeeds and
-    // creates nothing in that case. Idempotent.
+    // The idle clock, also the clock the keepalive probes and the call deadlines ride on. A server
+    // with none of the three configured is a configuration, not a missing step, so this succeeds
+    // and creates nothing in that case. Idempotent.
     Expected<void> prepare() {
         if (clock_ != nullptr ||
-            (options_.idle_timeout_ms == 0 && options_.keepalive_probe_ms == 0)) {
+            (options_.idle_timeout_ms == 0 && options_.keepalive_probe_ms == 0 &&
+             options_.default_call_deadline_ms == 0)) {
+            return make_ok();
+        }
+        return ensure_clock();
+    }
+
+    // Created on demand as well as at start(): a peer's own `grpc-timeout` can ask for the sweep on
+    // a server that configured no timers at all, and dispatch() is the reactor thread, which is
+    // where the wheel wants its timers built.
+    Expected<void> ensure_clock() {
+        if (clock_ != nullptr) {
             return make_ok();
         }
         auto clock = std::make_unique<::tinyrpc::net::internal::PeriodicTimer>(
@@ -341,6 +358,27 @@ public:
         return shed_calls_.load(std::memory_order_relaxed);
     }
 
+    // Calls this endpoint answered DEADLINE_EXCEEDED because their handler outlived them. A call
+    // the peer made with a deadline that it then answered normally does not count: only the one
+    // the endpoint took away from its handler does.
+    std::uint64_t deadline_exceeded_count() const noexcept {
+        return deadline_exceeded_.load(std::memory_order_relaxed);
+    }
+
+    // The fallback deadline for calls that carry no `grpc-timeout`. Takes effect for calls
+    // dispatched after the call to this; a call already running keeps the deadline it was
+    // admitted with, which is what makes this a live knob rather than a restart. Reactor thread,
+    // or before start(), for the same reason as set_edge_policy: a connection may be reading it.
+    void set_default_call_deadline_ms(std::uint32_t value) noexcept {
+        options_.default_call_deadline_ms = value;
+    }
+
+    // The fallback deadline currently in force, so a caller that moved it can read it back rather
+    // than infer it from the next call.
+    std::uint32_t default_call_deadline_ms() const noexcept {
+        return options_.default_call_deadline_ms;
+    }
+
 private:
     // The question a worker asks before it reaches into the server: is this endpoint still here?
     // A handler on a pool can finish after its connection closed, after drain() and after stop(),
@@ -391,31 +429,38 @@ private:
                                               .count());
     }
 
-    // One tick of the idle clock, and of the keepalive probes that ride on it. A sweep rather than
+    // One tick of the idle clock, and of the keepalive probes and call deadlines that ride on it.
+    // A sweep rather than
     // a timer per connection: an HTTP/2 connection is long lived and there are few of them, so
     // comparing one timestamp each costs less than the bookkeeping a pending timer per connection
     // would need.
     //
-    // The two questions are asked in one pass and answered in the order that decides them: a probe
-    // that has gone unanswered is a dead peer and goes first, a quiet connection is asked next, and
-    // the idle sweep runs last over whatever the first two left. A connection already past its idle
-    // timeout is not probed -- the probe would only cost a round trip before the same close.
+    // The questions are asked in one pass and answered in the order that decides them: a probe
+    // that has gone unanswered is a dead peer and goes first, a quiet connection is asked next, a
+    // call past its deadline is answered on its own stream, and the idle sweep runs last over
+    // whatever the others left. A connection already past its idle timeout is not probed -- the
+    // probe would only cost a round trip before the same close.
     void on_tick() {
         const bool probing = options_.keepalive_probe_ms != 0;
-        if (!probing && options_.idle_timeout_ms == 0) {
-            return;
-        }
+        const bool sweeping = options_.idle_timeout_ms != 0;
         const std::uint64_t now = steady_now_ms();
         std::vector<std::uint64_t> dead;
         std::vector<std::uint64_t> to_probe;
         std::vector<std::uint64_t> expired;
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> overdue;
         for (const auto& entry : connections_) {
             const H2Connection& connection = *entry.second;
             if (connection.closed()) {
                 continue;
             }
+            if (connection.has_deadlines()) {
+                connection.collect_overdue_calls(entry.first, now, overdue);
+            }
+            if (!sweeping && !probing) {
+                continue;
+            }
             const std::uint64_t quiet_ms = now - connection.last_activity_ms();
-            if (options_.idle_timeout_ms != 0 && quiet_ms >= options_.idle_timeout_ms) {
+            if (sweeping && quiet_ms >= options_.idle_timeout_ms) {
                 expired.push_back(entry.first);
                 continue;
             }
@@ -437,6 +482,11 @@ private:
         }
         for (const std::uint64_t id : to_probe) {
             probe(id);
+        }
+        // Before the idle sweep: a call whose deadline passed is answered while its stream is
+        // still open, and a connection the sweep is about to close answers nothing anyway.
+        for (const auto& call : overdue) {
+            expire_call(call.first, call.second);
         }
         for (const std::uint64_t id : expired) {
             on_idle_timeout(id);
@@ -522,6 +572,30 @@ private:
         drop_connection(id);
     }
 
+    // The deadline passed while the handler still ran. The handler is not interrupted -- nothing
+    // portable takes a thread off its work -- it is only told, through the context it holds, that
+    // its answer is no longer wanted; if it is on the pool it notices the next time it looks and
+    // returns, and the answer it then submits is dropped on arrival like any other answer to a
+    // stream that has gone. An inline handler is not stopped either: it returns when it returns,
+    // and the reply is refused at write time by the same check this one makes.
+    //
+    // Answering here is what keeps the peer from waiting: DEADLINE_EXCEEDED goes out on the stream
+    // now, the stream is erased and its concurrency slot returns to the connection, so a peer that
+    // gave up on a call can still use the connection for the next one.
+    void expire_call(std::uint64_t connection_id, std::uint32_t stream_id) {
+        const auto iterator = connections_.find(connection_id);
+        if (iterator == connections_.end() || iterator->second->closed()) {
+            return;
+        }
+        if (!iterator->second->expire_call(stream_id)) {
+            return;
+        }
+        deadline_exceeded_.fetch_add(1, std::memory_order_relaxed);
+        TINYRPC_LOG_DEBUG("http2 connection id=%llu stream id=%u answered DEADLINE_EXCEEDED",
+                          static_cast<unsigned long long>(connection_id),
+                          static_cast<unsigned>(stream_id));
+    }
+
     // Reactor thread. A call that ran on the pool comes back here to be written, and by then the
     // stream may be gone: the peer reset it, or the connection closed while the handler was still
     // running. The answer then has nobody to go to, and saying so out loud is better than writing
@@ -573,6 +647,13 @@ private:
         // The declared message size has been read from the prefix and judged once. A flag
         // rather than a recomputation per frame: the prefix does not change.
         bool size_checked = false;
+        // Steady clock instant this call's deadline lands on, 0 when it has none. Zero is the
+        // whole off switch: nothing is armed, nothing is swept, and the handler gets no context.
+        std::uint64_t deadline_ms = 0;
+        // Handed to the handler and shared with this stream, because the answer can outlive the
+        // stream: a pooled handler still holds it after the reactor has erased the stream it came
+        // from, and a raw pointer into this struct would dangle the moment that happened.
+        std::shared_ptr<CallContext> context;
     };
 
     class H2Connection : public EventHandler {
@@ -612,11 +693,19 @@ private:
                 return;
             }
             // Streams die with the connection, and the count drain() waits on must not leak
-            // when they do.
+            // when they do. A handler still running for one of them is told so here: the answer it
+            // is about to produce has nobody to go to, and a handler that can see that can stop
+            // early instead of finishing work nobody reads.
             if (!streams_.empty()) {
+                for (auto& entry : streams_) {
+                    if (entry.second.context != nullptr) {
+                        entry.second.context->cancel();
+                    }
+                }
                 server_.open_streams_.fetch_sub(streams_.size(), std::memory_order_acq_rel);
                 streams_.clear();
             }
+            armed_deadlines_ = 0;
             // The quota comes back before the descriptor goes: a peer that has spent its share
             // on connections nobody can point at any more is a peer locked out for good.
             edge_.release();
@@ -894,8 +983,49 @@ private:
             if (found == streams_.end()) {
                 return;
             }
+            if (found->second.deadline_ms != 0) {
+                --armed_deadlines_;
+            }
             streams_.erase(found);
             server_.open_streams_.fetch_sub(1, std::memory_order_acq_rel);
+        }
+
+        // Whether any stream of this connection is waiting on a deadline, so the sweep can skip the
+        // per-connection walk on a connection that has none.
+        bool has_deadlines() const noexcept { return armed_deadlines_ != 0; }
+
+        // Appends every stream whose deadline has passed. The pair carries the connection id so the
+        // caller can answer through the server, which is where the counter lives.
+        void collect_overdue_calls(
+            std::uint64_t connection_id, std::uint64_t now,
+            std::vector<std::pair<std::uint64_t, std::uint32_t>>& out) const {
+            for (const auto& entry : streams_) {
+                if (entry.second.deadline_ms != 0 && now >= entry.second.deadline_ms) {
+                    out.emplace_back(connection_id, entry.first);
+                }
+            }
+        }
+
+        // Answers DEADLINE_EXCEEDED for one stream and forgets it, slot included. False when the
+        // stream is already gone, which is the ordinary race with a reply that arrived first.
+        //
+        // The answer is flushed here rather than left in the buffer: this runs from the tick, which
+        // is not inside a read batch, so nothing else would push the frame out until the peer
+        // happened to send something.
+        bool expire_call(std::uint32_t stream_id) {
+            const auto found = streams_.find(stream_id);
+            if (found == streams_.end()) {
+                return false;
+            }
+            if (found->second.context != nullptr) {
+                found->second.context->cancel();
+            }
+            write_trailers_only(stream_id, GrpcStatus::DeadlineExceeded,
+                                "the call deadline expired");
+            if (!outgoing_.empty() && !flush()) {
+                close();
+            }
+            return true;
         }
 
         bool process_frames() {
@@ -1212,6 +1342,13 @@ private:
                                        "RST_STREAM on an idle stream");
             }
             server_.errors_.fetch_add(1, std::memory_order_relaxed);
+            // The peer gave up on this call. A handler already running for it can see that through
+            // its context and stop early, and the answer it would have produced is dropped when it
+            // arrives, because the stream is no longer there to receive it.
+            const auto cancelled = streams_.find(frame.stream_id);
+            if (cancelled != streams_.end() && cancelled->second.context != nullptr) {
+                cancelled->second.context->cancel();
+            }
             erase_stream(frame.stream_id);
             return true;
         }
@@ -1509,7 +1646,58 @@ private:
             for (const auto& entry : found->second.metadata) {
                 request.metadata.push_back(HeaderField{entry.first, entry.second});
             }
+            if (!arm_deadline(stream_id, request, found->second)) {
+                return;
+            }
             begin_call(stream_id, handler, std::move(request));
+        }
+
+        // Works out how long this call may take and, when the answer is not "as long as it likes",
+        // arms the deadline the sweep answers on and hands the handler a context to watch.
+        //
+        // Two sources, in that order: the peer's own `grpc-timeout`, which is part of the protocol
+        // and therefore always obeyed, and the endpoint's default, which is off unless configured.
+        // Neither means no deadline, and that stays the cheap path: no context, no armed stream, no
+        // sweep work for this call.
+        //
+        // False means the call was answered here and dispatch must stop: a malformed header, or a
+        // clock that would not start, both of which are better said now than discovered by a peer
+        // that waits forever.
+        bool arm_deadline(std::uint32_t stream_id, GrpcRequest& request, Stream& stream) {
+            std::uint32_t budget_ms = 0;
+            for (const auto& entry : stream.metadata) {
+                if (entry.first != "grpc-timeout") {
+                    continue;
+                }
+                const auto parsed = ::tinyrpc::http2::internal::parse_grpc_timeout(entry.second);
+                if (!parsed.has_value()) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    write_trailers_only(stream_id, GrpcStatus::InvalidArgument,
+                                        "malformed grpc-timeout");
+                    return false;
+                }
+                budget_ms = parsed.value();
+                break;
+            }
+            if (budget_ms == 0) {
+                budget_ms = server_.options_.default_call_deadline_ms;
+            }
+            if (budget_ms == 0) {
+                return true;
+            }
+            if (!server_.ensure_clock().has_value()) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, GrpcStatus::Internal,
+                                    "the endpoint could not arm the call deadline");
+                return false;
+            }
+            stream.deadline_ms = steady_now_ms() + budget_ms;
+            ++armed_deadlines_;
+            // A shared owner, not a pointer into the stream: the answer can outlive the stream it
+            // belongs to, and the handler must not be reading freed memory when it does.
+            stream.context = std::shared_ptr<CallContext>(new CallContext(stream.deadline_ms));
+            request.context = stream.context;
+            return true;
         }
 
         // Runs the handler, or hands it to the pool, and answers the stream either way. The
@@ -1647,6 +1835,18 @@ private:
             Stream& stream = found->second;
             if (stream.trailers_sent) {
                 server_.dropped_replies_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            // The handler came back after its deadline. An inline handler could not be swept while
+            // it held the reactor, so this is where its lateness is noticed: the answer it produced
+            // is dropped and the stream is answered DEADLINE_EXCEEDED in its place, because two
+            // answers on one stream is worse than the one the peer is entitled to.
+            if (stream.deadline_ms != 0 && steady_now_ms() >= stream.deadline_ms) {
+                if (stream.context != nullptr) {
+                    stream.context->cancel();
+                }
+                server_.dropped_replies_.fetch_add(1, std::memory_order_relaxed);
+                server_.expire_call(id_, stream_id);
                 return;
             }
             std::vector<std::pair<std::string, std::string>> headers{
@@ -1792,6 +1992,12 @@ private:
         // flight, which is why the acknowledgement needs no sequence number of its own.
         bool probe_in_flight_ = false;
         std::uint64_t probe_sent_ms_ = 0;
+        // The sweep asks a connection about its deadlines; that is the server's own question about
+        // its own connection, so the answer does not have to be part of the class's public face.
+        friend class Http2Server;
+        // Streams on this connection that are waiting on a deadline. Zero is the common case and
+        // lets the sweep skip the per-connection walk entirely.
+        std::size_t armed_deadlines_ = 0;
         // The frame budget of RFC 9113 section 10.5: counters for the frames that cost
         // more to answer than to send, restarted every frame_budget_window_ms.
         std::uint64_t budget_window_start_ms_ = steady_now_ms();
@@ -1895,6 +2101,7 @@ private:
     std::atomic<std::uint64_t> offloaded_calls_{0};
     std::atomic<std::uint64_t> dropped_replies_{0};
     std::atomic<std::uint64_t> shed_calls_{0};
+    std::atomic<std::uint64_t> deadline_exceeded_{0};
     std::atomic<bool> draining_{false};
     std::atomic<bool> shutdown_started_{false};
 };

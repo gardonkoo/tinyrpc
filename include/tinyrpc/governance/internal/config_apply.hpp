@@ -14,10 +14,12 @@
 #include <system_error>
 #include <vector>
 
+#include "tinyrpc/constants.hpp"
 #include "tinyrpc/governance/circuit_breaker.hpp"
 #include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/governance/identity_limiter.hpp"
 #include "tinyrpc/governance/rate_limiter.hpp"
+#include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/log/logger.hpp"
 
 namespace tinyrpc::governance {
@@ -318,6 +320,34 @@ inline void attach_edge_policy(ConfigApplier& applier, std::shared_ptr<EdgePolic
         options.read_progress_grace_ms = static_cast<std::uint32_t>(parsed);
         policy->update(options);
         TINYRPC_LOG_INFO("config version %llu: edge read window is now %lld ms",
+                         static_cast<unsigned long long>(version), static_cast<long long>(parsed));
+    });
+}
+
+// The fallback deadline an HTTP/2 call gets when the peer sends no `grpc-timeout`. Zero -- the
+// default -- means such a call has none, which is the behaviour every deployment had before this
+// key existed, so switching it on is a decision rather than an inherited surprise. The peer's own
+// header is not a key: a client that bounded its call is obeyed whether or not the endpoint
+// configured a fallback.
+//
+// The server is captured by reference because the deadline is its own option, not a policy of its
+// own: whoever installs this must keep `server` alive for as long as the applier can apply, which
+// is the same requirement the admin plane already carries for the objects it configures.
+inline void attach_call_deadline(ConfigApplier& applier, http2::Http2Server& server,
+                                 std::string prefix = "http2.") {
+    applier.on(prefix + "default_call_deadline_ms", [&server](std::uint64_t version,
+                                                              std::string_view value) {
+        std::int64_t parsed = 0;
+        if (!parse_config_int(value, parsed) || parsed < 0 || parsed > HTTP2_CALL_DEADLINE_MAX_MS) {
+            TINYRPC_LOG_ERROR(
+                "config version %llu: default_call_deadline_ms '%s' is not a "
+                "millisecond count within [0, %u]",
+                static_cast<unsigned long long>(version), std::string(value).c_str(),
+                static_cast<unsigned>(HTTP2_CALL_DEADLINE_MAX_MS));
+            return;
+        }
+        server.set_default_call_deadline_ms(static_cast<std::uint32_t>(parsed));
+        TINYRPC_LOG_INFO("config version %llu: default call deadline is now %lld ms",
                          static_cast<unsigned long long>(version), static_cast<long long>(parsed));
     });
 }

@@ -91,6 +91,7 @@ internal tinyrpc/compress/internal/lz4_compressor.hpp
 internal tinyrpc/compress/internal/zstd_compressor.hpp
 internal tinyrpc/governance/internal/config_apply.hpp
 internal tinyrpc/http2/internal/frame.hpp
+internal tinyrpc/http2/internal/grpc_timeout.hpp
 internal tinyrpc/http2/internal/headers.hpp
 internal tinyrpc/http2/internal/hpack.hpp
 public tinyrpc/idl/field_type.hpp

@@ -480,6 +480,10 @@ inline constexpr std::uint32_t HTTP2_IDLE_TIMEOUT_SECONDS = 60;
 // Ten seconds is longer than a congested path takes to return nine bytes and far shorter than
 // any idle timeout worth configuring, so a dead peer is reclaimed long before the sweep looks.
 inline constexpr std::uint32_t HTTP2_KEEPALIVE_PROBE_TIMEOUT_MS = 10000;
+// Longest call deadline a gRPC endpoint honours, in milliseconds. `grpc-timeout` allows eight
+// digits, which in hours is far past any call a deployment means to serve, and the cap is what
+// keeps the deadline arithmetic on the request path bounded.
+inline constexpr std::uint32_t HTTP2_CALL_DEADLINE_MAX_MS = 86400000;
 
 // ---------------------------------------------------------------------------
 // Runtime component limits
