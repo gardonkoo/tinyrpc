@@ -24,6 +24,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/governance/internal/config_apply.hpp"
+#include "tinyrpc/governance/runtime_config_binder.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/log/logger.hpp"
@@ -121,6 +122,17 @@ struct AdminServerOptions {
     // already knew its name. Seeding copies the values that are in force; the write path stays
     // the applier's, so this pointer never becomes a second writer.
     std::shared_ptr<governance::EdgePolicy> edge_policy;
+
+    // The binder that owns the live objects a posted snapshot may change.
+    //
+    // With this set, POST /admin/config decides before it writes: the binder runs its check
+    // pass over the whole snapshot, and a snapshot it refuses is answered 400 with the key and
+    // the reason, leaving the stored config, the version and every component on what they had.
+    // Keys no binder entry claims still reach `set_config_applier`'s adopters, so the older
+    // wiring keeps working for components that have not been registered here yet. The binder
+    // runs on the admin connection's thread and returns before the response is written, so a
+    // 200 means the change is already in force.
+    std::shared_ptr<governance::RuntimeConfigBinder> config_binder;
 };
 
 // Admin API on top of HttpServer:
@@ -182,6 +194,7 @@ public:
 
     void initialize() {
         readiness_ = options_.readiness;
+        binder_ = std::move(options_.config_binder);
         identities_ =
             std::make_shared<const std::vector<AdminIdentity>>(initial_identities(options_));
         seed_edge_policy_defaults();
@@ -427,6 +440,14 @@ public:
     void set_config_applier(std::shared_ptr<governance::ConfigApplier> applier) {
         std::lock_guard<std::mutex> lock(mutex_);
         applier_ = std::move(applier);
+    }
+
+    // Wires the stricter half: a binder that can refuse a snapshot before it is stored. Both
+    // may be attached -- the binder claims the keys it knows and the applier adopts the rest --
+    // and either alone behaves exactly as it did before the other existed.
+    void set_config_binder(std::shared_ptr<governance::RuntimeConfigBinder> binder) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        binder_ = std::move(binder);
     }
 
     // The identity table as it stands now. Read under the lock and returned by value, so a
@@ -1161,6 +1182,54 @@ private:
             staged[fst] = normalize_value(snd);
         }
 
+        // The binder decides before anything is written. A snapshot it refuses must not bump
+        // the version: the version counts what the process adopted, not what was attempted.
+        std::uint64_t candidate = 0;
+        std::shared_ptr<governance::RuntimeConfigBinder> binder;
+        audit::Sink refusal_sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            candidate = version_ + 1;
+            binder = binder_;
+            refusal_sink = audit_sink_;
+        }
+        // Keys the binder does not claim fall through to the applier's adopters, so the older
+        // wiring keeps working for the components that have not moved to the binder yet.
+        std::map<std::string, std::string> unclaimed = staged;
+        std::size_t bound_applied = 0;
+        if (binder != nullptr) {
+            const governance::RuntimeConfigBinder::Result bound = binder->apply(candidate, staged);
+            if (!bound.ok()) {
+                const governance::RuntimeConfigBinder::Rejection& rejection =
+                    bound.rejections.front();
+                if (refusal_sink) {
+                    audit::Record record;
+                    record.service = "admin";
+                    record.method = "POST /admin/config";
+                    record.caller = audit_caller(caller);
+                    record.scope = "admin.config";
+                    record.detail =
+                        "refused=" + rejection.key + ": " + rejection.reason + audit_role(caller);
+                    record.outcome = ErrorCode::INVALID_ARGUMENT;
+                    refusal_sink(record);
+                }
+                response.status = codes::BAD_REQUEST;
+                response.body = "{\"error\":\"config refused\",\"key\":\"" +
+                                json_escape(rejection.key) + "\",\"reason\":\"" +
+                                json_escape(rejection.reason) +
+                                "\",\"version\":" + std::to_string(candidate - 1) + "}";
+                return response;
+            }
+            bound_applied = bound.applied;
+            unclaimed.clear();
+            for (const std::string& key : bound.unadopted) {
+                const auto iterator = staged.find(key);
+                if (iterator != staged.end()) {
+                    unclaimed.emplace(*iterator);
+                }
+            }
+        }
+
         ChangeCallback callback;
         std::map<std::string, std::string> snapshot;
         std::map<std::string, std::string> before_values;
@@ -1193,7 +1262,7 @@ private:
 
         governance::ConfigApplier::Result adopted;
         if (applier != nullptr) {
-            adopted = applier->apply(version, staged);
+            adopted = applier->apply(version, unclaimed);
         }
         if (callback) {
             callback(version, snapshot);
@@ -1212,8 +1281,8 @@ private:
 
         response.body = "{\"version\":" + std::to_string(version) +
                         ",\"applied\":" + std::to_string(staged.size()) +
-                        ",\"adopted\":" + std::to_string(adopted.adopted) + ",\"unadopted\":[" +
-                        render_names(adopted.unadopted) + "]}";
+                        ",\"adopted\":" + std::to_string(bound_applied + adopted.adopted) +
+                        ",\"unadopted\":[" + render_names(adopted.unadopted) + "]}";
         return response;
     }
 
@@ -1235,6 +1304,7 @@ private:
     std::uint64_t version_ = 0;
     ChangeCallback on_change_;
     std::shared_ptr<governance::ConfigApplier> applier_;
+    std::shared_ptr<governance::RuntimeConfigBinder> binder_;
     std::shared_ptr<audit::RingLog> audit_log_;
     audit::Sink audit_sink_;
     std::function<void(std::chrono::milliseconds)> drain_handler_;
