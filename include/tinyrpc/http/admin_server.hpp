@@ -156,11 +156,26 @@ public:
         initialize();
     }
 
+    // The admin plane's table is fixed at compile time, so a refused registration is a
+    // programming error rather than something a deployment can trigger. It is logged instead
+    // of discarded: a plane that silently answers 404 on /health is harder to diagnose than a
+    // startup line naming the duplicate.
+    void register_route(HttpMethod method, std::string path, HttpServer::Handler handler) {
+        const std::string token(method.token);
+        const std::string target = path;
+        const Expected<void> added = http_.route(method, std::move(path), std::move(handler));
+        if (!added.has_value()) {
+            const std::string reason(tinyrpc::to_string(added.error()));
+            TINYRPC_LOG_ERROR("admin route %s %s refused: %s", token.c_str(), target.c_str(),
+                              reason.c_str());
+        }
+    }
+
     void initialize() {
         readiness_ = options_.readiness;
         identities_ =
             std::make_shared<const std::vector<AdminIdentity>>(initial_identities(options_));
-        http_.route(HttpMethod::GET, "/health", [this](const HttpRequest& request) {
+        register_route(HttpMethod::GET, "/health", [this](const HttpRequest& request) {
             Caller caller;
             if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
@@ -174,19 +189,19 @@ public:
         // answer comes from the application (typically "the RPC server is not draining"),
         // and while the plane itself is draining HttpServer::dispatch answers 503 before
         // this route is even reached.
-        http_.route(HttpMethod::GET, "/ready", [this](const HttpRequest& request) {
+        register_route(HttpMethod::GET, "/ready", [this](const HttpRequest& request) {
             Caller caller;
             if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
             }
             HttpResponse response;
             const bool serving = ready();
-            response.status = serving ? 200 : 503;
+            response.status = serving ? codes::OK : codes::SERVICE_UNAVAILABLE;
             response.content_type = "text/plain; charset=utf-8";
             response.body = serving ? "ready" : "draining";
             return response;
         });
-        http_.route(HttpMethod::GET, "/metrics", [this](const HttpRequest& request) {
+        register_route(HttpMethod::GET, "/metrics", [this](const HttpRequest& request) {
             Caller caller;
             if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
@@ -199,14 +214,14 @@ public:
             response.body = registry_.render();
             return response;
         });
-        http_.route(HttpMethod::GET, "/admin/config", [this](const HttpRequest& request) {
+        register_route(HttpMethod::GET, "/admin/config", [this](const HttpRequest& request) {
             Caller caller;
             if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
             }
             return render_config();
         });
-        http_.route(HttpMethod::POST, "/admin/config", [this](const HttpRequest& request) {
+        register_route(HttpMethod::POST, "/admin/config", [this](const HttpRequest& request) {
             Caller caller;
             if (const auto denied = authorize(request, AdminRole::Operator, caller)) {
                 return *denied;
@@ -216,7 +231,7 @@ public:
         // Read only, paged by sequence. The route exists whether or not a log is attached,
         // and says which it is: an empty page and a missing log are different answers, and
         // an operator should not have to guess which one they got.
-        http_.route(HttpMethod::GET, "/admin/audit", [this](const HttpRequest& request) {
+        register_route(HttpMethod::GET, "/admin/audit", [this](const HttpRequest& request) {
             Caller caller;
             if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
@@ -227,7 +242,7 @@ public:
         // had to read the build off the deployed package, the uptime off the process table and
         // the configuration version off /admin/config, then work out from /ready whether the
         // instance had already been asked to leave.
-        http_.route(HttpMethod::GET, "/admin/status", [this](const HttpRequest& request) {
+        register_route(HttpMethod::GET, "/admin/status", [this](const HttpRequest& request) {
             Caller caller;
             if (const auto denied = authorize(request, AdminRole::Viewer, caller)) {
                 return *denied;
@@ -236,7 +251,7 @@ public:
         });
         // Leaving the rotation on purpose, without a signal and without closing the socket. A
         // rolling restart needs those two steps apart: stop being sent work, then die.
-        http_.route(HttpMethod::POST, "/admin/drain", [this](const HttpRequest& request) {
+        register_route(HttpMethod::POST, "/admin/drain", [this](const HttpRequest& request) {
             Caller caller;
             if (const auto denied = authorize(request, AdminRole::Admin, caller)) {
                 return *denied;
@@ -492,7 +507,7 @@ private:
 
     static HttpResponse unauthorized_response() {
         HttpResponse response;
-        response.status = 401;
+        response.status = codes::UNAUTHORIZED;
         response.content_type = "application/json";
         response.headers.emplace_back("WWW-Authenticate", "Bearer");
         response.body = "{\"error\":\"unauthorized\"}";
@@ -505,7 +520,7 @@ private:
     static HttpResponse forbidden_response(std::string_view identity, AdminRole held,
                                            AdminRole required) {
         HttpResponse response;
-        response.status = 403;
+        response.status = codes::FORBIDDEN;
         response.content_type = "application/json";
         response.body = std::string(R"({"error":"forbidden","identity":)") + "\"" +
                         json_escape(identity) + "\"" + R"(,"role":")" + admin_role_name(held) +
@@ -839,7 +854,7 @@ private:
         HttpResponse response;
         response.content_type = "application/json";
         if (log == nullptr) {
-            response.status = 404;
+            response.status = codes::NOT_FOUND;
             response.body = "{\"error\":\"audit log not attached\"}";
             return response;
         }
@@ -958,20 +973,20 @@ private:
         if (!request.body.empty()) {
             const Expected<config::JsonValue> parsed = config::JsonParser::parse(request.body);
             if (!parsed.has_value() || !parsed.value().is_object()) {
-                response.status = 400;
+                response.status = codes::BAD_REQUEST;
                 response.body = "{\"error\":\"invalid json object\"}";
                 return response;
             }
             if (const config::JsonValue* value = parsed.value().find("grace_ms")) {
                 const auto parsed_grace = value->as_int();
                 if (!parsed_grace.has_value()) {
-                    response.status = 400;
+                    response.status = codes::BAD_REQUEST;
                     response.body = "{\"error\":\"invalid value for grace_ms: " +
                                     std::string(tinyrpc::to_string(parsed_grace.error())) + "\"}";
                     return response;
                 }
                 if (parsed_grace.value() < 0 || parsed_grace.value() > DRAIN_MAX_GRACE_MS) {
-                    response.status = 400;
+                    response.status = codes::BAD_REQUEST;
                     response.body =
                         "{\"error\":\"invalid value for grace_ms: " +
                         std::string(tinyrpc::to_string(ErrorCode::CONFIG_VALUE_OUT_OF_RANGE)) +
@@ -1003,7 +1018,7 @@ private:
             record.outcome = ErrorCode::OK;
             sink(record);
         }
-        response.status = 202;
+        response.status = codes::ACCEPTED;
         response.body = "{\"draining\":true,\"grace_ms\":" + std::to_string(grace.count()) +
                         ",\"already\":" + (already ? "true" : "false") + "}";
         return response;
@@ -1031,7 +1046,7 @@ private:
         response.content_type = "application/json";
         const Expected<config::JsonValue> parsed = config::JsonParser::parse(request.body);
         if (!parsed.has_value() || !parsed.value().is_object()) {
-            response.status = 400;
+            response.status = codes::BAD_REQUEST;
             response.body = "{\"error\":\"invalid json object\"}";
             return response;
         }
@@ -1039,17 +1054,17 @@ private:
         std::map<std::string, std::string> staged;
         for (const auto& [fst, snd] : *parsed.value().object_items()) {
             if (is_read_only_key(fst)) {
-                response.status = 400;
+                response.status = codes::BAD_REQUEST;
                 response.body = "{\"error\":\"read only key: " + json_escape(fst) + "\"}";
                 return response;
             }
             if (!is_allowed_key(fst)) {
-                response.status = 400;
+                response.status = codes::BAD_REQUEST;
                 response.body = "{\"error\":\"unknown key: " + json_escape(fst) + "\"}";
                 return response;
             }
             if (const Expected<void> valid = validate_value(fst, snd); !valid.has_value()) {
-                response.status = 400;
+                response.status = codes::BAD_REQUEST;
                 response.body = "{\"error\":\"invalid value for " + json_escape(fst) + ": " +
                                 std::string(tinyrpc::to_string(valid.error())) + "\"}";
                 return response;

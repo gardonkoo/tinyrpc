@@ -71,7 +71,7 @@ TEST(HttpTlsTest, CarriesARequestOverEveryProvider) {
         HttpServer::Options options;
         options.transport_factory = tinyrpc::tls::make_transport_factory(server_tls);
         HttpServer server(reactor, options);
-        server.route(HttpMethod::GET, "/health", [](const HttpRequest&) {
+        (void)server.route(HttpMethod::GET, "/health", [](const HttpRequest&) {
             HttpResponse response;
             response.body = "ok";
             return response;
@@ -114,7 +114,7 @@ TEST(HttpTlsTest, ReusesAConnectionAcrossRequests) {
         HttpServer::Options options;
         options.transport_factory = tinyrpc::tls::make_transport_factory(server_tls);
         HttpServer server(reactor, options);
-        server.route(HttpMethod::GET, "/health", [](const HttpRequest&) {
+        (void)server.route(HttpMethod::GET, "/health", [](const HttpRequest&) {
             HttpResponse response;
             response.body = "ok";
             return response;

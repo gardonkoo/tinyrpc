@@ -101,7 +101,7 @@ protected:
     void SetUp() override {
         ASSERT_TRUE(reactor_.open().has_value());
         http1_ = std::make_unique<HttpServer>(reactor_);
-        http1_->route(HttpMethod::GET, "/health", [](const HttpRequest&) {
+        (void)http1_->route(HttpMethod::GET, "/health", [](const HttpRequest&) {
             HttpResponse response;
             response.body = "http1-ok";
             return response;
@@ -246,7 +246,7 @@ TEST_F(ProtocolMuxTest, ChoosesByAlpnAcrossEveryProvider) {
         ASSERT_TRUE(server_tls.has_value());
 
         HttpServer h1(reactor);
-        h1.route(HttpMethod::GET, "/health", [](const HttpRequest&) {
+        (void)h1.route(HttpMethod::GET, "/health", [](const HttpRequest&) {
             HttpResponse response;
             response.body = "http1-ok";
             return response;

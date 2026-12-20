@@ -7,12 +7,15 @@
 #include <cerrno>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -31,11 +34,13 @@
 
 namespace tinyrpc::http {
 
-// Minimal HTTP/1.x server for the admin interface: routes on the method token
-// (the admin plane registers GET and POST only), no inbound chunked request
-// bodies. Requests are parsed incrementally and bounded by the HTTP_MAX_*
-// limits, so an oversized or malformed request gets a 4xx and the connection is
-// dropped.
+// Minimal HTTP/1.x server: routes on the method token, so every standard method and
+// any extension token can be served (the admin plane registers GET and POST). A HEAD
+// request answers whatever its GET route answers -- the body suppressed, the headers and
+// the `Content-Length` kept -- a path that exists under another method answers 405 with
+// `Allow`, and `OPTIONS` answers `Allow` without being registered. No inbound chunked
+// request bodies: a body is buffered whole and bounded by the HTTP_MAX_* limits, so an
+// oversized or malformed request gets a 4xx and the connection is dropped.
 //
 // Bytes travel through a Transport, not a raw descriptor: `Options::transport_factory`
 // installs a record layer (a TLS context supplies one via
@@ -91,9 +96,22 @@ public:
     HttpServer(const HttpServer&) = delete;
     HttpServer& operator=(const HttpServer&) = delete;
 
-    // Exact path match; the query string is stripped before routing.
-    void route(HttpMethod method, std::string path, Handler handler) {
-        routes_[key(method, path)] = std::move(handler);
+    // Registers one handler per (method, path) pair. The path is matched exactly, once the
+    // query string is stripped; `*` is the asterisk-form target `OPTIONS *` uses and the
+    // only path that need not start with '/'. A refusal instead of an overwrite, because a
+    // route table that quietly loses an entry only shows up as a 404 nobody can explain.
+    Expected<void> route(HttpMethod method, std::string path, Handler handler) {
+        const bool usable_path = !path.empty() && (path.front() == '/' || path == "*");
+        if (method.empty() || !usable_path || !handler) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        const std::string token(method.token);
+        const auto existing = routes_.find(path);
+        if (existing != routes_.end() && existing->second.find(token) != existing->second.end()) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        routes_[path].emplace(token, std::move(handler));
+        return make_ok();
     }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
@@ -131,7 +149,12 @@ public:
             return make_ok();
         }
         auto clock = std::make_unique<::tinyrpc::net::internal::PeriodicTimer>(
-            driver_, TIMER_WHEEL_TICK_MS, [this] { wheel_.advance(now_ms()); });
+            driver_, TIMER_WHEEL_TICK_MS, [this] {
+                wheel_.advance(now_ms());
+                // Reached at the top of a tick, never inside a connection callback: the
+                // objects retired since the last one have no handler on the stack any more.
+                reap_retired();
+            });
         if (!clock->valid()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
@@ -186,10 +209,10 @@ public:
         clock_.reset();
         wheel_.clear();
         for (auto& entry : connections_) {
-            (void)driver_.remove(entry.second->fd());
             entry.second->close();
         }
         connections_.clear();
+        retired_.clear();
         live_connections_.store(0, std::memory_order_relaxed);
         port_ = 0;
     }
@@ -234,7 +257,8 @@ public:
 
     std::uint64_t error_count() const noexcept { return errors_.load(std::memory_order_relaxed); }
 
-    // Safe to read from any thread; the map itself is reactor-thread owned.
+    // Open sockets, counted when accepted and dropped the moment one ends, so a peer that has
+    // already seen EOF is not still here. Safe to read from any thread.
     std::size_t connection_count() const noexcept {
         return live_connections_.load(std::memory_order_relaxed);
     }
@@ -280,6 +304,9 @@ private:
         // bookkeeping before anything observes the close.
         std::unique_ptr<Transport> release_transport() noexcept { return std::move(transport_); }
 
+        // The only place a registration is undone, so it is undone once: the timer first (its
+        // tick would otherwise look for a connection that is gone), then the descriptor while
+        // it is still open, then the transport that owns it.
         void close() noexcept {
             if (timer_id_ != 0) {
                 server_.wheel_.cancel(timer_id_);
@@ -304,7 +331,11 @@ private:
         }
 
         bool handle_read() override {
+            if (closed_) {
+                return false;
+            }
             std::uint8_t chunk[4096];
+            const std::size_t input_cap = server_.options_.limits.max_pending_input_size;
             for (;;) {
                 // A record layer reports a still-running handshake the same way, so the
                 // reactor keeps asking and no byte is lost while it finishes.
@@ -312,6 +343,11 @@ private:
                     server_.driver_.read(*transport_, MutableBufferView(chunk, sizeof(chunk)));
                 if (received.ok() && received.bytes > 0) {
                     incoming_.append(chunk, static_cast<std::size_t>(received.bytes));
+                    // One read past the cap is what it takes to know the peer is over it;
+                    // reading on would turn the peer's pace into this server's memory.
+                    if (incoming_.size() > input_cap) {
+                        return reject_overfull_input();
+                    }
                     continue;
                 }
                 if (received.peer_closed()) {
@@ -331,6 +367,9 @@ private:
         }
 
         bool handle_write() override {
+            if (closed_) {
+                return false;
+            }
             if (!flush()) {
                 finish();
                 return false;
@@ -347,7 +386,12 @@ private:
             return process_incoming();
         }
 
-        void handle_error() override { finish(); }
+        void handle_error() override {
+            if (closed_) {
+                return;
+            }
+            finish();
+        }
 
         // Bytes that arrived before this connection existed, from a listener that read them to
         // learn which protocol the peer speaks. They go through the same path a socket read
@@ -363,19 +407,19 @@ private:
         }
 
     private:
-        static int status_for_error(ErrorCode error) noexcept {
+        static HttpStatus status_for_error(ErrorCode error) noexcept {
             if (error == ErrorCode::HTTP_METHOD_NOT_ALLOWED) {
-                return 405;
+                return codes::METHOD_NOT_ALLOWED;
             }
             if (error == ErrorCode::HTTP_BODY_TOO_LARGE) {
-                return 413;
+                return codes::PAYLOAD_TOO_LARGE;
             }
             const bool header_overflow = error == ErrorCode::HTTP_HEADER_TOO_LARGE ||
                                          error == ErrorCode::HTTP_TOO_MANY_HEADERS;
             if (header_overflow) {
-                return 431;
+                return codes::REQUEST_HEADER_FIELDS_TOO_LARGE;
             }
-            return 400;
+            return codes::BAD_REQUEST;
         }
 
         bool process_incoming() {
@@ -397,45 +441,108 @@ private:
                 incoming_.consume(request.encoded_size);
                 server_.requests_.fetch_add(1, std::memory_order_relaxed);
                 ++requests_on_connection_;
-
-                const bool keep_alive =
-                    server_.options_.keep_alive_enabled && request.keep_alive() &&
-                    requests_on_connection_ < server_.options_.max_requests_per_connection;
-                HttpResponse response = server_.dispatch(request);
-                pending_response_ = true;
-                outgoing_ = response.serialize(request.minor_version, keep_alive,
-                                               request.method != HttpMethod::HEAD);
-                out_offset_ = 0;
-                wants_keep_alive_ = keep_alive;
-
-                if (!flush()) {
+                ++pipelined_answered_;
+                // The peer is answered as deep as this server will run ahead of it. Beyond
+                // that the request is refused as busy rather than queued: a client that
+                // pipelines faster than it reads is asking for backpressure, and closing is
+                // the only answer available to a server that holds whole requests.
+                if (pipelined_answered_ > server_.options_.limits.max_pipelined_requests) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    respond_status(codes::SERVICE_UNAVAILABLE);
                     finish();
                     return false;
                 }
-                if (out_offset_ < outgoing_.size() || pending_output() > 0) {
-                    reactor_modify_write();
-                    return true;
-                }
-                complete_response();
-                if (!keep_alive) {
-                    finish();
+
+                if (!serve(request)) {
                     return false;
                 }
                 // Reused connection: loop to parse any pipelined leftover bytes.
             }
+            // The burst is answered: the next request starts the depth over, so a long-lived
+            // connection is not retired just for having been busy earlier.
+            pipelined_answered_ = 0;
             server_.arm_idle_timer(id_);
             return true;
         }
 
-        void respond_error(ErrorCode error) {
+        // Answers one parsed request and reports whether the connection stays open. The
+        // handler runs behind a catch-all: a handler that throws must not take down the
+        // reactor thread and every other connection on it. A throwing handler gets one 500
+        // and loses keep-alive, because half of its own state may be gone.
+        bool serve(const HttpRequest& request) {
+            const bool keep_alive =
+                server_.options_.keep_alive_enabled && request.keep_alive() &&
+                requests_on_connection_ < server_.options_.max_requests_per_connection;
+            // Counted from here until the answer is out, so drain() waits for what the peer
+            // is still owed rather than for what a handler happens to be doing.
+            server_.active_requests_.fetch_add(1, std::memory_order_acq_rel);
+            response_counted_ = true;
+
             HttpResponse response;
-            response.status = status_for_error(error);
-            response.body = std::string(HttpResponse::reason_phrase(response.status));
+            bool threw = false;
+            try {
+                response = server_.dispatch(request);
+            } catch (const std::exception& error) {
+                TINYRPC_LOG_ERROR("http handler threw: %s", error.what());
+                threw = true;
+            } catch (...) {
+                TINYRPC_LOG_ERROR("http handler threw an exception that is not a std::exception");
+                threw = true;
+            }
+            if (threw) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                response = server_.reply(codes::INTERNAL_SERVER_ERROR);
+            }
+            const bool stay_open = keep_alive && !threw;
+            pending_response_ = true;
+            outgoing_ = response.serialize(request.minor_version, stay_open,
+                                           request.method != HttpMethod::HEAD);
+            out_offset_ = 0;
+            wants_keep_alive_ = stay_open;
+
+            if (!flush()) {
+                finish();
+                return false;
+            }
+            if (out_offset_ < outgoing_.size() || pending_output() > 0) {
+                reactor_modify_write();
+                return true;
+            }
+            complete_response();
+            if (!stay_open) {
+                finish();
+                return false;
+            }
+            return true;
+        }
+
+        void respond_error(ErrorCode error) { respond_status(status_for_error(error)); }
+
+        // One status answered on its own and then closed: the body is the reason phrase, so
+        // the peer reads words instead of an empty document.
+        void respond_status(HttpStatus status) {
+            HttpResponse response;
+            response.status = status;
+            response.body = std::string(status.phrase);
             outgoing_ = response.serialize(1, false);
             out_offset_ = 0;
             if (!flush()) {
                 finish();
             }
+        }
+
+        // Refuses what the connection buffered past its cap, then disconnects. A header block
+        // that never ended is 431, the code for "your headers are too much"; a peer whose
+        // headers are complete is pipelining faster than it is answered, which is 503 -- the
+        // size is not the request's fault, the pace is.
+        bool reject_overfull_input() {
+            const std::string_view buffered = incoming_.as_string_view();
+            const bool headers_complete = buffered.find("\r\n\r\n") != std::string_view::npos;
+            server_.errors_.fetch_add(1, std::memory_order_relaxed);
+            respond_status(headers_complete ? codes::SERVICE_UNAVAILABLE
+                                            : codes::REQUEST_HEADER_FIELDS_TOO_LARGE);
+            finish();
+            return false;
         }
 
         bool flush() {
@@ -480,17 +587,15 @@ private:
             }
         }
 
+        // The one way a connection ends: pay back the answer it owed, then hand it to the
+        // server to retire. Retiring here rather than at the next accept is what makes
+        // connection_count() drop the moment the peer is gone. Idempotent.
         void finish() noexcept {
+            if (closed_) {
+                return;
+            }
             complete_response();
-            if (timer_id_ != 0) {
-                server_.wheel_.cancel(timer_id_);
-                timer_id_ = 0;
-            }
-            if (transport_ != nullptr && is_valid_native_socket(transport_->fd())) {
-                (void)server_.driver_.remove(transport_->fd());
-            }
-            transport_.reset();
-            closed_ = true;
+            server_.retire(id_);
         }
 
         // Marks the response of the current request as written, so a draining
@@ -500,6 +605,12 @@ private:
                 return;
             }
             pending_response_ = false;
+            if (!response_counted_) {
+                return;
+            }
+            // One answer, one decrement: a path that answered without counting -- a refusal,
+            // a parse error -- must not pay back a count it never took.
+            response_counted_ = false;
             server_.note_request_finished();
         }
 
@@ -510,35 +621,114 @@ private:
         std::string outgoing_;
         std::size_t out_offset_ = 0;
         std::size_t requests_on_connection_ = 0;
+        // Requests answered since this connection's buffer last ran dry, i.e. how deep the
+        // burst is that the peer keeps in flight.
+        std::size_t pipelined_answered_ = 0;
         std::uint64_t timer_id_ = 0;
         bool wants_keep_alive_ = false;
         bool closed_ = false;
         bool pending_response_ = false;
+        // Whether this connection holds an answer counted in the server's in-flight total.
+        bool response_counted_ = false;
     };
 
-    static std::string key(HttpMethod method, std::string_view path) {
-        std::string key(method.token);
-        key.push_back(' ');
-        key.append(path);
-        return key;
+    // A status plus its default text: the reason phrase is what a bare 404 or 405 body says,
+    // so a call site names the status once and does not repeat the words.
+    static HttpResponse reply(HttpStatus status, std::string body = {}) {
+        HttpResponse response;
+        response.status = status;
+        response.body = body.empty() ? std::string(status.phrase) : std::move(body);
+        return response;
+    }
+
+    // The `Allow` header for one path: the standard tokens in the order a reader expects
+    // them, then any extension token this path was given, alphabetically, so the header
+    // text is stable enough for a test or a proxy to compare as a string. HEAD follows GET
+    // because a GET route answers HEAD, and OPTIONS is always offered once a path exists.
+    static std::string allow_text(std::set<std::string> available) {
+        if (available.count(std::string(HttpMethod::GET.token)) != 0) {
+            available.insert(std::string(HttpMethod::HEAD.token));
+        }
+        available.insert(std::string(HttpMethod::OPTIONS.token));
+        static constexpr std::string_view STANDARD[] = {
+            "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"};
+        std::string output;
+        for (const std::string_view standard : STANDARD) {
+            const auto position = available.find(std::string(standard));
+            if (position == available.end()) {
+                continue;
+            }
+            if (!output.empty()) {
+                output += ", ";
+            }
+            output += *position;
+            available.erase(position);
+        }
+        for (const std::string& token : available) {
+            if (!output.empty()) {
+                output += ", ";
+            }
+            output += token;
+        }
+        return output;
+    }
+
+    static std::set<std::string> methods_of(const std::map<std::string, Handler>& methods) {
+        std::set<std::string> tokens;
+        for (const auto& entry : methods) {
+            tokens.insert(entry.first);
+        }
+        return tokens;
+    }
+
+    std::set<std::string> every_method() const {
+        std::set<std::string> tokens;
+        for (const auto& route_entry : routes_) {
+            for (const auto& method_entry : route_entry.second) {
+                tokens.insert(method_entry.first);
+            }
+        }
+        return tokens;
     }
 
     HttpResponse dispatch(const HttpRequest& request) {
         if (draining_.load(std::memory_order_acquire)) {
-            HttpResponse response;
-            response.status = 503;
-            response.body = "Server is shutting down";
+            return reply(codes::SERVICE_UNAVAILABLE, "Server is shutting down");
+        }
+        const std::string token(request.method.token);
+        const auto route_entry = routes_.find(request.path);
+        if (route_entry != routes_.end()) {
+            const auto& methods = route_entry->second;
+            const auto handler = methods.find(token);
+            if (handler != methods.end()) {
+                return handler->second(request);
+            }
+            // An explicit HEAD route was looked up above and wins; without one, HEAD is the
+            // GET answer with the body suppressed, which the serializer already does.
+            if (token == HttpMethod::HEAD.token) {
+                const auto get_handler = methods.find(std::string(HttpMethod::GET.token));
+                if (get_handler != methods.end()) {
+                    return get_handler->second(request);
+                }
+            }
+            if (token == HttpMethod::OPTIONS.token) {
+                HttpResponse response;
+                response.headers.emplace_back("Allow", allow_text(methods_of(methods)));
+                return response;
+            }
+            HttpResponse response = reply(codes::METHOD_NOT_ALLOWED);
+            response.headers.emplace_back("Allow", allow_text(methods_of(methods)));
             return response;
         }
-        const auto iterator = routes_.find(key(request.method, request.path));
-        if (iterator == routes_.end()) {
+        // `OPTIONS *` asks the server, not one path, which methods it speaks at all. A route
+        // registered on `*` was found above, so an explicit answer still wins.
+        if (token == HttpMethod::OPTIONS.token &&
+            request.target_form == HttpTargetForm::ASTERISK_FORM) {
             HttpResponse response;
-            response.status = 404;
-            response.body = "Not Found";
+            response.headers.emplace_back("Allow", allow_text(every_method()));
             return response;
         }
-        active_requests_.fetch_add(1, std::memory_order_acq_rel);
-        return iterator->second(request);
+        return reply(codes::NOT_FOUND);
     }
 
     void arm_idle_timer(std::uint64_t id) {
@@ -563,19 +753,14 @@ private:
         }
         HttpConnection& connection = *iterator->second;
         if (connection.closed()) {
-            connections_.erase(iterator);
-            live_connections_.fetch_sub(1, std::memory_order_relaxed);
+            retire(id);
             return;
         }
         TINYRPC_LOG_INFO("http connection id=%llu idle timeout after %u ms",
                          static_cast<unsigned long long>(id), options_.keep_alive_idle_timeout_ms);
-        // Drop the map entry before closing the socket: a peer that observes
-        // EOF must not still see the connection in connection_count().
-        auto owned = std::move(iterator->second);
-        connections_.erase(iterator);
-        live_connections_.fetch_sub(1, std::memory_order_relaxed);
-        (void)driver_.remove(owned->fd());
-        owned->close();
+        // Retiring drops the map entry and unregisters the descriptor before the socket goes,
+        // so a peer that observes EOF does not still see the connection in connection_count().
+        retire(id);
     }
 
     bool accept_pending() {
@@ -585,6 +770,7 @@ private:
             if (!result.ok() || !accepted.valid()) {
                 if (result.would_block()) {
                     reap_closed();
+                    reap_retired();
                     return true;
                 }
                 if (result.interrupted()) {
@@ -621,6 +807,26 @@ private:
         }
     }
 
+    // Takes a connection out of the live set: the map entry goes now, the descriptor goes
+    // through close(), and the object itself waits in `retired_`. Deferred destruction is not
+    // politeness -- the usual caller is the connection's own callback, and freeing the object
+    // whose handler is on the stack would pull the floor out from under it.
+    void retire(std::uint64_t id) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end()) {
+            return;
+        }
+        auto owned = std::move(iterator->second);
+        connections_.erase(iterator);
+        live_connections_.fetch_sub(1, std::memory_order_relaxed);
+        owned->close();
+        retired_.push_back(std::move(owned));
+    }
+
+    // Destroys the connections retirement set aside. Only from a point that no connection
+    // callback can be running: the timer tick, an accept, or stop().
+    void reap_retired() { retired_.clear(); }
+
     void reap_closed() {
         for (auto iterator = connections_.begin(); iterator != connections_.end();) {
             if (!iterator->second->closed()) {
@@ -649,9 +855,15 @@ private:
     std::uint16_t port_ = 0;
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, std::unique_ptr<HttpConnection>> connections_;
+    // Connections taken out of the map whose destructor still has to wait for the callback
+    // that retired them to return.
+    std::vector<std::unique_ptr<HttpConnection>> retired_;
     // Mirrors connections_.size() for readers outside the reactor thread.
     std::atomic<std::size_t> live_connections_{0};
-    std::unordered_map<std::string, Handler> routes_;
+    // One entry per path, one handler per method token on that path. Two levels rather than
+    // one "METHOD path" string because `Allow` has to enumerate the methods of a path, and a
+    // flat key would make that a scan of the whole table.
+    std::unordered_map<std::string, std::map<std::string, Handler>> routes_;
     Options options_;
     std::atomic<std::uint64_t> requests_{0};
     std::atomic<bool> draining_{false};

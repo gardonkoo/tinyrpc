@@ -276,9 +276,16 @@ trailer-section = *( field-line CRLF )
   `close` anywhere disables reuse. A response whose framing is neither length-delimited
   (chunked or valid Content-Length) nor on a bodyless status/response must close the
   connection instead of reading until EOF for keep-alive.
-- Sequential requests on a reused connection are parsed in order; pipelined requests (if
-  accepted) must have responses emitted in request order and are bounded by the same
-  request/in-flight limits. Idle and max-requests-per-connection timeouts apply
+- Sequential requests on a reused connection are parsed in order; pipelined requests have
+  their responses emitted in request order. Two bounds apply, both configurable through
+  `HttpLimits`: `max_pending_input_size` caps the bytes one connection may hold while a
+  request is still incomplete, and `max_pipelined_requests` caps how far the server runs
+  ahead of a peer that pipelines without reading. A peer past the input cap is answered
+  **431** when its header block never ended, and **503** when the headers are complete and
+  it is simply pipelining faster than it reads; either way the connection closes. The
+  depth counts one burst rather than one connection -- it starts over whenever the receive
+  buffer drains -- so a long-lived client that pipelines in rounds is not retired for
+  having been busy once. Idle and max-requests-per-connection timeouts apply
   (`HTTP_KEEP_ALIVE_TIMEOUT_SECONDS`, `HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION` are
   current defaults). A malformed request closes the connection after its error response.
 - Keep-alive reuse is never allowed across a protocol upgrade/error or after an
@@ -480,13 +487,13 @@ or connection close; no heuristic fallback across parsers.
 | Framework condition | HTTP/1.x status | HTTP/2 / gRPC status | Notes |
 | --- | --- | --- | --- |
 | Invalid/malformed peer message | 400 | HTTP/2 protocol error / `INVALID_ARGUMENT` | Close connection or reset stream per layer |
-| Resource/body/header limit | 413 / 431 / 429 | `RESOURCE_EXHAUSTED` / `ENHANCE_YOUR_CALM` | Map to protocol-specific limit error |
+| Resource/body/header limit | 413 / 429 / 431 / 503 | `RESOURCE_EXHAUSTED` / `ENHANCE_YOUR_CALM` | 413 for a declared body over the cap, 429 for a rate limit, 431 for a header block that never ended, 503 for a pipelined burst past the depth limit |
 | Not found / unknown path | 404 | `NOT_FOUND` / `UNIMPLEMENTED` (gRPC path) | gRPC unknown service/method -> `UNIMPLEMENTED` |
 | Method not allowed | 405 + `Allow` | HTTP 405 / `UNIMPLEMENTED` | gRPC rejects non-POST |
 | Auth/permission | 401/403 | `UNAUTHENTICATED`/`PERMISSION_DENIED` | Same auth pipeline as native |
 | Timeout | 408/504 (where a response can be sent) | `DEADLINE_EXCEEDED` | Call deadline applies end-to-end |
 | Cancel/reset | close/abort | `CANCELLED` | Idempotent cleanup |
-| Internal failure | 500 | `INTERNAL` | Bounded message; no internal secrets |
+| Internal failure | 500 | `INTERNAL` | Bounded message; no internal secrets; a handler that throws is caught at the dispatch boundary and answered here |
 
 Native `ErrorCode`/`RpcStatus` mappings remain authoritative; HTTP/gRPC status mappings
 are derived, and unknown received status codes are preserved or mapped to an explicit
@@ -537,11 +544,25 @@ document; it is not a compatibility promise for future behavior.
   form by a helper the server and the client both use. Header names must be tokens and
   header values field-values, so CR/LF injection, an empty name and whitespace before
   the colon are rejected; the `HTTP_MAX_*` defaults moved into a configurable
-  `HttpLimits` carried by the server and client options. `HttpResponse::serialize`
-  writes the version it is given and a complete reason phrase, suppresses the body for
-  `204`/`304` and for a `HEAD` request, drops a header value that would inject a line,
-  and `HttpResponse::redirect` builds a 3xx with a validated `Location`. Request chunked
-  decoding, a chunked response encoder, 100-continue and Upgrade remain unimplemented.
+  `HttpLimits` carried by the server and client options, and the server's own bounds are
+  `max_pending_input_size` (what one connection may buffer while a request is incomplete)
+  and `max_pipelined_requests` (the burst depth it answers before refusing one more).
+  A status is an `HttpStatus{code, phrase}` taken from the single `codes` table rather
+  than a bare integer, so an answer names its own reason phrase and a server that answers
+  503 cannot drift from the phrase it documents. `HttpResponse::serialize` writes the
+  version it is given, suppresses the body and the `Content-Type` of a bodyless status
+  (1xx, 204, 205, 304) and of a `HEAD` request -- a 205 still advertises
+  `Content-Length: 0` -- drops a header value that would inject a line, and
+  `HttpResponse::redirect` builds a 3xx with a validated `Location`. The server routes on
+  the method token: an exact hit wins, `HEAD` falls back to the `GET` route with the body
+  suppressed, `OPTIONS` on a known path and every 405 carry a deduplicated `Allow`
+  (`HEAD` added when `GET` is served, `OPTIONS` always), `OPTIONS *` answers every method
+  the table serves, and an unknown path stays 404. Handler exceptions are caught at the
+  dispatch boundary -- one 500, keep-alive dropped, the reactor and its other connections
+  untouched -- and a connection ends through a single path that cancels its timer,
+  unregisters its descriptor and retires it from the live set, so `connection_count()`
+  drops the moment a peer sees EOF. Request chunked decoding, a chunked response encoder,
+  100-continue and Upgrade remain unimplemented.
 - **HTTP/1.x client** (`http/http_client.hpp`): the method surface is
   `get/head/post/put/patch/del/options` plus `request(method_token, ...)`, so an
   extension method and `OPTIONS *` are expressible. The builder writes `Host`,
@@ -577,14 +598,17 @@ document; it is not a compatibility promise for future behavior.
 
 | Capability | Current state | Target contract |
 | --- | --- | --- |
-| HTTP method token vocabulary | Token struct: nine standard methods plus any valid extension token, spelling preserved | Done for the parser and client; server routing by token in #113 |
+| HTTP method token vocabulary | Token struct: nine standard methods plus any valid extension token, spelling preserved; the server routes on the exact token | Done (parser and client #112, server #113) |
 | HTTP/1.x request chunked decoding | Rejected as malformed | Incremental chunked parser + limits/trailers (2.4) |
 | HTTP/1.x response chunked encoding | Not emitted; the serializer chooses the version and applies bodyless rules with `Content-Length` | Chunked streaming responses (2.4/2.9) |
 | Chunk extensions / trailers | Not parsed/preserved (client drops trailers) | Validated extensions ignored; trailers exposed separately (2.4.4) |
 | HTTP/1.x `100-continue` and other 1xx | Interim `1xx` refused with `HTTP_PROTOCOL_UNSUPPORTED` | Expect handling and interim-response skipping (#116, 2.5) |
 | HTTP/1.x `Upgrade`/`101` | Not implemented; client rejects 101 | Opt-in upgrade handoff with no byte loss (2.6) |
 | Redirects | Followed: 301/302 POST->GET, 303->GET, 307/308 replayed, `HTTP_MAX_REDIRECTS` cap, cross-authority refused | Credential/downgrade policy once cross-authority following exists (2.8) |
-| HEAD/OPTIONS/TRACE/CONNECT | Client surface complete; server HEAD->GET fallback, `OPTIONS`/405 `Allow` and token routing in #113 | Table and disabled-by-default policy (2.2) |
+| HEAD/OPTIONS/TRACE/CONNECT | Client surface complete; the server answers `HEAD` from the `GET` route, sends `Allow` on 405 and `OPTIONS`, answers `OPTIONS *` from the whole table, and leaves `TRACE`/`CONNECT` unregistered | Disabled-by-default policy for `TRACE`/`CONNECT` (2.2) |
+| HTTP/1.x server input bounds | `max_pending_input_size` and `max_pipelined_requests` enforced, mapped to 431/503 (413 for a declared body, 400 for a malformed message) | Request-body streaming with pause-read backpressure (#116) |
+| Handler failure on the server | Caught at the dispatch boundary: one 500, that connection closed, in-flight count balanced | -- |
+| Connection teardown | One path cancels the timer, unregisters the descriptor and retires the connection from the live set | -- |
 | Generic HTTP/2 application semantics | gRPC unary endpoint only | Full method/header/DATA/trailers/streams contract (3) |
 | HTTP/2 streaming/upgrade h2c | HTTP/2 framing/flow control present; HTTP/1.1 h2c Upgrade absent | ALPN/preface plus opt-in Upgrade rules (2.6/3.1) |
 | gRPC streaming / HTTP/1 gRPC | Streaming rejected (`UNIMPLEMENTED`); HTTP/2 only | Streaming profile over HTTP/2, no HTTP/1 gRPC (3.5) |

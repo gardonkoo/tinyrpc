@@ -33,11 +33,13 @@ using tinyrpc::http::HttpMethod;
 using tinyrpc::http::HttpRequest;
 using tinyrpc::http::HttpResponse;
 using tinyrpc::http::HttpServer;
+using tinyrpc::http::HttpStatus;
 using tinyrpc::metrics::encode_otlp_metrics_json;
 using tinyrpc::metrics::kDefaultHistogramBounds;
 using tinyrpc::metrics::OtlpMetricsExporter;
 using tinyrpc::metrics::OtlpMetricsPusher;
 using tinyrpc::metrics::Registry;
+namespace codes = tinyrpc::http::codes;
 
 constexpr std::uint64_t START_NS = 1'700'000'000'000'000'000ULL;
 constexpr std::uint64_t ONE_SECOND_NS = 1'000'000'000ULL;
@@ -97,7 +99,7 @@ public:
         if (!reactor_.open().has_value()) {
             return;
         }
-        server_.route(HttpMethod::POST, "/v1/metrics", [this](const HttpRequest& request) {
+        (void)server_.route(HttpMethod::POST, "/v1/metrics", [this](const HttpRequest& request) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 last_body_ = request.body;
@@ -105,7 +107,8 @@ public:
             }
             HttpResponse response;
             response.content_type = "application/json";
-            response.status = status_.load();
+            response.status =
+                HttpStatus{status_.load(), HttpResponse::reason_phrase(status_.load())};
             response.body = "{}";
             return response;
         });

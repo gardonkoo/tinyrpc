@@ -802,10 +802,13 @@ private:
             return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
         }
 
-        // 204 and 304 carry no body whatever their headers say, and reading one would
-        // block on bytes that are never coming. A HEAD response is bodyless by definition,
-        // even when it advertises the Content-Length of the body it did not send.
-        const bool bodyless = status == 204 || status == 304 || method == HttpMethod::HEAD;
+        // 204, 205 and 304 carry no body whatever their headers say, and reading one would
+        // block on bytes that are never coming -- 205 only names a length of zero. A HEAD
+        // response is bodyless by definition, even when it advertises the Content-Length of
+        // the body it did not send.
+        const bool bodyless = status == codes::NO_CONTENT.code ||
+                              status == codes::RESET_CONTENT.code ||
+                              status == codes::NOT_MODIFIED.code || method == HttpMethod::HEAD;
         // Neither bodyless nor length-delimited: RFC 9112 reads such a body until the peer
         // closes, and that close-delimited policy belongs to #116. Answering with an empty
         // body here would drop whatever the peer sent, so it is refused instead.

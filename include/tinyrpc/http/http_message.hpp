@@ -124,6 +124,10 @@ struct HttpLimits {
     std::size_t max_header_size = HTTP_MAX_HEADER_SIZE;
     std::size_t max_header_count = HTTP_MAX_HEADER_COUNT;
     std::size_t max_body_size = HTTP_MAX_BODY_SIZE;
+    // Bytes this connection may buffer while a request is still incomplete.
+    std::size_t max_pending_input_size = HTTP_MAX_PENDING_INPUT_SIZE;
+    // Requests the server answers back to back before a pipelined burst is refused.
+    std::size_t max_pipelined_requests = HTTP_MAX_PIPELINED_REQUESTS;
 };
 
 struct HttpRequest {
@@ -180,36 +184,158 @@ struct HttpRequest {
     }
 };
 
+// A status code with the reason phrase that goes with it: one name carries both, so a call
+// site reads `codes::NO_CONTENT` instead of spelling 204, and the status line, the bodyless
+// rules and the default error body cannot drift apart.
+struct HttpStatus {
+    int code;
+    std::string_view phrase;
+
+    // The code is the identity of a status; the phrase is the text that belongs to it.
+    friend constexpr bool operator==(const HttpStatus& lhs, const HttpStatus& rhs) noexcept {
+        return lhs.code == rhs.code;
+    }
+    friend constexpr bool operator!=(const HttpStatus& lhs, const HttpStatus& rhs) noexcept {
+        return lhs.code != rhs.code;
+    }
+};
+
+// The statuses this server answers with, plus the ones a handler is likely to return. They
+// live in namespace scope rather than as `static constexpr` members: a member of a class
+// would need that class to be complete inside its own definition.
+namespace codes {
+
+inline constexpr HttpStatus CONTINUE{100, "Continue"};
+inline constexpr HttpStatus SWITCHING_PROTOCOLS{101, "Switching Protocols"};
+inline constexpr HttpStatus OK{200, "OK"};
+inline constexpr HttpStatus CREATED{201, "Created"};
+inline constexpr HttpStatus ACCEPTED{202, "Accepted"};
+inline constexpr HttpStatus NON_AUTHORITATIVE_INFORMATION{203, "Non-Authoritative Information"};
+inline constexpr HttpStatus NO_CONTENT{204, "No Content"};
+inline constexpr HttpStatus RESET_CONTENT{205, "Reset Content"};
+inline constexpr HttpStatus PARTIAL_CONTENT{206, "Partial Content"};
+inline constexpr HttpStatus MULTIPLE_CHOICES{300, "Multiple Choices"};
+inline constexpr HttpStatus MOVED_PERMANENTLY{301, "Moved Permanently"};
+inline constexpr HttpStatus FOUND{302, "Found"};
+inline constexpr HttpStatus SEE_OTHER{303, "See Other"};
+inline constexpr HttpStatus NOT_MODIFIED{304, "Not Modified"};
+inline constexpr HttpStatus TEMPORARY_REDIRECT{307, "Temporary Redirect"};
+inline constexpr HttpStatus PERMANENT_REDIRECT{308, "Permanent Redirect"};
+inline constexpr HttpStatus BAD_REQUEST{400, "Bad Request"};
+inline constexpr HttpStatus UNAUTHORIZED{401, "Unauthorized"};
+inline constexpr HttpStatus FORBIDDEN{403, "Forbidden"};
+inline constexpr HttpStatus NOT_FOUND{404, "Not Found"};
+inline constexpr HttpStatus METHOD_NOT_ALLOWED{405, "Method Not Allowed"};
+inline constexpr HttpStatus REQUEST_TIMEOUT{408, "Request Timeout"};
+inline constexpr HttpStatus CONFLICT{409, "Conflict"};
+inline constexpr HttpStatus GONE{410, "Gone"};
+inline constexpr HttpStatus LENGTH_REQUIRED{411, "Length Required"};
+inline constexpr HttpStatus PAYLOAD_TOO_LARGE{413, "Payload Too Large"};
+inline constexpr HttpStatus URI_TOO_LONG{414, "URI Too Long"};
+inline constexpr HttpStatus UNSUPPORTED_MEDIA_TYPE{415, "Unsupported Media Type"};
+inline constexpr HttpStatus UPGRADE_REQUIRED{426, "Upgrade Required"};
+inline constexpr HttpStatus PRECONDITION_REQUIRED{428, "Precondition Required"};
+inline constexpr HttpStatus TOO_MANY_REQUESTS{429, "Too Many Requests"};
+inline constexpr HttpStatus REQUEST_HEADER_FIELDS_TOO_LARGE{431, "Request Header Fields Too Large"};
+inline constexpr HttpStatus INTERNAL_SERVER_ERROR{500, "Internal Server Error"};
+inline constexpr HttpStatus NOT_IMPLEMENTED{501, "Not Implemented"};
+inline constexpr HttpStatus BAD_GATEWAY{502, "Bad Gateway"};
+inline constexpr HttpStatus SERVICE_UNAVAILABLE{503, "Service Unavailable"};
+inline constexpr HttpStatus GATEWAY_TIMEOUT{504, "Gateway Timeout"};
+inline constexpr HttpStatus HTTP_VERSION_NOT_SUPPORTED{505, "HTTP Version Not Supported"};
+
+// Every named status, for the code-to-phrase lookup below. A name added above and forgotten
+// here still works as a constant; only `reason_phrase` would not find it.
+inline constexpr HttpStatus ALL[] = {
+    CONTINUE,
+    SWITCHING_PROTOCOLS,
+    OK,
+    CREATED,
+    ACCEPTED,
+    NON_AUTHORITATIVE_INFORMATION,
+    NO_CONTENT,
+    RESET_CONTENT,
+    PARTIAL_CONTENT,
+    MULTIPLE_CHOICES,
+    MOVED_PERMANENTLY,
+    FOUND,
+    SEE_OTHER,
+    NOT_MODIFIED,
+    TEMPORARY_REDIRECT,
+    PERMANENT_REDIRECT,
+    BAD_REQUEST,
+    UNAUTHORIZED,
+    FORBIDDEN,
+    NOT_FOUND,
+    METHOD_NOT_ALLOWED,
+    REQUEST_TIMEOUT,
+    CONFLICT,
+    GONE,
+    LENGTH_REQUIRED,
+    PAYLOAD_TOO_LARGE,
+    URI_TOO_LONG,
+    UNSUPPORTED_MEDIA_TYPE,
+    UPGRADE_REQUIRED,
+    PRECONDITION_REQUIRED,
+    TOO_MANY_REQUESTS,
+    REQUEST_HEADER_FIELDS_TOO_LARGE,
+    INTERNAL_SERVER_ERROR,
+    NOT_IMPLEMENTED,
+    BAD_GATEWAY,
+    SERVICE_UNAVAILABLE,
+    GATEWAY_TIMEOUT,
+    HTTP_VERSION_NOT_SUPPORTED,
+};
+
+}  // namespace codes
+
 struct HttpResponse {
-    int status = 200;
+    HttpStatus status = codes::OK;
     std::string content_type = "text/plain; charset=utf-8";
     std::string body;
     std::vector<std::pair<std::string, std::string>> headers;
 
+    // A 1xx, 204, 205 or 304 answer never carries content, whatever the caller asks for.
+    static constexpr bool bodyless(int code) noexcept {
+        return (code >= 100 && code < 200) || code == codes::NO_CONTENT.code ||
+               code == codes::RESET_CONTENT.code || code == codes::NOT_MODIFIED.code;
+    }
+
     // `minor_version` is the version the peer spoke, so a 1.1 exchange is answered in
     // 1.1 instead of the fixed 1.0 this used to emit. `include_body` is how a HEAD reply
-    // describes the body it would have sent without sending it; 204 and 304 never carry
-    // one, whichever the caller asks for.
+    // describes the body it would have sent without sending it; a bodyless status never
+    // carries one, whichever the caller asks for.
     std::string serialize(int minor_version, bool keep_alive, bool include_body = true) const {
-        const bool carries_body = include_body && status != 204 && status != 304;
+        const bool bodyless_status = bodyless(status.code);
+        const bool carries_body = include_body && !bodyless_status;
         std::string output;
         output.reserve(128 + body.size());
         output += "HTTP/1.";
         output += std::to_string(minor_version);
         output += ' ';
-        output += std::to_string(status);
-        const std::string_view phrase = reason_phrase(status);
+        output += std::to_string(status.code);
+        const std::string_view phrase =
+            status.phrase.empty() ? reason_phrase(status.code) : status.phrase;
         if (!phrase.empty()) {
             output += ' ';
             output += phrase;
         }
-        output += "\r\nContent-Type: ";
-        output += is_http_field_value(content_type) && !content_type.empty()
-                      ? content_type
-                      : std::string("text/plain; charset=utf-8");
-        output += "\r\nContent-Length: ";
-        output += std::to_string(body.size());
-        output += "\r\nServer: tinyrpc\r\nConnection: ";
+        output += "\r\n";
+        if (!bodyless_status) {
+            output += "Content-Type: ";
+            output += is_http_field_value(content_type) && !content_type.empty()
+                          ? content_type
+                          : std::string("text/plain; charset=utf-8");
+            output += "\r\n";
+        }
+        // 204, 304 and 1xx must not name a length at all; 205 is bodyless and has to name
+        // zero; a HEAD answer names the length of the body it is not sending.
+        if (!bodyless_status || status.code == codes::RESET_CONTENT.code) {
+            output += "Content-Length: ";
+            output += std::to_string(status.code == codes::RESET_CONTENT.code ? 0 : body.size());
+            output += "\r\n";
+        }
+        output += "Server: tinyrpc\r\nConnection: ";
         output += keep_alive ? "keep-alive" : "close";
         output += "\r\n";
         for (const auto& header : headers) {
@@ -233,7 +359,7 @@ struct HttpResponse {
 
     // A 3xx that names where to go next. The client side decides whether to follow it;
     // this only builds the response a redirect handler returns.
-    static HttpResponse redirect(int status, std::string location) {
+    static HttpResponse redirect(HttpStatus status, std::string location) {
         HttpResponse response;
         response.status = status;
         response.headers.emplace_back("Location", std::move(location));
@@ -241,87 +367,16 @@ struct HttpResponse {
         return response;
     }
 
+    // The phrase for a bare code, so a handler that writes `HttpStatus{299, ""}` still gets
+    // whatever the table knows, and a code the table does not name gets no phrase at all --
+    // legal, because the code is what a client reads and the reason is advisory.
     static std::string_view reason_phrase(int status) noexcept {
-        switch (status) {
-            case 100:
-                return "Continue";
-            case 101:
-                return "Switching Protocols";
-            case 200:
-                return "OK";
-            case 201:
-                return "Created";
-            case 202:
-                return "Accepted";
-            case 203:
-                return "Non-Authoritative Information";
-            case 204:
-                return "No Content";
-            case 205:
-                return "Reset Content";
-            case 206:
-                return "Partial Content";
-            case 300:
-                return "Multiple Choices";
-            case 301:
-                return "Moved Permanently";
-            case 302:
-                return "Found";
-            case 303:
-                return "See Other";
-            case 304:
-                return "Not Modified";
-            case 307:
-                return "Temporary Redirect";
-            case 308:
-                return "Permanent Redirect";
-            case 400:
-                return "Bad Request";
-            case 401:
-                return "Unauthorized";
-            case 403:
-                return "Forbidden";
-            case 404:
-                return "Not Found";
-            case 405:
-                return "Method Not Allowed";
-            case 408:
-                return "Request Timeout";
-            case 409:
-                return "Conflict";
-            case 410:
-                return "Gone";
-            case 411:
-                return "Length Required";
-            case 413:
-                return "Payload Too Large";
-            case 414:
-                return "URI Too Long";
-            case 415:
-                return "Unsupported Media Type";
-            case 426:
-                return "Upgrade Required";
-            case 428:
-                return "Precondition Required";
-            case 429:
-                return "Too Many Requests";
-            case 431:
-                return "Request Header Fields Too Large";
-            case 500:
-                return "Internal Server Error";
-            case 501:
-                return "Not Implemented";
-            case 502:
-                return "Bad Gateway";
-            case 503:
-                return "Service Unavailable";
-            case 504:
-                return "Gateway Timeout";
-            case 505:
-                return "HTTP Version Not Supported";
-            default:
-                return {};
+        for (const HttpStatus& candidate : codes::ALL) {
+            if (candidate.code == status) {
+                return candidate.phrase;
+            }
         }
+        return {};
     }
 };
 
