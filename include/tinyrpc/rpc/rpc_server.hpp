@@ -306,6 +306,14 @@ public:
     // Publishes gauges that are cheap to read at scrape time.
     void publish_metrics(metrics::Registry& registry) const;
 
+    // The buckets the standard options installed, null when the matching switch is off or the
+    // caller owns the slot. Exposed so a config binder can be handed the live object: the
+    // limiters below are shared with the chain, so a setter called from another thread takes
+    // effect on the next call without re-registering anything.
+    std::shared_ptr<governance::PeerRateLimiter> peer_limiter() const noexcept;
+
+    std::shared_ptr<governance::IdentityRateLimiter> identity_limiter() const noexcept;
+
     // Per pool gauges and shed counts.
     void publish_pool_metrics(metrics::Registry& registry) const;
 

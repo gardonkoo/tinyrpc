@@ -1022,6 +1022,14 @@ public:
 
     std::uint16_t port() const noexcept { return port_; }
 
+    std::shared_ptr<governance::PeerRateLimiter> peer_limiter() const noexcept {
+        return peer_limiter_;
+    }
+
+    std::shared_ptr<governance::IdentityRateLimiter> identity_limiter() const noexcept {
+        return identity_limiter_;
+    }
+
     std::size_t service_count() const noexcept {
         const ServiceTable* table = handlers_ptr_.load(std::memory_order_acquire);
         return table == nullptr ? 0 : table->size();
@@ -3470,6 +3478,14 @@ TINYRPC_CORE_INLINE void RpcServer::publish_metrics(metrics::Registry& registry)
 }
 TINYRPC_CORE_INLINE void RpcServer::publish_pool_metrics(metrics::Registry& registry) const {
     core_->publish_pool_metrics(registry);
+}
+TINYRPC_CORE_INLINE std::shared_ptr<governance::PeerRateLimiter> RpcServer::peer_limiter()
+    const noexcept {
+    return core_->peer_limiter();
+}
+TINYRPC_CORE_INLINE std::shared_ptr<governance::IdentityRateLimiter> RpcServer::identity_limiter()
+    const noexcept {
+    return core_->identity_limiter();
 }
 TINYRPC_CORE_INLINE ConnectionManager* RpcServer::connections() noexcept {
     return core_->connections();
