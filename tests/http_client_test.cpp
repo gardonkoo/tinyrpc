@@ -28,6 +28,7 @@ using tinyrpc::FdGuard;
 using tinyrpc::http::AdminServer;
 using tinyrpc::http::HttpClient;
 using tinyrpc::http::HttpClientOptions;
+namespace codes = tinyrpc::http::codes;
 using tinyrpc::http::HttpMethod;
 using tinyrpc::http::HttpRequest;
 using tinyrpc::http::HttpResponse;
@@ -137,7 +138,7 @@ protected:
         });
         (void)server_.route(HttpMethod::HEAD, "/echo-head", [](const HttpRequest&) {
             HttpResponse response;
-            response.status = 200;
+            response.status = codes::OK;
             return response;
         });
         ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
@@ -1274,13 +1275,13 @@ protected:
         ASSERT_TRUE(reactor_.open().has_value());
         (void)server_.route(HttpMethod::GET, "/ok", [](const tinyrpc::http::HttpRequest&) {
             HttpResponse response;
-            response.status = 200;
+            response.status = codes::OK;
             response.body = "ok";
             return response;
         });
         (void)server_.route(HttpMethod::POST, "/ok", [](const tinyrpc::http::HttpRequest&) {
             HttpResponse response;
-            response.status = 200;
+            response.status = codes::OK;
             response.body = "post";
             return response;
         });

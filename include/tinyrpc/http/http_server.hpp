@@ -380,19 +380,19 @@ private:
         }
 
     private:
-        static int status_for_error(ErrorCode error) noexcept {
+        static HttpStatus status_for_error(ErrorCode error) noexcept {
             if (error == ErrorCode::HTTP_METHOD_NOT_ALLOWED) {
-                return 405;
+                return codes::METHOD_NOT_ALLOWED;
             }
             if (error == ErrorCode::HTTP_BODY_TOO_LARGE) {
-                return 413;
+                return codes::PAYLOAD_TOO_LARGE;
             }
             const bool header_overflow = error == ErrorCode::HTTP_HEADER_TOO_LARGE ||
                                          error == ErrorCode::HTTP_TOO_MANY_HEADERS;
             if (header_overflow) {
-                return 431;
+                return codes::REQUEST_HEADER_FIELDS_TOO_LARGE;
             }
-            return 400;
+            return codes::BAD_REQUEST;
         }
 
         bool process_incoming() {
@@ -447,7 +447,7 @@ private:
         void respond_error(ErrorCode error) {
             HttpResponse response;
             response.status = status_for_error(error);
-            response.body = std::string(HttpResponse::reason_phrase(response.status));
+            response.body = std::string(response.status.phrase);
             outgoing_ = response.serialize(1, false);
             out_offset_ = 0;
             if (!flush()) {
@@ -533,10 +533,12 @@ private:
         bool pending_response_ = false;
     };
 
-    static HttpResponse reply(int status, std::string body) {
+    // A status plus its default text: the reason phrase is what a bare 404 or 405 body says,
+    // so a call site names the status once and does not repeat the words.
+    static HttpResponse reply(HttpStatus status, std::string body = {}) {
         HttpResponse response;
         response.status = status;
-        response.body = std::move(body);
+        response.body = body.empty() ? std::string(status.phrase) : std::move(body);
         return response;
     }
 
@@ -592,7 +594,7 @@ private:
 
     HttpResponse dispatch(const HttpRequest& request) {
         if (draining_.load(std::memory_order_acquire)) {
-            return reply(503, "Server is shutting down");
+            return reply(codes::SERVICE_UNAVAILABLE, "Server is shutting down");
         }
         const std::string token(request.method.token);
         const auto route_entry = routes_.find(request.path);
@@ -617,7 +619,7 @@ private:
                 response.headers.emplace_back("Allow", allow_text(methods_of(methods)));
                 return response;
             }
-            HttpResponse response = reply(405, "Method Not Allowed");
+            HttpResponse response = reply(codes::METHOD_NOT_ALLOWED);
             response.headers.emplace_back("Allow", allow_text(methods_of(methods)));
             return response;
         }
@@ -629,7 +631,7 @@ private:
             response.headers.emplace_back("Allow", allow_text(every_method()));
             return response;
         }
-        return reply(404, "Not Found");
+        return reply(codes::NOT_FOUND);
     }
 
     void arm_idle_timer(std::uint64_t id) {

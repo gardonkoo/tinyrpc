@@ -19,6 +19,7 @@ using tinyrpc::http::HttpResponse;
 using tinyrpc::http::HttpTargetForm;
 using tinyrpc::http::parse_http_request;
 using tinyrpc::http::trim;
+namespace codes = tinyrpc::http::codes;
 
 tinyrpc::Expected<HttpRequest> parse(std::string_view text) {
     return parse_http_request(tinyrpc::BufferView(text));
@@ -56,7 +57,7 @@ TEST(HttpMessageTest, KeepsTheConnectionWhenThePeerAsks) {
 
 TEST(HttpMessageTest, SerializesTheVersionItWasGiven) {
     HttpResponse response;
-    response.status = 200;
+    response.status = codes::OK;
     response.body = "ok";
 
     const std::string http10 = response.serialize(0, false);
@@ -68,23 +69,48 @@ TEST(HttpMessageTest, SerializesTheVersionItWasGiven) {
 
 TEST(HttpMessageTest, OmitsTheBodyWhenTheResponseHasNone) {
     HttpResponse head;
-    head.status = 200;
+    head.status = codes::OK;
     head.body = "would-be";
     const std::string head_wire = head.serialize(1, false, false);
     EXPECT_NE(head_wire.find("Content-Length: 8\r\n"), std::string::npos);
     EXPECT_EQ(head_wire.substr(head_wire.find("\r\n\r\n")), "\r\n\r\n");
 
-    // 204 and 304 carry no body even when the caller asks for one.
+    // 204 and 304 carry no body even when the caller asks for one, and neither may name
+    // a length or a type: there is no content to describe, so a length would only make a
+    // client wait for bytes that never come.
     HttpResponse no_content;
-    no_content.status = 204;
+    no_content.status = codes::NO_CONTENT;
     no_content.body = "ignored";
     const std::string no_content_wire = no_content.serialize(1, false, true);
     EXPECT_EQ(no_content_wire.substr(no_content_wire.find("\r\n\r\n")), "\r\n\r\n");
+    EXPECT_EQ(no_content_wire.find("Content-Length"), std::string::npos);
+    EXPECT_EQ(no_content_wire.find("Content-Type"), std::string::npos);
+
+    HttpResponse not_modified;
+    not_modified.status = codes::NOT_MODIFIED;
+    not_modified.body = "ignored";
+    const std::string not_modified_wire = not_modified.serialize(1, false, true);
+    EXPECT_EQ(not_modified_wire.substr(not_modified_wire.find("\r\n\r\n")), "\r\n\r\n");
+    EXPECT_EQ(not_modified_wire.find("Content-Length"), std::string::npos);
+    EXPECT_EQ(not_modified_wire.find("Content-Type"), std::string::npos);
+}
+
+// 205 is bodyless too, but it has to advertise the zero length: a client on a reused
+// connection that sees no length would read the next response as this one's body.
+TEST(HttpMessageTest, ResetContentAdvertisesZeroLength) {
+    HttpResponse reset;
+    reset.status = codes::RESET_CONTENT;
+    reset.body = "ignored";
+    const std::string wire = reset.serialize(1, true);
+    EXPECT_NE(wire.find("HTTP/1.1 205 Reset Content\r\n"), std::string::npos);
+    EXPECT_NE(wire.find("Content-Length: 0\r\n"), std::string::npos);
+    EXPECT_EQ(wire.find("Content-Type"), std::string::npos);
+    EXPECT_EQ(wire.substr(wire.find("\r\n\r\n")), "\r\n\r\n");
 }
 
 TEST(HttpMessageTest, DropsAHeaderThatWouldInjectALine) {
     HttpResponse response;
-    response.status = 200;
+    response.status = codes::OK;
     response.headers.emplace_back("X-Good", "1");
     response.headers.emplace_back("X-Smuggle", "a\r\nX-Injected: 1");
     response.headers.emplace_back("Bad Name", "2");
@@ -96,8 +122,8 @@ TEST(HttpMessageTest, DropsAHeaderThatWouldInjectALine) {
 }
 
 TEST(HttpMessageTest, RedirectCarriesTheLocationHeader) {
-    const HttpResponse response = HttpResponse::redirect(302, "/next");
-    EXPECT_EQ(response.status, 302);
+    const HttpResponse response = HttpResponse::redirect(codes::FOUND, "/next");
+    EXPECT_EQ(response.status, codes::FOUND);
 
     const std::string wire = response.serialize(1, true);
     EXPECT_EQ(wire.substr(0, 20), "HTTP/1.1 302 Found\r\n");
@@ -320,7 +346,7 @@ TEST(HttpMessageTest, NamesEveryStatusItEmits) {
 
 TEST(HttpMessageTest, SerialisesTheResponseThePeerExpects) {
     HttpResponse response;
-    response.status = 204;
+    response.status = codes::NO_CONTENT;
     response.headers.emplace_back("X-Trace", "abc");
     const std::string serialized = response.serialize(0, true);
     EXPECT_EQ(serialized.substr(0, std::string_view("HTTP/1.0 204 No Content").size()),

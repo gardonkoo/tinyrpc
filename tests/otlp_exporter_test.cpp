@@ -34,6 +34,7 @@ using tinyrpc::trace::OtlpHttpExporter;
 using tinyrpc::trace::OtlpHttpExporterOptions;
 using tinyrpc::trace::SpanKind;
 using tinyrpc::trace::SpanRecord;
+namespace codes = tinyrpc::http::codes;
 
 // A collector stand-in: one route on a loopback HTTP server, and whatever the test wants
 // to record about the request it received.
@@ -156,7 +157,7 @@ TEST(OtlpExporterTest, PostsOneRequestPerBatchAndCountsIt) {
         received = request.body;
         ++requests;
         HttpResponse response;
-        response.status = 200;
+        response.status = codes::OK;
         return response;
     });
     ASSERT_TRUE(collector.ok());
@@ -182,7 +183,7 @@ TEST(OtlpExporterTest, PostsASingleSpanThroughTheSamePath) {
         std::lock_guard<std::mutex> lock(mutex);
         ++requests;
         HttpResponse response;
-        response.status = 200;
+        response.status = codes::OK;
         return response;
     });
     ASSERT_TRUE(collector.ok());
@@ -202,7 +203,7 @@ TEST(OtlpExporterTest, PostsASingleSpanThroughTheSamePath) {
 TEST(OtlpExporterTest, CountsANonSuccessAnswerAsAFailure) {
     Collector collector([](const HttpRequest&) {
         HttpResponse response;
-        response.status = 503;
+        response.status = codes::SERVICE_UNAVAILABLE;
         return response;
     });
     ASSERT_TRUE(collector.ok());
@@ -242,7 +243,7 @@ TEST(OtlpExporterTest, WorksAsTheSinkOfABatchExporter) {
             ++spans;
         }
         HttpResponse response;
-        response.status = 200;
+        response.status = codes::OK;
         return response;
     });
     ASSERT_TRUE(collector.ok());

@@ -28,6 +28,7 @@ using tinyrpc::DefaultReactor;
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
 using tinyrpc::http::AdminServer;
+namespace codes = tinyrpc::http::codes;
 using tinyrpc::http::HttpMethod;
 using tinyrpc::http::HttpRequest;
 using tinyrpc::http::HttpResponse;
@@ -89,7 +90,7 @@ TEST(HttpMessageTest, RejectsUnsupportedShapes) {
 
 TEST(HttpMessageTest, SerializesResponses) {
     HttpResponse response;
-    response.status = 404;
+    response.status = codes::NOT_FOUND;
     response.body = "nope";
     const std::string wire = response.serialize(1, false);
     EXPECT_NE(wire.find("HTTP/1.1 404 Not Found\r\n"), std::string::npos);
@@ -821,7 +822,7 @@ protected:
         server_ = std::make_unique<HttpServer>(reactor_);
         (void)server_->route(HttpMethod::GET, "/ok", [](const tinyrpc::http::HttpRequest&) {
             HttpResponse response;
-            response.status = 200;
+            response.status = codes::OK;
             response.body = "ok";
             return response;
         });
@@ -906,7 +907,7 @@ TEST_F(HttpLifecycleTest, FinishesALargeBodyOnceThePeerReads) {
     const std::string payload(1024 * 1024, 'x');
     (void)server_->route(HttpMethod::GET, "/big", [payload](const tinyrpc::http::HttpRequest&) {
         HttpResponse response;
-        response.status = 200;
+        response.status = codes::OK;
         response.body = payload;
         return response;
     });
@@ -963,7 +964,7 @@ protected:
         server_ = std::make_unique<HttpServer>(reactor_, options);
         (void)server_->route(HttpMethod::GET, "/ok", [](const tinyrpc::http::HttpRequest&) {
             HttpResponse response;
-            response.status = 200;
+            response.status = codes::OK;
             response.body = "ok";
             return response;
         });
