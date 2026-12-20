@@ -33,6 +33,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/idl/message_stream.hpp"
+#include "tinyrpc/log/interval_log_gate.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/exemplar.hpp"
 #include "tinyrpc/metrics/registry.hpp"
@@ -1314,6 +1315,14 @@ private:
         return slot;
     }
 
+    // A refusal that means "capacity", as opposed to "something is wrong": the two codes the
+    // governance links answer with when a peer asks for more than it may have, and the one the
+    // worker pool answers with when it is full. They repeat with the traffic, so their log line
+    // is gated; a defect keeps a line per request.
+    static bool is_capacity_refusal(ErrorCode error) noexcept {
+        return error == ErrorCode::RESOURCE_EXHAUSTED || error == ErrorCode::OVERLOADED;
+    }
+
     void note_request(EndpointCounters& counters) {
         bump(counters.requests);
         metrics::Registry* registry = metrics_.load(std::memory_order_acquire);
@@ -2071,8 +2080,10 @@ private:
             }
         }
         if (over_budget) {
-            TINYRPC_LOG_WARN("stream id=%llu went over its %zu byte budget",
-                             frame.header.request_id, RPC_STREAM_MAX_TOTAL_BYTES);
+            if (stream_budget_log_.admit()) {
+                TINYRPC_LOG_WARN("stream id=%llu went over its %zu byte budget",
+                                 frame.header.request_id, RPC_STREAM_MAX_TOTAL_BYTES);
+            }
             (void)drop_stream(connection.id(), frame.header.request_id,
                               ErrorCode::RESOURCE_EXHAUSTED);
             return true;
@@ -2082,8 +2093,10 @@ private:
             // honour the window, and the bound for one that does but is far enough behind
             // to have filled the queue anyway: such a stream is cancelled instead of
             // growing a queue without a limit.
-            TINYRPC_LOG_WARN("stream id=%llu is more than %zu messages behind",
-                             frame.header.request_id, RPC_STREAM_BUFFERED_MESSAGES);
+            if (stream_backlog_log_.admit()) {
+                TINYRPC_LOG_WARN("stream id=%llu is more than %zu messages behind",
+                                 frame.header.request_id, RPC_STREAM_BUFFERED_MESSAGES);
+            }
             (void)drop_stream(connection.id(), frame.header.request_id, ErrorCode::OVERLOADED);
             return true;
         }
@@ -2876,13 +2889,20 @@ private:
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer response;
         if (!handled) {
-            status = codec::to_rpc_status(handled.error());
+            const ErrorCode error = handled.error();
+            status = codec::to_rpc_status(error);
             note_failure(counters);
-            TINYRPC_LOG_WARN("request id=%llu %.*s.%.*s failed: %s%s", frame.header.request_id,
-                             static_cast<int>(service_name.size()), service_name.data(),
-                             static_cast<int>(method_name.size()), method_name.data(),
-                             std::string(tinyrpc::to_string(handled.error())).c_str(),
-                             codec::trace_log_fields(metadata).c_str());
+            // A capacity refusal is the deployment doing what it was told, and it repeats as
+            // fast as the peer sends: the millionth line says nothing the first did not, so the
+            // gate keeps the first of each window and rolls the rest into a count. Every other
+            // failure is a defect the deployment has to see one call at a time.
+            if (!is_capacity_refusal(error) || refused_request_log_.admit()) {
+                TINYRPC_LOG_WARN("request id=%llu %.*s.%.*s failed: %s%s", frame.header.request_id,
+                                 static_cast<int>(service_name.size()), service_name.data(),
+                                 static_cast<int>(method_name.size()), method_name.data(),
+                                 std::string(tinyrpc::to_string(handled.error())).c_str(),
+                                 codec::trace_log_fields(metadata).c_str());
+            }
         } else {
             response = std::move(handled.value());
             TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served (%zu bytes)%s",
@@ -3358,6 +3378,12 @@ private:
     // a scrape tells "not wired" from "wired and idle".
     std::shared_ptr<governance::PeerRateLimiter> peer_limiter_;
     std::shared_ptr<governance::IdentityRateLimiter> identity_limiter_;
+    // One gate per repeating diagnostic, so a window rolls up the subject it names rather than
+    // whatever happened to be nearby. Members rather than locals because the window must outlive
+    // the request: it ends when the server does, and the destructor reports the tail.
+    log::IntervalLogGate refused_request_log_{"refused request"};
+    log::IntervalLogGate stream_budget_log_{"stream over its byte budget"};
+    log::IntervalLogGate stream_backlog_log_{"stream too far behind"};
     // A stream ends on whichever worker ran it, and an operator may replace the sink at
     // runtime; a short mutex is enough for both and this is not a per message path.
     mutable std::mutex stream_audit_mutex_;
