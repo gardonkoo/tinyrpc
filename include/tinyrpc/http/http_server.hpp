@@ -322,6 +322,7 @@ private:
 
         bool handle_read() override {
             std::uint8_t chunk[4096];
+            const std::size_t input_cap = server_.options_.limits.max_pending_input_size;
             for (;;) {
                 // A record layer reports a still-running handshake the same way, so the
                 // reactor keeps asking and no byte is lost while it finishes.
@@ -329,6 +330,11 @@ private:
                     server_.driver_.read(*transport_, MutableBufferView(chunk, sizeof(chunk)));
                 if (received.ok() && received.bytes > 0) {
                     incoming_.append(chunk, static_cast<std::size_t>(received.bytes));
+                    // One read past the cap is what it takes to know the peer is over it;
+                    // reading on would turn the peer's pace into this server's memory.
+                    if (incoming_.size() > input_cap) {
+                        return reject_overfull_input();
+                    }
                     continue;
                 }
                 if (received.peer_closed()) {
@@ -414,6 +420,17 @@ private:
                 incoming_.consume(request.encoded_size);
                 server_.requests_.fetch_add(1, std::memory_order_relaxed);
                 ++requests_on_connection_;
+                ++pipelined_answered_;
+                // The peer is answered as deep as this server will run ahead of it. Beyond
+                // that the request is refused as busy rather than queued: a client that
+                // pipelines faster than it reads is asking for backpressure, and closing is
+                // the only answer available to a server that holds whole requests.
+                if (pipelined_answered_ > server_.options_.limits.max_pipelined_requests) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    respond_status(codes::SERVICE_UNAVAILABLE);
+                    finish();
+                    return false;
+                }
 
                 const bool keep_alive =
                     server_.options_.keep_alive_enabled && request.keep_alive() &&
@@ -440,19 +457,40 @@ private:
                 }
                 // Reused connection: loop to parse any pipelined leftover bytes.
             }
+            // The burst is answered: the next request starts the depth over, so a long-lived
+            // connection is not retired just for having been busy earlier.
+            pipelined_answered_ = 0;
             server_.arm_idle_timer(id_);
             return true;
         }
 
-        void respond_error(ErrorCode error) {
+        void respond_error(ErrorCode error) { respond_status(status_for_error(error)); }
+
+        // One status answered on its own and then closed: the body is the reason phrase, so
+        // the peer reads words instead of an empty document.
+        void respond_status(HttpStatus status) {
             HttpResponse response;
-            response.status = status_for_error(error);
-            response.body = std::string(response.status.phrase);
+            response.status = status;
+            response.body = std::string(status.phrase);
             outgoing_ = response.serialize(1, false);
             out_offset_ = 0;
             if (!flush()) {
                 finish();
             }
+        }
+
+        // Refuses what the connection buffered past its cap, then disconnects. A header block
+        // that never ended is 431, the code for "your headers are too much"; a peer whose
+        // headers are complete is pipelining faster than it is answered, which is 503 -- the
+        // size is not the request's fault, the pace is.
+        bool reject_overfull_input() {
+            const std::string_view buffered = incoming_.as_string_view();
+            const bool headers_complete = buffered.find("\r\n\r\n") != std::string_view::npos;
+            server_.errors_.fetch_add(1, std::memory_order_relaxed);
+            respond_status(headers_complete ? codes::SERVICE_UNAVAILABLE
+                                            : codes::REQUEST_HEADER_FIELDS_TOO_LARGE);
+            finish();
+            return false;
         }
 
         bool flush() {
@@ -527,6 +565,9 @@ private:
         std::string outgoing_;
         std::size_t out_offset_ = 0;
         std::size_t requests_on_connection_ = 0;
+        // Requests answered since this connection's buffer last ran dry, i.e. how deep the
+        // burst is that the peer keeps in flight.
+        std::size_t pipelined_answered_ = 0;
         std::uint64_t timer_id_ = 0;
         bool wants_keep_alive_ = false;
         bool closed_ = false;

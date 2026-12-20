@@ -124,6 +124,10 @@ struct HttpLimits {
     std::size_t max_header_size = HTTP_MAX_HEADER_SIZE;
     std::size_t max_header_count = HTTP_MAX_HEADER_COUNT;
     std::size_t max_body_size = HTTP_MAX_BODY_SIZE;
+    // Bytes this connection may buffer while a request is still incomplete.
+    std::size_t max_pending_input_size = HTTP_MAX_PENDING_INPUT_SIZE;
+    // Requests the server answers back to back before a pipelined burst is refused.
+    std::size_t max_pipelined_requests = HTTP_MAX_PIPELINED_REQUESTS;
 };
 
 struct HttpRequest {

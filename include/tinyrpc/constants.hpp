@@ -401,9 +401,16 @@ inline constexpr std::size_t HTTP_MAX_REQUEST_LINE_LENGTH = 1024;
 inline constexpr std::size_t HTTP_MAX_HEADER_SIZE = 8U * 1024U;
 inline constexpr std::size_t HTTP_MAX_HEADER_COUNT = 64;
 inline constexpr std::size_t HTTP_MAX_BODY_SIZE = 64U * 1024U;
+// Most bytes one connection may hold while a request is still incomplete: the request
+// line, the headers of that request and the body it named, with room to spare. A peer
+// that pushes past this is answered and disconnected rather than buffered.
+inline constexpr std::size_t HTTP_MAX_PENDING_INPUT_SIZE = 128U * 1024U;
 inline constexpr std::size_t HTTP_MAX_RESPONSE_SIZE = 256U * 1024U;
 inline constexpr std::uint32_t HTTP_KEEP_ALIVE_TIMEOUT_SECONDS = 10;
 inline constexpr std::size_t HTTP_KEEP_ALIVE_MAX_REQUESTS_PER_CONNECTION = 1000;
+// How far the server runs ahead of a client that pipelines without waiting for the
+// answers: past this depth the burst is refused as busy instead of being queued.
+inline constexpr std::size_t HTTP_MAX_PIPELINED_REQUESTS = 32;
 // How many redirects one client request follows before giving up. The bound is a
 // budget, not a clock: a peer that keeps pointing elsewhere gets an error, not a loop.
 inline constexpr std::size_t HTTP_MAX_REDIRECTS = 5;

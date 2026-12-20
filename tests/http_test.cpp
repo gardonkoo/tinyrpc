@@ -489,77 +489,92 @@ struct HttpReply {
     bool eof = false;
 };
 
-// Reads one full HTTP response. On peer EOF before a complete body the result
-// is flagged with eof = true.
-HttpReply read_reply(tinyrpc::NativeSocket fd, int timeout_ms = 1000) {
-    HttpReply result;
-    std::string buffer;
+// One connection's reply stream. Answers arrive back to back on a pipelined connection, so
+// a single read() can hold several of them: the tail is kept for the next call instead of
+// being dropped with the rest of the chunk.
+class ReplyReader {
+public:
+    explicit ReplyReader(tinyrpc::NativeSocket fd) : fd_(fd) {}
 
-    auto poll_read = [&]() -> bool {
+    // Reads one full response. On peer EOF before a complete body the result is flagged
+    // with eof = true.
+    HttpReply read(int timeout_ms = 1000) {
+        HttpReply result;
+        while (buffer_.find("\r\n\r\n") == std::string::npos) {
+            if (!fill(result, timeout_ms)) {
+                return result;
+            }
+        }
+
+        const std::size_t head_end = buffer_.find("\r\n\r\n");
+        const std::string headers = buffer_.substr(0, head_end);
+
+        const std::size_t first_space = headers.find(' ');
+        const std::size_t second_space = headers.find(' ', first_space + 1);
+        if (first_space != std::string::npos && second_space != std::string::npos) {
+            result.status =
+                std::stoi(headers.substr(first_space + 1, second_space - first_space - 1));
+        }
+
+        std::size_t content_length = 0;
+        std::size_t line_begin = 0;
+        while (line_begin < headers.size()) {
+            const std::size_t line_end = headers.find("\r\n", line_begin);
+            const std::size_t stop = line_end == std::string::npos ? headers.size() : line_end;
+            const std::string_view header_line(headers.data() + line_begin, stop - line_begin);
+            const std::size_t colon = header_line.find(':');
+            if (colon != std::string::npos) {
+                const std::string_view name = trim_view(header_line.substr(0, colon));
+                const std::string_view value = trim_view(header_line.substr(colon + 1));
+                if (iequals(name, "content-length")) {
+                    content_length = std::stoul(std::string(value));
+                } else if (iequals(name, "connection")) {
+                    result.keep_alive = iequals(value, "keep-alive");
+                }
+            }
+            line_begin = stop + 2;
+        }
+
+        const std::size_t body_start = head_end + 4;
+        while (buffer_.size() < body_start + content_length) {
+            if (!fill(result, timeout_ms)) {
+                return result;
+            }
+        }
+        result.body = buffer_.substr(body_start, content_length);
+        buffer_.erase(0, body_start + content_length);
+        return result;
+    }
+
+private:
+    bool fill(HttpReply& result, int timeout_ms) {
         pollfd pending{};
-        pending.fd = fd;
+        pending.fd = fd_;
         pending.events = POLLIN;
         if (tinyrpc::test::poll(&pending, 1, timeout_ms) <= 0) {
             return false;
         }
         char chunk[2048];
-        const ssize_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
+        const ssize_t received = tinyrpc::test::recv_bytes(fd_, chunk, sizeof(chunk), 0);
         if (received == 0) {
             result.eof = true;
             return false;
         }
         if (received < 0) {
-            if (errno == EINTR) {
-                return true;
-            }
-            return false;
+            return errno == EINTR;
         }
-        buffer.append(chunk, static_cast<std::size_t>(received));
+        buffer_.append(chunk, static_cast<std::size_t>(received));
         return true;
-    };
-
-    while (buffer.find("\r\n\r\n") == std::string::npos) {
-        if (!poll_read()) {
-            return result;
-        }
     }
 
-    const std::size_t head_end = buffer.find("\r\n\r\n");
-    const std::string headers = buffer.substr(0, head_end);
+    tinyrpc::NativeSocket fd_;
+    std::string buffer_;
+};
 
-    const std::size_t first_space = headers.find(' ');
-    const std::size_t second_space = headers.find(' ', first_space + 1);
-    if (first_space != std::string::npos && second_space != std::string::npos) {
-        result.status = std::stoi(headers.substr(first_space + 1, second_space - first_space - 1));
-    }
-
-    std::size_t content_length = 0;
-    std::size_t line_begin = 0;
-    while (line_begin < headers.size()) {
-        const std::size_t line_end = headers.find("\r\n", line_begin);
-        const std::size_t stop = line_end == std::string::npos ? headers.size() : line_end;
-        const std::string_view header_line(headers.data() + line_begin, stop - line_begin);
-        const std::size_t colon = header_line.find(':');
-        if (colon != std::string::npos) {
-            const std::string_view name = trim_view(header_line.substr(0, colon));
-            const std::string_view value = trim_view(header_line.substr(colon + 1));
-            if (iequals(name, "content-length")) {
-                content_length = std::stoul(std::string(value));
-            } else if (iequals(name, "connection")) {
-                result.keep_alive = iequals(value, "keep-alive");
-            }
-        }
-        line_begin = stop + 2;
-    }
-
-    const std::size_t body_start = head_end + 4;
-    while (buffer.size() < body_start + content_length) {
-        if (!poll_read()) {
-            return result;
-        }
-    }
-    result.body = buffer.substr(body_start, content_length);
-    return result;
+// One reply off a fresh stream: the convenience form for request/answer tests that never
+// hold more than one answer in flight.
+HttpReply read_reply(tinyrpc::NativeSocket fd, int timeout_ms = 1000) {
+    return ReplyReader(fd).read(timeout_ms);
 }
 
 bool wait_eof(tinyrpc::NativeSocket fd, int timeout_ms) {
@@ -753,6 +768,153 @@ using tinyrpc::http::HttpServer;
 
 // Accepts one connection, reads the request and then says nothing at all until
 // the hold expires, which is what a stalled backend looks like to the client.
+// The server reads ahead of a client only as far as the connection is allowed to grow. A
+// peer that pushes past the cap is answered once and disconnected: the bytes are refused,
+// not buffered, so what a slow reader costs is bounded by the cap.
+// The raw-socket helpers live with the keep-alive fixture; these tests read replies the
+// same way, so they borrow them instead of growing a second copy.
+using http_keepalive_test::HttpReply;
+using http_keepalive_test::read_reply;
+using http_keepalive_test::ReplyReader;
+using http_keepalive_test::wait_eof;
+using http_keepalive_test::write_all;
+
+HttpServer::Options small_input_options() {
+    HttpServer::Options options;
+    options.limits.max_pending_input_size = 8U * 1024U;
+    return options;
+}
+
+void register_alpha_route(HttpServer& server) {
+    (void)server.route(HttpMethod::GET, "/alpha", [](const HttpRequest&) {
+        HttpResponse response;
+        response.body = "alpha-body";
+        return response;
+    });
+}
+
+class InputLimitTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        register_alpha_route(server_);
+        ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.stop();
+    }
+
+    ~InputLimitTest() override = default;
+
+    Expected<FdGuard> connect() { return tinyrpc::connect_tcp("127.0.0.1", server_.port(), 1000); }
+
+    DefaultReactor reactor_;
+    HttpServer server_{reactor_};
+    std::thread loop_;
+};
+
+class SmallInputCapTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(reactor_.open().has_value());
+        register_alpha_route(server_);
+        ASSERT_TRUE(server_.start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.stop();
+    }
+
+    ~SmallInputCapTest() override = default;
+
+    Expected<FdGuard> connect() { return tinyrpc::connect_tcp("127.0.0.1", server_.port(), 1000); }
+
+    DefaultReactor reactor_;
+    HttpServer server_{reactor_, small_input_options()};
+    std::thread loop_;
+};
+
+// A burst that fits in the socket but not in the server's patience: the first
+// HTTP_MAX_PIPELINED_REQUESTS are answered, the next one is refused as busy, and the
+// connection is closed instead of the tail being queued.
+TEST_F(InputLimitTest, RefusesAPipelinedFloodWith503) {
+    auto socket = connect();
+    ASSERT_TRUE(socket.has_value());
+    ReplyReader reader(socket->get());
+
+    const std::string request = "GET /alpha HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    std::string burst;
+    const std::size_t planned = tinyrpc::HTTP_MAX_PIPELINED_REQUESTS + 8;
+    for (std::size_t index = 0; index < planned; ++index) {
+        burst += request;
+    }
+    ASSERT_TRUE(write_all(socket->get(), burst));
+
+    for (std::size_t index = 0; index < tinyrpc::HTTP_MAX_PIPELINED_REQUESTS; ++index) {
+        const HttpReply reply = reader.read();
+        ASSERT_FALSE(reply.eof) << "request " << index;
+        EXPECT_EQ(reply.status, 200);
+        EXPECT_TRUE(reply.keep_alive);
+    }
+    const HttpReply refused = reader.read();
+    ASSERT_FALSE(refused.eof);
+    EXPECT_EQ(refused.status, 503);
+    EXPECT_FALSE(refused.keep_alive);
+    EXPECT_TRUE(wait_eof(socket->get(), 2000));
+}
+
+// The depth is per burst, not per connection: a connection that has already been busy is
+// not retired for it, so a long-lived client that pipelines in rounds keeps working.
+TEST_F(InputLimitTest, StartsTheBurstDepthOverOnceTheBufferDrains) {
+    auto socket = connect();
+    ASSERT_TRUE(socket.has_value());
+    ReplyReader reader(socket->get());
+
+    const std::string request = "GET /alpha HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    for (int round = 0; round < 2; ++round) {
+        std::string burst;
+        for (std::size_t index = 0; index < tinyrpc::HTTP_MAX_PIPELINED_REQUESTS; ++index) {
+            burst += request;
+        }
+        ASSERT_TRUE(write_all(socket->get(), burst));
+        for (std::size_t index = 0; index < tinyrpc::HTTP_MAX_PIPELINED_REQUESTS; ++index) {
+            const HttpReply reply = reader.read();
+            ASSERT_FALSE(reply.eof) << "round " << round << " request " << index;
+            EXPECT_EQ(reply.status, 200) << "round " << round << " request " << index;
+        }
+    }
+}
+
+// The cap comes from the options, not from a constant baked into the loop: 9000 bytes of a
+// header block that never ends is past an 8 KB cap and is answered with 431.
+TEST_F(SmallInputCapTest, RefusesAHeaderBlockPastTheCap) {
+    auto socket = connect();
+    ASSERT_TRUE(socket.has_value());
+    ReplyReader reader(socket->get());
+
+    std::string request = "GET /alpha HTTP/1.1\r\nX-Pad: ";
+    request += std::string(9000U - request.size(), 'a');
+    // The server hangs up mid-write, so a failed write is an expected outcome here.
+    (void)write_all(socket->get(), request);
+
+    const HttpReply reply = reader.read(2000);
+    ASSERT_FALSE(reply.eof);
+    EXPECT_EQ(reply.status, 431);
+    EXPECT_FALSE(reply.keep_alive);
+    EXPECT_TRUE(wait_eof(socket->get(), 2000));
+}
+
 class SilentServer {
 public:
     explicit SilentServer(std::chrono::milliseconds hold) : hold_(hold) {
