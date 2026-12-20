@@ -208,4 +208,22 @@ TEST(IniTest, LoadsExampleServerConfig) {
     EXPECT_FALSE(console.value());
 }
 
+TEST(IniTest, ListsEveryKeyOfASectionInDocumentOrder) {
+    const auto document =
+        IniDocument::parse("[tls]\nenabled = true\nprovider = openssl\n[trace]\nenabled = false\n");
+    ASSERT_TRUE(document.has_value());
+
+    const auto tls_keys = document->key_names("tls");
+    ASSERT_EQ(tls_keys.size(), 2U);
+    EXPECT_EQ(tls_keys[0], "enabled");
+    EXPECT_EQ(tls_keys[1], "provider");
+    EXPECT_EQ(document->key_names("trace").size(), 1U);
+}
+
+TEST(IniTest, ReportsNoKeysForAnAbsentSection) {
+    const auto document = IniDocument::parse("[server]\nport = 1\n");
+    ASSERT_TRUE(document.has_value());
+    EXPECT_TRUE(document->key_names("tls").empty());
+}
+
 }  // namespace
