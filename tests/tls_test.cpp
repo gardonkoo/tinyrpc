@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "tinyrpc/error_code.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
@@ -42,7 +43,9 @@ using tinyrpc::rpc::RpcChannel;
 using tinyrpc::rpc::RpcServer;
 using tinyrpc::test::CertificateFiles;
 using tinyrpc::test::client_settings;
+using tinyrpc::test::PemFiles;
 using tinyrpc::test::server_settings;
+using tinyrpc::tls::HandshakeStatus;
 
 // The certificate and key on disk, removed when the fixture goes away. Both backends load
 // PEM by path, so a test cannot avoid touching the filesystem; it can avoid colliding with
@@ -220,6 +223,257 @@ TEST(TlsEndToEndTest, RefusesAPlaintextClient) {
 
     channel.close();
     server.stop();
+}
+
+// ---- the failure matrix of #150 ------------------------------------------------------
+//
+// What a peer check is for, case by case, on every provider the binary carries. These drive
+// the two sessions against each other over a real socket pair instead of through a server:
+// the question is what the handshake decides, and a listener in the middle would put the
+// answer behind a call that can fail for a dozen other reasons.
+
+// One handshake, driven the way the transport drives it: whatever an engine owes goes out,
+// then both are asked again. Loopback makes every exchange immediate, so no reactor is
+// needed -- only a bound, so a broken case fails instead of hanging the suite. The bound
+// counts idle rounds instead of seconds, each of which waits up to 5 ms on the socket, so it
+// is roughly twenty seconds of complete silence before a case gives up.
+struct Handshake {
+    HandshakeStatus server = HandshakeStatus::InProgress;
+    HandshakeStatus client = HandshakeStatus::InProgress;
+    std::string server_saw;  // what the server read from the client's certificate
+    std::string client_saw;  // what the client read from the server's certificate
+};
+
+Handshake run_handshake(tinyrpc::tls::Context& server_context,
+                        tinyrpc::tls::Context& client_context) {
+    constexpr int MAX_IDLE_ROUNDS = 4000;
+    Handshake state;
+    const auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
+    if (!listener.has_value()) {
+        return state;
+    }
+    const auto port = tinyrpc::bound_port(listener->get());
+    if (!port.has_value()) {
+        return state;
+    }
+    auto dialed = tinyrpc::connect_tcp("127.0.0.1", port.value());
+    if (!dialed.has_value()) {
+        return state;
+    }
+    auto accepted = tinyrpc::accept_connection(listener->get());
+    if (!accepted.has_value()) {
+        return state;
+    }
+
+    std::unique_ptr<tinyrpc::tls::Session> server =
+        server_context.create(std::move(accepted.value()));
+    std::unique_ptr<tinyrpc::tls::Session> client =
+        client_context.create(std::move(dialed.value()));
+
+    int idle_rounds = 0;
+    while (idle_rounds < MAX_IDLE_ROUNDS) {
+        bool progressed = false;
+        for (tinyrpc::tls::Session* session : {server.get(), client.get()}) {
+            HandshakeStatus& status = session == server.get() ? state.server : state.client;
+            if (status != HandshakeStatus::InProgress) {
+                continue;
+            }
+            status = session->handshake();
+            progressed = true;
+            while (session->pending_output() != 0) {
+                if (session->flush_pending() <= 0) {
+                    break;
+                }
+            }
+        }
+        if (state.server != HandshakeStatus::InProgress &&
+            state.client != HandshakeStatus::InProgress) {
+            break;
+        }
+        if (state.server == HandshakeStatus::Failed || state.client == HandshakeStatus::Failed) {
+            break;
+        }
+        if (!progressed) {
+            (void)tinyrpc::wait_socket_ready(client->fd(), true, true, 5);
+            ++idle_rounds;
+        }
+    }
+    if (state.server == HandshakeStatus::Done) {
+        state.server_saw = server->peer_identity();
+    }
+    if (state.client == HandshakeStatus::Done) {
+        state.client_saw = client->peer_identity();
+    }
+    return state;
+}
+
+tinyrpc::tls::TlsSettings server_for(std::string_view provider, const std::string& chain,
+                                     const std::string& key, bool require_client,
+                                     const std::string& anchors = {}) {
+    tinyrpc::tls::TlsSettings settings;
+    settings.enabled = true;
+    settings.provider = std::string(provider);
+    settings.options.role = tinyrpc::tls::Role::Server;
+    settings.options.certificate_chain = chain;
+    settings.options.private_key = key;
+    settings.options.verify_peer = false;
+    settings.options.require_client_certificate = require_client;
+    settings.options.trusted_ca = anchors;
+    return settings;
+}
+
+tinyrpc::tls::TlsSettings client_for(std::string_view provider, const std::string& anchors,
+                                     std::string_view server_name, bool verify_hostname,
+                                     const std::string& chain = {}, const std::string& key = {}) {
+    tinyrpc::tls::TlsSettings settings;
+    settings.enabled = true;
+    settings.provider = std::string(provider);
+    settings.options.role = tinyrpc::tls::Role::Client;
+    settings.options.trusted_ca = anchors;
+    settings.options.verify_peer = true;
+    settings.options.verify_hostname = verify_hostname;
+    settings.options.server_name = std::string(server_name);
+    settings.options.certificate_chain = chain;
+    settings.options.private_key = key;
+    return settings;
+}
+
+// A certificate for another host, signed by an anchor the client trusts: the chain is fine
+// and the name is not, which is the case a chain-only check would wave through.
+TEST(TlsVerifyMatrixTest, RefusesACertificateForAnotherHost) {
+    PemFiles other("other-host", tinyrpc::test::kOtherHostCertificate,
+                   tinyrpc::test::kOtherHostKey);
+    ASSERT_TRUE(other.ok());
+
+    for (std::string_view provider : tinyrpc::tls::available_providers()) {
+        SCOPED_TRACE(std::string(provider));
+        const auto server_context = tinyrpc::tls::make_context(
+            server_for(provider, other.certificate(), other.key(), false));
+        ASSERT_TRUE(server_context.has_value());
+        const auto client_context =
+            tinyrpc::tls::make_context(client_for(provider, other.anchors(), "localhost", true));
+        ASSERT_TRUE(client_context.has_value());
+
+        const Handshake state = run_handshake(*server_context.value(), *client_context.value());
+        EXPECT_NE(state.client, HandshakeStatus::Done)
+            << "a certificate for another host must not be accepted";
+    }
+}
+
+// The escape hatch, on the same pair of files: with the name check off the chain is all that
+// is compared, and the handshake completes. One pair of files, two opposite verdicts -- which
+// is what makes the option, rather than an absent one, the reason for the difference.
+TEST(TlsVerifyMatrixTest, AcceptsAnotherHostWhenTheNameIsNotCompared) {
+    PemFiles other("other-host", tinyrpc::test::kOtherHostCertificate,
+                   tinyrpc::test::kOtherHostKey);
+    ASSERT_TRUE(other.ok());
+
+    for (std::string_view provider : tinyrpc::tls::available_providers()) {
+        SCOPED_TRACE(std::string(provider));
+        const auto server_context = tinyrpc::tls::make_context(
+            server_for(provider, other.certificate(), other.key(), false));
+        ASSERT_TRUE(server_context.has_value());
+        const auto client_context =
+            tinyrpc::tls::make_context(client_for(provider, other.anchors(), "localhost", false));
+        ASSERT_TRUE(client_context.has_value());
+
+        const Handshake state = run_handshake(*server_context.value(), *client_context.value());
+        EXPECT_EQ(state.client, HandshakeStatus::Done)
+            << "chain-only is the documented way to accept a name that cannot be checked";
+        EXPECT_EQ(state.client_saw, "other.example");
+    }
+}
+
+TEST(TlsVerifyMatrixTest, RefusesAnExpiredCertificate) {
+    PemFiles expired("expired", tinyrpc::test::kExpiredCertificate, tinyrpc::test::kExpiredKey);
+    ASSERT_TRUE(expired.ok());
+
+    for (std::string_view provider : tinyrpc::tls::available_providers()) {
+        SCOPED_TRACE(std::string(provider));
+        const auto server_context = tinyrpc::tls::make_context(
+            server_for(provider, expired.certificate(), expired.key(), false));
+        ASSERT_TRUE(server_context.has_value());
+        const auto client_context =
+            tinyrpc::tls::make_context(client_for(provider, expired.anchors(), "localhost", true));
+        ASSERT_TRUE(client_context.has_value());
+
+        const Handshake state = run_handshake(*server_context.value(), *client_context.value());
+        EXPECT_NE(state.client, HandshakeStatus::Done)
+            << "an expired certificate is refused by the chain check";
+    }
+}
+
+TEST(TlsVerifyMatrixTest, RefusesACertificateFromAnUntrustedCa) {
+    CertificateFiles trusted;
+    ASSERT_TRUE(trusted.ok());
+    PemFiles untrusted("untrusted", tinyrpc::test::kUntrustedCertificate,
+                       tinyrpc::test::kUntrustedKey);
+    ASSERT_TRUE(untrusted.ok());
+
+    for (std::string_view provider : tinyrpc::tls::available_providers()) {
+        SCOPED_TRACE(std::string(provider));
+        // The server's certificate is a valid, correctly named chain of its own; the client
+        // simply does not trust its issuer, which is the whole difference from the host case.
+        const auto server_context = tinyrpc::tls::make_context(
+            server_for(provider, untrusted.certificate(), untrusted.key(), false));
+        ASSERT_TRUE(server_context.has_value());
+        const auto client_context = tinyrpc::tls::make_context(
+            client_for(provider, trusted.certificate(), "localhost", true));
+        ASSERT_TRUE(client_context.has_value());
+
+        const Handshake state = run_handshake(*server_context.value(), *client_context.value());
+        EXPECT_NE(state.client, HandshakeStatus::Done)
+            << "an anchor the client does not carry must not be accepted";
+    }
+}
+
+TEST(TlsVerifyMatrixTest, RequiresAClientCertificateWhenAsked) {
+    CertificateFiles ca;
+    ASSERT_TRUE(ca.ok());
+
+    for (std::string_view provider : tinyrpc::tls::available_providers()) {
+        SCOPED_TRACE(std::string(provider));
+        const auto server_context = tinyrpc::tls::make_context(
+            server_for(provider, ca.certificate(), ca.key(), true, ca.certificate()));
+        ASSERT_TRUE(server_context.has_value());
+        // A client with no certificate at all: the server demanded one, so the handshake
+        // cannot finish. Without the demand the same client is the ordinary case above.
+        const auto client_context =
+            tinyrpc::tls::make_context(client_for(provider, ca.certificate(), "localhost", true));
+        ASSERT_TRUE(client_context.has_value());
+
+        const Handshake state = run_handshake(*server_context.value(), *client_context.value());
+        EXPECT_NE(state.server, HandshakeStatus::Done)
+            << "a server that demands a certificate must not finish without one";
+    }
+}
+
+// The identity half: what `peer_identity()` reports has to be the same shape from both
+// providers, because an authorization link reads it and cannot know which backend ran.
+TEST(TlsVerifyMatrixTest, ReportsTheClientIdentityFromBothProviders) {
+    CertificateFiles ca;
+    ASSERT_TRUE(ca.ok());
+    PemFiles client_certificate("client", tinyrpc::test::kClientCertificate,
+                                tinyrpc::test::kClientKey);
+    ASSERT_TRUE(client_certificate.ok());
+
+    for (std::string_view provider : tinyrpc::tls::available_providers()) {
+        SCOPED_TRACE(std::string(provider));
+        const auto server_context = tinyrpc::tls::make_context(
+            server_for(provider, ca.certificate(), ca.key(), true, ca.certificate()));
+        ASSERT_TRUE(server_context.has_value());
+        const auto client_context = tinyrpc::tls::make_context(
+            client_for(provider, ca.certificate(), "localhost", true,
+                       client_certificate.certificate(), client_certificate.key()));
+        ASSERT_TRUE(client_context.has_value());
+
+        const Handshake state = run_handshake(*server_context.value(), *client_context.value());
+        EXPECT_EQ(state.server, HandshakeStatus::Done);
+        EXPECT_EQ(state.client, HandshakeStatus::Done);
+        EXPECT_EQ(state.server_saw, "client.example")
+            << "both providers must report the CN of the peer certificate";
+        EXPECT_EQ(state.client_saw, "localhost");
+    }
 }
 
 // A scatter write, seen from the engine. Both providers turn one call into one record, so
