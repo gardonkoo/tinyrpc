@@ -8,145 +8,38 @@
 
 #include <cerrno>  // IWYU pragma: keep
 
-#include <algorithm>
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <string>
-#include <string_view>
 #include <utility>
-#include <vector>
 
 #include <gtest/gtest.h>
 
+#include "tinyrpc/net/io_status.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/net/tls/internal/abi_adapter.hpp"
 #include "tinyrpc/net/tls/internal/provider_abi.h"
+#include "tls_scripted_session.hpp"
 
 namespace {
 
 using tinyrpc::BufferView;
 using tinyrpc::FdGuard;
 using tinyrpc::INVALID_NATIVE_SOCKET;
+using tinyrpc::IoStatus;
 using tinyrpc::MutableBufferView;
 using tinyrpc::NativeSocket;
 using tinyrpc::Transport;
-using tinyrpc::tls::Capabilities;
+using tinyrpc::test::FakeContext;
+using tinyrpc::test::FakeSession;
+using tinyrpc::test::FlushStep;
+using tinyrpc::test::SessionCounters;
 using tinyrpc::tls::Context;
 using tinyrpc::tls::HandshakeStatus;
 using tinyrpc::tls::make_transport_factory;
 using tinyrpc::tls::Session;
 using tinyrpc::tls::TlsTransport;
 using tinyrpc::tls::internal::AbiContext;
-
-// Counters live outside the session because the interesting ones are read after the transport
-// has destroyed it: a destructor that skipped shutdown() would be invisible otherwise.
-struct SessionCounters {
-    int handshake_calls = 0;
-    int reads = 0;
-    int flushes = 0;
-    int shutdowns = 0;
-    int destructions = 0;
-};
-
-// One flush_pending() answer: what it returns, what errno it leaves behind, and how much
-// ciphertext is still owed afterwards.
-struct FlushStep {
-    std::ptrdiff_t result = 0;
-    int error = 0;
-    std::size_t owed_after = 0;
-};
-
-// A record layer that does exactly what the test tells it to. Every answer the adapter can
-// see -- handshake progress, plaintext, a partial write, a broken socket -- is a field here.
-class FakeSession final : public Session {
-public:
-    explicit FakeSession(SessionCounters& counters,
-                         NativeSocket descriptor = static_cast<NativeSocket>(7))
-        : counters_(counters), descriptor_(descriptor) {}
-
-    ~FakeSession() override { ++counters_.destructions; }
-
-    NativeSocket fd() const noexcept override { return descriptor_; }
-
-    HandshakeStatus handshake() override {
-        ++counters_.handshake_calls;
-        return handshake_result;
-    }
-
-    std::ptrdiff_t read(MutableBufferView destination) override {
-        ++counters_.reads;
-        if (plaintext.empty()) {
-            return read_result;
-        }
-        const std::size_t moved = std::min(plaintext.size(), destination.size());
-        std::memcpy(destination.data(), plaintext.data(), moved);
-        plaintext.erase(0, moved);
-        return static_cast<std::ptrdiff_t>(moved);
-    }
-
-    std::ptrdiff_t write(BufferView source) override {
-        written.emplace_back(source.as_string_view());
-        if (write_results.empty()) {
-            return static_cast<std::ptrdiff_t>(source.size());
-        }
-        const std::ptrdiff_t result = write_results.front();
-        write_results.erase(write_results.begin());
-        return result;
-    }
-
-    std::ptrdiff_t flush_pending() override {
-        ++counters_.flushes;
-        if (flush_script.empty()) {
-            owed = 0;
-            return 0;
-        }
-        const FlushStep step = flush_script.front();
-        flush_script.erase(flush_script.begin());
-        errno = step.error;
-        owed = step.owed_after;
-        return step.result;
-    }
-
-    std::size_t pending_output() const override { return owed; }
-
-    std::string peer_identity() const override { return identity; }
-
-    void shutdown() noexcept override { ++counters_.shutdowns; }
-
-    HandshakeStatus handshake_result = HandshakeStatus::Done;
-    std::string plaintext;
-    std::ptrdiff_t read_result = 0;
-    std::size_t owed = 0;
-    std::string identity = "peer.example";
-    std::vector<std::ptrdiff_t> write_results;
-    std::vector<FlushStep> flush_script;
-    std::vector<std::string> written;
-
-private:
-    SessionCounters& counters_;
-    NativeSocket descriptor_ = static_cast<NativeSocket>(7);
-};
-
-// A configuration that hands out the scripted sessions above and records what it was given.
-class FakeContext final : public Context {
-public:
-    std::unique_ptr<Session> create(FdGuard socket) override {
-        accepted.push_back(socket.release());
-        return std::make_unique<FakeSession>(counters_, static_cast<NativeSocket>(9));
-    }
-
-    const Capabilities& capabilities() const noexcept override { return capabilities_; }
-
-    std::string_view provider() const noexcept override { return "fake"; }
-
-    std::vector<NativeSocket> accepted;
-
-private:
-    Capabilities capabilities_{};
-    SessionCounters counters_;
-};
 
 TEST(TlsTransportTest, HandshakeMustFinishBeforePlaintextFlows) {
     SessionCounters counters;
@@ -170,6 +63,9 @@ TEST(TlsTransportTest, HandshakeMustFinishBeforePlaintextFlows) {
     EXPECT_EQ(transport.write_scatter(parts, 1), 0);
     EXPECT_EQ(errno, EAGAIN);
 
+    EXPECT_EQ(transport.last_status(), IoStatus::WOULD_BLOCK)
+        << "the same answer a completion backend needs: the socket never saw this call";
+
     EXPECT_FALSE(transport.handshake_done());
     EXPECT_FALSE(transport.handshake_failed());
     EXPECT_EQ(counters.handshake_calls, 3) << "each call drives the handshake one more step";
@@ -186,6 +82,7 @@ TEST(TlsTransportTest, AFinishedHandshakeHandsOverPlaintext) {
     const std::ptrdiff_t moved = transport.read(MutableBufferView(buffer, sizeof(buffer)));
     EXPECT_EQ(moved, 5);
     EXPECT_EQ(std::string(reinterpret_cast<const char*>(buffer), 5), "hello");
+    EXPECT_EQ(transport.last_status(), IoStatus::OK);
     EXPECT_TRUE(transport.handshake_done());
     EXPECT_EQ(counters.handshake_calls, 1) << "a finished handshake is not driven again";
 }
@@ -220,10 +117,12 @@ TEST(TlsTransportTest, AReadWithNothingAvailableReportsTryLater) {
     errno = 0;
     EXPECT_EQ(transport.read(MutableBufferView(buffer, sizeof(buffer))), -1);
     EXPECT_EQ(errno, EAGAIN) << "the clock starts here, it is not inherited from the backend";
+    EXPECT_EQ(transport.last_status(), IoStatus::WOULD_BLOCK);
 
     raw->read_result = 0;
     EXPECT_EQ(transport.read(MutableBufferView(buffer, sizeof(buffer))), 0)
         << "zero still means the peer closed the stream";
+    EXPECT_EQ(transport.last_status(), IoStatus::PEER_CLOSED);
 }
 
 TEST(TlsTransportTest, WriteFlushesWhatTheHandshakeOwedFirst) {
@@ -277,15 +176,28 @@ TEST(TlsTransportTest, ABrokenSocketDuringFlushIsAnError) {
     errno = 0;
     EXPECT_EQ(transport.write(BufferView("abcd")), -1);
     EXPECT_EQ(errno, EPIPE) << "the send failure is reported, not retold as back pressure";
+    EXPECT_EQ(transport.last_status(), IoStatus::FAILED);
     EXPECT_TRUE(raw->written.empty()) << "nothing is handed to a broken socket";
 
     std::uint8_t buffer[4];
     errno = 0;
     EXPECT_EQ(transport.read(MutableBufferView(buffer, sizeof(buffer))), -1);
     EXPECT_EQ(errno, EPIPE) << "the verdict does not depend on which call found it";
+    EXPECT_EQ(transport.last_status(), IoStatus::FAILED);
     errno = 0;
     EXPECT_EQ(transport.write(BufferView("abcd")), -1) << "a dead socket is not retried";
     EXPECT_EQ(raw->written.size(), 0U);
+}
+
+TEST(TlsTransportTest, AWriteThatTakesNothingReportsBackPressure) {
+    SessionCounters counters;
+    auto session = std::make_unique<FakeSession>(counters);
+    session->write_results = {0};
+    TlsTransport transport(std::move(session));
+
+    EXPECT_EQ(transport.write(BufferView("abc")), 0);
+    EXPECT_EQ(transport.last_status(), IoStatus::WOULD_BLOCK)
+        << "zero accepted is an answer the caller can act on, not a failure";
 }
 
 TEST(TlsTransportTest, SmallScatterPartsLeaveAsOneRecord) {

@@ -241,6 +241,39 @@ TEST(ReactorIoDriverTest, TranslatesWriteAndScatterOutcomes) {
     EXPECT_TRUE(driver.write_scatter(transport, &source, 1).failed());
 }
 
+TEST(ReactorIoDriverTest, PrefersTheVerdictTheTransportOwns) {
+    tinyrpc::DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    ::tinyrpc::net::internal::ReactorIoDriver driver(reactor);
+    tinyrpc::test::ScriptedTransport transport;
+    std::uint8_t buffer[4] = {};
+    const tinyrpc::MutableBufferView destination(buffer, sizeof(buffer));
+    const tinyrpc::BufferView source("hi");
+
+    // A record layer says "try later" while the platform error says the descriptor is broken:
+    // the transport is the one that knows, because the call never reached the socket.
+    transport.set_read([&transport](tinyrpc::MutableBufferView) {
+        transport.set_errno(errc(std::errc::bad_file_descriptor));
+        return std::ptrdiff_t{-1};
+    });
+    transport.set_write([&transport](tinyrpc::BufferView) {
+        transport.set_errno(errc(std::errc::bad_file_descriptor));
+        return std::ptrdiff_t{-1};
+    });
+    transport.set_write_scatter([&transport](const tinyrpc::BufferView*, std::size_t) {
+        transport.set_errno(errc(std::errc::bad_file_descriptor));
+        return std::ptrdiff_t{-1};
+    });
+    transport.set_last_status(tinyrpc::IoStatus::WOULD_BLOCK);
+    EXPECT_TRUE(driver.read(transport, destination).would_block());
+    EXPECT_TRUE(driver.write(transport, source).would_block());
+    EXPECT_TRUE(driver.write_scatter(transport, &source, 1).would_block());
+
+    // Without a verdict of its own the transport leaves the platform error in charge.
+    transport.set_last_status(std::nullopt);
+    EXPECT_TRUE(driver.read(transport, destination).failed());
+}
+
 TEST(ReactorIoDriverTest, ForwardsInterestTimerAndPostCalls) {
     tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());

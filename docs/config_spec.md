@@ -190,6 +190,15 @@ Notes:
 - An unparsable boolean, an unknown `role` or `min_version`, an empty `provider`
   and an empty `alpn` entry are all `CONFIG_PARSE_ERROR`, whether or not the
   switch is on. Values are never silently replaced by their default.
+- `alpn` is what this process offers; it is not what the peer may end up with. A
+  listener that serves HTTP/2 must offer `h2` (`tls::ALPN_H2`), because both
+  HTTP/2 ends refuse a handshake that settled on anything else: the refusal is
+  `TLS_ALPN_MISMATCH`, it happens before the first frame, and a server-side one
+  means the connection is never created. Each refusal is counted in
+  `tinyrpc_tls_alpn_rejections_total{side,protocol}`. A handshake that
+  negotiated nothing is still admitted, which is what keeps h2c and a peer that
+  names no ALPN working; requiring `h2` on a TLS listener is a stricter policy
+  this release does not make.
 - The section is the only source of these settings. There is no environment
   variable and no `POST /admin/config` key for them: what a process trusts is a
   deployment decision, and it belongs in the same file as the rest of them.

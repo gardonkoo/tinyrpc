@@ -15,6 +15,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_message.hpp"
+#include "tinyrpc/net/internal/transport_status.hpp"
 #include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
@@ -544,14 +545,18 @@ private:
                 offset += static_cast<std::size_t>(sent);
                 continue;
             }
-            const int send_error = sent < 0 ? ::tinyrpc::net::internal::last_socket_error() : 0;
-            if (sent < 0 && socket_error_interrupted(send_error)) {
+            // 0 is "the stream cannot take more right now" (a record still being flushed, a
+            // handshake in progress) whatever a platform error about a call that never
+            // reached the socket would have said. A negative answer is classified by the
+            // transport first, and by the platform error only when it has no verdict of its own.
+            const IoStatus status =
+                sent == 0 ? IoStatus::WOULD_BLOCK
+                          : ::tinyrpc::net::internal::io_status_after(
+                                *transport_, ::tinyrpc::net::internal::last_socket_error());
+            if (status == IoStatus::INTERRUPTED) {
                 continue;
             }
-            // 0 is "the stream cannot take more right now" (a record still being
-            // flushed, a handshake in progress); negative with would-block is the same
-            // condition from a plain socket. Both wait for write readiness.
-            if (sent == 0 || (sent < 0 && socket_error_would_block(send_error))) {
+            if (status == IoStatus::WOULD_BLOCK) {
                 if (!wait_ready(POLLOUT, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
@@ -577,17 +582,18 @@ private:
                 peer_closed = true;
                 return make_ok();
             }
-            const int read_error = ::tinyrpc::net::internal::last_socket_error();
-            if (socket_error_interrupted(read_error)) {
+            const IoStatus status = ::tinyrpc::net::internal::io_status_after(
+                *transport_, ::tinyrpc::net::internal::last_socket_error());
+            if (status == IoStatus::INTERRUPTED) {
                 continue;
             }
-            if (socket_error_would_block(read_error)) {
+            if (status == IoStatus::WOULD_BLOCK) {
                 if (!wait_ready(POLLIN, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
                 continue;
             }
-            if (socket_error_reset(read_error)) {
+            if (status == IoStatus::PEER_CLOSED) {
                 peer_closed = true;
                 return make_ok();
             }

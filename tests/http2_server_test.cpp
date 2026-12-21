@@ -20,11 +20,14 @@
 
 #include <gtest/gtest.h>
 
+#include "scripted_transport.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace {
@@ -587,6 +590,49 @@ protected:
     std::unique_ptr<Http2Server> server_;
     std::thread loop_;
 };
+
+TEST_F(Http2ServerTest, CountsARejectedAlpnWithTheSideThatRefused) {
+    tinyrpc::metrics::Registry registry;
+    server_->set_metrics(&registry);
+    auto scripted = std::make_unique<tinyrpc::test::ScriptedTransport>();
+    scripted->set_negotiated_protocol("http/1.1");
+    std::unique_ptr<tinyrpc::Transport> transport = std::move(scripted);
+
+    EXPECT_FALSE(server_->adopt(transport, {}));
+    EXPECT_EQ(server_->connection_count(), 0U);
+
+    const std::vector<tinyrpc::metrics::Registry::Sample> samples = registry.snapshot();
+    bool found = false;
+    for (const auto& sample : samples) {
+        if (sample.name != "tinyrpc_tls_alpn_rejections_total") {
+            continue;
+        }
+        found = true;
+        EXPECT_EQ(sample.counter, 1U);
+        for (const auto& label : sample.labels) {
+            if (label.first == "side") {
+                EXPECT_EQ(label.second, "server");
+            }
+            if (label.first == "protocol") {
+                EXPECT_EQ(label.second, "http/1.1");
+            }
+        }
+    }
+    EXPECT_TRUE(found) << "a refusal must leave a trace an operator can find";
+    server_->set_metrics(nullptr);
+}
+
+TEST_F(Http2ServerTest, DropsATransportWhoseAlpnIsNotH2) {
+    auto scripted = std::make_unique<tinyrpc::test::ScriptedTransport>();
+    scripted->set_negotiated_protocol("http/1.1");
+    std::unique_ptr<tinyrpc::Transport> transport = std::move(scripted);
+    const std::string preloaded(::tinyrpc::http2::internal::CLIENT_PREFACE.substr(0, 4));
+
+    EXPECT_FALSE(server_->adopt(transport, preloaded));
+    EXPECT_EQ(server_->connection_count(), 0U) << "no connection is created for a refused ALPN";
+    EXPECT_NE(transport, nullptr)
+        << "a refused transport stays with the caller, as the contract says";
+}
 
 TEST_F(Http2ServerTest, AnswersAUnaryCallWithAMessageAndATrailer) {
     H2Client client(port());

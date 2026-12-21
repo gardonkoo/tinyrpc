@@ -680,8 +680,11 @@ consumes, and reads `grpc-status` / `grpc-message` from the trailers or from a
 Trailers-Only reply alike. A response header block split across CONTINUATION frames is
 reassembled before it is decoded, DATA padding is stripped from the reply body, and
 `grpc-message` is decoded from its percent encoding, so the client reads what a gRPC
-server sends the way grpc-go would. `use_tls(context)` puts it behind a handshake and
-`negotiated_protocol()` says what ALPN agreed on. Two limits are deliberate:
+server sends the way grpc-go would. `use_tls(context)` puts it behind a handshake: `connect()`
+drives that handshake to completion before it writes the preface, and refuses a negotiated
+protocol other than `h2` with `TLS_ALPN_MISMATCH` (`ClientOptions::metrics` counts it, one
+count and one warning per connection). `negotiated_protocol()` says what ALPN agreed on. Two
+limits are deliberate:
 calls are made one at a time rather than multiplexed onto the connection, and
 there is no streaming -- both are the server side's gaps as well, and a client
 that pretended otherwise would only move them. A reply larger than

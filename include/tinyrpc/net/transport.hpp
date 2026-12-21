@@ -13,9 +13,11 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string_view>
 #include <utility>
 
+#include "tinyrpc/net/io_status.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -82,6 +84,13 @@ public:
     // is empty — a partially written record, for instance.
     virtual std::size_t pending_output() const noexcept { return 0; }
 
+    // Why the last read() or write() moved no bytes, when the transport itself knows. A
+    // record layer answers "waiting for the handshake" or "a record is still owed" -- states
+    // the platform error cannot describe, because the call never reached the socket and, on
+    // a completion backend, errno never carried this layer's verdict at all. A plain socket
+    // returns nothing here and the platform error stays the only channel, exactly as before.
+    virtual std::optional<IoStatus> last_status() const noexcept { return std::nullopt; }
+
     // Whether socket bytes move through a platform I/O hook owned by the driver.
     // A TLS transport returns true on a completion backend so its provider takes
     // ciphertext from the driver's completed reads and feeds the driver's write
@@ -90,6 +99,11 @@ public:
 
     // The application protocol this stream negotiated, or empty when it negotiated none.
     virtual std::string_view negotiated_protocol() const noexcept { return {}; }
+
+    // False while the transport still owes work before plaintext may flow -- a TLS handshake.
+    // A plain socket is ready by definition. A caller that is about to assume a protocol waits
+    // on this first, because `negotiated_protocol()` is only meaningful once it turns true.
+    virtual bool plaintext_ready() const noexcept { return true; }
 
 protected:
     Transport() = default;

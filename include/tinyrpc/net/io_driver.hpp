@@ -1,13 +1,12 @@
 #ifndef TINYRPC_NET_IO_DRIVER_HPP
 #define TINYRPC_NET_IO_DRIVER_HPP
 
-#include <stdint.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/net/io_status.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -16,21 +15,6 @@ namespace tinyrpc {
 
 class FdGuard;
 class Transport;
-
-// Platform-neutral result of one non-blocking stream operation.
-//
-// The state machines above the socket layer only need to tell four outcomes
-// apart: bytes moved, nothing available right now, a retryable interruption, and
-// a broken or closed stream. Keeping that vocabulary in one enum means a
-// completion backend can translate WSA errors here without every server
-// learning which error constants the platform uses.
-enum class IoStatus : std::uint8_t {
-    OK = 0,
-    WOULD_BLOCK,
-    INTERRUPTED,
-    PEER_CLOSED,
-    FAILED,
-};
 
 struct IoResult {
     std::ptrdiff_t bytes = 0;

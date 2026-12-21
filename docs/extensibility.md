@@ -77,9 +77,18 @@ Contract:
   parts in one operation.
 - `pending_output()` reports bytes the transport still owes the socket while the caller's
   write backlog is empty (for example, a partially written TLS record).
+- `last_status()` answers in the `IoStatus` vocabulary when the transport knows why it moved
+  no bytes (`WOULD_BLOCK`, `PEER_CLOSED`, ...). `std::nullopt` means the socket's error code
+  is the only source of truth, which is where `net::internal::classify` falls back; a
+  transport that sets its status should also set the matching socket error, because older
+  consumers still read it.
 - `fd()` is the native handle the reactor watches for readiness. `negotiated_protocol()`
   reports the negotiated application protocol (for example, ALPN `h2`/`http/1.1`) or an
   empty view.
+- `plaintext_ready()` is false while the transport still owes work before plaintext may flow
+  (a TLS handshake; the default is true for a plain socket). `negotiated_protocol()` is only
+  meaningful once it turns true, so a caller that is about to assume a protocol --
+  `http2::Client` is the one in tree -- waits on this first.
 - `fd()` and all read/write methods are called on the connection's I/O thread. Buffers are
   borrowed for the duration of the call; do not retain `BufferView`/`MutableBufferView`
   past return.

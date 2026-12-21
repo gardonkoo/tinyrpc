@@ -347,7 +347,14 @@ rewrite; a server must not automatically turn non-redirect statuses into redirec
   listener is HTTP/1.x. `ProtocolMux` performs ALPN/preface selection and hands already
   read bytes to the selected parser.
 - A mismatched preface/ALPN result fails explicitly (close with a protocol error) and does
-  not attempt HTTP/1 parsing of an HTTP/2 frame stream or vice versa.
+  not attempt HTTP/1 parsing of an HTTP/2 frame stream or vice versa. The ALPN half is
+  decided by each endpoint before it writes a frame of its own: `http2::Client` finishes the
+  handshake, then refuses a negotiated protocol other than `h2` with `TLS_ALPN_MISMATCH`
+  instead of sending the preface, and `Http2Server::adopt` refuses the same before it creates
+  a connection, so not even our SETTINGS goes out to a peer that would never parse it. An
+  empty ALPN is admitted -- h2c negotiates nothing, and a TLS peer that names nothing is
+  still read as HTTP/2 on prior knowledge -- and each refusal is counted once as
+  `tinyrpc_tls_alpn_rejections_total{side,protocol}` and logged with the protocol it saw.
 
 ### 3.2 Pseudo-headers, methods and headers
 

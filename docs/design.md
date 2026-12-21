@@ -47,6 +47,12 @@ The seam is deliberately one interface and one option:
 - `ConnectionManager::Options::transport_factory` builds the stream for an
   accepted descriptor; empty means plain TCP. A factory that returns nothing
   rejects the peer instead of handing the connection a dead descriptor.
+- A stream that moved no bytes says why in its own vocabulary. `last_status()`
+  returns an `IoStatus` when the transport knows (`WOULD_BLOCK`, `PEER_CLOSED`,
+  ...) and nothing when the socket's error code is the only source of truth, and
+  `plaintext_ready()` is false while the stream still owes work before plaintext
+  may flow -- a TLS handshake. Nothing above the seam has to guess either from
+  `errno`, which on Winsock is not even the right variable.
 - Nothing in framing, the read buffer, the write backlog, backpressure or the
   timer wheel knows that transports exist.
 

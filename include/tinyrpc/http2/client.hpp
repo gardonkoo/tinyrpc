@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,7 +22,10 @@
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
+#include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/internal/transport_status.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/tls/alpn.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -55,6 +59,9 @@ struct ClientOptions {
     // carries a five byte prefix and the peer's framing), which is why the two numbers are
     // separate here as well as on the server.
     std::size_t max_message_size = GRPC_MESSAGE_LIMIT;
+    // Where an ALPN rejection is counted. Optional: a caller without a registry pays one null
+    // check and still gets the log line, which is the part that names the protocol.
+    metrics::Registry* metrics = nullptr;
 };
 
 // One answered call.
@@ -140,6 +147,21 @@ public:
 
         const Clock::time_point deadline =
             Clock::now() + std::chrono::milliseconds(options_.request_timeout_ms);
+        const Expected<void> plaintext = await_plaintext(deadline);
+        if (!plaintext) {
+            close();
+            return plaintext.error();
+        }
+        // The handshake is the only point where both facts hold at once: the peer agreed on a
+        // protocol, and not one application byte has left. A protocol this client does not
+        // speak is answered here, instead of by the peer's frame parser.
+        protocol_ = std::string(transport_->negotiated_protocol());
+        if (!::tinyrpc::tls::alpn_permits_h2(protocol_)) {
+            ::tinyrpc::tls::note_alpn_rejection(options_.metrics, ::tinyrpc::tls::AlpnRole::Client,
+                                                protocol_);
+            close();
+            return ErrorCode::TLS_ALPN_MISMATCH;
+        }
         std::string greeting(::tinyrpc::http2::internal::CLIENT_PREFACE);
         greeting += ::tinyrpc::http2::internal::make_settings_frame(client_settings(), 0);
         const Expected<void> sent = send_all(BufferView(greeting), deadline);
@@ -155,7 +177,6 @@ public:
             close();
             return settled.error();
         }
-        protocol_ = std::string(transport_->negotiated_protocol());
         return make_ok();
     }
 
@@ -289,6 +310,34 @@ private:
         }
     }
 
+    // Drives a transport level handshake to completion. A plain socket is ready immediately, so
+    // this costs one branch; a record layer needs several readiness turns, and only the socket
+    // can say when. Nothing above this decides what to send before it returns, because what was
+    // negotiated is only known once it does.
+    Expected<void> await_plaintext(Clock::time_point deadline) {
+        while (!transport_->plaintext_ready()) {
+            // The empty write is what drives the handshake: it produces the next flight and
+            // pushes what the record layer owes. That same call can be the one that finishes
+            // it, so its verdict is read here -- waiting on a socket that has nothing left to
+            // deliver would turn a finished handshake into a timeout.
+            (void)transport_->write(BufferView{});
+            if (transport_->plaintext_ready()) {
+                break;
+            }
+            const std::optional<IoStatus> status = transport_->last_status();
+            if (status == IoStatus::FAILED) {
+                return ErrorCode::IO_ERROR;
+            }
+            if (status == IoStatus::PEER_CLOSED) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            if (!wait_ready(transport_->fd(), true, true, deadline)) {
+                return ErrorCode::CONNECTION_TIMEOUT;
+            }
+        }
+        return make_ok();
+    }
+
     Expected<void> send_all(BufferView bytes, Clock::time_point deadline) {
         std::size_t offset = 0;
         while (offset < bytes.size()) {
@@ -298,11 +347,14 @@ private:
                 offset += static_cast<std::size_t>(sent);
                 continue;
             }
-            const int send_error = sent < 0 ? ::tinyrpc::net::internal::last_socket_error() : 0;
-            if (sent < 0 && socket_error_interrupted(send_error)) {
+            const IoStatus status =
+                sent == 0 ? IoStatus::WOULD_BLOCK
+                          : ::tinyrpc::net::internal::io_status_after(
+                                *transport_, ::tinyrpc::net::internal::last_socket_error());
+            if (status == IoStatus::INTERRUPTED) {
                 continue;
             }
-            if (sent == 0 || (sent < 0 && socket_error_would_block(send_error))) {
+            if (status == IoStatus::WOULD_BLOCK) {
                 if (!wait_ready(transport_->fd(), false, true, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
@@ -370,12 +422,16 @@ private:
             if (received == 0) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
-            const int read_error = ::tinyrpc::net::internal::last_socket_error();
-            if (socket_error_interrupted(read_error)) {
+            const IoStatus status = ::tinyrpc::net::internal::io_status_after(
+                *transport_, ::tinyrpc::net::internal::last_socket_error());
+            if (status == IoStatus::INTERRUPTED) {
                 continue;
             }
-            if (socket_error_would_block(read_error)) {
+            if (status == IoStatus::WOULD_BLOCK) {
                 break;
+            }
+            if (status == IoStatus::PEER_CLOSED) {
+                return ErrorCode::CONNECTION_CLOSED;
             }
             return ErrorCode::IO_ERROR;
         }
@@ -407,12 +463,19 @@ private:
 
     Expected<void> read_until(const std::function<bool()>& done, Clock::time_point deadline) {
         while (!done()) {
-            if (!wait_ready(transport_->fd(), true, false, deadline)) {
-                return ErrorCode::CONNECTION_TIMEOUT;
-            }
+            // The transport is drained before the socket is armed for a wait: a record layer
+            // answers from its own buffer first, and a stream it has already seen close says
+            // the connection is gone. Waiting first would let a descriptor that cannot report
+            // readiness turn that close into a timeout.
             const Expected<void> pumped = pump_frames(deadline);
             if (!pumped) {
                 return pumped.error();
+            }
+            if (done()) {
+                break;
+            }
+            if (!wait_ready(transport_->fd(), true, false, deadline)) {
+                return ErrorCode::CONNECTION_TIMEOUT;
             }
         }
         return make_ok();
