@@ -190,6 +190,11 @@ public:
         return make_ok();
     }
 
+    // What this server was configured with. `ProtocolMux` owns the listener and the
+    // handshake for both arms, so it is the only place that can see that two of them claim
+    // TLS at once -- and until now it held two bare pointers and could see nothing.
+    const Options& options() const noexcept { return options_; }
+
     // Takes a connection another listener accepted and already identified as HTTP/1, together
     // with whatever bytes it read before deciding. The transport arrives past any handshake,
     // so this is the same path accept_pending() takes after its own transport_factory ran.

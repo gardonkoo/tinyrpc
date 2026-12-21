@@ -138,7 +138,8 @@ endif()
 if(TARGET tinyrpc_tls)
     target_sources(tinyrpc_tests PRIVATE tls_test.cpp http_tls_test.cpp http_protocol_mux_test.cpp
                                       tls_assembly_test.cpp tls_reload_test.cpp
-                                      tls_resolve_test.cpp http_tls_wiring_test.cpp)
+                                      tls_resolve_test.cpp http_tls_wiring_test.cpp
+                                      mux_tls_wiring_test.cpp)
 endif()
 
 tinyrpc_apply_build_options(tinyrpc_tests)

@@ -38,6 +38,8 @@
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/alpn.hpp"
+#include "tinyrpc/net/tls/handle.hpp"
+#include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -116,6 +118,10 @@ public:
         // does send `grpc-timeout` always gets its deadline honoured, whatever this says: that
         // header is part of the protocol, not a knob.
         std::uint32_t default_call_deadline_ms = 0;
+        // The `[tls]` section this listener serves with. Disabled -- the default -- keeps the
+        // plaintext path byte for byte. This is the field to set; `transport_factory` above
+        // stays as the advanced seam, and setting both is refused when the server starts.
+        tls::Assembly tls{};
     };
 
     explicit Http2Server(Reactor& reactor) : Http2Server(reactor, Options{}) {}
@@ -195,6 +201,18 @@ public:
     // with none of the three configured is a configuration, not a missing step, so this succeeds
     // and creates nothing in that case. Idempotent.
     Expected<void> prepare() {
+        // Asked once here so a section beside a hand-built factory, or a client-side assembly
+        // wired into a listener, is refused before the socket opens rather than on the first
+        // connection. The accept path asks again for the reload, not for the validation.
+        custom_layer_ =
+            options_.transport_factory
+                ? tls::Custom::from_factory(
+                      std::make_shared<const tls::Factory>(options_.transport_factory))
+                : tls::Custom{};
+        const auto wired = resolve_tls(options_.tls, custom_layer_, tls::Endpoint::accept());
+        if (!wired) {
+            return wired.error();
+        }
         if (clock_ != nullptr ||
             (options_.idle_timeout_ms == 0 && options_.keepalive_probe_ms == 0 &&
              options_.default_call_deadline_ms == 0)) {
@@ -202,6 +220,11 @@ public:
         }
         return ensure_clock();
     }
+
+    // What this server was configured with. `ProtocolMux` owns the listener and the
+    // handshake for both arms, so it is the only place that can see that two of them claim
+    // TLS at once -- and until now it held two bare pointers and could see nothing.
+    const Options& options() const noexcept { return options_; }
 
     // Created on demand as well as at start(): a peer's own `grpc-timeout` can ask for the sweep on
     // a server that configured no timers at all, and dispatch() is the reactor thread, which is
@@ -2060,9 +2083,16 @@ private:
                     continue;
                 }
             }
+            // Asked per connection, not cached: a factory resolved once at start() would never
+            // see a reload, and `#151` is the reload.
+            const auto wired = resolve_tls(options_.tls, custom_layer_, tls::Endpoint::accept());
+            if (!wired) {
+                TINYRPC_LOG_ERROR("http2 connection refused: the [tls] wiring does not resolve");
+                continue;
+            }
             std::unique_ptr<Transport> transport;
-            if (options_.transport_factory) {
-                transport = options_.transport_factory(std::move(accepted));
+            if (wired.value() != nullptr) {
+                transport = (*wired.value())(std::move(accepted));
             } else {
                 transport = std::make_unique<PlainTransport>(std::move(accepted));
             }
@@ -2108,6 +2138,9 @@ private:
     // by comparison rather than by key lookup anyway.
     std::vector<std::pair<std::string, Handler>> prefix_routes_;
     Options options_;
+    // Built once in prepare() from `options_.transport_factory`, so the accept path copies a
+    // reference instead of allocating a `std::function` per handshake.
+    tls::Custom custom_layer_;
     std::atomic<metrics::Registry*> metrics_{nullptr};
     std::atomic<std::size_t> live_connections_{0};
     std::atomic<std::size_t> open_streams_{0};
