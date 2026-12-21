@@ -69,6 +69,26 @@ TEST(TlsRegistryTest, RefusesAProviderTheBinaryDoesNotCarry) {
     EXPECT_EQ(context.error(), ErrorCode::NOT_SUPPORTED);
 }
 
+// The same verdict for a caller that never reads an INI: a client context that verifies the
+// chain with no name to compare is refused where it is built, and the two options that make
+// it legal are the only way past it.
+TEST(TlsRegistryTest, RefusesAVerifyingClientWithNoServerName) {
+    CertificateFiles files;
+    ASSERT_TRUE(files.ok());
+
+    for (std::string_view provider : tinyrpc::tls::available_providers()) {
+        SCOPED_TRACE(std::string(provider));
+        tinyrpc::tls::TlsSettings settings = client_settings(provider, files);
+        settings.options.server_name.clear();
+        const auto refused = tinyrpc::tls::make_context(settings);
+        ASSERT_FALSE(refused.has_value()) << "a chain-only client has to say so explicitly";
+        EXPECT_EQ(refused.error(), ErrorCode::INVALID_ARGUMENT);
+
+        settings.options.verify_hostname = false;
+        EXPECT_TRUE(tinyrpc::tls::make_context(settings).has_value());
+    }
+}
+
 TEST(TlsRegistryTest, ListsTheProvidersTheBinaryCarries) {
     const std::vector<std::string_view> providers = tinyrpc::tls::available_providers();
     ASSERT_FALSE(providers.empty());

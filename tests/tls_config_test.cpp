@@ -88,6 +88,26 @@ TEST(TlsConfigTest, ResolvesAClientThatChecksItsPeer) {
     EXPECT_TRUE(settings.options.verify_peer);
 }
 
+// A client that checks the chain but not the name accepts any certificate a trusted CA ever
+// signed, so the section refuses it and names both ways out.
+TEST(TlsConfigTest, RefusesAVerifyingClientWithNoNameToCheck) {
+    const auto document =
+        IniDocument::parse("[tls]\nenabled = true\nrole = client\ntrusted_ca = ca.pem\n");
+    ASSERT_TRUE(document.has_value());
+    const auto settings = parse_tls_settings(document.value());
+    ASSERT_FALSE(settings.has_value());
+    EXPECT_EQ(settings.error(), ErrorCode::CONFIG_KEY_NOT_FOUND);
+}
+
+TEST(TlsConfigTest, AcceptsAChainOnlyClientThatSaysSo) {
+    const TlsSettings settings = parse_or_fail(
+        "[tls]\nenabled = true\nrole = client\ntrusted_ca = ca.pem\nverify_hostname = false\n");
+
+    EXPECT_TRUE(settings.options.verify_peer);
+    EXPECT_FALSE(settings.options.verify_hostname);
+    EXPECT_TRUE(settings.options.server_name.empty());
+}
+
 TEST(TlsConfigTest, ResolvesTheServerOnlyKnobs) {
     const TlsSettings settings = parse_or_fail(
         "[tls]\nenabled = true\ncertificate_chain = c.pem\nprivate_key = c.key\n"

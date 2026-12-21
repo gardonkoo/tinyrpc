@@ -118,6 +118,7 @@ tinyrpc_tls_config_v1 to_abi(const Options& options, std::vector<const char*>& a
         options.min_version == Version::Tls13 ? TINYRPC_TLS_VERSION_13 : TINYRPC_TLS_VERSION_12;
     config.server_name = options.server_name.c_str();
     config.handshake_timeout_ms = options.handshake_timeout_ms;
+    config.verify_hostname = options.verify_hostname ? 1 : 0;
     alpn.clear();
     alpn.reserve(options.alpn.size() + 1);
     for (const std::string& name : options.alpn) {

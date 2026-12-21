@@ -37,6 +37,11 @@ inline std::string describe(const TlsSettings& settings) {
     if (settings.options.require_client_certificate) {
         text += ",client-cert";
     }
+    // Named rather than implied: "chain checked, name not" is a decision the startup log has
+    // to show, because it is the one an operator will otherwise discover from an incident.
+    if (!settings.options.verify_hostname) {
+        text += ",chain-only";
+    }
     if (!settings.options.alpn.empty()) {
         text += ",alpn=";
         for (std::size_t index = 0; index < settings.options.alpn.size(); ++index) {

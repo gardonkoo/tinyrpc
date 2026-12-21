@@ -169,6 +169,7 @@ is a plain TCP listener with the defaults below.
 | `trusted_ca` | string | none | PEM trust anchors; required for a `client` that verifies, unused by a server | `Options::trusted_ca` |
 | `require_client_certificate` | bool | `false` | Server only: demand a certificate from the peer | `Options::require_client_certificate` |
 | `verify_peer` | bool | `true` | Client only: check the peer's chain against `trusted_ca` | `Options::verify_peer` |
+| `verify_hostname` | bool | `true` | Client only: compare the certificate with `server_name`. Setting it to `false` keeps the chain check and drops the name check, which is the only way to reach an IP literal or a certificate without a usable SAN | `Options::verify_hostname` |
 | `min_version` | string | `1.2` | `1.2` \| `1.3`; refused at startup if the backend cannot reach it | `Options::min_version` |
 | `alpn` | string | empty | Comma separated protocol names, most wanted first. Empty entries are refused; the value is capped by `INI_MAX_VALUE_LENGTH` | `Options::alpn` |
 | `server_name` | string | empty | Client only: the name sent in SNI and checked against the certificate | `Options::server_name` |
