@@ -137,7 +137,7 @@ endif()
 # decision it exists for is ALPN, which is only provable with a real handshake.
 if(TARGET tinyrpc_tls)
     target_sources(tinyrpc_tests PRIVATE tls_test.cpp http_tls_test.cpp http_protocol_mux_test.cpp
-                                      tls_assembly_test.cpp)
+                                      tls_assembly_test.cpp tls_reload_test.cpp)
 endif()
 
 tinyrpc_apply_build_options(tinyrpc_tests)

@@ -60,6 +60,7 @@
 #include "tinyrpc/net/tls/alpn.hpp"
 #include "tinyrpc/net/tls/assembly.hpp"
 #include "tinyrpc/net/tls/config.hpp"
+#include "tinyrpc/net/tls/handle.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_options.hpp"
