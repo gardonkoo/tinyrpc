@@ -43,6 +43,7 @@
 #include "tinyrpc/net/internal/accept_dispatcher.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/trace/exporter.hpp"
@@ -441,6 +442,9 @@ public:
     // External reactor mode with an async handler pool.
     explicit RpcServerCore(Reactor& reactor, Options options) : options_(std::move(options)) {
         interceptors_ = options_.interceptors;
+        if (!wire_tls()) {
+            return;
+        }
         if (!wire_resource_limits()) {
             return;
         }
@@ -474,6 +478,9 @@ public:
     explicit RpcServerCore(std::size_t reactor_count, Options options)
         : options_(std::move(options)), owns_reactors_(true) {
         interceptors_ = options_.interceptors;
+        if (!wire_tls()) {
+            return;
+        }
         if (!wire_resource_limits()) {
             return;
         }
@@ -706,6 +713,44 @@ public:
             return false;
         }
         interceptors_.add(std::move(link));
+        return true;
+    }
+
+    // Decides, once, where the record layer comes from, and leaves the connection manager a
+    // factory that asks the assembly again for every accept.
+    //
+    // The manager takes a factory and not a configuration, so that is the only seam there is: a
+    // factory the caller installed directly becomes the custom layer, and the slot is replaced by
+    // one that resolves per accept. Per accept is the point -- a factory resolved once would freeze
+    // a reload out of everything accepted afterwards.
+    bool wire_tls() {
+        custom_layer_ = options_.connections.transport_factory
+                            ? tls::Custom::from_factory(std::make_shared<const tls::Factory>(
+                                  options_.connections.transport_factory))
+                            : tls::Custom{};
+        // Refused at construction rather than at the first accept: two sources is a wiring
+        // mistake, and a server that starts and then drops every connection reads worse than one
+        // that will not start.
+        if (!resolve_tls(options_.tls, custom_layer_, tls::Endpoint::accept())) {
+            wire_error_ = ErrorCode::INVALID_ARGUMENT;
+            return false;
+        }
+        if (!options_.tls.enabled() && !custom_layer_.given()) {
+            return true;  // plain TCP, and no factory: leave the manager's fast path alone
+        }
+        options_.connections.transport_factory =
+            [this](FdGuard socket) -> std::unique_ptr<Transport> {
+            const auto wired = resolve_tls(options_.tls, custom_layer_, tls::Endpoint::accept());
+            if (!wired) {
+                // A reload cannot introduce a second source or change the role, so reaching this
+                // means the rules were broken. The manager turns a null into a refusal and logs it.
+                return nullptr;
+            }
+            if (wired.value() != nullptr) {
+                return (*wired.value())(std::move(socket));
+            }
+            return std::make_unique<PlainTransport>(std::move(socket));
+        };
         return true;
     }
 
@@ -3347,6 +3392,10 @@ private:
     }
 
     Options options_;
+
+    // The record layer handed over directly (the seam that predates the assembly), captured so
+    // that one entry point can decide between it and `options_.tls`.
+    tls::Custom custom_layer_;
     bool owns_reactors_ = false;
     bool failed_ = false;
     // Why the chain could not be wired, kept so start() can report the configuration mistake

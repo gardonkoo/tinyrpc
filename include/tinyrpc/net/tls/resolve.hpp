@@ -29,7 +29,9 @@ public:
 
     // A connection we dial. `host` is borrowed from the request target and read only during
     // `resolve_tls`, so it does not have to outlive the call.
-    static Endpoint connect(std::string_view host) noexcept { return Endpoint(Side::Connect, host); }
+    static Endpoint connect(std::string_view host) noexcept {
+        return Endpoint(Side::Connect, host);
+    }
 
     bool is_accept() const noexcept { return side_ == Side::Accept; }
     std::string_view host() const noexcept { return host_; }
@@ -63,7 +65,8 @@ public:
     static Custom from_context(std::shared_ptr<Context> context) {
         Custom custom;
         if (context != nullptr) {
-            custom.factory_ = std::make_shared<const Factory>(make_transport_factory(std::move(context)));
+            custom.factory_ =
+                std::make_shared<const Factory>(make_transport_factory(std::move(context)));
         }
         return custom;
     }
@@ -100,6 +103,28 @@ private:
 // value instead of filling in an options block is what keeps a reload reachable: the caller asks
 // per connection, so the next connection sees the newest snapshot.
 //
+// True for something that addresses a peer by number rather than by name.
+//
+// Only the name check below asks, so this is a character test and not an address parser: an
+// address literal can never match a certificate's name, and refusing one would break the
+// deployment that reaches a named certificate through its IP -- the case `verify_hostname = false`
+// exists to document. Requiring a dot or a colon keeps names such as `face` out of it.
+inline bool is_numeric_host(std::string_view host) noexcept {
+    if (host.find('.') == std::string_view::npos && host.find(':') == std::string_view::npos) {
+        return false;
+    }
+    for (const char character : host) {
+        const bool numeric = (character >= '0' && character <= '9') || character == '.' ||
+                             character == ':' || character == '[' || character == ']' ||
+                             (character >= 'a' && character <= 'f') ||
+                             (character >= 'A' && character <= 'F');
+        if (!numeric) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The three refusals come before a provider is asked for anything, and each names what the
 // operator has to change. They are errors rather than handshake failures because all three are
 // configuration bugs that a first connection would otherwise surface as an unexplained alert.
@@ -136,7 +161,7 @@ inline Expected<std::shared_ptr<const Factory>> resolve_tls(const Assembly& asse
     // names instead of leaving an operator with a verification failure after the handshake. A
     // configuration that configured no name promised nothing, so anything may be dialed.
     if (!endpoint.is_accept() && !options.server_name.empty() &&
-        endpoint.host() != options.server_name) {
+        !is_numeric_host(endpoint.host()) && endpoint.host() != options.server_name) {
         const std::string dialed(endpoint.host());
         TINYRPC_LOG_ERROR(
             "[tls] dialing '%s' with a configuration built for '%s': the name is bound to the "

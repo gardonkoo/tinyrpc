@@ -14,6 +14,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/net/tls/handle.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -77,6 +78,12 @@ public:
 
     // Installs the byte stream a call crosses.
     void set_transport_factory(std::function<std::unique_ptr<Transport>(FdGuard)> factory);
+
+    // Installs the assembly this channel dials with: the same entry point the servers use, asked
+    // per connect so a reload reaches the next connection. Setting it together with a factory is
+    // refused when the connection is attempted, and an open connection is dropped, since a stream
+    // built for another configuration cannot be reused.
+    void set_tls(tinyrpc::tls::Assembly assembly);
 
     bool connected() const noexcept;
 
