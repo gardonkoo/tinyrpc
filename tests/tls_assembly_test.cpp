@@ -88,7 +88,7 @@ TEST(TlsAssemblyTest, StartsPlaintextWhenTheDocumentSaysSo) {
     ASSERT_TRUE(assembly.has_value()) << tinyrpc::to_string(assembly.error());
     EXPECT_FALSE(assembly->enabled());
     EXPECT_EQ(assembly->context(), nullptr);
-    EXPECT_FALSE(static_cast<bool>(assembly->server_factory()));
+    EXPECT_EQ(assembly->factory(), nullptr);
     EXPECT_EQ(assembly->describe(), "tls=off");
 }
 
@@ -169,13 +169,13 @@ TEST(TlsAssemblyTest, ServesWithTheFactoryAfterTheAssemblyIsGone) {
         ASSERT_NE(server_assembly->context(), nullptr);
         EXPECT_NE(server_assembly->describe().find("tls=" + std::string(provider)),
                   std::string::npos);
-        server_factory = server_assembly->server_factory();
+        server_factory = *server_assembly->factory();
 
         const auto client_doc = IniDocument::parse(client_document(files, provider));
         ASSERT_TRUE(client_doc.has_value()) << tinyrpc::to_string(client_doc.error());
         auto client_assembly = make_assembly(client_doc.value());
         ASSERT_TRUE(client_assembly.has_value()) << tinyrpc::to_string(client_assembly.error());
-        // The client-side accessor arrives with #158; the context it will hand back is this one.
+        // The channel-side setter arrives with #157; the context it hands back is this one.
         client_context = client_assembly->context();
     }
     ASSERT_TRUE(static_cast<bool>(server_factory));
@@ -217,7 +217,7 @@ TEST(TlsAssemblyTest, AssemblesEveryProviderFromSettings) {
         EXPECT_TRUE(assembly->enabled());
         EXPECT_EQ(assembly->role(), tinyrpc::tls::Role::Server);
         EXPECT_NE(assembly->context(), nullptr);
-        EXPECT_TRUE(static_cast<bool>(assembly->server_factory()));
+        EXPECT_NE(assembly->factory(), nullptr);
     }
 
     tinyrpc::tls::TlsSettings disabled;

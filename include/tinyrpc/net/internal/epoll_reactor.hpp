@@ -88,6 +88,9 @@ public:
         if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, fd, &event) < 0) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
+        // EPOLL_CTL_MOD replaces the whole event, tag included, so the handler has to be
+        // remembered here for modify() to put it back.
+        handlers_[fd] = handler;
         return make_ok();
     }
 
@@ -97,7 +100,13 @@ public:
         }
         epoll_event event{};
         event.events = to_epoll_events(events);
-        event.data.ptr = nullptr;  // ignored by EPOLL_CTL_MOD
+        // Not "ignored by EPOLL_CTL_MOD": the control call replaces the tag as well, and a null
+        // tag is what dispatch() reads as its own wakeup descriptor -- so a plain "modify the
+        // interest" would unhook the handler and turn every later event on this fd into a
+        // wakeup that never clears. A descriptor this reactor does not know keeps the old
+        // answer: epoll_ctl reports it, and that is what the caller already handles.
+        const auto known = handlers_.find(fd);
+        event.data.ptr = known != handlers_.end() ? known->second : nullptr;
         if (::epoll_ctl(epoll_.get(), EPOLL_CTL_MOD, fd, &event) < 0) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
@@ -111,6 +120,7 @@ public:
         if (::epoll_ctl(epoll_.get(), EPOLL_CTL_DEL, fd, nullptr) < 0) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
+        handlers_.erase(fd);
         return make_ok();
     }
 
@@ -282,6 +292,10 @@ private:
     }
 
     FdGuard epoll_;
+    // The handler behind every descriptor this reactor knows, so modify() can keep the epoll tag
+    // pointing at it. Only descriptors registered through add() are here; timer descriptors carry
+    // their handler in the tag alone and are never modified.
+    std::unordered_map<int, EventHandler*> handlers_;
     Wakeup wake_;
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> dispatched_{0};

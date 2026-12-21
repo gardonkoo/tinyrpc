@@ -23,6 +23,7 @@
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/tls/assembly.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 
@@ -45,6 +46,15 @@ std::shared_ptr<tinyrpc::tls::Context> server_context(const tinyrpc::test::Certi
     const auto context =
         tinyrpc::tls::make_context(tinyrpc::test::server_settings(provider, files));
     return context.has_value() ? context.value() : nullptr;
+}
+
+// What a deployment has after `make_assembly(document)`: an off assembly on failure, so a
+// caller that ignores the result serves plaintext and the ASSERT below catches it.
+tinyrpc::tls::Assembly server_assembly(const tinyrpc::test::CertificateFiles& files,
+                                       std::string_view provider) {
+    const auto assembly =
+        tinyrpc::tls::make_assembly(tinyrpc::test::server_settings(provider, files));
+    return assembly.has_value() ? assembly.value() : tinyrpc::tls::Assembly{};
 }
 
 std::shared_ptr<tinyrpc::tls::Context> client_context(const tinyrpc::test::CertificateFiles& files,
@@ -149,8 +159,8 @@ TEST(AdminTlsTest, ServesReadinessOverEveryProvider) {
         Registry registry;
 
         AdminServerOptions options;
-        options.tls = server_context(files, provider);
-        ASSERT_TRUE(options.tls != nullptr);
+        options.tls = server_assembly(files, provider);
+        ASSERT_TRUE(options.tls.enabled());
         AdminServer admin(reactor, registry, options);
         ASSERT_TRUE(admin.start("127.0.0.1", 0).has_value());
         std::thread loop([&reactor] { (void)reactor.run(); });
@@ -184,8 +194,8 @@ TEST(AdminTlsTest, RefusesAPlaintextClient) {
 
     AdminServerOptions options;
     std::string_view provider = tinyrpc::tls::available_providers().front();
-    options.tls = server_context(files, provider);
-    ASSERT_TRUE(options.tls != nullptr);
+    options.tls = server_assembly(files, provider);
+    ASSERT_TRUE(options.tls.enabled());
     AdminServer admin(reactor, registry, options);
     ASSERT_TRUE(admin.start("127.0.0.1", 0).has_value());
     std::thread loop([&reactor] { (void)reactor.run(); });

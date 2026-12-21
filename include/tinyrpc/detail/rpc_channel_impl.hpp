@@ -27,6 +27,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
@@ -182,11 +183,25 @@ public:
     void set_transport_factory(std::function<std::unique_ptr<Transport>(FdGuard)> factory) {
         {
             std::lock_guard<std::mutex> guard(connect_mutex_);
-            if (transport_factory_ != nullptr) {
+            if (transport_factory_ != nullptr || tls_.enabled()) {
                 close();
             }
             transport_factory_ = std::move(factory);
+            custom_layer_ =
+                transport_factory_ != nullptr
+                    ? tinyrpc::tls::Custom::from_factory(
+                          std::make_shared<const tinyrpc::tls::Factory>(transport_factory_))
+                    : tinyrpc::tls::Custom{};
         }
+    }
+
+    // Installs the assembly this channel dials with. Takes effect on the next connection.
+    void set_tls(tinyrpc::tls::Assembly assembly) {
+        std::lock_guard<std::mutex> guard(connect_mutex_);
+        if (tls_.enabled() || transport_factory_ != nullptr) {
+            close();
+        }
+        tls_ = std::move(assembly);
     }
 
     bool connected() const noexcept { return is_valid_native_socket(connection().fd); }
@@ -1111,7 +1126,17 @@ private:
         }
         socket_ = std::move(connected_socket.value());
         incoming_.clear();
-        if (transport_factory_ != nullptr) {
+        // Where this connection's record layer comes from: the assembly installed on the channel,
+        // or a factory handed over directly. Asked per connect rather than cached, so a reload
+        // reaches the next connection -- and refused before anything is sent when the two sources
+        // disagree or the assembly was built for another peer.
+        const auto wired = resolve_tls(tls_, custom_layer_, tls::Endpoint::connect(host_));
+        if (!wired) {
+            TINYRPC_LOG_ERROR("channel cannot dial %s:%u: %s", host_.c_str(), port_,
+                              std::string(tinyrpc::to_string(wired.error())).c_str());
+            return wired.error();
+        }
+        if (wired.value() != nullptr) {
             // Ownership of the descriptor moves into the stream. A factory that cannot build
             // one has already closed it, so the channel reports the connection as failed
             // rather than retrying a socket that no longer exists.
@@ -1119,7 +1144,7 @@ private:
             // Built before the connection lock is taken: a factory performs a handshake, and
             // a teardown on another thread must not wait behind it to release a stream it is
             // about to replace anyway.
-            std::shared_ptr<Transport> built = transport_factory_(std::move(socket_));
+            std::shared_ptr<Transport> built = (*wired.value())(std::move(socket_));
             if (built == nullptr || !is_valid_native_socket(built->fd())) {
                 TINYRPC_LOG_WARN("the transport factory returned no stream for %s:%u",
                                  host_.c_str(), port_);
@@ -1334,6 +1359,11 @@ private:
     // When a factory is installed it takes the descriptor at connect time and every read
     // and write below goes through it; with none the socket itself is the stream.
     std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory_;
+
+    // The [tls] section as handed over, and the record layer handed over directly. At most one of
+    // them governs a connection, which `resolve_tls` enforces when the connection is attempted.
+    tinyrpc::tls::Assembly tls_;
+    tinyrpc::tls::Custom custom_layer_;
     // Shared rather than unique: a read or a write takes a reference and blocks in a syscall
     // with it, while another thread may already be tearing the connection down. Ownership
     // alone would make that teardown a use-after-free waiting for a slow peer.
@@ -1584,6 +1614,9 @@ TINYRPC_CORE_INLINE void RpcChannel::set_trace_context(
 TINYRPC_CORE_INLINE void RpcChannel::set_transport_factory(
     std::function<std::unique_ptr<Transport>(FdGuard)> factory) {
     core_->set_transport_factory(std::move(factory));
+}
+TINYRPC_CORE_INLINE void RpcChannel::set_tls(tinyrpc::tls::Assembly assembly) {
+    core_->set_tls(std::move(assembly));
 }
 TINYRPC_CORE_INLINE bool RpcChannel::connected() const noexcept {
     return core_->connected();

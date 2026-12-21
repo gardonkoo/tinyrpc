@@ -264,6 +264,44 @@ than once per call, so a retry link above the channel can recover from a peer th
 hung up without the caller repeating anything. Both ends are single threaded; run
 the reactor on its own thread when a caller also uses a channel in the same process.
 
+### TLS
+
+Both halves take the handle the servers take, built from the `[tls]` section:
+
+```cpp
+const auto assembly = tinyrpc::tls::make_assembly(document, "tls");  // document already parsed
+if (!assembly) {
+    return assembly.error();  // enabled, and this binary or its provider refuses what it says
+}
+
+tinyrpc::rpc::RpcServer::Options options;
+options.tls = assembly.value();                    // every accepted connection
+tinyrpc::rpc::RpcServer server(reactor, options);
+
+tinyrpc::rpc::RpcChannel channel("10.0.0.7", 9000, 3000);
+channel.set_tls(assembly.value());                 // every dial, including the ones after a drop
+```
+
+`enabled = false` is a value and means plaintext, with `describe()` still printing the settings the
+operator wrote; `enabled = true` this binary cannot honour is an error out of `make_assembly`
+rather than a quiet downgrade. `RpcChannel` also still takes
+`set_transport_factory(make_transport_factory(context))`, and a channel told both that and an
+assembly refuses the first dial with `INVALID_ARGUMENT` -- and the server refuses to construct
+at all -- instead of letting one of the two win: both answer where the record layer comes from.
+
+A reload through any copy of the assembly reaches every surface sharing it. The next connection --
+accepted or dialed -- reads the new snapshot, while connections already up keep the context they
+handshook with. Certificates, trust, timeouts, ALPN and `server_name` may change; `enabled`,
+`provider` and `role` may not, and a reload that would change one is rejected rather than half
+applied, because a process that encrypts new connections while old ones run in the clear is in a
+state no configuration file describes.
+
+A client assembly carries one peer: SNI, ALPN and host verification live inside the context it
+built, so the dial it serves has to reach the `server_name` it was configured for. `resolve_tls`
+answers that by resolving the dialed address and the configured name and accepting the dial when
+their addresses intersect; a name that does not resolve is refused. `docs/http_usage.md` states
+the whole rule, the address-literal case included, and the two guides do not drift on it.
+
 ### Version negotiation
 
 A `PING` frame carries a protocol version range and nothing else, so a peer can

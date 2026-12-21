@@ -144,7 +144,7 @@ ring depth -- with `set_status_source` adding the facts only the application kno
 The plane mutates live traffic settings, so it is closed by default: `start()`
 refuses an address outside the loopback interface unless `allow_remote` is set,
 and refuses any such address without a credential. A remote bind also needs
-encryption: pass a TLS context, or set `allow_plaintext_remote` and accept the
+encryption: pass a `[tls]` assembly, or set `allow_plaintext_remote` and accept the
 logged warning when the network is already trusted. With a credential configured,
 `/metrics` and `/admin/*` require `Authorization: Bearer <token>` and answer
 `401` with `WWW-Authenticate: Bearer` otherwise; `/health` and `/ready` stay
@@ -158,13 +158,14 @@ admin_options.identities = {
     {"oncall",    {"pager-token"},     tinyrpc::http::AdminRole::Admin},
 };
 admin_options.allow_remote = true;               // bind beyond 127.0.0.1
-admin_options.tls = tinyrpc::tls::make_context(server_settings).value();
+admin_options.tls = tinyrpc::tls::make_assembly(document, "tls").value();
 tinyrpc::http::AdminServer admin(reactor, registry, admin_options);
 ```
 
-With a TLS context the admin plane speaks the record layer through the same
-transport seam the RPC server uses, so plaintext on that port is refused at the
-handshake and a probe has to speak TLS too.
+With a `[tls]` assembly the admin plane speaks the record layer through the same
+seam every other server uses, so plaintext on that port is refused at the handshake
+and a probe has to speak TLS too -- which is what makes `allow_remote` a decision
+about who may reach the plane rather than about who may read it.
 
 Hot reload is allowlisted: `log.level`, `circuit_breaker.failure_threshold`,
 `circuit_breaker.open_window_ms`, `rate_limiter.rate_per_second`,
@@ -413,29 +414,81 @@ a literal target behaves exactly as before.
 
 ### TLS
 
-A fourth constructor argument takes a `std::shared_ptr<tls::Context>`; when it
-is non-null the dialled socket is wrapped in a `TlsTransport` and the handshake
-runs inside the first write. The HTTP code above the transport is unchanged,
-so chunked framing, keep-alive and status handling behave identically over
-plaintext and over the record layer.
+Everything that can terminate TLS takes one handle -- `tinyrpc::tls::Assembly` -- and asks it one
+question through one entry point, `resolve_tls(assembly, custom, Endpoint)`. The handle is built
+from the startup INI's `[tls]` section, or from the section of the caller's choosing when one
+process serves more than one peer:
 
 ```cpp
-tinyrpc::http::HttpClient client("gateway.internal", 443, HttpClientOptions{}, tls_context);
+const auto assembly = tinyrpc::tls::make_assembly(document, "tls");  // document already parsed
+if (!assembly) {
+    return assembly.error();  // enabled, and this binary or its provider refuses what it says
+}
+
+tinyrpc::http::HttpServer::Options options;
+options.tls = assembly.value();                       // every accepted connection
+
+tinyrpc::http::HttpClient client("gateway.internal", 443);
+client.set_tls(assembly.value());                     // every dial, including the ones after a drop
 ```
 
-The RPC path takes the same factory rather than a context, so the channel keeps
-knowing nothing about certificates: `RpcChannel::set_transport_factory` on the
-client and `ConnectionManager::Options::transport_factory` on the server both
-accept `tinyrpc::tls::make_transport_factory(context)`. Server and client TLS are
-the same code path. `TINYRPC_ENABLE_TLS` is on by default and builds both the
-OpenSSL and mbedTLS adapters; the `provider` key of the startup INI's `[tls]` section
-selects the runtime provider (`openssl` by default) instead of a build-time backend
-switch.
+`enabled = false` is a value, not an absent handle: the surface serves plaintext and `describe()`
+still prints the settings the operator wrote, so a startup line and a reload line read the same way
+whether or not the record layer is on. `enabled = true` that this binary cannot honour -- a
+provider it does not carry, a certificate it cannot read, a hostname the gate rejects -- is an
+error out of `make_assembly` and never a downgrade: that silent downgrade is what let
+`[tls] enabled = true` serve plaintext, and it is the failure this handle exists to make
+impossible.
+
+The older shape still works, as the second source. `HttpClient`'s fourth constructor argument still
+takes a `std::shared_ptr<tls::Context>`, `HttpServer::Options::transport_factory` still takes
+`tls::make_transport_factory(context)`, and the same is true of the admin plane, the HTTP/2 server,
+the mux, the RPC server and the two remaining clients. A surface handed both an assembly and a
+context is refused with `INVALID_ARGUMENT` -- a server at construction, a client on its first
+dial -- rather than letting one win by order of inspection: both answer "where does the record
+layer come from", and a deployment that set both meant one of them.
 
 ```cpp
-tinyrpc::net::ConnectionManager::Options connections;
-connections.transport_factory = tinyrpc::tls::make_transport_factory(server_context);
+// either the assembly or the context, never both
+tinyrpc::http::HttpClient by_context("gateway.internal", 443, HttpClientOptions{}, tls_context);
+tinyrpc::http::HttpClient by_assembly("gateway.internal", 443);
+by_assembly.set_tls(tinyrpc::tls::make_assembly(document, "tls").value());
 ```
+
+A client assembly is one peer. SNI (`server_name`), the ALPN list and host verification are baked
+into the context the assembly builds, so one assembly serves one (name, protocol) pair; a process
+that speaks h1 to one peer and h2 to another carries two `[tls]` sections and two assemblies. The
+dial such an assembly accepts therefore has to reach the name it was configured for: `resolve_tls`
+resolves the dialed address and that name and accepts the dial when the two answers share an
+address, and refuses a name that does not resolve. There is no exemption for an address literal --
+a name that cannot be resolved is "could not tell", and that is exactly the answer that would let a
+mis-wired assembly dial a stranger.
+
+Server and client TLS remain one code path: `TINYRPC_ENABLE_TLS` is on by default and builds both
+the OpenSSL and mbedTLS adapters, and `provider` in the section selects the runtime provider
+(`openssl` by default) instead of a build-time switch.
+
+One port, one claimant: `ProtocolMux` owns the socket, so its assembly is the only one that may
+claim TLS there. A mux with `tls.enabled()` next to a version server that also has it on is refused
+at `start()` and the log names which of the three is on, since two handshakes over one socket is a
+configuration that cannot work and would otherwise show up as a timeout.
+
+### Reloading the `[tls]` section
+
+`Assembly::reload(next_settings)` publishes a new snapshot atomically. Connections that have not
+started read it -- every accept and every dial asks the assembly again rather than reusing a
+decided stream -- while connections already up keep the context they handshook with, because
+rekeying a live connection is not what a configuration reload is asked for. Several surfaces may
+share one assembly, and a reload through any copy of it reaches all of them: one `[tls]` value
+handed to five servers and three clients is one configuration, not eight.
+
+What a reload may change is everything a new handshake can use: certificate chain, private key,
+trust, `require_client_certificate`, `verify_peer`, `verify_hostname`, `min_version`, `alpn`,
+`handshake_timeout_ms` and `server_name`. What it refuses with `INVALID_ARGUMENT` is `enabled`,
+`provider` and `role`. Turning the record layer on for new connections while the old ones run in
+the clear, restarting under a provider the previous one did not use, or changing which side of the
+handshake this is, each leaves the process in a state no configuration file describes; those take a
+restart, and a reload that would produce them is rejected instead of half applied.
 
 ### Timeouts
 
@@ -680,7 +733,8 @@ consumes, and reads `grpc-status` / `grpc-message` from the trailers or from a
 Trailers-Only reply alike. A response header block split across CONTINUATION frames is
 reassembled before it is decoded, DATA padding is stripped from the reply body, and
 `grpc-message` is decoded from its percent encoding, so the client reads what a gRPC
-server sends the way grpc-go would. `use_tls(context)` puts it behind a handshake: `connect()`
+server sends the way grpc-go would. `set_tls(assembly)` -- or `use_tls(context)` with a
+context handed over directly -- puts it behind a handshake: `connect()`
 drives that handshake to completion before it writes the preface, and refuses a negotiated
 protocol other than `h2` with `TLS_ALPN_MISMATCH` (`ClientOptions::metrics` counts it, one
 count and one warning per connection). `negotiated_protocol()` says what ALPN agreed on. Two

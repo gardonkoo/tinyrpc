@@ -28,6 +28,8 @@
 #include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/tls/handle.hpp"
+#include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -74,6 +76,10 @@ public:
         // sockets; one shared with them is the only way a peer cannot spend its share twice by
         // opening sockets that never say which version they speak.
         std::shared_ptr<governance::EdgePolicy> edge_policy{};
+        // The `[tls]` section this listener serves with. The mux owns the socket, so this is
+        // where TLS belongs when one port answers both versions -- and the arms must then
+        // leave theirs off, which `start()` now refuses instead of ignoring.
+        tls::Assembly tls{};
     };
 
     explicit ProtocolMux(Reactor& reactor) : ProtocolMux(reactor, Options{}) {}
@@ -112,6 +118,21 @@ public:
         if (http1_ == nullptr && http2_ == nullptr) {
             return ErrorCode::INVALID_ARGUMENT;
         }
+        // One listener means one handshake and one certificate, so at most one of the three
+        // surfaces may claim TLS. Two arms claiming it could only serve whichever answered
+        // first, and an arm claiming it under a mux that already terminates TLS would encrypt
+        // an already decrypted stream -- a peer could not read either, and both used to be
+        // accepted in silence.
+        const bool mux_tls = options_.tls.enabled();
+        const bool http1_tls = http1_ != nullptr && http1_->options().tls.enabled();
+        const bool http2_tls = http2_ != nullptr && http2_->options().tls.enabled();
+        if ((mux_tls && (http1_tls || http2_tls)) || (http1_tls && http2_tls)) {
+            TINYRPC_LOG_ERROR(
+                "[tls] the mux and its version servers cannot each terminate TLS on one "
+                "listener (mux=%s, HTTP/1=%s, HTTP/2=%s); configure it in one place",
+                mux_tls ? "on" : "off", http1_tls ? "on" : "off", http2_tls ? "on" : "off");
+            return ErrorCode::INVALID_ARGUMENT;
+        }
         // Both servers need their timing machinery before they can be handed a connection:
         // the wheel that closes an idle HTTP/1 connection, the clock that sweeps idle HTTP/2
         // ones. Their own start() would have done this, but they do not own a listener here.
@@ -126,6 +147,16 @@ public:
             if (!prepared) {
                 return prepared.error();
             }
+        }
+        // Asked once, for the same reasons the version servers ask: a section beside a
+        // hand-built factory, and a client-side assembly on a listener.
+        custom_layer_ = options_.transport_factory
+                            ? tls::Custom::from_factory(
+                                  std::make_shared<const tls::Factory>(options_.transport_factory))
+                            : tls::Custom{};
+        const auto wired = resolve_tls(options_.tls, custom_layer_, tls::Endpoint::accept());
+        if (!wired) {
+            return wired.error();
         }
         auto listener = create_tcp_listener(ip, port);
         if (!listener.has_value()) {
@@ -443,9 +474,17 @@ private:
                     continue;
                 }
             }
+            // Per connection: the handshake is what a reload is for, and a factory cached at
+            // start() would keep terminating with the certificate the process booted with.
+            const auto wired = resolve_tls(options_.tls, custom_layer_, tls::Endpoint::accept());
+            if (!wired) {
+                TINYRPC_LOG_ERROR("http mux connection refused: the [tls] wiring does not resolve");
+                refused_connection_count_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             std::unique_ptr<Transport> transport;
-            if (options_.transport_factory) {
-                transport = options_.transport_factory(std::move(accepted));
+            if (wired.value() != nullptr) {
+                transport = (*wired.value())(std::move(accepted));
             } else {
                 transport = std::make_unique<PlainTransport>(std::move(accepted));
             }
@@ -517,6 +556,9 @@ private:
     std::uint16_t port_ = 0;
     std::uint64_t next_id_ = 1;
     Options options_;
+    // Built once in start() from `options_.transport_factory`, so the accept path copies a
+    // reference instead of allocating a `std::function` per handshake.
+    tls::Custom custom_layer_;
     std::atomic<std::size_t> live_pending_{0};
     std::atomic<std::uint64_t> http1_connection_count_{0};
     std::atomic<std::uint64_t> http2_connection_count_{0};

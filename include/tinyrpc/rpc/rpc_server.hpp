@@ -20,6 +20,7 @@
 #include "tinyrpc/governance/peer_limiter.hpp"
 #include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
+#include "tinyrpc/net/tls/handle.hpp"
 #include "tinyrpc/rpc/identity_limit.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/peer_limit.hpp"
@@ -217,6 +218,11 @@ public:
         // Payload compression, null when this server sends and accepts plain
         // payloads only.
         std::shared_ptr<const codec::Compressor> compressor;
+
+        // Where the record layer comes from: the [tls] section, or plain TCP while disabled.
+        // Built with `tls::make_assembly(...)`; a reload reaches the next accepted connection,
+        // because every accept asks this assembly again rather than reusing a decided stream.
+        tinyrpc::tls::Assembly tls{};
     };
 
     explicit RpcServer(Reactor& reactor,

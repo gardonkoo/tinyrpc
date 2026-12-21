@@ -26,6 +26,8 @@
 #include "tinyrpc/net/internal/transport_status.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/alpn.hpp"
+#include "tinyrpc/net/tls/handle.hpp"
+#include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -89,6 +91,13 @@ public:
     // server behind a mux only speaks HTTP/2 to a client that named it.
     void use_tls(std::shared_ptr<tls::Context> context) { tls_context_ = std::move(context); }
 
+    // Serves the connection over the [tls] section this client carries. Asked per connection, so a
+    // reload reaches the next dial; setting it next to `use_tls` is refused at connect().
+    void set_tls(tinyrpc::tls::Assembly assembly) {
+        close();
+        tls_ = std::move(assembly);
+    }
+
     // Dials and completes the preface exchange: our SETTINGS out, the peer's SETTINGS in and
     // acknowledged. A connection that gets this far can be called on.
     Expected<void> connect(std::string_view ip, std::uint16_t port) {
@@ -131,9 +140,15 @@ public:
         (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
                            sizeof(nodelay));
 
-        if (tls_context_ != nullptr) {
-            transport_ =
-                std::make_unique<tls::TlsTransport>(tls_context_->create(std::move(guard)));
+        // Where the record layer comes from: the [tls] section this client carries, or a context
+        // handed over directly. Resolved before the preface is written, so a wiring mistake is an
+        // error the caller reads instead of a frame the peer rejects.
+        const auto wired = resolve_tls(tls_, custom_layer(), tls::Endpoint::connect(ip));
+        if (!wired) {
+            return wired.error();
+        }
+        if (wired.value() != nullptr) {
+            transport_ = (*wired.value())(std::move(guard));
         } else {
             transport_ = std::make_unique<PlainTransport>(std::move(guard));
         }
@@ -206,7 +221,7 @@ public:
         std::string wire;
         std::vector<std::pair<std::string, std::string>> headers{
             {":method", "POST"},
-            {":scheme", tls_context_ != nullptr ? "https" : "http"},
+            {":scheme", tls_active() ? "https" : "http"},
             {":path", std::string(path)},
             {":authority", authority_},
             {"content-type", std::string(GRPC_CONTENT_TYPE)},
@@ -736,6 +751,16 @@ private:
 
     ClientOptions options_;
     std::shared_ptr<tls::Context> tls_context_;
+    // The [tls] section as handed over. At most one of it and `tls_context_` governs a dial.
+    tinyrpc::tls::Assembly tls_;
+
+    // Whether the call in flight is encrypted: `:scheme` and the ALPN expectation both follow it.
+    bool tls_active() const noexcept { return tls_.enabled() || tls_context_ != nullptr; }
+
+    // The context handed over directly, in the shape `resolve_tls` takes it.
+    tls::Custom custom_layer() const {
+        return tls_context_ != nullptr ? tls::Custom::from_context(tls_context_) : tls::Custom{};
+    }
     std::unique_ptr<Transport> transport_;
     Buffer incoming_;
     ::tinyrpc::http2::internal::HpackEncoder encoder_;

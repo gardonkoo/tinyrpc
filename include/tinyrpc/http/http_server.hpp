@@ -28,6 +28,8 @@
 #include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/tls/handle.hpp"
+#include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/timer/timer_wheel.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -83,6 +85,13 @@ public:
         // which is exactly the behaviour this option did not exist to change. A policy is
         // what turns "the process has a ceiling" into "one caller has a share".
         std::shared_ptr<governance::EdgePolicy> edge_policy{};
+        // The `[tls]` section this listener serves with. Disabled -- the default -- keeps the
+        // plaintext path byte for byte: no factory, no handshake, no branch above the transport.
+        //
+        // This is the field to set. `transport_factory` above stays as the advanced seam for a
+        // caller that builds its own record layer, and setting both is refused when the server
+        // starts rather than resolved by preference.
+        tls::Assembly tls{};
     };
 
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
@@ -151,6 +160,18 @@ public:
     // -- ProtocolMux, which answers HTTP/1 and HTTP/2 on one port -- calls this itself and
     // then hands connections over, because there is no listener here to open. Idempotent.
     Expected<void> prepare() {
+        // Asked once here for two problems that are both better refused at startup than on the
+        // first connection: a section beside a hand-built factory, and a client-side assembly
+        // wired into a listener. The accept path below still asks per connection -- this call
+        // decides nothing, it only refuses.
+        custom_layer_ = options_.transport_factory
+                            ? tls::Custom::from_factory(
+                                  std::make_shared<const tls::Factory>(options_.transport_factory))
+                            : tls::Custom{};
+        const auto wired = resolve_tls(options_.tls, custom_layer_, tls::Endpoint::accept());
+        if (!wired) {
+            return wired.error();
+        }
         if (clock_ != nullptr) {
             return make_ok();
         }
@@ -168,6 +189,11 @@ public:
         wheel_ms_base_ = steady_now_ms();
         return make_ok();
     }
+
+    // What this server was configured with. `ProtocolMux` owns the listener and the
+    // handshake for both arms, so it is the only place that can see that two of them claim
+    // TLS at once -- and until now it held two bare pointers and could see nothing.
+    const Options& options() const noexcept { return options_; }
 
     // Takes a connection another listener accepted and already identified as HTTP/1, together
     // with whatever bytes it read before deciding. The transport arrives past any handshake,
@@ -871,9 +897,18 @@ private:
                     continue;
                 }
             }
+            // Asked per connection, not cached: a factory resolved once at start() would never
+            // see a reload, and `#151` is the reload. One atomic load plus one reference.
+            const auto wired = resolve_tls(options_.tls, custom_layer_, tls::Endpoint::accept());
+            if (!wired) {
+                // Unreachable through a reload -- neither `enabled` nor `role` may change -- but a
+                // listener refusing every peer in silence would be worse than one log line.
+                TINYRPC_LOG_ERROR("http connection refused: the [tls] wiring does not resolve");
+                continue;
+            }
             std::unique_ptr<Transport> transport;
-            if (options_.transport_factory) {
-                transport = options_.transport_factory(std::move(accepted));
+            if (wired.value() != nullptr) {
+                transport = (*wired.value())(std::move(accepted));
             } else {
                 transport = std::make_unique<PlainTransport>(std::move(accepted));
             }
@@ -954,6 +989,9 @@ private:
     // flat key would make that a scan of the whole table.
     std::unordered_map<std::string, std::map<std::string, Handler>> routes_;
     Options options_;
+    // Built once in prepare() from `options_.transport_factory`, so the accept path copies a
+    // reference instead of allocating a `std::function` per handshake.
+    tls::Custom custom_layer_;
     std::atomic<std::uint64_t> requests_{0};
     std::atomic<bool> draining_{false};
     std::atomic<bool> shutdown_started_{false};

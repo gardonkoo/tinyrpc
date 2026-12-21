@@ -32,6 +32,7 @@
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/tls/handle.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/version.hpp"
@@ -110,10 +111,14 @@ struct AdminServerOptions {
     // routes reveal nothing but liveness and readiness.
     bool protect_health = false;
 
-    // A record layer for the admin plane. Null serves plaintext, which is the loopback
-    // default: the token never leaves the host. Set this and the plane speaks TLS, and
-    // a remote bind becomes possible without the token crossing the network in clear.
-    std::shared_ptr<tls::Context> tls;
+    // The `[tls]` section the admin plane serves with. Disabled -- the default -- serves
+    // plaintext, which the loopback default allows: the token never leaves the host. Enabled
+    // and the plane speaks TLS, which is what makes a remote bind defensible without the token
+    // crossing the network in clear.
+    //
+    // An assembly rather than a `Context` since `#157`: the plane reloads like every other
+    // surface, and "is this encrypted" is one question with one answer (`tls.enabled()`).
+    tls::Assembly tls{};
 
     // Allow a remote bind without TLS. Off by default, because a bearer token sent in
     // clear text over an untrusted network is a token someone else now has; an operator
@@ -323,14 +328,14 @@ public:
                                   std::string(ip).c_str());
                 return ErrorCode::INVALID_ARGUMENT;
             }
-            if (options_.tls == nullptr && !options_.allow_plaintext_remote) {
+            if (!options_.tls.enabled() && !options_.allow_plaintext_remote) {
                 TINYRPC_LOG_ERROR(
                     "refusing to bind the admin plane on %s in plaintext: the token would cross "
                     "the network in clear; install a tls context or set allow_plaintext_remote",
                     std::string(ip).c_str());
                 return ErrorCode::INVALID_ARGUMENT;
             }
-            if (options_.tls == nullptr) {
+            if (!options_.tls.enabled()) {
                 TINYRPC_LOG_WARN(
                     "admin plane on %s is plaintext beyond loopback: the token is "
                     "readable on the wire",
@@ -542,13 +547,11 @@ private:
                         std::to_string(current.read_progress_grace_ms));
     }
 
-    // Wires the plane's byte stream. A TLS context turns the plane into an HTTPS
-    // endpoint without any route, parser or keep-alive rule changing underneath it.
+    // Wires the plane's byte stream. The assembly is handed straight to the HTTP server it
+    // runs on, which resolves it -- one decision, in one place, for the admin plane too.
     static HttpServer::Options http_options_for(const AdminServerOptions& options) {
         HttpServer::Options http_options;
-        if (options.tls != nullptr) {
-            http_options.transport_factory = tls::make_transport_factory(options.tls);
-        }
+        http_options.tls = options.tls;
         return http_options;
     }
 
