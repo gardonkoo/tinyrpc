@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,6 +24,7 @@
 #include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/net/internal/transport_status.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/tls/alpn.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -141,6 +143,19 @@ public:
 
         const Clock::time_point deadline =
             Clock::now() + std::chrono::milliseconds(options_.request_timeout_ms);
+        const Expected<void> plaintext = await_plaintext(deadline);
+        if (!plaintext) {
+            close();
+            return plaintext.error();
+        }
+        // The handshake is the only point where both facts hold at once: the peer agreed on a
+        // protocol, and not one application byte has left. A protocol this client does not
+        // speak is answered here, instead of by the peer's frame parser.
+        protocol_ = std::string(transport_->negotiated_protocol());
+        if (!::tinyrpc::tls::alpn_permits_h2(protocol_)) {
+            close();
+            return ErrorCode::TLS_ALPN_MISMATCH;
+        }
         std::string greeting(::tinyrpc::http2::internal::CLIENT_PREFACE);
         greeting += ::tinyrpc::http2::internal::make_settings_frame(client_settings(), 0);
         const Expected<void> sent = send_all(BufferView(greeting), deadline);
@@ -156,7 +171,6 @@ public:
             close();
             return settled.error();
         }
-        protocol_ = std::string(transport_->negotiated_protocol());
         return make_ok();
     }
 
@@ -288,6 +302,34 @@ private:
             }
             return false;
         }
+    }
+
+    // Drives a transport level handshake to completion. A plain socket is ready immediately, so
+    // this costs one branch; a record layer needs several readiness turns, and only the socket
+    // can say when. Nothing above this decides what to send before it returns, because what was
+    // negotiated is only known once it does.
+    Expected<void> await_plaintext(Clock::time_point deadline) {
+        while (!transport_->plaintext_ready()) {
+            // The empty write is what drives the handshake: it produces the next flight and
+            // pushes what the record layer owes. That same call can be the one that finishes
+            // it, so its verdict is read here -- waiting on a socket that has nothing left to
+            // deliver would turn a finished handshake into a timeout.
+            (void)transport_->write(BufferView{});
+            if (transport_->plaintext_ready()) {
+                break;
+            }
+            const std::optional<IoStatus> status = transport_->last_status();
+            if (status == IoStatus::FAILED) {
+                return ErrorCode::IO_ERROR;
+            }
+            if (status == IoStatus::PEER_CLOSED) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            if (!wait_ready(transport_->fd(), true, true, deadline)) {
+                return ErrorCode::CONNECTION_TIMEOUT;
+            }
+        }
+        return make_ok();
     }
 
     Expected<void> send_all(BufferView bytes, Clock::time_point deadline) {

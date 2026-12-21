@@ -100,6 +100,11 @@ public:
     // The application protocol this stream negotiated, or empty when it negotiated none.
     virtual std::string_view negotiated_protocol() const noexcept { return {}; }
 
+    // False while the transport still owes work before plaintext may flow -- a TLS handshake.
+    // A plain socket is ready by definition. A caller that is about to assume a protocol waits
+    // on this first, because `negotiated_protocol()` is only meaningful once it turns true.
+    virtual bool plaintext_ready() const noexcept { return true; }
+
 protected:
     Transport() = default;
 };

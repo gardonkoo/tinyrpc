@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <functional>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "test_socket_compat.hpp"
@@ -52,6 +54,10 @@ public:
     // plain socket by default.
     std::optional<tinyrpc::IoStatus> last_status() const noexcept override { return last_status_; }
 
+    std::string_view negotiated_protocol() const noexcept override { return protocol_; }
+
+    bool plaintext_ready() const noexcept override { return plaintext_ready_; }
+
     void set_fd(tinyrpc::NativeSocket fd) noexcept { fd_ = fd; }
     void set_read(ReadHandler handler) { read_handler_ = std::move(handler); }
     void set_write(WriteHandler handler) { write_handler_ = std::move(handler); }
@@ -62,6 +68,8 @@ public:
     void set_last_status(std::optional<tinyrpc::IoStatus> status) noexcept {
         last_status_ = status;
     }
+    void set_negotiated_protocol(std::string_view protocol) { protocol_ = std::string(protocol); }
+    void set_plaintext_ready(bool ready) noexcept { plaintext_ready_ = ready; }
     void set_errno(int value) noexcept { tinyrpc::test::set_socket_error(value); }
     std::size_t write_scatter_calls() const noexcept { return write_scatter_calls_; }
 
@@ -70,6 +78,8 @@ private:
     std::size_t pending_output_ = 0;
     std::size_t write_scatter_calls_ = 0;
     std::optional<tinyrpc::IoStatus> last_status_;
+    std::string protocol_;
+    bool plaintext_ready_ = true;
     ReadHandler read_handler_;
     WriteHandler write_handler_;
     ScatterWriteHandler scatter_write_handler_;

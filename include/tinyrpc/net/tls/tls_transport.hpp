@@ -164,6 +164,12 @@ public:
 
     bool handshake_done() const noexcept { return handshake_ == HandshakeStatus::Done; }
 
+    // The handshake is the only thing that stands between an accepted socket and plaintext, and
+    // until it finishes nothing about the connection's protocol is decided.
+    bool plaintext_ready() const noexcept override {
+        return handshake_ == HandshakeStatus::Done && !broken_;
+    }
+
     bool handshake_failed() const noexcept { return handshake_ == HandshakeStatus::Failed; }
 
     std::string peer_identity() const { return session_->peer_identity(); }

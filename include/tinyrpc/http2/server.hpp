@@ -36,6 +36,7 @@
 #include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/tls/alpn.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -46,10 +47,10 @@ namespace tinyrpc::http2 {
 // call into a tinyrpc service.
 //
 // The connection side is h2c: the client preface followed by frames, with our SETTINGS
-// sent as soon as the socket is accepted. Behind TLS the same code works on a port that
-// only speaks HTTP/2 -- the preface decides what the peer wants -- but ALPN is not
-// negotiated here, so a port that mixes HTTP/1 and HTTP/2 is not a configuration this
-// server claims to handle.
+// sent as soon as the socket is accepted. Behind TLS the connection is admitted only when the
+// handshake settled on `h2`; a plaintext connection negotiated nothing and is taken on prior
+// knowledge. A port that mixes HTTP/1 and HTTP/2 is still not a configuration this server
+// claims to handle -- `http::ProtocolMux` is what decides between them per connection.
 //
 // What a call looks like: HEADERS naming `:path /service/method` and
 // `content-type: application/grpc`, one DATA frame carrying the length prefixed message,
@@ -225,9 +226,15 @@ public:
     // a refusal closes the socket after the caller has rolled back its counters. `edge` is the
     // charge the caller already took for this socket, handed over so the connection releases it
     // when it ends; re-admitting here would charge one socket twice.
+    //
+    // A transport whose ALPN settled on something other than `h2` is refused before a connection
+    // exists, so not even our SETTINGS goes out to a peer that would never parse it.
     bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded,
                governance::EdgeConnection edge = {}) {
         if (transport == nullptr) {
+            return false;
+        }
+        if (!::tinyrpc::tls::alpn_permits_h2(transport->negotiated_protocol())) {
             return false;
         }
         if (!prepare().has_value()) {

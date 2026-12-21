@@ -47,6 +47,10 @@ enum class ErrorCode : std::uint16_t {
     ADDRESS_IN_USE = 83,
     ADDRESS_INVALID = 84,
     WOULD_BLOCK = 85,
+    // The TLS handshake finished on an application protocol this endpoint does not speak. Kept
+    // apart from HTTP2_PROTOCOL_ERROR, which is a peer that broke the framing after both sides
+    // agreed to speak HTTP/2: here no frame was ever sent or read.
+    TLS_ALPN_MISMATCH = 86,
 
     // RPC level errors.
     SERVICE_NOT_FOUND = 100,
@@ -206,6 +210,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "ADDRESS_INVALID";
         case ErrorCode::WOULD_BLOCK:
             return "WOULD_BLOCK";
+        case ErrorCode::TLS_ALPN_MISMATCH:
+            return "TLS_ALPN_MISMATCH";
         case ErrorCode::SERVICE_NOT_FOUND:
             return "SERVICE_NOT_FOUND";
         case ErrorCode::METHOD_NOT_FOUND:

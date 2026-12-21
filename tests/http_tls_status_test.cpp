@@ -26,42 +26,12 @@ using tinyrpc::Expected;
 using tinyrpc::http::HttpClient;
 using tinyrpc::http::HttpClientOptions;
 using tinyrpc::http::HttpResponseMessage;
-using tinyrpc::INVALID_NATIVE_SOCKET;
 using tinyrpc::test::FakeContext;
 using tinyrpc::test::FakeSession;
 using tinyrpc::test::FlushStep;
 
-FdGuard make_silent_listener() {
-    Expected<FdGuard> created = tinyrpc::create_tcp_listener("127.0.0.1", 0);
-    if (!created.has_value()) {
-        return FdGuard(INVALID_NATIVE_SOCKET);
-    }
-    return std::move(created.value());
-}
-
-// A listener nothing accepts from: the dial completes through the backlog and every byte above
-// the socket is answered by the scripted record layer, so no peer is needed.
-class SilentListener {
-public:
-    SilentListener() : fd_(make_silent_listener()) {
-        if (!tinyrpc::is_valid_native_socket(fd_.get())) {
-            return;
-        }
-        const Expected<std::uint16_t> bound = tinyrpc::bound_port(fd_.get());
-        if (bound.has_value()) {
-            port_ = bound.value();
-        }
-    }
-
-    std::uint16_t port() const noexcept { return port_; }
-
-private:
-    FdGuard fd_;
-    std::uint16_t port_ = 0;
-};
-
 TEST(HttpTlsStatusTest, ATryLaterReadTimesOutInsteadOfFailing) {
-    SilentListener listener;
+    tinyrpc::test::SilentListener listener;
     ASSERT_NE(listener.port(), 0);
 
     auto context = std::make_shared<FakeContext>();
@@ -82,7 +52,7 @@ TEST(HttpTlsStatusTest, ATryLaterReadTimesOutInsteadOfFailing) {
 }
 
 TEST(HttpTlsStatusTest, ABrokenRecordLayerFailsWithoutWaiting) {
-    SilentListener listener;
+    tinyrpc::test::SilentListener listener;
     ASSERT_NE(listener.port(), 0);
 
     auto context = std::make_shared<FakeContext>();
@@ -101,7 +71,7 @@ TEST(HttpTlsStatusTest, ABrokenRecordLayerFailsWithoutWaiting) {
 }
 
 TEST(HttpTlsStatusTest, TheHttp2ClientRetriesATryLaterRead) {
-    SilentListener listener;
+    tinyrpc::test::SilentListener listener;
     ASSERT_NE(listener.port(), 0);
 
     auto context = std::make_shared<FakeContext>();
@@ -121,7 +91,7 @@ TEST(HttpTlsStatusTest, TheHttp2ClientRetriesATryLaterRead) {
 }
 
 TEST(HttpTlsStatusTest, TheHttp2ClientReportsAPeerClosedStream) {
-    SilentListener listener;
+    tinyrpc::test::SilentListener listener;
     ASSERT_NE(listener.port(), 0);
 
     auto context = std::make_shared<FakeContext>();

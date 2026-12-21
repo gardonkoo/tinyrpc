@@ -51,6 +51,7 @@ constexpr NamedCode kNamedCodes[] = {
     {ErrorCode::ADDRESS_IN_USE, "ADDRESS_IN_USE"},
     {ErrorCode::ADDRESS_INVALID, "ADDRESS_INVALID"},
     {ErrorCode::WOULD_BLOCK, "WOULD_BLOCK"},
+    {ErrorCode::TLS_ALPN_MISMATCH, "TLS_ALPN_MISMATCH"},
     {ErrorCode::SERVICE_NOT_FOUND, "SERVICE_NOT_FOUND"},
     {ErrorCode::METHOD_NOT_FOUND, "METHOD_NOT_FOUND"},
     {ErrorCode::DEADLINE_EXCEEDED, "DEADLINE_EXCEEDED"},

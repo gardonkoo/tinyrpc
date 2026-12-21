@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -156,6 +158,36 @@ public:
 private:
     tls::Capabilities capabilities_{};
     SessionCounters counters_;
+};
+
+// A listener nothing accepts from: the dial completes through the backlog and every byte above
+// the socket is answered by the scripted record layer, so no peer is needed to reach the client
+// code under test.
+class SilentListener {
+public:
+    SilentListener() : fd_(make_silent_listener()) {
+        if (!is_valid_native_socket(fd_.get())) {
+            return;
+        }
+        const Expected<std::uint16_t> bound = bound_port(fd_.get());
+        if (bound.has_value()) {
+            port_ = bound.value();
+        }
+    }
+
+    std::uint16_t port() const noexcept { return port_; }
+
+private:
+    static FdGuard make_silent_listener() {
+        Expected<FdGuard> created = create_tcp_listener("127.0.0.1", 0);
+        if (!created.has_value()) {
+            return FdGuard(INVALID_NATIVE_SOCKET);
+        }
+        return std::move(created.value());
+    }
+
+    FdGuard fd_;
+    std::uint16_t port_ = 0;
 };
 
 }  // namespace tinyrpc::test

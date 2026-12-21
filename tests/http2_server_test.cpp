@@ -23,8 +23,10 @@
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
+#include "scripted_transport.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace {
@@ -587,6 +589,17 @@ protected:
     std::unique_ptr<Http2Server> server_;
     std::thread loop_;
 };
+
+TEST_F(Http2ServerTest, DropsATransportWhoseAlpnIsNotH2) {
+    auto scripted = std::make_unique<tinyrpc::test::ScriptedTransport>();
+    scripted->set_negotiated_protocol("http/1.1");
+    std::unique_ptr<tinyrpc::Transport> transport = std::move(scripted);
+    const std::string preloaded(::tinyrpc::http2::internal::CLIENT_PREFACE.substr(0, 4));
+
+    EXPECT_FALSE(server_->adopt(transport, preloaded));
+    EXPECT_EQ(server_->connection_count(), 0U) << "no connection is created for a refused ALPN";
+    EXPECT_NE(transport, nullptr) << "a refused transport stays with the caller, as the contract says";
+}
 
 TEST_F(Http2ServerTest, AnswersAUnaryCallWithAMessageAndATrailer) {
     H2Client client(port());
