@@ -62,6 +62,7 @@
 #include "tinyrpc/net/tls/config.hpp"
 #include "tinyrpc/net/tls/handle.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
+#include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_options.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
