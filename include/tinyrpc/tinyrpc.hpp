@@ -58,6 +58,7 @@
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/net/tls/alpn.hpp"
+#include "tinyrpc/net/tls/assembly.hpp"
 #include "tinyrpc/net/tls/config.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
