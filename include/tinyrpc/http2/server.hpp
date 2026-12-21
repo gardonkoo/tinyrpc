@@ -127,12 +127,12 @@ public:
     explicit Http2Server(Reactor& reactor) : Http2Server(reactor, Options{}) {}
 
     Http2Server(Reactor& reactor, Options options)
-        : driver_holder_(reactor), driver_(driver_holder_.get()), options_(std::move(options)) {}
+        : driver_holder_(reactor), options_(std::move(options)) {}
 
     explicit Http2Server(IoDriver& driver) : Http2Server(driver, Options{}) {}
 
     Http2Server(IoDriver& driver, Options options)
-        : driver_holder_(driver), driver_(driver_holder_.get()), options_(std::move(options)) {}
+        : driver_holder_(driver), options_(std::move(options)) {}
 
     ~Http2Server() { stop(); }
 
@@ -186,8 +186,8 @@ public:
         }
         acceptor_ =
             std::make_unique<Acceptor>(std::move(*listener), [this] { return accept_pending(); });
-        const auto added =
-            driver_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
+        const auto added = driver_holder_.get().add(acceptor_->fd(), acceptor_.get(),
+                                                    EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             acceptor_.reset();
             return added.error();
@@ -204,11 +204,10 @@ public:
         // Asked once here so a section beside a hand-built factory, or a client-side assembly
         // wired into a listener, is refused before the socket opens rather than on the first
         // connection. The accept path asks again for the reload, not for the validation.
-        custom_layer_ =
-            options_.transport_factory
-                ? tls::Custom::from_factory(
-                      std::make_shared<const tls::Factory>(options_.transport_factory))
-                : tls::Custom{};
+        custom_layer_ = options_.transport_factory
+                            ? tls::Custom::from_factory(
+                                  std::make_shared<const tls::Factory>(options_.transport_factory))
+                            : tls::Custom{};
         const auto wired = resolve_tls(options_.tls, custom_layer_, tls::Endpoint::accept());
         if (!wired) {
             return wired.error();
@@ -234,7 +233,7 @@ public:
             return make_ok();
         }
         auto clock = std::make_unique<::tinyrpc::net::internal::PeriodicTimer>(
-            driver_, TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
+            driver_holder_.get(), TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
         if (!clock->valid()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
@@ -274,7 +273,8 @@ public:
         auto connection =
             std::make_unique<H2Connection>(*this, id, std::move(transport), std::move(edge));
         H2Connection* raw = connection.get();
-        const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
+        const auto added =
+            driver_holder_.get().add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             TINYRPC_LOG_DEBUG("http2 reactor add failed fd=%d", raw->fd());
             transport = connection->release_transport();
@@ -298,14 +298,14 @@ public:
     void stop() {
         close_offload_gate();
         if (acceptor_ != nullptr) {
-            (void)driver_.remove(acceptor_->fd());
+            (void)driver_holder_.get().remove(acceptor_->fd());
             acceptor_.reset();
         }
         if (clock_ != nullptr) {
             clock_.reset();
         }
         for (auto& entry : connections_) {
-            (void)driver_.remove(entry.second->fd());
+            (void)driver_holder_.get().remove(entry.second->fd());
             entry.second->close();
         }
         connections_.clear();
@@ -334,7 +334,7 @@ public:
         draining_.store(true, std::memory_order_release);
         // The announcement belongs to the reactor: it owns the listener's registration and the
         // write buffers, and this thread owns neither.
-        driver_.post([this] { begin_draining(); });
+        driver_holder_.get().post([this] { begin_draining(); });
         const auto deadline = std::chrono::steady_clock::now() + grace;
         while (open_stream_count() > 0 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -541,7 +541,7 @@ private:
     // to close it; the descriptor itself goes with stop().
     void begin_draining() {
         if (acceptor_ != nullptr) {
-            (void)driver_.remove(acceptor_->fd());
+            (void)driver_holder_.get().remove(acceptor_->fd());
             acceptor_.reset();
         }
         for (auto& entry : connections_) {
@@ -565,7 +565,7 @@ private:
         auto owned = std::move(iterator->second);
         connections_.erase(iterator);
         live_connections_.fetch_sub(1, std::memory_order_relaxed);
-        (void)driver_.remove(owned->fd());
+        (void)driver_holder_.get().remove(owned->fd());
         owned->close();
     }
 
@@ -752,7 +752,7 @@ private:
             // on connections nobody can point at any more is a peer locked out for good.
             edge_.release();
             if (transport_ != nullptr && is_valid_native_socket(transport_->fd())) {
-                (void)server_.driver_.remove(transport_->fd());
+                (void)server_.driver_holder_.get().remove(transport_->fd());
             }
             transport_.reset();
             closed_ = true;
@@ -847,8 +847,8 @@ private:
             std::uint8_t chunk[4096];
             std::size_t received_total = 0;
             for (;;) {
-                const IoResult received =
-                    server_.driver_.read(*transport_, MutableBufferView(chunk, sizeof(chunk)));
+                const IoResult received = server_.driver_holder_.get().read(
+                    *transport_, MutableBufferView(chunk, sizeof(chunk)));
                 if (received.ok() && received.bytes > 0) {
                     received_total += static_cast<std::size_t>(received.bytes);
                     last_activity_ms_ = steady_now_ms();
@@ -970,7 +970,7 @@ private:
                 return false;
             }
             while (out_offset_ < outgoing_.size()) {
-                const IoResult sent = server_.driver_.write(
+                const IoResult sent = server_.driver_holder_.get().write(
                     *transport_,
                     BufferView(outgoing_.data() + out_offset_, outgoing_.size() - out_offset_));
                 if (sent.ok() && sent.bytes > 0) {
@@ -997,14 +997,23 @@ private:
             return true;
         }
 
+        // Waiting on writability alone stops the read side, and a record layer's handshake needs
+        // the peer's bytes to make progress: a connection whose first frame was queued before the
+        // handshake finished was left waiting for an event that could never arrive. Keeping the
+        // read side armed also lets a flow-controlled peer send the window updates that unblock
+        // the write it is waiting for.
         void reactor_modify_write() {
-            if (!server_.driver_.modify(fd(), EventMask::WRITABLE).has_value()) {
+            if (!server_.driver_holder_.get()
+                     .modify(fd(), EventMask::READABLE | EventMask::WRITABLE)
+                     .has_value()) {
                 close();
             }
         }
 
         void reactor_modify_read() {
-            if (!server_.driver_.modify(fd(), EventMask::READABLE | EventMask::EDGE).has_value()) {
+            if (!server_.driver_holder_.get()
+                     .modify(fd(), EventMask::READABLE | EventMask::EDGE)
+                     .has_value()) {
                 close();
             }
         }
@@ -1778,13 +1787,14 @@ private:
                     // buffer and the HPACK encoder. This task only hands the answer over, and the
                     // throw is counted there too, because this thread must not reach into the
                     // server to bump a counter it may already have outlived.
-                    server->driver_.post([server, gate, connection_id, stream_id, threw, reply] {
-                        std::lock_guard<std::mutex> held(gate->mutex);
-                        if (!gate->alive) {
-                            return;
-                        }
-                        server->on_offloaded_reply(connection_id, stream_id, reply, threw);
-                    });
+                    server->driver_holder_.get().post(
+                        [server, gate, connection_id, stream_id, threw, reply] {
+                            std::lock_guard<std::mutex> held(gate->mutex);
+                            if (!gate->alive) {
+                                return;
+                            }
+                            server->on_offloaded_reply(connection_id, stream_id, reply, threw);
+                        });
                 });
             if (!submitted.has_value()) {
                 server_.shed_calls_.fetch_add(1, std::memory_order_relaxed);
@@ -2053,7 +2063,7 @@ private:
     bool accept_pending() {
         for (;;) {
             FdGuard accepted;
-            const IoResult result = driver_.accept(acceptor_->fd(), accepted);
+            const IoResult result = driver_holder_.get().accept(acceptor_->fd(), accepted);
             if (!result.ok() || !accepted.valid()) {
                 if (result.would_block()) {
                     reap_closed();
@@ -2102,7 +2112,8 @@ private:
             auto connection =
                 std::make_unique<H2Connection>(*this, id, std::move(transport), std::move(edge));
             H2Connection* raw = connection.get();
-            const auto added = driver_.add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
+            const auto added =
+                driver_holder_.get().add(raw->fd(), raw, EventMask::READABLE | EventMask::EDGE);
             if (!added.has_value()) {
                 TINYRPC_LOG_DEBUG("http2 reactor add failed fd=%d", raw->fd());
                 continue;
@@ -2126,8 +2137,9 @@ private:
         }
     }
 
+    // The one owner of the driver: the holder borrows it from the reactor or takes it from the
+    // caller, and every use asks it, so there is no second reference to keep in step with it.
     ::tinyrpc::net::internal::IoDriverHolder driver_holder_;
-    IoDriver& driver_;
     std::unique_ptr<Acceptor> acceptor_;
     std::unique_ptr<::tinyrpc::net::internal::PeriodicTimer> clock_;
     std::uint16_t port_ = 0;

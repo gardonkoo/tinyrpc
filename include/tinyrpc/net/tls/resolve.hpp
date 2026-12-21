@@ -9,6 +9,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/tls/handle.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
@@ -103,26 +104,43 @@ private:
 // value instead of filling in an options block is what keeps a reload reachable: the caller asks
 // per connection, so the next connection sees the newest snapshot.
 //
-// True for something that addresses a peer by number rather than by name.
+// Whether dialing `host` can be reaching the peer this configuration names.
 //
-// Only the name check below asks, so this is a character test and not an address parser: an
-// address literal can never match a certificate's name, and refusing one would break the
-// deployment that reaches a named certificate through its IP -- the case `verify_hostname = false`
-// exists to document. Requiring a dot or a colon keeps names such as `face` out of it.
-inline bool is_numeric_host(std::string_view host) noexcept {
-    if (host.find('.') == std::string_view::npos && host.find(':') == std::string_view::npos) {
+// "The strings match" is too strict to be right: a certificate names a peer, and reaching that peer
+// by its address is the same peer. So the two are associated through the framework's own resolver
+// -- an address answers with itself, a name with the addresses it has -- and the dial is allowed
+// when the two answer with a common address. Nothing here is a trust decision: the engine still
+// verifies the certificate against `server_name` whatever was dialed.
+//
+// A name that does not resolve is refused rather than allowed. "Could not tell" is the one answer
+// that would let a mis-wired assembly dial a stranger, which is the whole reason this check exists.
+//
+// The port only keys the lookup; no connection is made with it.
+inline bool dial_reaches(const std::string& host, const std::string& name) {
+    if (host == name) {
+        return true;  // the configuration named what it dials: nothing to associate
+    }
+    constexpr std::uint16_t kAssociationPort = 0;
+    const Expected<::tinyrpc::EndpointSet> dialed = Resolver::resolve_once(host, kAssociationPort);
+    if (!dialed) {
+        TINYRPC_LOG_ERROR("[tls] cannot resolve the dialed host '%s': error %d", host.c_str(),
+                          static_cast<int>(dialed.error()));
         return false;
     }
-    for (const char character : host) {
-        const bool numeric = (character >= '0' && character <= '9') || character == '.' ||
-                             character == ':' || character == '[' || character == ']' ||
-                             (character >= 'a' && character <= 'f') ||
-                             (character >= 'A' && character <= 'F');
-        if (!numeric) {
-            return false;
+    const Expected<::tinyrpc::EndpointSet> named = Resolver::resolve_once(name, kAssociationPort);
+    if (!named) {
+        TINYRPC_LOG_ERROR("[tls] cannot resolve the configured peer name '%s': error %d",
+                          name.c_str(), static_cast<int>(named.error()));
+        return false;
+    }
+    for (const ::tinyrpc::Endpoint& one : dialed.value()) {
+        for (const ::tinyrpc::Endpoint& other : named.value()) {
+            if (one.address == other.address) {
+                return true;
+            }
         }
     }
-    return true;
+    return false;
 }
 
 // The three refusals come before a provider is asked for anything, and each names what the
@@ -161,11 +179,12 @@ inline Expected<std::shared_ptr<const Factory>> resolve_tls(const Assembly& asse
     // names instead of leaving an operator with a verification failure after the handshake. A
     // configuration that configured no name promised nothing, so anything may be dialed.
     if (!endpoint.is_accept() && !options.server_name.empty() &&
-        !is_numeric_host(endpoint.host()) && endpoint.host() != options.server_name) {
+        !dial_reaches(std::string(endpoint.host()), options.server_name)) {
         const std::string dialed(endpoint.host());
         TINYRPC_LOG_ERROR(
-            "[tls] dialing '%s' with a configuration built for '%s': the name is bound to the "
-            "engine at creation, so this assembly cannot serve that peer",
+            "[tls] dialing '%s' with a configuration built for '%s': the address does not belong "
+            "to "
+            "that name, so this assembly cannot serve that peer",
             dialed.c_str(), options.server_name.c_str());
         return ErrorCode::INVALID_ARGUMENT;
     }

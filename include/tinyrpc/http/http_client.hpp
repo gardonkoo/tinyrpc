@@ -18,6 +18,8 @@
 #include "tinyrpc/net/internal/transport_status.hpp"
 #include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/tls/handle.hpp"
+#include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -135,6 +137,14 @@ public:
           port_(port),
           options_(options),
           tls_context_(std::move(context)) {}
+
+    // Installs the assembly this client dials with. Takes effect on the next request, and an
+    // open connection is dropped, since a stream built for another configuration cannot be
+    // reused.
+    void set_tls(tinyrpc::tls::Assembly assembly) {
+        close();
+        tls_ = std::move(assembly);
+    }
 
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
@@ -498,9 +508,15 @@ private:
     // poll this client already does, so a dial that succeeds is still a dial that can
     // fail later — and it fails through the same error path as any other write.
     Expected<void> adopt(FdGuard socket) {
-        if (tls_context_ != nullptr) {
-            transport_ =
-                std::make_unique<tls::TlsTransport>(tls_context_->create(std::move(socket)));
+        // Where the record layer comes from: the [tls] section this client carries, or a context
+        // handed over directly. Asked per connection, so a reload reaches the next dial, and
+        // refused here rather than mid-handshake when the two sources disagree.
+        const auto wired = resolve_tls(tls_, custom_layer(), tls::Endpoint::connect(host_));
+        if (!wired) {
+            return wired.error();
+        }
+        if (wired.value() != nullptr) {
+            transport_ = (*wired.value())(std::move(socket));
         } else {
             transport_ = std::make_unique<PlainTransport>(std::move(socket));
         }
@@ -1004,6 +1020,14 @@ private:
     HttpClientOptions options_;
     std::vector<std::pair<std::string, std::string>> custom_headers_;
     std::shared_ptr<tls::Context> tls_context_;
+    // The [tls] section as handed over. At most one of it and `tls_context_` governs a dial, which
+    // `resolve_tls` enforces in `adopt()`.
+    tinyrpc::tls::Assembly tls_;
+
+    // The context handed over directly, in the shape `resolve_tls` takes it.
+    tls::Custom custom_layer() const {
+        return tls_context_ != nullptr ? tls::Custom::from_context(tls_context_) : tls::Custom{};
+    }
     // Name answers are cached here, so a long-lived client does not call getaddrinfo per
     // request. The cache is this client's own: a second client with a different view of
     // DNS is a legitimate case (a test, a blue/green deployment).
