@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "tinyrpc/expected.hpp"
@@ -20,7 +21,10 @@ namespace tinyrpc::net::internal {
 //
 // It owns every errno translation: transport calls still return the C-style
 // result their syscall produced, and this adapter turns that into the small
-// platform-neutral IoResult vocabulary the network state machines consume.
+// platform-neutral IoResult vocabulary the network state machines consume. The
+// one exception is a transport that answers for itself through last_status():
+// its verdict wins, because a state it chose (a handshake still running, a
+// record still owed) never reached the socket and no platform error describes it.
 class ReactorIoDriver final : public IoDriver {
 public:
     explicit ReactorIoDriver(Reactor& reactor) noexcept : reactor_(&reactor) {}
@@ -33,7 +37,7 @@ public:
         if (received == 0) {
             return IoResult::status_only(IoStatus::PEER_CLOSED);
         }
-        return classify_errno();
+        return classify(transport);
     }
 
     IoResult write(Transport& transport, BufferView source) override {
@@ -41,7 +45,7 @@ public:
         if (sent >= 0) {
             return IoResult::success(sent);
         }
-        return classify_errno();
+        return classify(transport);
     }
 
     IoResult write_scatter(Transport& transport, const BufferView* parts,
@@ -50,7 +54,7 @@ public:
         if (sent >= 0) {
             return IoResult::success(sent);
         }
-        return classify_errno();
+        return classify(transport);
     }
 
     IoResult accept(NativeSocket listener, FdGuard& accepted) override {
@@ -98,6 +102,15 @@ public:
     bool running() const noexcept { return reactor_ != nullptr && reactor_->running(); }
 
 private:
+    // A transport that owns the answer goes first; only a plain socket falls through to the
+    // platform error.
+    static IoResult classify(const Transport& transport) noexcept {
+        if (const std::optional<IoStatus> owned = transport.last_status()) {
+            return IoResult::status_only(*owned);
+        }
+        return classify_errno();
+    }
+
     static IoResult classify_errno() noexcept {
 #if defined(TINYRPC_IO_WINSOCK)
         const int code = last_socket_error();

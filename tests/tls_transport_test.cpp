@@ -29,6 +29,7 @@ namespace {
 using tinyrpc::BufferView;
 using tinyrpc::FdGuard;
 using tinyrpc::INVALID_NATIVE_SOCKET;
+using tinyrpc::IoStatus;
 using tinyrpc::MutableBufferView;
 using tinyrpc::NativeSocket;
 using tinyrpc::Transport;
@@ -170,6 +171,9 @@ TEST(TlsTransportTest, HandshakeMustFinishBeforePlaintextFlows) {
     EXPECT_EQ(transport.write_scatter(parts, 1), 0);
     EXPECT_EQ(errno, EAGAIN);
 
+    EXPECT_EQ(transport.last_status(), IoStatus::WOULD_BLOCK)
+        << "the same answer a completion backend needs: the socket never saw this call";
+
     EXPECT_FALSE(transport.handshake_done());
     EXPECT_FALSE(transport.handshake_failed());
     EXPECT_EQ(counters.handshake_calls, 3) << "each call drives the handshake one more step";
@@ -186,6 +190,7 @@ TEST(TlsTransportTest, AFinishedHandshakeHandsOverPlaintext) {
     const std::ptrdiff_t moved = transport.read(MutableBufferView(buffer, sizeof(buffer)));
     EXPECT_EQ(moved, 5);
     EXPECT_EQ(std::string(reinterpret_cast<const char*>(buffer), 5), "hello");
+    EXPECT_EQ(transport.last_status(), IoStatus::OK);
     EXPECT_TRUE(transport.handshake_done());
     EXPECT_EQ(counters.handshake_calls, 1) << "a finished handshake is not driven again";
 }
@@ -220,10 +225,12 @@ TEST(TlsTransportTest, AReadWithNothingAvailableReportsTryLater) {
     errno = 0;
     EXPECT_EQ(transport.read(MutableBufferView(buffer, sizeof(buffer))), -1);
     EXPECT_EQ(errno, EAGAIN) << "the clock starts here, it is not inherited from the backend";
+    EXPECT_EQ(transport.last_status(), IoStatus::WOULD_BLOCK);
 
     raw->read_result = 0;
     EXPECT_EQ(transport.read(MutableBufferView(buffer, sizeof(buffer))), 0)
         << "zero still means the peer closed the stream";
+    EXPECT_EQ(transport.last_status(), IoStatus::PEER_CLOSED);
 }
 
 TEST(TlsTransportTest, WriteFlushesWhatTheHandshakeOwedFirst) {
@@ -277,15 +284,28 @@ TEST(TlsTransportTest, ABrokenSocketDuringFlushIsAnError) {
     errno = 0;
     EXPECT_EQ(transport.write(BufferView("abcd")), -1);
     EXPECT_EQ(errno, EPIPE) << "the send failure is reported, not retold as back pressure";
+    EXPECT_EQ(transport.last_status(), IoStatus::FAILED);
     EXPECT_TRUE(raw->written.empty()) << "nothing is handed to a broken socket";
 
     std::uint8_t buffer[4];
     errno = 0;
     EXPECT_EQ(transport.read(MutableBufferView(buffer, sizeof(buffer))), -1);
     EXPECT_EQ(errno, EPIPE) << "the verdict does not depend on which call found it";
+    EXPECT_EQ(transport.last_status(), IoStatus::FAILED);
     errno = 0;
     EXPECT_EQ(transport.write(BufferView("abcd")), -1) << "a dead socket is not retried";
     EXPECT_EQ(raw->written.size(), 0U);
+}
+
+TEST(TlsTransportTest, AWriteThatTakesNothingReportsBackPressure) {
+    SessionCounters counters;
+    auto session = std::make_unique<FakeSession>(counters);
+    session->write_results = {0};
+    TlsTransport transport(std::move(session));
+
+    EXPECT_EQ(transport.write(BufferView("abc")), 0);
+    EXPECT_EQ(transport.last_status(), IoStatus::WOULD_BLOCK)
+        << "zero accepted is an answer the caller can act on, not a failure";
 }
 
 TEST(TlsTransportTest, SmallScatterPartsLeaveAsOneRecord) {

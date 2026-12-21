@@ -13,9 +13,11 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string_view>
 #include <utility>
 
+#include "tinyrpc/net/io_status.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -81,6 +83,13 @@ public:
     // Bytes this transport still owes the socket while the caller's write backlog
     // is empty — a partially written record, for instance.
     virtual std::size_t pending_output() const noexcept { return 0; }
+
+    // Why the last read() or write() moved no bytes, when the transport itself knows. A
+    // record layer answers "waiting for the handshake" or "a record is still owed" -- states
+    // the platform error cannot describe, because the call never reached the socket and, on
+    // a completion backend, errno never carried this layer's verdict at all. A plain socket
+    // returns nothing here and the platform error stays the only channel, exactly as before.
+    virtual std::optional<IoStatus> last_status() const noexcept { return std::nullopt; }
 
     // Whether socket bytes move through a platform I/O hook owned by the driver.
     // A TLS transport returns true on a completion backend so its provider takes

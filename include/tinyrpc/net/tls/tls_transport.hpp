@@ -5,9 +5,11 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
+#include "tinyrpc/net/io_status.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -49,15 +51,27 @@ public:
             return cannot_flow(-1);
         }
         const std::ptrdiff_t moved = session_->read(destination);
-        if (moved > 0) {
+        if (moved < 0) {
+            if (errno == 0) {
+                // A backend reports "no plaintext yet" the way this layer does; make sure the
+                // caller never reads a stale errno from some earlier syscall instead.
+                errno = EAGAIN;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                last_status_ = IoStatus::WOULD_BLOCK;
+            } else if (socket_error_reset(errno)) {
+                // A reset or a broken pipe is the peer's close, the same verdict a plain read
+                // gives it. Reporting FAILED here would turn a closed peer into IO_ERROR for
+                // every caller that used to see PEER_CLOSED.
+                last_status_ = IoStatus::PEER_CLOSED;
+            } else {
+                last_status_ = IoStatus::FAILED;
+            }
             return moved;
         }
-        if (moved < 0 && errno == 0) {
-            // A backend reports "no plaintext yet" the way this layer does; make sure the
-            // caller never reads a stale errno from some earlier syscall instead.
-            errno = EAGAIN;
-        }
-        return moved;
+        // Zero is the peer's close in this vocabulary, not "nothing yet": the record layer
+        // reports it only once the stream is finished.
+        return settle(moved, IoStatus::PEER_CLOSED);
     }
 
     std::ptrdiff_t write(BufferView source) override {
@@ -67,16 +81,18 @@ public:
             return cannot_flow(0);
         }
         if (!flush_owed()) {
-            return -1;
+            return settle(-1, IoStatus::WOULD_BLOCK);
         }
         if (source.empty()) {
-            return 0;
+            // The retry of an owed record: nothing was accepted, which is the answer until the
+            // socket drains.
+            return settle(0, IoStatus::WOULD_BLOCK);
         }
         const std::ptrdiff_t accepted = session_->write(source);
         if (accepted >= 0 && !flush_owed()) {
-            return -1;
+            return settle(-1, IoStatus::WOULD_BLOCK);
         }
-        return accepted;
+        return settle(accepted, IoStatus::WOULD_BLOCK);
     }
 
     // Both engines produce one record per call and neither accepts a scatter list, so the
@@ -89,7 +105,7 @@ public:
             return cannot_flow(0);
         }
         if (!flush_owed()) {
-            return -1;
+            return settle(-1, IoStatus::WOULD_BLOCK);
         }
         std::size_t total = 0;
         for (std::size_t index = 0; index < count; ++index) {
@@ -104,9 +120,9 @@ public:
             }
             const std::ptrdiff_t accepted = session_->write(scratch_.view());
             if (accepted >= 0 && !flush_owed()) {
-                return -1;
+                return settle(-1, IoStatus::WOULD_BLOCK);
             }
-            return accepted;
+            return settle(accepted, IoStatus::WOULD_BLOCK);
         }
         std::ptrdiff_t written = 0;
         for (std::size_t index = 0; index < count; ++index) {
@@ -116,7 +132,7 @@ public:
             }
             const std::ptrdiff_t accepted = session_->write(part);
             if (accepted < 0) {
-                return written == 0 ? accepted : written;
+                return settle(written == 0 ? accepted : written, IoStatus::WOULD_BLOCK);
             }
             written += accepted;
             if (static_cast<std::size_t>(accepted) < part.size()) {
@@ -124,9 +140,9 @@ public:
             }
         }
         if (!flush_owed()) {
-            return written == 0 ? -1 : written;
+            return settle(written == 0 ? -1 : written, IoStatus::WOULD_BLOCK);
         }
-        return written;
+        return settle(written, IoStatus::WOULD_BLOCK);
     }
 
     std::size_t pending_output() const noexcept override { return session_->pending_output(); }
@@ -137,6 +153,11 @@ public:
     // cannot change after the handshake, and a listener that demultiplexes asks on every
     // connection it accepts rather than on every frame.
     std::string_view negotiated_protocol() const noexcept override { return protocol_; }
+
+    // The verdict behind the last call, in the vocabulary the state machines speak. The errno
+    // contract above stays for POSIX callers; this is the answer a caller on a completion
+    // backend has no other way to get.
+    std::optional<IoStatus> last_status() const noexcept override { return last_status_; }
 
     // A frame whose prefix and body fit this many bytes together leaves as one record.
     static constexpr std::size_t kScatterMergeLimit = 1024;
@@ -181,10 +202,25 @@ private:
     std::ptrdiff_t cannot_flow(std::ptrdiff_t waiting) {
         if (broken_) {
             errno = broken_errno_;
+            last_status_ = IoStatus::FAILED;
             return -1;
         }
         errno = EAGAIN;
+        last_status_ = IoStatus::WOULD_BLOCK;
         return waiting;
+    }
+
+    // Records the verdict callers read through last_status(). `when_none` is what zero means
+    // for this direction: a read's zero is the peer's close, a write's is back pressure.
+    std::ptrdiff_t settle(std::ptrdiff_t moved, IoStatus when_none) {
+        if (moved > 0) {
+            last_status_ = IoStatus::OK;
+        } else if (moved == 0) {
+            last_status_ = when_none;
+        } else {
+            last_status_ = IoStatus::FAILED;
+        }
+        return moved;
     }
 
     // Pushes what the engine owes. False only for a broken socket: EAGAIN is "try later",
@@ -214,6 +250,8 @@ private:
     Buffer scratch_;
     // What ALPN settled on, captured once when the handshake finished.
     std::string protocol_;
+    // The answer last_status() reports. Set by every exit of read(), write() and write_scatter().
+    std::optional<IoStatus> last_status_;
     HandshakeStatus handshake_ = HandshakeStatus::InProgress;
     // Set when a send failed for good, so the failure outlives the call that found it.
     bool broken_ = false;
