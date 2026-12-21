@@ -103,6 +103,13 @@ Counters exported by `RpcServer::set_metrics`:
 | `tinyrpc_rpc_status_total` | counter | `endpoint`, `status` | Responses by final `RpcStatus` (`ok`, `method_not_found`, `overloaded`, ...) |
 | `tinyrpc_rpc_accept_divergence_total` | counter | `outcome` | Accepted connections whose score based placement agreed with (`agree`) or differed from (`diverged`) round robin; published as deltas, and empty unless the server runs in `shadow` or `weighted` accept mode |
 
+The HTTP/2 endpoint and client publish what they refused:
+`tinyrpc_tls_alpn_rejections_total{side,protocol}` counts TLS handshakes whose negotiated
+ALPN the endpoint does not speak. `side` is `client` or `server`, so one scrape covers a
+deployment that runs both, and `protocol` is what the handshake actually settled on. Wire it
+with `Http2Server::set_metrics` or `ClientOptions::metrics`; a refusal also writes one warning
+that names the protocol, whether or not a registry is attached.
+
 Histograms exported by `RpcServer::set_metrics`:
 
 | Metric | Type | Labels | Meaning |

@@ -19,6 +19,11 @@ numbers themselves are written down once, in
   decision instead of in whatever environment the launcher happened to set.
 
 ### Added
+- `tinyrpc_tls_alpn_rejections_total{side,protocol}` counts an ALPN refusal once per
+  connection, plus one warning naming the protocol, wired through the new
+  `Http2Server::set_metrics` and `ClientOptions::metrics`. `Transport::plaintext_ready()`
+  reports whether a stream may carry plaintext yet, so a caller waits for a handshake instead
+  of assuming one happened.
 - The startup INI gained a `[tls]` section (#146): `tls::parse_tls_settings()`
   (`net/tls/config.hpp`) resolves `enabled`, `provider`, `role`, the PEM paths,
   `require_client_certificate`, `verify_peer`, `min_version`, `alpn` and
@@ -579,6 +584,19 @@ numbers themselves are written down once, in
   a compressed frame of any other type on a stream is refused.
 
 ### Fixed
+- A transport that moved no bytes now says why in its own words (#149). `Transport` gained
+  `last_status()` (an `IoStatus`, or nothing when the socket's error code is the only source
+  of truth) and `TlsTransport` fills it for every read, write and scatter write, so a
+  handshake that is merely waiting is `WOULD_BLOCK` instead of a broken stream; on Winsock,
+  where the code read was `WSAGetLastError()` and a silent transport left it at `0`, the old
+  path classified "wait for the handshake" as `IO_ERROR`. Both HTTP clients and
+  `net::internal::ReactorIoDriver` now classify through the transport first, which also
+  repairs every RPC channel that rides the driver.
+- Both HTTP/2 ends refuse a TLS handshake that settled on an ALPN other than `h2` before
+  they write a frame, with the new `TLS_ALPN_MISMATCH` code: `http2::Client` no longer sends
+  the preface over a protocol it did not agree on, and `Http2Server::adopt` no longer creates
+  a connection (and answers SETTINGS) for one. An empty ALPN is still admitted, so h2c and a
+  peer that names nothing keep working; requiring `h2` on a TLS listener is left to #150.
 
 - A throwing HTTP handler no longer takes the server with it, and the server's count of
   answers in flight is balanced again: only handler-served requests were counted while
