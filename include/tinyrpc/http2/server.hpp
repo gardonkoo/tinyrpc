@@ -31,6 +31,7 @@
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
@@ -235,6 +236,9 @@ public:
             return false;
         }
         if (!::tinyrpc::tls::alpn_permits_h2(transport->negotiated_protocol())) {
+            ::tinyrpc::tls::note_alpn_rejection(metrics_.load(std::memory_order_acquire),
+                                                ::tinyrpc::tls::AlpnRole::Server,
+                                                transport->negotiated_protocol());
             return false;
         }
         if (!prepare().has_value()) {
@@ -324,6 +328,14 @@ public:
 
     // Streams accepted but not finished: a call whose body is still arriving, or whose reply
     // flow control has not let out yet. What drain() waits for.
+    // Where a refused connection is counted. Set it before the listener starts; the pointer is
+    // read on whichever thread runs the reactor for each admit, so it travels the way
+    // `RpcServer::set_metrics` does -- release here, acquire at the read -- rather than as an
+    // option copied at construction, because a caller often builds the registry afterwards.
+    void set_metrics(metrics::Registry* registry) noexcept {
+        metrics_.store(registry, std::memory_order_release);
+    }
+
     std::size_t open_stream_count() const noexcept {
         return open_streams_.load(std::memory_order_acquire);
     }
@@ -2096,6 +2108,7 @@ private:
     // by comparison rather than by key lookup anyway.
     std::vector<std::pair<std::string, Handler>> prefix_routes_;
     Options options_;
+    std::atomic<metrics::Registry*> metrics_{nullptr};
     std::atomic<std::size_t> live_connections_{0};
     std::atomic<std::size_t> open_streams_{0};
     std::atomic<std::uint64_t> requests_{0};

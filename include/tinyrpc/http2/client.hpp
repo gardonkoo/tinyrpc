@@ -22,6 +22,7 @@
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/internal/transport_status.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/alpn.hpp"
@@ -58,6 +59,9 @@ struct ClientOptions {
     // carries a five byte prefix and the peer's framing), which is why the two numbers are
     // separate here as well as on the server.
     std::size_t max_message_size = GRPC_MESSAGE_LIMIT;
+    // Where an ALPN rejection is counted. Optional: a caller without a registry pays one null
+    // check and still gets the log line, which is the part that names the protocol.
+    metrics::Registry* metrics = nullptr;
 };
 
 // One answered call.
@@ -153,6 +157,8 @@ public:
         // speak is answered here, instead of by the peer's frame parser.
         protocol_ = std::string(transport_->negotiated_protocol());
         if (!::tinyrpc::tls::alpn_permits_h2(protocol_)) {
+            ::tinyrpc::tls::note_alpn_rejection(options_.metrics, ::tinyrpc::tls::AlpnRole::Client,
+                                                protocol_);
             close();
             return ErrorCode::TLS_ALPN_MISMATCH;
         }
