@@ -96,8 +96,11 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
   peer disconnect, slow readers, malformed frames, timeouts, drain and reconnect. It
   runs in the full tier and uploads `fault-injection-report.txt`.
 - **Soak**: `scripts/soak.sh` repeats the suite and fails if RSS grows by more than
-  `max(25%, 32 MiB)` or the open descriptor count grows by more than 8. The summary
-  is written to `$GITHUB_STEP_SUMMARY` and uploaded as `soak-report`.
+  `max(25%, 32 MiB)` or the open descriptor count grows by more than 8. It ends inside
+  the budget it was given rather than one pass past it, and it writes the growth table
+  from the samples it has before returning, including when a signal stops the run --
+  otherwise the step dies with an exit code and nothing to read. The summary is written
+  to `$GITHUB_STEP_SUMMARY` and uploaded as `soak-report`.
 - **Benchmark**: `scripts/bench_gate.py check` compares against
   `bench/baseline.json` using each benchmark's recorded `tolerance_percent` (default
   25%). Results are in the step summary and uploaded as `benchmark-report`; a

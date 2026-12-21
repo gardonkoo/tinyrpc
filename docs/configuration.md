@@ -159,8 +159,11 @@ scripts/bench_gate.py record --report bench-report.json   # after a deliberate c
 
 `scripts/soak.sh` repeats the suite for a given number of minutes and samples the resident set
 and the open descriptor count while it runs, because a descriptor kept per connection or a
-buffer never released is invisible in one pass. It runs nightly rather than per change; the
-job prints the growth table and keeps every sample as an artifact.
+buffer never released is invisible in one pass. A pass is never cut in half: the script stops
+starting passes once the remaining budget cannot hold another one, so the run ends inside the
+minutes it was given and the growth table is always printed, even when a signal ends the run
+early. It runs nightly rather than per change; the job prints the growth table and keeps every
+sample as an artifact.
 
 ### Service discovery
 

@@ -13,7 +13,9 @@
 #                   [--out <dir>]
 #
 # Exit status: 0 when every pass passed and neither the resident set nor the descriptor count
-# grew beyond the limits below, 1 otherwise.
+# grew beyond the limits below, 1 when a pass failed or growth cleared them, 2 for a usage or
+# toolchain problem, and 130 when a signal stopped the run -- the growth table is written in that
+# case too, because "interrupted after 12 passes" and "grew" have to be told apart.
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -70,41 +72,13 @@ mkdir -p "${OUT}"
 SAMPLES="${OUT}/samples.csv"
 echo "elapsed_s,pass,rss_kb,open_fds" > "${SAMPLES}"
 
-start_epoch="$(date +%s)"
-deadline=$((start_epoch + MINUTES * 60))
-passes=0
-echo "soak: ${BINARY} for ${MINUTES} minute(s), sampling every ${SAMPLE_SECONDS}s"
-
-while [ "$(date +%s)" -lt "${deadline}" ]; do
-    passes=$((passes + 1))
-    log="${OUT}/pass-${passes}.log"
-    # The filter is empty by default, which runs everything; an empty --gtest_filter is not the
-    # same as no filter at all, so the flag is only added when there is something to add.
-    if [ -n "${FILTER}" ]; then
-        "${BINARY}" --gtest_color=no --gtest_filter="${FILTER}" > "${log}" 2>&1 &
-    else
-        "${BINARY}" --gtest_color=no > "${log}" 2>&1 &
-    fi
-    pid=$!
-    while kill -0 "${pid}" 2>/dev/null; do
-        now="$(date +%s)"
-        # /proc is the only place a Linux process reports its own footprint, and this
-        # script is Linux-only for the same reason the reactor is.
-        rss_kb="$(awk '/^VmRSS:/ {print $2}' "/proc/${pid}/status" 2>/dev/null || echo 0)"
-        open_fds="$(ls "/proc/${pid}/fd" 2>/dev/null | wc -l)"
-        echo "$((now - start_epoch)),${passes},${rss_kb:-0},${open_fds}" >> "${SAMPLES}"
-        sleep "${SAMPLE_SECONDS}"
-    done
-    if ! wait "${pid}"; then
-        echo "soak: pass ${passes} failed; last lines of ${log}" >&2
-        tail -n 40 "${log}" >&2
-        exit 1
-    fi
-    echo "soak: pass ${passes} passed after $(( $(date +%s) - start_epoch ))s"
-done
-
-python3 - "${SAMPLES}" "${OUT}/summary.md" "${MAX_RSS_GROWTH_PERCENT}" \
-    "${MAX_RSS_GROWTH_KB}" "${MAX_FD_GROWTH}" <<'PY'
+# The table is produced from whatever samples exist, and from one place, so a run that is cut
+# short still says what it saw instead of leaving the caller with a bare exit code. That matters
+# because the two outcomes need different answers: "no growth in ten minutes" is a pass, "the
+# harness ran out of time" is not, and only the table separates them.
+write_summary() {
+    python3 - "${SAMPLES}" "${OUT}/summary.md" "${MAX_RSS_GROWTH_PERCENT}" \
+        "${MAX_RSS_GROWTH_KB}" "${MAX_FD_GROWTH}" <<'PY'
 import statistics
 import sys
 
@@ -167,3 +141,69 @@ if rss_verdict == "grew" or fd_verdict == "grew":
     )
     sys.exit(1)
 PY
+}
+
+start_epoch="$(date +%s)"
+deadline=$((start_epoch + MINUTES * 60))
+passes=0
+pass_seconds=0
+pid=""
+echo "soak: ${BINARY} for ${MINUTES} minute(s), sampling every ${SAMPLE_SECONDS}s"
+
+# A pass is never cut in half: the suite either finishes or is not started, because a pass killed
+# by the budget reports failures that belong to the harness rather than to the tree. The budget
+# therefore bounds the *start* of a pass, and the run stays inside it by the length of the last
+# one: ten minutes of budget with 35 second passes ends inside ten minutes, not one pass later.
+# Overshooting is what made this gate unreadable -- the runner tore the step down one pass past the
+# budget, the growth table was never written, and all that survived was an exit code with no
+# diagnostic in the log.
+on_interrupt() {
+    echo "soak: interrupted; writing the growth table from the samples taken so far" >&2
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+        kill "${pid}" 2>/dev/null || true
+        wait "${pid}" 2>/dev/null || true
+    fi
+    write_summary || true
+    exit 130
+}
+trap on_interrupt INT TERM
+
+while [ "$(date +%s)" -lt "${deadline}" ]; do
+    if [ "${passes}" -gt 0 ]; then
+        remaining=$(( deadline - $(date +%s) ))
+        if [ "${remaining}" -lt "${pass_seconds}" ]; then
+            echo "soak: ${remaining}s left, which cannot hold another ${pass_seconds}s pass; stopping inside the budget"
+            break
+        fi
+    fi
+    passes=$((passes + 1))
+    started="$(date +%s)"
+    log="${OUT}/pass-${passes}.log"
+    # The filter is empty by default, which runs everything; an empty --gtest_filter is not the
+    # same as no filter at all, so the flag is only added when there is something to add.
+    if [ -n "${FILTER}" ]; then
+        "${BINARY}" --gtest_color=no --gtest_filter="${FILTER}" > "${log}" 2>&1 &
+    else
+        "${BINARY}" --gtest_color=no > "${log}" 2>&1 &
+    fi
+    pid=$!
+    while kill -0 "${pid}" 2>/dev/null; do
+        now="$(date +%s)"
+        # /proc is the only place a Linux process reports its own footprint, and this
+        # script is Linux-only for the same reason the reactor is.
+        rss_kb="$(awk '/^VmRSS:/ {print $2}' "/proc/${pid}/status" 2>/dev/null || echo 0)"
+        open_fds="$(ls "/proc/${pid}/fd" 2>/dev/null | wc -l)"
+        echo "$((now - start_epoch)),${passes},${rss_kb:-0},${open_fds}" >> "${SAMPLES}"
+        sleep "${SAMPLE_SECONDS}"
+    done
+    if ! wait "${pid}"; then
+        echo "soak: pass ${passes} failed; last lines of ${log}" >&2
+        tail -n 40 "${log}" >&2
+        exit 1
+    fi
+    echo "soak: pass ${passes} passed after $(( $(date +%s) - start_epoch ))s"
+    pass_seconds=$(( $(date +%s) - started ))
+done
+pid=""
+
+write_summary
