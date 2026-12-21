@@ -428,8 +428,9 @@ knowing nothing about certificates: `RpcChannel::set_transport_factory` on the
 client and `ConnectionManager::Options::transport_factory` on the server both
 accept `tinyrpc::tls::make_transport_factory(context)`. Server and client TLS are
 the same code path. `TINYRPC_ENABLE_TLS` is on by default and builds both the
-OpenSSL and mbedTLS adapters; `TINYRPC_TLS_PROVIDER` selects the runtime provider
-(`openssl` by default) instead of a build-time backend switch.
+OpenSSL and mbedTLS adapters; the `provider` key of the startup INI's `[tls]` section
+selects the runtime provider (`openssl` by default) instead of a build-time backend
+switch.
 
 ```cpp
 tinyrpc::net::ConnectionManager::Options connections;

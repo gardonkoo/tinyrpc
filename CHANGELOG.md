@@ -11,7 +11,23 @@ numbers themselves are written down once, in
 
 ## [Unreleased]
 
+### Removed
+- The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and
+  `tls::tls_settings_from_environment()` are gone, with no compatibility layer: the
+  `[tls]` section of the startup INI is the only way to enable TLS, choose a backend or
+  name material, so what a process trusts is in the same file as every other deployment
+  decision instead of in whatever environment the launcher happened to set.
+
 ### Added
+- The startup INI gained a `[tls]` section (#146): `tls::parse_tls_settings()`
+  (`net/tls/config.hpp`) resolves `enabled`, `provider`, `role`, the PEM paths,
+  `require_client_certificate`, `verify_peer`, `min_version`, `alpn` and
+  `server_name` into the same `TlsSettings` the programmatic interface takes.
+  Values are validated whether or not the switch is on, the presence checks
+  follow it, and a key the section does not know is refused by name instead of
+  ignored — the one section in the dialect that does not tolerate typos.
+  Documented in
+  [`docs/config_spec.md`](docs/config_spec.md#27-tls-section).
 - The Winsock readiness poller is a selectable backend (#111): `-DTINYRPC_IO_BACKEND=winpoll`
   builds the `WSAPoll` reactor that already existed but was reachable only as the former
   native-Windows default, so a Windows or Cygwin build can choose readiness (`winpoll`) or

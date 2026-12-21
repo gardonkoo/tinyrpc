@@ -58,6 +58,7 @@ add_executable(tinyrpc_tests
     trace_config_bounds_test.cpp
     trace_exporter_label_test.cpp
     ini_test.cpp
+    tls_config_test.cpp
     json_test.cpp
     config_limits_test.cpp
     metrics_registry_test.cpp

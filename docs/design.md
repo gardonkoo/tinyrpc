@@ -53,8 +53,8 @@ The seam is deliberately one interface and one option:
 TLS is one adapter per provider behind that seam. `TINYRPC_ENABLE_TLS` is on
 by default; when it is on, both adapters are compiled and linked
 (`src/tls_openssl.cpp`, `src/tls_mbedtls.cpp`), and runtime configuration picks
-one through `net/tls/registry.hpp` (`TlsSettings::provider` or
-`TINYRPC_TLS_PROVIDER`, default `openssl`). `tls::make_context()` builds a
+one through `net/tls/registry.hpp` (`TlsSettings::provider`, resolved from the
+`[tls]` section of the startup INI, default `openssl`). `tls::make_context()` builds a
 `Context` from `TlsSettings`, `Context::create(fd)` returns a `Session`, and
 `tls::make_transport_factory()` turns a context into the
 `std::function<std::unique_ptr<Transport>(FdGuard)>` that

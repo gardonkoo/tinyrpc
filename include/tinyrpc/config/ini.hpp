@@ -54,6 +54,12 @@ public:
 
     std::size_t key_count(std::string_view section) const;
 
+    // Every key of a section, in the document's own order. A component that validates its
+    // section against a schema needs the names to report the key it did not understand, and
+    // "ignore what I do not know" is exactly the behaviour such a component is replacing.
+    // An absent section has no keys and is not an error, the way `has_section` reports it.
+    std::vector<std::string> key_names(std::string_view section) const;
+
 private:
     static std::string_view trim(std::string_view text);
 

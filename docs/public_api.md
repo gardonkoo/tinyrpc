@@ -59,7 +59,7 @@ level building block.
 | HTTP/1 | `http/http_message.hpp`, `http/http_server.hpp`, `http/http_client.hpp`, `http/admin_server.hpp`, `http/protocol_mux.hpp` | Bounded HTTP/1.x messages, servers, client and protocol selection |
 | HTTP/2 and gRPC | `http2/server.hpp`, `http2/client.hpp`, `http2/grpc.hpp` | HTTP/2 server/client and gRPC-facing bridge |
 | Transport and I/O | `net/transport.hpp`, `net/io_driver.hpp`, `net/reactor.hpp`, `net/default_reactor.hpp`, `net/socket.hpp`, `net/socket_handle.hpp`, `net/connection.hpp`, `net/connection_manager.hpp`, `net/resolver.hpp`, `net/async_resolver.hpp` | Stream seam, I/O driver and reactor contracts, sockets, connections and name resolution |
-| TLS | `net/tls/tls.hpp`, `net/tls/tls_options.hpp`, `net/tls/tls_transport.hpp`, `net/tls/registry.hpp` | TLS context/session API, options, transport adapter and backend registry |
+| TLS | `net/tls/tls.hpp`, `net/tls/tls_options.hpp`, `net/tls/config.hpp`, `net/tls/tls_transport.hpp`, `net/tls/registry.hpp` | TLS context/session API, options, transport adapter and backend registry |
 | Codec and compression | `codec/frame.hpp`, `codec/compression.hpp`, `compress/compression_options.hpp`, `compress/registry.hpp` | Framing, payload compression interface, options and codec registry |
 | Governance | `governance/circuit_breaker.hpp`, `governance/rate_limiter.hpp`, `governance/load_balancer.hpp`, `governance/peer_limiter.hpp`, `governance/identity_limiter.hpp` | Health isolation, load balancing and traffic limits |
 | Discovery | `registry/registry.hpp` | Service registry and discovery subscription contract |
@@ -69,8 +69,8 @@ level building block.
 
 TLS support is fixed to the two bundled adapters: OpenSSL and mbedTLS. With
 `TINYRPC_ENABLE_TLS=ON` (the default) both adapters are built and linked, and runtime
-configuration (`TlsSettings::provider` or the `TINYRPC_TLS_PROVIDER` environment variable,
-default `openssl`) selects which one a context uses; `TINYRPC_ENABLE_TLS=OFF` links
+configuration (`TlsSettings::provider`, normally resolved from the `[tls]` section of the
+startup INI, default `openssl`) selects which one a context uses; `TINYRPC_ENABLE_TLS=OFF` links
 neither. There is no compile-time backend selector.
 `include/tinyrpc/net/tls/internal/provider_abi.h` is an internal C ABI between the
 framework and those adapters, not a public SPI for third-party TLS backends.

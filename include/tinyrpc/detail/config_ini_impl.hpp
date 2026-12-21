@@ -236,6 +236,20 @@ TINYRPC_CORE_INLINE std::size_t IniDocument::key_count(std::string_view section)
     return section_it == sections_.end() ? 0 : section_it->second.size();
 }
 
+TINYRPC_CORE_INLINE std::vector<std::string> IniDocument::key_names(
+    std::string_view section) const {
+    std::vector<std::string> names;
+    const auto section_it = sections_.find(std::string(section));
+    if (section_it == sections_.end()) {
+        return names;
+    }
+    names.reserve(section_it->second.size());
+    for (const auto& [fst, snd] : section_it->second) {
+        names.push_back(fst);
+    }
+    return names;
+}
+
 TINYRPC_CORE_INLINE std::string_view IniDocument::trim(std::string_view text) {
     std::size_t begin = 0;
     std::size_t end = text.size();

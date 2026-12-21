@@ -56,6 +56,7 @@
 #include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
+#include "tinyrpc/net/tls/config.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_options.hpp"

@@ -249,8 +249,8 @@ tree and what it does not cover — so neither half is mistaken for the other:
 
 1. **TLS is configurable and is not bound to call identity.** With
    `TINYRPC_ENABLE_TLS` (on by default) the build links both the OpenSSL and
-   mbedTLS adapters; runtime configuration selects the provider
-   (`TINYRPC_TLS_PROVIDER`, default `openssl`) and whether TLS is used, while
+   mbedTLS adapters; the `[tls]` section of the startup INI selects the provider
+   (`provider`, default `openssl`) and whether TLS is used, while
    `TINYRPC_ENABLE_TLS=OFF` links neither library. `tls::make_transport_factory`
    wraps an accepted or dialled descriptor so the record layer sits below
    framing, write backlog and backpressure without any of them knowing. Server
