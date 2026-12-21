@@ -31,6 +31,7 @@ inline constexpr std::string_view PRIVATE_KEY = "private_key";
 inline constexpr std::string_view TRUSTED_CA = "trusted_ca";
 inline constexpr std::string_view REQUIRE_CLIENT_CERTIFICATE = "require_client_certificate";
 inline constexpr std::string_view VERIFY_PEER = "verify_peer";
+inline constexpr std::string_view VERIFY_HOSTNAME = "verify_hostname";
 inline constexpr std::string_view MIN_VERSION = "min_version";
 inline constexpr std::string_view ALPN = "alpn";
 inline constexpr std::string_view SERVER_NAME = "server_name";
@@ -39,7 +40,7 @@ inline constexpr std::string_view SERVER_NAME = "server_name";
 // `certificate_chn` would otherwise leave `certificate_chain` empty and quietly change what
 // the process does. No other section does this -- the INI dialect carries no schema -- but a
 // section that decides whether traffic is encrypted can afford to be the exception.
-inline constexpr std::array<std::string_view, 11> KNOWN_KEYS = {
+inline constexpr std::array<std::string_view, 12> KNOWN_KEYS = {
     ENABLED,
     PROVIDER,
     ROLE,
@@ -48,6 +49,7 @@ inline constexpr std::array<std::string_view, 11> KNOWN_KEYS = {
     TRUSTED_CA,
     REQUIRE_CLIENT_CERTIFICATE,
     VERIFY_PEER,
+    VERIFY_HOSTNAME,
     MIN_VERSION,
     ALPN,
     SERVER_NAME,
@@ -197,6 +199,13 @@ inline Expected<TlsSettings> parse_tls_settings(const config::IniDocument& docum
         }
         settings.options.verify_peer = verify.value();
     }
+    if (document.has_key(section, keys::VERIFY_HOSTNAME)) {
+        const auto verify = document.get_bool(section, keys::VERIFY_HOSTNAME);
+        if (!verify) {
+            return verify.error();
+        }
+        settings.options.verify_hostname = verify.value();
+    }
     if (document.has_key(section, keys::MIN_VERSION)) {
         const auto text = document.get(section, keys::MIN_VERSION);
         if (!text) {
@@ -251,6 +260,16 @@ inline Expected<TlsSettings> parse_tls_settings(const config::IniDocument& docum
     if (settings.options.role == Role::Client && settings.options.verify_peer &&
         settings.options.trusted_ca.empty()) {
         TINYRPC_LOG_ERROR("[tls] a verifying client has no trusted_ca");
+        return ErrorCode::CONFIG_KEY_NOT_FOUND;
+    }
+    // A client that checks the chain but not the name accepts any certificate a trusted CA
+    // ever signed, which is the mismatch the check exists for. Both ways out are named, so
+    // the operator chooses rather than inherits the weaker one.
+    if (settings.options.role == Role::Client && settings.options.verify_peer &&
+        settings.options.verify_hostname && settings.options.server_name.empty()) {
+        TINYRPC_LOG_ERROR(
+            "[tls] a verifying client has no server_name to check; set server_name, or set "
+            "verify_hostname = false to check the chain only");
         return ErrorCode::CONFIG_KEY_NOT_FOUND;
     }
     return settings;

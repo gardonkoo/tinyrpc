@@ -19,6 +19,17 @@ numbers themselves are written down once, in
   decision instead of in whatever environment the launcher happened to set.
 
 ### Added
+- A verifying TLS client now refuses to be built with no name to check (#150):
+  `verify_peer = true` with an empty `server_name` is `CONFIG_KEY_NOT_FOUND` at startup (and
+  `INVALID_ARGUMENT` for a context built directly), because checking the chain without
+  comparing the name accepts any certificate a trusted CA ever signed. `verify_hostname`
+  (default `true`) is the documented opt-out and keeps the chain check, which is what an IP
+  literal or a SAN-less certificate needs; `tls::describe()` marks such a process
+  `chain-only`. The comparison itself is now stated in `docs/security.md`: DNS names against
+  SAN dNSName, IP literals against iPAddress, and CN-only certificates no longer match. The
+  failure matrix — wrong host, expired certificate, untrusted CA, required-but-absent client
+  certificate, and client-certificate identity extraction — is pinned on both providers with
+  committed PEM material.
 - `tinyrpc_tls_alpn_rejections_total{side,protocol}` counts an ALPN refusal once per
   connection, plus one warning naming the protocol, wired through the new
   `Http2Server::set_metrics` and `ClientOptions::metrics`. `Transport::plaintext_ready()`

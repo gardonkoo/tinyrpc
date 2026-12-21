@@ -256,10 +256,19 @@ tree and what it does not cover — so neither half is mistaken for the other:
    framing, write backlog and backpressure without any of them knowing. Server
    and client both use it, `verify_peer` and `require_client_certificate` are
    available, and `Session::peer_identity()` reports the authenticated name.
-   What is still missing: a connection with no TLS context speaks plaintext;
-   nothing ties the certificate subject to the credential a call carries, so an
-   authenticated transport and an authenticated call are two independent facts;
-   and there is no rotation or reload of trust material while the process runs.
+   A client that verifies its peer also compares the name: the certificate is
+   checked against `server_name` — DNS names against the subjectAltName dNSName
+   entries, IP literals against iPAddress entries, and a certificate that carries
+   only a CN no longer matches anything. `verify_peer = true` with an empty
+   `server_name` is refused when the context is built, because a chain without a
+   name accepts any certificate a trusted CA ever signed; `verify_hostname = false`
+   is the documented way to keep the chain check and drop the name check (an IP
+   literal, or a certificate whose SAN cannot express the address), and the startup
+   log marks such a process `chain-only`. What is still missing: a connection with
+   no TLS context speaks plaintext; nothing ties the certificate subject to the
+   credential a call carries, so an authenticated transport and an authenticated
+   call are two independent facts; and there is no rotation or reload of trust
+   material while the process runs.
 2. **The admin endpoint authenticates a named identity; it never expires one.** A
    credential is an identity table: each entry carries a name, a role and a list of
    tokens, and the plain `auth_token` shortcut becomes one identity named `default`

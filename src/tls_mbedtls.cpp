@@ -126,9 +126,9 @@ public:
         mbedtls_ssl_set_bio(&ssl_, this, &MbedTlsSession::buffer_send, &MbedTlsSession::buffer_recv,
                             nullptr);
         if (options_->role == Role::Client && !options_->server_name.empty()) {
-            // Both SNI and the name the certificate is checked against come from this one
-            // call, which is why there is no separate "verify this name" option to get
-            // wrong.
+            // Both SNI and, by default, the name the certificate is checked against come from
+            // this one call. When only SNI is wanted the context installs a verification of its
+            // own, which is the one way to keep the virtual host and drop the comparison.
             if (mbedtls_ssl_set_hostname(&ssl_, options_->server_name.c_str()) != 0) {
                 failed_ = true;
             }
@@ -383,6 +383,31 @@ private:
     bool failed_ = false;
 };
 
+// What the default verification would have done minus the hostname comparison: the chain is
+// walked against the anchors the context installed and the name is never read. Installed on
+// the configuration rather than on a session, because mbedtls_ssl_set_verify() writes through
+// to the shared config and would turn the name check off for every session it builds.
+//
+// The flags are replaced, not extended: the engine records the name mismatch in the same
+// `flags` word it then hands over, so an additive callback would still fail the handshake --
+// the walk below has to be the whole verdict.
+int verify_chain_only(void* data, mbedtls_x509_crt* crt, int depth, std::uint32_t* flags) {
+    if (depth != 0) {
+        // Called once per certificate; the leaf's walk below covers the rest, so a second pass
+        // would only report the same fault twice.
+        *flags = 0;
+        return 0;
+    }
+    auto* anchors = static_cast<mbedtls_x509_crt*>(data);
+    std::uint32_t verdict = 0;
+    if (mbedtls_x509_crt_verify(crt, anchors, nullptr, nullptr, &verdict, nullptr, nullptr) != 0 &&
+        verdict == 0) {
+        verdict = MBEDTLS_X509_BADCERT_OTHER;
+    }
+    *flags = verdict;
+    return 0;
+}
+
 class MbedTlsContext final : public Context {
 public:
     explicit MbedTlsContext(Options options) : options_(std::move(options)) {
@@ -474,6 +499,11 @@ private:
                                                   : options_.verify_peer;
         mbedtls_ssl_conf_authmode(&config_, demands_peer_certificate ? MBEDTLS_SSL_VERIFY_REQUIRED
                                                                      : MBEDTLS_SSL_VERIFY_NONE);
+        if (options_.role == Role::Client && options_.verify_peer && !options_.verify_hostname) {
+            // The client was told to check the chain and not the name -- an IP literal, or a
+            // certificate whose SAN cannot express the address it is reached on.
+            mbedtls_ssl_conf_verify(&config_, &verify_chain_only, &trusted_ca_);
+        }
 
 #if defined(MBEDTLS_SSL_PROTO_TLS1_3)
         mbedtls_ssl_conf_min_tls_version(&config_, options_.min_version == Version::Tls13
@@ -531,6 +561,12 @@ Expected<std::shared_ptr<Context>> build_context(const Options& options) {
     if (options.role == Role::Client && options.verify_peer && options.trusted_ca.empty()) {
         return ErrorCode::INVALID_ARGUMENT;
     }
+    // Same verdict as the configuration path and the OpenSSL provider: a client that checks
+    // the chain without checking the name is the mismatch verification exists to catch.
+    if (options.role == Role::Client && options.verify_peer && options.verify_hostname &&
+        options.server_name.empty()) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
     if (options.require_client_certificate && options.trusted_ca.empty()) {
         return ErrorCode::INVALID_ARGUMENT;
     }
@@ -564,6 +600,8 @@ Options options_from(const tinyrpc_tls_config_v1& config) {
     options.min_version =
         config.min_version == TINYRPC_TLS_VERSION_13 ? Version::Tls13 : Version::Tls12;
     options.server_name = config.server_name != nullptr ? config.server_name : "";
+    // Absent means "compare": that is what every provider did before the field existed.
+    options.verify_hostname = config.verify_hostname != 0;
     if (config.handshake_timeout_ms != 0) {
         options.handshake_timeout_ms = config.handshake_timeout_ms;
     }

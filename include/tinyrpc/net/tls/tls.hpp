@@ -69,6 +69,12 @@ struct Options {
     std::string trusted_ca;
     bool require_client_certificate = false;
     bool verify_peer = true;
+    // Client side only: compare the certificate with `server_name`. On by default, because a
+    // chain check without a name accepts any certificate a trusted CA ever signed -- the
+    // exact mismatch verification exists to catch. Turning it off is the documented way to
+    // reach an IP literal or a certificate whose SAN cannot express the address, and it is
+    // a sentence in the configuration rather than an omission nobody noticed.
+    bool verify_hostname = true;
     Version min_version = Version::Tls12;
     // Preference order, most wanted first. Empty means no ALPN is offered.
     std::vector<std::string> alpn;

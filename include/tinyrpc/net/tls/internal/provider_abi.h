@@ -27,11 +27,12 @@ extern "C" {
 #endif
 
 /*
- * ABI version. The provider struct has not been released yet, so it carries a
- * single schema: version 1. The registry refuses any descriptor with a
- * different version rather than reading it through a different layout.
+ * ABI version. Version 2 appended `verify_hostname` to the configuration struct; the field
+ * sits past everything a version 1 provider reads, so such a provider still works and simply
+ * keeps comparing names. The registry refuses a descriptor newer than it understands rather
+ * than reading it through a different layout.
  */
-#define TINYRPC_TLS_ABI_VERSION 1u
+#define TINYRPC_TLS_ABI_VERSION 2u
 #define TINYRPC_TLS_ABI_VERSION_MIN 1u
 
 /* Roles and protocol floors as integers, so the ABI does not inherit an enum layout. */
@@ -70,6 +71,13 @@ typedef struct tinyrpc_tls_config_v1 {
     const char* const* alpn;
     const char* server_name;
     unsigned int handshake_timeout_ms;
+    /*
+     * Whether a verifying client also compares `server_name` against the certificate.
+     * Appended in ABI 2; a provider built against ABI 1 never reads it and keeps comparing
+     * names, which is the fail-closed direction — it would refuse a chain-only client rather
+     * than accept an unchecked one.
+     */
+    int verify_hostname;
 } tinyrpc_tls_config_v1;
 
 /*

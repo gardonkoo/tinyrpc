@@ -115,7 +115,11 @@ public:
         if (options->role == Role::Client) {
             if (!options->server_name.empty()) {
                 (void)SSL_set_tlsext_host_name(ssl_.get(), options->server_name.c_str());
-                if (SSL_set1_host(ssl_.get(), options->server_name.c_str()) != 1) {
+                // SNI and the name the certificate is compared with are separate decisions:
+                // a client told to check the chain only still has to say which virtual host
+                // it wants, and `SSL_set1_host` is the only one of the two that compares.
+                if (options->verify_hostname &&
+                    SSL_set1_host(ssl_.get(), options->server_name.c_str()) != 1) {
                     failed_ = true;
                     return;
                 }
@@ -519,6 +523,13 @@ Expected<std::shared_ptr<Context>> build_context(const Options& options) {
     if (options.role == Role::Client && options.verify_peer && options.trusted_ca.empty()) {
         return ErrorCode::INVALID_ARGUMENT;
     }
+    // The configuration path refuses this by name; a caller that builds Options directly
+    // reaches the same verdict here, because "verifies the chain, checks no name" is the
+    // shape of a client that accepts any certificate a trusted CA ever signed.
+    if (options.role == Role::Client && options.verify_peer && options.verify_hostname &&
+        options.server_name.empty()) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
     if (options.require_client_certificate && options.trusted_ca.empty()) {
         // Demanding a certificate without anchors cannot verify one, and accepting it
         // unverified would be the exact opposite of what the option says.
@@ -599,6 +610,8 @@ Options options_from(const tinyrpc_tls_config_v1& config) {
     options.min_version =
         config.min_version == TINYRPC_TLS_VERSION_13 ? Version::Tls13 : Version::Tls12;
     options.server_name = config.server_name != nullptr ? config.server_name : "";
+    // Absent means "compare": that is what every provider did before the field existed.
+    options.verify_hostname = config.verify_hostname != 0;
     if (config.handshake_timeout_ms != 0) {
         options.handshake_timeout_ms = config.handshake_timeout_ms;
     }
