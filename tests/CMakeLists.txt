@@ -105,6 +105,7 @@ add_executable(tinyrpc_tests
     http2_handler_pool_test.cpp
     http2_call_deadline_test.cpp
     tls_transport_test.cpp
+    http_tls_status_test.cpp
     option_bounds_test.cpp
     examples_config_test.cpp
     graceful_shutdown_test.cpp

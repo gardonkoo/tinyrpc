@@ -21,6 +21,7 @@
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
+#include "tinyrpc/net/internal/transport_status.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
@@ -298,11 +299,14 @@ private:
                 offset += static_cast<std::size_t>(sent);
                 continue;
             }
-            const int send_error = sent < 0 ? ::tinyrpc::net::internal::last_socket_error() : 0;
-            if (sent < 0 && socket_error_interrupted(send_error)) {
+            const IoStatus status =
+                sent == 0 ? IoStatus::WOULD_BLOCK
+                          : ::tinyrpc::net::internal::io_status_after(
+                                *transport_, ::tinyrpc::net::internal::last_socket_error());
+            if (status == IoStatus::INTERRUPTED) {
                 continue;
             }
-            if (sent == 0 || (sent < 0 && socket_error_would_block(send_error))) {
+            if (status == IoStatus::WOULD_BLOCK) {
                 if (!wait_ready(transport_->fd(), false, true, deadline)) {
                     return ErrorCode::CONNECTION_TIMEOUT;
                 }
@@ -370,12 +374,16 @@ private:
             if (received == 0) {
                 return ErrorCode::CONNECTION_CLOSED;
             }
-            const int read_error = ::tinyrpc::net::internal::last_socket_error();
-            if (socket_error_interrupted(read_error)) {
+            const IoStatus status = ::tinyrpc::net::internal::io_status_after(
+                *transport_, ::tinyrpc::net::internal::last_socket_error());
+            if (status == IoStatus::INTERRUPTED) {
                 continue;
             }
-            if (socket_error_would_block(read_error)) {
+            if (status == IoStatus::WOULD_BLOCK) {
                 break;
+            }
+            if (status == IoStatus::PEER_CLOSED) {
+                return ErrorCode::CONNECTION_CLOSED;
             }
             return ErrorCode::IO_ERROR;
         }
@@ -407,12 +415,19 @@ private:
 
     Expected<void> read_until(const std::function<bool()>& done, Clock::time_point deadline) {
         while (!done()) {
-            if (!wait_ready(transport_->fd(), true, false, deadline)) {
-                return ErrorCode::CONNECTION_TIMEOUT;
-            }
+            // The transport is drained before the socket is armed for a wait: a record layer
+            // answers from its own buffer first, and a stream it has already seen close says
+            // the connection is gone. Waiting first would let a descriptor that cannot report
+            // readiness turn that close into a timeout.
             const Expected<void> pumped = pump_frames(deadline);
             if (!pumped) {
                 return pumped.error();
+            }
+            if (done()) {
+                break;
+            }
+            if (!wait_ready(transport_->fd(), true, false, deadline)) {
+                return ErrorCode::CONNECTION_TIMEOUT;
             }
         }
         return make_ok();
