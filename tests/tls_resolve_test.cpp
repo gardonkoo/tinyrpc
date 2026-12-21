@@ -26,6 +26,7 @@ namespace {
 using tinyrpc::ErrorCode;
 using tinyrpc::test::CertificateFiles;
 using tinyrpc::tls::Assembly;
+using tinyrpc::tls::Custom;
 using tinyrpc::tls::Endpoint;
 using tinyrpc::tls::make_assembly;
 using tinyrpc::tls::resolve_tls;
@@ -53,7 +54,7 @@ TEST(TlsResolveTest, HandsBackNothingWhenTheConfigurationIsOff) {
     // Not an error: a process without a [tls] section is a deployment, not a fault. The caller
     // takes its plaintext path and every surface keeps working.
     const Assembly assembly;
-    const auto factory = resolve_tls(assembly, nullptr, Endpoint::accept());
+    const auto factory = resolve_tls(assembly, Custom{}, Endpoint::accept());
     ASSERT_TRUE(factory.has_value());
     EXPECT_EQ(factory.value(), nullptr);
 }
@@ -71,7 +72,8 @@ TEST(TlsResolveTest, InstallsTheContextASurfaceStillPassesDirectly) {
 
     // The bare-context seam, with no section configured: still served, one factory built here.
     const Assembly assembly;
-    const auto factory = resolve_tls(assembly, context.value(), Endpoint::accept());
+    const auto factory =
+        resolve_tls(assembly, Custom::from_context(context.value()), Endpoint::accept());
     ASSERT_TRUE(factory.has_value());
     EXPECT_NE(factory.value(), nullptr);
 }
@@ -92,7 +94,7 @@ TEST(TlsResolveTest, RefusesToPickBetweenASectionAndAContext) {
 
     // Both sources: refused rather than resolved, because "prefer the section" is the silent
     // override that made a configured listener serve plaintext.
-    const auto factory = resolve_tls(assembly.value(), context.value(), Endpoint::accept());
+    const auto factory = resolve_tls(assembly.value(), Custom::from_context(context.value()), Endpoint::accept());
     ASSERT_FALSE(factory.has_value());
     EXPECT_EQ(factory.error(), ErrorCode::INVALID_ARGUMENT);
 }
@@ -108,14 +110,14 @@ TEST(TlsResolveTest, RefusesAConfigurationOnTheWrongSide) {
     // A server configuration wired into a dial.
     auto server = make_assembly(tinyrpc::test::server_settings(provider, files));
     ASSERT_TRUE(server.has_value()) << tinyrpc::to_string(server.error());
-    const auto dialed_with_server = resolve_tls(server.value(), nullptr, Endpoint::connect("x.invalid"));
+    const auto dialed_with_server = resolve_tls(server.value(), Custom{}, Endpoint::connect("x.invalid"));
     ASSERT_FALSE(dialed_with_server.has_value());
     EXPECT_EQ(dialed_with_server.error(), ErrorCode::INVALID_ARGUMENT);
 
     // A client configuration wired into an accept.
     auto client = make_assembly(unnamed_client(provider));
     ASSERT_TRUE(client.has_value()) << tinyrpc::to_string(client.error());
-    const auto accepted_with_client = resolve_tls(client.value(), nullptr, Endpoint::accept());
+    const auto accepted_with_client = resolve_tls(client.value(), Custom{}, Endpoint::accept());
     ASSERT_FALSE(accepted_with_client.has_value());
     EXPECT_EQ(accepted_with_client.error(), ErrorCode::INVALID_ARGUMENT);
 }
@@ -134,11 +136,11 @@ TEST(TlsResolveTest, ValidatesTheDialedNameAgainstTheOneTheEngineWasBuiltFor) {
 
     // The name is baked into the context at creation, so dialing another peer through this
     // assembly could only ever send the wrong SNI and verify against the wrong host.
-    const auto elsewhere = resolve_tls(assembly.value(), nullptr, Endpoint::connect("other.example"));
+    const auto elsewhere = resolve_tls(assembly.value(), Custom{}, Endpoint::connect("other.example"));
     ASSERT_FALSE(elsewhere.has_value());
     EXPECT_EQ(elsewhere.error(), ErrorCode::INVALID_ARGUMENT);
 
-    const auto matching = resolve_tls(assembly.value(), nullptr, Endpoint::connect("peer.example"));
+    const auto matching = resolve_tls(assembly.value(), Custom{}, Endpoint::connect("peer.example"));
     ASSERT_TRUE(matching.has_value());
     EXPECT_NE(matching.value(), nullptr);
 }
@@ -152,7 +154,7 @@ TEST(TlsResolveTest, DialsAnyNameWhenTheConfigurationBoundNone) {
     ASSERT_TRUE(assembly.has_value()) << tinyrpc::to_string(assembly.error());
 
     // Nothing was promised at creation, so there is nothing to contradict.
-    const auto factory = resolve_tls(assembly.value(), nullptr, Endpoint::connect("anywhere.example"));
+    const auto factory = resolve_tls(assembly.value(), Custom{}, Endpoint::connect("anywhere.example"));
     ASSERT_TRUE(factory.has_value());
     EXPECT_NE(factory.value(), nullptr);
 }

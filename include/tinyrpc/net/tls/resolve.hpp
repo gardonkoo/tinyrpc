@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -42,49 +43,82 @@ private:
     std::string_view host_;
 };
 
+// A record layer a surface was handed directly, if it still accepts one.
+//
+// Two shapes exist because two generations of the API do: `admin_server` and the clients took a
+// `Context`, every server took a ready `transport_factory`. Naming both here is what lets one
+// function decide which source governs instead of each surface deciding for itself -- and it is
+// what keeps `make_transport_factory` at one call site per side rather than one per surface.
+//
+// A `Custom` is built where the surface is *wired*, not per connection: a server wraps its
+// `transport_factory` once in `prepare()`, so an accept path still costs one reference copy.
+class Custom {
+public:
+    // Nothing handed over: the assembly alone decides.
+    Custom() noexcept = default;
+
+    // A context the caller built. Wrapped here rather than at the call site so the wrapping has
+    // exactly one home; a null context is "nothing handed over" rather than a factory that would
+    // dereference it on the first connection.
+    static Custom from_context(std::shared_ptr<Context> context) {
+        Custom custom;
+        if (context != nullptr) {
+            custom.factory_ = std::make_shared<const Factory>(make_transport_factory(std::move(context)));
+        }
+        return custom;
+    }
+
+    // A factory already built by the caller -- a server's `transport_factory`.
+    static Custom from_factory(std::shared_ptr<const Factory> factory) {
+        Custom custom;
+        custom.factory_ = std::move(factory);
+        return custom;
+    }
+
+    bool given() const noexcept { return factory_ != nullptr; }
+
+    const std::shared_ptr<const Factory>& factory() const noexcept { return factory_; }
+
+private:
+    std::shared_ptr<const Factory> factory_;
+};
+
 // The one place a configuration becomes something a connection can actually use.
 //
 // Every surface asks this, and asks it the same way: here is the assembly I was configured with,
-// here is the context I still accept directly, here is which end I am. Before this entry point each
-// of the eight answered a different question -- three ignored `enabled` entirely, two took a bare
-// `Context`, none could be reloaded -- and that divergence is what let `[tls] enabled = true` mean
-// plaintext on a live server.
+// here is the record layer I was handed directly, here is which end I am. Before this entry point
+// each of the eight answered a different question -- three ignored `enabled` entirely, two took a
+// bare `Context`, none could be reloaded -- and that divergence is what let `[tls] enabled = true`
+// mean plaintext on a live server.
 //
-// `custom` is a *wiring-time* seam and is meant to be empty on a per-connection call. It exists
-// because two surfaces still accept a raw `shared_ptr<Context>` in their constructors; both sources
-// at once is refused rather than silently preferring one, because that combination is precisely
-// how the bare-context path came to override the section.
+// `custom` is a *wiring-time* seam. Handing it together with a configured section is refused
+// rather than resolved, because "prefer the section" is the silent override this function exists
+// to kill. That also keeps the two consistent: an assembly that is off has nothing to reload into,
+// so a caller-built record layer can never be stale.
 //
 // Returns the factory to install, or null for "plaintext, take the ordinary path". Returning a
 // value instead of filling in an options block is what keeps a reload reachable: the caller asks
 // per connection, so the next connection sees the newest snapshot.
 //
-// The three refusals come before a provider is asked for anything, and each names what the operator
-// has to change. They are errors rather than handshake failures because both of them are
+// The three refusals come before a provider is asked for anything, and each names what the
+// operator has to change. They are errors rather than handshake failures because all three are
 // configuration bugs that a first connection would otherwise surface as an unexplained alert.
-inline Expected<std::shared_ptr<const Factory>> resolve_tls(const Assembly& assembly,
-                                                            const std::shared_ptr<Context>& custom,
+inline Expected<std::shared_ptr<const Factory>> resolve_tls(const Assembly& assembly, Custom custom,
                                                             Endpoint endpoint) {
     const std::shared_ptr<const Snapshot> snapshot = assembly.snapshot();
     const bool configured = snapshot->context != nullptr;
 
-    if (configured && custom != nullptr) {
+    if (configured && custom.given()) {
         const std::string shown = describe(snapshot->settings);
         TINYRPC_LOG_ERROR(
-            "[tls] both a [tls] section (%s) and a context passed directly: refusing to guess "
+            "[tls] both a [tls] section (%s) and a record layer passed directly: refusing to guess "
             "which governs this connection; drop one",
             shown.c_str());
         return ErrorCode::INVALID_ARGUMENT;
     }
 
     if (!configured) {
-        if (custom == nullptr) {
-            return std::shared_ptr<const Factory>{};  // plaintext, and that is not an error
-        }
-        // The legacy seam, resolved where a caller still uses it: one factory per surface, built
-        // once at wiring time. It cannot be reloaded, which is consistent -- an assembly that is
-        // off has nothing to reload into (see `Assembly::reload`).
-        return std::make_shared<const Factory>(make_transport_factory(custom));
+        return custom.factory();  // null when nothing was handed over: plaintext, not an error
     }
 
     const Options& options = snapshot->settings.options;
