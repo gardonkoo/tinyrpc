@@ -128,6 +128,13 @@ protected:
         admin_->stop();
     }
 
+    std::string get(std::string_view target) const {
+        std::string request = "GET ";
+        request += target;
+        request += " HTTP/1.0\r\nAuthorization: Bearer s3cret\r\n\r\n";
+        return http_exchange(admin_->port(), request);
+    }
+
     std::string post(std::string_view target,
                      std::string_view authorization = "Bearer s3cret") const {
         std::string request = "POST ";
@@ -176,6 +183,16 @@ TEST_F(AdminTlsReloadTest, AnswersWhetherTheFilesStillLoad) {
     const std::string restored = post("/admin/tls/reload");
     EXPECT_NE(restored.find("200 OK"), std::string::npos) << restored;
     EXPECT_NE(restored.find("\"reloaded\":true"), std::string::npos) << restored;
+
+    // The scrape tells the same story the handler did: two successes and one failure, all three
+    // labelled as having come from the route rather than from a timer.
+    const std::string metrics = get("/metrics");
+    EXPECT_NE(metrics.find("tinyrpc_tls_reload_total{result=\"ok\",trigger=\"admin\"} 2"),
+              std::string::npos)
+        << metrics;
+    EXPECT_NE(metrics.find("tinyrpc_tls_reload_total{result=\"failed\",trigger=\"admin\"} 1"),
+              std::string::npos)
+        << metrics;
 }
 
 // A plaintext plane has nothing to re-read, and answering "reloaded" would claim a file this
@@ -199,6 +216,14 @@ TEST(AdminTlsReloadPlaintextTest, SaysSoWhenThePlaneHasNoMaterial) {
     ASSERT_NE(response.find("200 OK"), std::string::npos) << response;
     EXPECT_NE(response.find("\"reloaded\":false"), std::string::npos) << response;
     EXPECT_NE(response.find("\"tls\":false"), std::string::npos) << response;
+
+    // Counted as an ask that had nothing to do, not as a failure: a plaintext plane answering
+    // "off" is the truth, and a failure counter that moves here would page someone for nothing.
+    const std::string metrics = http_exchange(
+        plain.port(), "GET /metrics HTTP/1.0\r\nAuthorization: Bearer s3cret\r\n\r\n");
+    EXPECT_NE(metrics.find("tinyrpc_tls_reload_total{result=\"off\",trigger=\"admin\"} 1"),
+              std::string::npos)
+        << metrics;
 
     reactor.stop();
     loop.join();

@@ -14,6 +14,7 @@
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/tls/assembly.hpp"
 #include "tinyrpc/net/tls/handle.hpp"
 
@@ -38,6 +39,24 @@ inline std::string_view to_string(ReloadOutcome outcome) noexcept {
             return "failed";
     }
     return "failed";
+}
+
+// The one counter every reload publishes, whatever asked for it.
+//
+// It lives here, next to the outcome it counts, so the timer, the admin route and an
+// application that wires its own observer all land on the same series. Two spellings of "how
+// many reloads failed" is how a dashboard ends up disagreeing with itself.
+//
+// `trigger` names the asker -- "timer" for the interval, "admin" for the route -- and `result`
+// what came of it: "ok", "failed", or "off" for a target that carries no material to read. The
+// three results are kept apart because the reactions differ: a failing reload is a bad file an
+// operator must fix, an "off" one is a request that had nothing to do and is worth knowing about
+// only as a sign that something is calling the route on a plaintext plane.
+inline void note_reload(metrics::Registry& registry, std::string_view trigger,
+                        std::string_view result) {
+    (void)registry.add_counter(
+        "tinyrpc_tls_reload_total", "TLS material reloads, by who asked and what came of it",
+        {{"trigger", std::string(trigger)}, {"result", std::string(result)}}, 1);
 }
 
 // Re-reads the material files on a timer.

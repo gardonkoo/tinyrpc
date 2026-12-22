@@ -33,6 +33,7 @@
 #include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/tls/handle.hpp"
+#include "tinyrpc/net/tls/reloader.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/version.hpp"
@@ -1167,11 +1168,18 @@ private:
 
         if (!has_material) {
             // Nothing was re-read, and saying otherwise would claim a file was opened that this
-            // process has no reason to open. A plaintext plane answers plainly.
+            // process has no reason to open. A plaintext plane answers plainly, and the counter
+            // records the ask as "off" rather than leaving it looking like a failure.
+            tls::note_reload(registry_, "admin", "off");
             response.body =
                 "{\"reloaded\":false,\"tls\":false,\"provider\":\"" + json_escape(provider) + "\"}";
             return response;
         }
+        // One counter for both paths, labelled by who asked: a dashboard that has to guess which
+        // endpoint produced a reload is a dashboard that will one day blame the wrong one.
+        tls::note_reload(registry_, "admin",
+                         to_string(outcome == ErrorCode::OK ? tls::ReloadOutcome::Ok
+                                                            : tls::ReloadOutcome::Failed));
         if (outcome != ErrorCode::OK) {
             response.status = codes::INTERNAL_SERVER_ERROR;
             response.body = "{\"reloaded\":false,\"tls\":true,\"error\":\"" +

@@ -19,6 +19,7 @@
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/tls/assembly.hpp"
 #include "tinyrpc/net/tls/handle.hpp"
 #include "tinyrpc/net/tls/registry.hpp"
@@ -200,6 +201,37 @@ TEST(TlsReloaderTest, RefusesANonPositiveInterval) {
 
 // An explicit reload is on the same counter as the timer: a process that rotated by hand and a
 // process that rotated on schedule should report the same number to the same question.
+TEST(TlsReloaderTest, PublishesItsTicksThroughTheCounterBothPathsShare) {
+    const std::string_view provider = first_provider();
+    if (provider.empty()) {
+        GTEST_SKIP() << "this build carries no TLS provider";
+    }
+    CertificateFiles files;
+    ASSERT_TRUE(files.ok());
+    auto assembly = make_assembly(tinyrpc::test::server_settings(provider, files));
+    ASSERT_TRUE(assembly.has_value()) << tinyrpc::to_string(assembly.error());
+
+    tinyrpc::metrics::Registry registry;
+    Recorder recorder;
+    // The wiring the documentation recommends: the observer is where an application turns ticks
+    // into a series, so the timer needs no registry of its own and a client process with no
+    // registry pays nothing for a timer process having one.
+    Reloader reloader(*assembly, std::chrono::milliseconds(5),
+                      [&recorder, &registry](ReloadOutcome outcome, std::string_view) {
+                          tinyrpc::tls::note_reload(registry, "timer", to_string(outcome));
+                          recorder.record(outcome);
+                      });
+    ASSERT_TRUE(reloader.start().has_value());
+    ASSERT_TRUE(recorder.wait_for(1, std::chrono::seconds(10))) << "the timer never fired";
+    reloader.stop();
+
+    const std::string text = registry.render();
+    EXPECT_NE(text.find("tinyrpc_tls_reload_total{result=\"ok\",trigger=\"timer\"}"),
+              std::string::npos)
+        << text;
+    EXPECT_EQ(text.find("trigger=\"admin\""), std::string::npos) << text;
+}
+
 TEST(TlsReloaderTest, CountsAnExplicitReloadLikeATick) {
     TlsSettings disabled;
     auto assembly = make_assembly(disabled);
