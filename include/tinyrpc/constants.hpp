@@ -194,6 +194,12 @@ inline constexpr std::size_t RPC_TLS_MAX_PEER_IDENTITY = 256;
 // magnitude; a longer one is truncated, because the value is read to choose a protocol and
 // compared against a list this layer wrote in the first place.
 inline constexpr std::size_t RPC_TLS_MAX_PROTOCOL_NAME = 64;
+// Bounds on `[tls] reload_interval`, the periodic re-read of the material files. A second is
+// the shortest interval that is not a busy loop, and a day is the longest that still counts as
+// "periodic" -- a certificate that rotates less often than that has a restart in its future
+// anyway, and an interval nobody would set is a value that only appears in a typo.
+inline constexpr std::uint32_t RPC_TLS_RELOAD_INTERVAL_MIN_SECONDS = 1;
+inline constexpr std::uint32_t RPC_TLS_RELOAD_INTERVAL_MAX_SECONDS = 86'400;
 
 // ---------------------------------------------------------------------------
 // Server side limits

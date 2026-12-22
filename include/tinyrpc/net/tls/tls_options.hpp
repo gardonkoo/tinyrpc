@@ -1,6 +1,7 @@
 #ifndef TINYRPC_NET_TLS_TLS_OPTIONS_HPP
 #define TINYRPC_NET_TLS_TLS_OPTIONS_HPP
 
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,11 @@ namespace tinyrpc::tls {
 struct TlsSettings {
     bool enabled = false;
     std::string provider = "openssl";
+    // How often a running process re-reads the chain, the key and the trust anchors. Zero, the
+    // default, means "never": rotation stays a deliberate act -- an admin call or a restart --
+    // until a deployment asks for the timer. It sits here rather than in `Options` because it is
+    // a policy about the material, not a parameter of the engine.
+    std::chrono::seconds reload_interval{0};
     Options options;
 };
 

@@ -61,6 +61,7 @@ public tinyrpc/net/tls/assembly.hpp
 public tinyrpc/net/tls/config.hpp
 public tinyrpc/net/tls/handle.hpp
 public tinyrpc/net/tls/registry.hpp
+public tinyrpc/net/tls/reloader.hpp
 public tinyrpc/net/tls/resolve.hpp
 public tinyrpc/net/tls/tls.hpp
 public tinyrpc/net/tls/tls_options.hpp
