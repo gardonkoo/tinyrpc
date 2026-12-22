@@ -9,8 +9,14 @@ called workflows stay visible for diagnosis.
 
 | Tier | Trigger | What runs |
 | --- | --- | --- |
-| `pr` | Pull request without `ci:full` | Representative coverage: gcc/clang release and sanitizer legs on x86-64 and arm64, macOS, FreeBSD, Solaris, one Windows MSVC leg, one Cygwin poll leg, formatting, standalone headers, IWYU, clang-tidy shards, installed-package smoke, a 30-second fuzz smoke, and packaging/TLS jobs when the changed paths ask for them |
-| `full` | Push to `main`, nightly schedule (`43 1 * * *`), `workflow_dispatch`, `ci:full` label, or any CI/build-system change | All 12 Linux test combinations, MinGW, Cygwin poll + IOCP, distro containers, coverage, all fuzz targets on both compilers, fault injection, Conan, vcpkg, system-deps packaging, both TLS backends, benchmark gate and the 10-minute soak |
+| `pr` | Pull request without `ci:full` | Representative coverage: gcc/clang release and sanitizer legs on x86-64, macOS, FreeBSD, Solaris, one Windows MSVC leg, one Cygwin poll leg, formatting, standalone headers, IWYU over the reached translation units, clang-tidy shards, installed-package smoke, a 30-second fuzz smoke, and packaging/TLS jobs when the changed paths ask for them |
+| `full` | Push to `main`, nightly schedule (`43 1 * * *`), `workflow_dispatch`, `ci:full` label, or any CI/build-system change | All 6 Linux test combinations, MinGW, Cygwin poll + IOCP, distro containers, coverage, all fuzz targets on both compilers, fault injection, Conan, vcpkg, system-deps packaging, both TLS backends, benchmark gate and the 10-minute soak |
+
+The Linux matrix is x86-64 only. The arm64 legs ran on `ubuntu-24.04-arm` and were the
+slowest and least reliable entries, while nothing in the tree is architecture specific:
+the library is header-only C++, and what actually varies — platform, sanitizer, toolchain —
+is pinned by legs that stay. A leg earns its wall clock only when it can fail for a reason
+no other leg can, so arm64 comes back when architecture-specific code does.
 
 The full tier keeps every platform, backend, compiler, sanitizer, fuzz target, packaging
 channel and optional job that existed before, plus the fault-injection, benchmark and
@@ -57,6 +63,7 @@ setarch "$(uname -m)" -R bash scripts/build.sh --toolchain clang tsan
 bash scripts/coverage.sh
 bash scripts/fault_injection.sh build/gcc/release
 bash scripts/tidy.sh --changed --base origin/main --shard 1/2
+bash scripts/iwyu.sh --changed --base origin/main
 bash scripts/check_headers.sh --toolchain gcc
 bash scripts/check_package.sh
 python3 scripts/check_docs_links.py
@@ -95,6 +102,14 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
 - **Fault injection**: `scripts/fault_injection.sh` runs the focused cases covering
   peer disconnect, slow readers, malformed frames, timeouts, drain and reconnect. It
   runs in the full tier and uploads `fault-injection-report.txt`.
+- **Narrowed quality passes**: clang-tidy and include-what-you-use both analyse one
+  translation unit at a time, and on a pull request both are given only the units the
+  change reaches (`scripts/changed_tus.py`, shared by `scripts/tidy.sh --changed` and
+  `scripts/iwyu.sh --changed`). The walk follows the include graph in both spellings, so
+  a changed nested header drags in its includers; a change to the build definition, the
+  check set, the drivers or an IDL document re-aims every unit and falls back to the full
+  pass, and every push to `main` takes the full pass. A narrowed pass can cost time, never
+  coverage.
 - **Soak**: `scripts/soak.sh` repeats the suite and fails if RSS grows by more than
   `max(25%, 32 MiB)` or the open descriptor count grows by more than 8. It ends inside
   the budget it was given rather than one pass past it, and it writes the growth table

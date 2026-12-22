@@ -60,22 +60,34 @@ public:
 
     // Rejects new tasks, drains the queue, and waits for every worker to exit.
     void stop() {
-        if (!running_.exchange(false, std::memory_order_acq_rel)) {
+        if (!begin_stop()) {
             return;
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
-            cv_.notify_all();
         }
         std::unique_lock<std::mutex> lock(mutex_);
         idle_cv_.wait(lock, [this] { return workers_ == 0; });
         stopping_ = false;
-        TINYRPC_LOG_INFO(
-            "thread pool stopped: completed=%llu rejected=%llu failed=%llu",
-            static_cast<unsigned long long>(completed_.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(rejected_.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(failed_.load(std::memory_order_relaxed)));
+        log_stopped();
+    }
+
+    // The same contract as stop(), except that the wait for the workers is bounded: it
+    // returns true when every worker came back, and false when some are still inside a
+    // task after `timeout`. A pool that reports false must not be destroyed -- the threads
+    // are detached and still hold `this` -- and it must not be used for new work either,
+    // because `running_` is already false. The caller's remaining option is to keep it
+    // alive, which is what a shutdown does for the pool it could not join.
+    [[nodiscard]] bool stop_for(std::chrono::milliseconds timeout) {
+        if (!begin_stop()) {
+            return true;
+        }
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!idle_cv_.wait_for(lock, timeout, [this] { return workers_ == 0; })) {
+            TINYRPC_LOG_WARN("thread pool still holds %zu worker(s) %lld ms after stop", workers_,
+                             static_cast<long long>(timeout.count()));
+            return false;
+        }
+        stopping_ = false;
+        log_stopped();
+        return true;
     }
 
     bool running() const noexcept { return running_.load(std::memory_order_acquire); }
@@ -133,6 +145,28 @@ public:
     const Options& options() const noexcept { return options_; }
 
 private:
+    // Tells the workers to leave once the queue is empty. Returns false when the pool was
+    // already stopped, which is what makes stop() and stop_for() idempotent pairs.
+    bool begin_stop() {
+        if (!running_.exchange(false, std::memory_order_acq_rel)) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+            cv_.notify_all();
+        }
+        return true;
+    }
+
+    void log_stopped() const {
+        TINYRPC_LOG_INFO(
+            "thread pool stopped: completed=%llu rejected=%llu failed=%llu",
+            static_cast<unsigned long long>(completed_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(rejected_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(failed_.load(std::memory_order_relaxed)));
+    }
+
     static Options normalize(Options options) {
         if (options.min_workers == 0) {
             options.min_workers = 1;

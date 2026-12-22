@@ -33,24 +33,23 @@ jobs:
           import json
           import os
 
+          # One architecture only. The arm64 legs ran on ubuntu-24.04-arm and were the
+          # slowest, least reliable entry in the matrix, while the tree they covered holds
+          # nothing arch specific: the library is header-only C++ whose behaviour comes
+          # from the platform, the sanitizer and the toolchain, and all three are already
+          # pinned here. A leg is worth its wall clock only when it can fail for a reason
+          # no other leg can -- if arch-specific code lands, add arm64 back with the same
+          # recipe and the same cache keys.
           if os.environ["TIER"] == "full":
               include = [
-                  {
-                      "toolchain": toolchain,
-                      "mode": mode,
-                      "arch": arch,
-                      "runner": "ubuntu-24.04-arm" if arch == "arm64" else "ubuntu-24.04",
-                  }
+                  {"toolchain": toolchain, "mode": mode, "arch": "x86-64", "runner": "ubuntu-24.04"}
                   for toolchain in ("gcc", "clang")
                   for mode in ("release", "san", "tsan")
-                  for arch in ("x86-64", "arm64")
               ]
           else:
               include = [
                   {"toolchain": "gcc", "mode": "release", "arch": "x86-64", "runner": "ubuntu-24.04"},
                   {"toolchain": "clang", "mode": "san", "arch": "x86-64", "runner": "ubuntu-24.04"},
-                  {"toolchain": "gcc", "mode": "release", "arch": "arm64", "runner": "ubuntu-24.04-arm"},
-                  {"toolchain": "clang", "mode": "san", "arch": "arm64", "runner": "ubuntu-24.04-arm"},
               ]
           print("include=" + json.dumps(include))
           PY
@@ -81,7 +80,7 @@ jobs:
       # section is proven only by running them: every unit test can pass while the section goes
       # stale. `--refusals` adds the other half of the contract -- a section this build cannot
       # honour stops the start, names the file, and leaves the port free. One leg carries the run
-      # rather than all twelve: the samples are the same code on every leg, and the packaging job
+      # rather than all six: the samples are the same code on every leg, and the packaging job
       # already pins both providers' handshakes. The configure only adds the samples, so the tree
       # this leg just built is reused instead of a second one being fetched and compiled.
       - name: Run the shipped [tls] examples

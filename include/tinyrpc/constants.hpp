@@ -386,6 +386,12 @@ inline constexpr std::size_t THREAD_POOL_MIN_WORKER_COUNT = 2;
 inline constexpr std::size_t THREAD_POOL_MAX_WORKER_COUNT = 64;
 inline constexpr std::size_t THREAD_POOL_MAX_PENDING_TASK_COUNT = 65536;
 inline constexpr std::uint32_t THREAD_POOL_IDLE_TIMEOUT_MS = 60000;
+// How long a shutdown waits for the workers of one pool to come back before it gives up
+// on them. A worker that is inside a task is not interruptible, and the one task that can
+// stay inside forever is a stream handler parked on a peer that owes it nothing -- so the
+// wait is bounded and the pool is leaked instead of joined, which keeps stop() from
+// turning one lost frame into a shutdown that never returns.
+inline constexpr std::uint32_t THREAD_POOL_STOP_GRACE_MS = 5000;
 
 // ---------------------------------------------------------------------------
 // Configuration input limits
@@ -506,6 +512,12 @@ inline constexpr std::uint32_t HTTP2_KEEPALIVE_PROBE_TIMEOUT_MS = 10000;
 // digits, which in hours is far past any call a deployment means to serve, and the cap is what
 // keeps the deadline arithmetic on the request path bounded.
 inline constexpr std::uint32_t HTTP2_CALL_DEADLINE_MAX_MS = 86400000;
+// How long a connection that has failed may keep the socket open waiting for the kernel to take
+// the frames already queued -- the GOAWAY that says why, and the acknowledgements queued before it.
+// A peer that has stopped reading is the case this bounds: the ending is worth a moment, not a
+// connection's lifetime, and one second is longer than a blocking write of a frame takes on every
+// path this library runs on.
+inline constexpr std::uint32_t HTTP2_GOAWAY_FLUSH_GRACE_MS = 1000;
 
 // ---------------------------------------------------------------------------
 // Runtime component limits
