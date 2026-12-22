@@ -432,6 +432,9 @@ inline constexpr std::size_t HTTP_MAX_CHUNK_EXTENSION_BYTES = 256;
 // peer cannot buy unbounded work with one long line or with a million short ones.
 inline constexpr std::size_t HTTP_MAX_TRAILER_BYTES = 4U * 1024U;
 inline constexpr std::size_t HTTP_MAX_TRAILER_COUNT = 32;
+// How many interim answers (`100`, `103`) a client reads past before it calls the peer
+// non-terminating. The final answer is the only answer; this bounds the waiting, not the work.
+inline constexpr std::size_t HTTP_MAX_INTERIM_RESPONSES = 8;
 
 // ---------------------------------------------------------------------------
 // HTTP/2 and gRPC interop limits
