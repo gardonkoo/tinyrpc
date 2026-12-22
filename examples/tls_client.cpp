@@ -23,6 +23,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_client.hpp"
+#include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/tls/assembly.hpp"
 
 namespace {
@@ -68,6 +69,7 @@ int main(int argc, char** argv) {
     const auto started = std::chrono::steady_clock::now();
     const auto response = client.get("/");
     if (!response) {
+        tinyrpc::log::logger().flush();
         const std::string_view why = tinyrpc::to_string(response.error());
         std::fprintf(stderr, "%s: GET http://%s:%u/ failed: %.*s\n", path.c_str(),
                      target.host.c_str(), static_cast<unsigned>(target.port),
@@ -90,5 +92,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    // The record layer logs what it negotiated; a caller reading this program's output wants
+    // that line with it, and the queue is still draining when main returns.
+    tinyrpc::log::logger().flush();
     return answer.status >= 200 && answer.status < 300 ? 0 : 1;
 }

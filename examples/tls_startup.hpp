@@ -17,6 +17,7 @@
 #include "tinyrpc/config/ini.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/tls/assembly.hpp"
 #include "tinyrpc/net/tls/config.hpp"
 
@@ -49,7 +50,11 @@ inline Expected<Startup> load_startup(const std::string& path) {
     auto assembly = tls::make_assembly(document.value(), tls::keys::SECTION);
     if (!assembly) {
         // The library already logged the key it refused; this line adds the file. Both reach
-        // the same stderr, so an operator reading either one gets the pair.
+        // the same stderr, so an operator reading either one gets the pair -- but only if the
+        // first one is out of the asynchronous queue before this process leaves, and the
+        // process-wide logger is deliberately never destroyed. Without this flush the code
+        // below can be the only line left, which is a refusal with its reason missing.
+        log::logger().flush();
         const std::string_view reason = to_string(assembly.error());
         std::fprintf(stderr, "%s: section [%.*s] refused: %.*s\n", path.c_str(),
                      static_cast<int>(tls::keys::SECTION.size()), tls::keys::SECTION.data(),

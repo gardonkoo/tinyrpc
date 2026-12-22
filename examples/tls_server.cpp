@@ -22,6 +22,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
+#include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/tls/assembly.hpp"
 
@@ -130,6 +131,8 @@ int main(int argc, char** argv) {
 
     const tinyrpc::Expected<void> started = server.start(endpoint.host, endpoint.port);
     if (!started) {
+        // Same reasoning as the [tls] refusal: the library's own sentence is queued.
+        tinyrpc::log::logger().flush();
         const std::string_view why = tinyrpc::to_string(started.error());
         std::fprintf(stderr, "%s: cannot listen on %s:%u: %.*s\n", path.c_str(),
                      endpoint.host.c_str(), static_cast<unsigned>(endpoint.port),
@@ -162,5 +165,9 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stdout, "served %llu request(s), done\n",
                  static_cast<unsigned long long>(server.request_count()));
+    // What this program logged while serving is part of its output; the queue is still draining
+    // when main returns, so it is emptied here rather than left to a shutdown that does not
+    // touch the logger.
+    tinyrpc::log::logger().flush();
     return 0;
 }
