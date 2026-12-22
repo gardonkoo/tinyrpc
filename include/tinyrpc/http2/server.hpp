@@ -376,6 +376,14 @@ public:
 
     bool draining() const noexcept { return draining_.load(std::memory_order_acquire); }
 
+    // Called on the reactor thread as the drain begins, before the listener is unregistered, so a
+    // health table can say NOT_SERVING while the connection that a load balancer is still using
+    // is open. The order matters: flipping the answer first is what gives the balancer somewhere
+    // else to send the next request, and announcing GOAWAY first would have it retry here.
+    void add_drain_observer(std::function<void()> observer) {
+        drain_observers_.push_back(std::move(observer));
+    }
+
     // Streams accepted but not finished: a call whose body is still arriving, or whose reply
     // flow control has not let out yet. What drain() waits for.
     // Where a refused connection is counted. Set it before the listener starts; the pointer is
@@ -614,6 +622,9 @@ private:
     // has nothing to wait for, so a peer that is only holding the socket open is told and left
     // to close it; the descriptor itself goes with stop().
     void begin_draining() {
+        for (auto& observer : drain_observers_) {
+            observer();
+        }
         if (acceptor_ != nullptr) {
             (void)driver_holder_.get().remove(acceptor_->fd());
             acceptor_.reset();
@@ -2388,6 +2399,7 @@ private:
     // Kept as a vector, not a map: there are a handful, and the longest match has to be found
     // by comparison rather than by key lookup anyway.
     std::vector<std::pair<std::string, Handler>> prefix_routes_;
+    std::vector<std::function<void()>> drain_observers_;
     Options options_;
     // Built once in prepare() from `options_.transport_factory`, so the accept path copies a
     // reference instead of allocating a `std::function` per handshake.

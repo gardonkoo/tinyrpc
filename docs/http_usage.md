@@ -689,8 +689,11 @@ deliberately does not do, each of which would be its own piece of work:
   need the handler signature to be a stream, not a call.
 - gRPC-Web and the plain GET probe a `grpcurl -plaintext` sends, which is a
   different framing in front of the same handlers.
-- Reflection. A `grpcurl` that is asked for a method list needs the descriptor
-  set; the IDL compiler has the information, the wiring is not there yet.
+
+Health checking is not on that list: `grpc.health.v1.Health/Check` is a unary
+call, so it is served (see [Well-known services](#well-known-services)). What is
+not served is streaming, and the three stream-shaped methods of the well-known
+services answer `UNIMPLEMENTED` with a reason rather than going unanswered.
 
 ### Compressed messages
 
@@ -843,6 +846,59 @@ there is no streaming -- both are the server side's gaps as well, and a client
 that pretended otherwise would only move them. A reply larger than
 `ClientOptions::max_message_size` fails the call with `LIMIT_EXCEEDED` instead of
 growing the buffer.
+
+### Well-known services
+
+Two services every gRPC client asks for before it asks for anything else live in
+`include/tinyrpc/http2/grpc_wellknown.hpp`. One is served, the other is honestly refused.
+
+`grpc.health.v1.Health/Check` is a unary call, so it is a route like any other and the file is a
+small table in front of it:
+
+```cpp
+tinyrpc::http2::GrpcHealth health;
+health.set_status("", tinyrpc::http2::HealthStatus::Serving);      // the whole server
+health.set_status("orders", tinyrpc::http2::HealthStatus::NotServing);
+health.attach(grpc);        // /grpc.health.v1.Health/Check
+```
+
+Two statuses exist because the two questions are different. The empty service name is the
+server's own health, and the answer to it is a claim this object can keep: it is only reachable
+while the endpoint is up and answering, so an unset empty name answers `SERVING`. A named service
+nobody registered answers `NOT_FOUND`, which is what the protocol asks for and what a load
+balancer reads as "do not send me here"; a deployment that never registers its services
+therefore fails closed rather than claiming health it cannot check. A table entry is bounded by
+`GRPC_HEALTH_MAX_SERVICES` and a name by `GRPC_HEALTH_MAX_SERVICE_NAME`, and a name past either
+is refused rather than truncated into a different service. The object has to outlive the
+endpoint, because the route holds it.
+
+A drain is the one fact the table learns by itself. `attach` registers a drain observer --
+`Http2Server::add_drain_observer`, run on the reactor thread before the listener is unregistered
+-- which writes `NOT_SERVING` for the empty name: the endpoint is still finishing the calls it has
+and will take no new ones, and a load balancer told that first has somewhere else to send the next
+request. Per-service entries stay as the deployment set them, and the reactor thread is the safe
+thread to write from, since it is where the handlers run.
+
+The request and response are spelled out by hand, like `google.rpc.Status` in `http2/grpc.hpp`:
+`HealthCheckRequest` is one optional string and `HealthCheckResponse` is one enum, which is four
+bytes of encoder against a protobuf runtime this tree does not carry. A request with a field the
+message does not have is `INVALID_ARGUMENT` rather than a `SERVING` answer to something the
+endpoint did not understand.
+
+`Health/Watch` (server streaming) and `grpc.reflection.v1(alpha).ServerReflection` (bidirectional
+streaming) cannot be served until the handler signature is a stream, and reflection also needs
+the descriptor sets #120 is about. Both are registered instead of left unknown, so the answer is
+`UNIMPLEMENTED` with a sentence naming the gap rather than `no handler for ...`, which reads as a
+server that has never heard of reflection:
+
+```cpp
+tinyrpc::http2::refuse_reflection(grpc);   // both reflection versions, both UNIMPLEMENTED
+```
+
+Answering a stream at HEADERS time, before the request message arrives, would be better than
+answering it after, and that belongs to #121 together with the handler shape that would then have
+something to stream. Until then the timing is the same as any unary refusal -- the message is read
+before the status is written -- which is also the order grpcurl and grpc-go send in.
 
 ### Reaching the services `RpcServer` already has
 

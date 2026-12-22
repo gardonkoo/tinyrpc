@@ -34,6 +34,7 @@ public tinyrpc/http/http_stream.hpp
 public tinyrpc/http/protocol_mux.hpp
 public tinyrpc/http2/client.hpp
 public tinyrpc/http2/grpc.hpp
+public tinyrpc/http2/grpc_wellknown.hpp
 public tinyrpc/http2/server.hpp
 public tinyrpc/idl/binary_codec.hpp
 public tinyrpc/idl/descriptor.hpp

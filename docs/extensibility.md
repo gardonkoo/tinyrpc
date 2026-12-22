@@ -414,12 +414,13 @@ without changing the framework's service pipeline.
 A complete gRPC adapter must cover HTTP/2 (`h2` over TLS via ALPN, and h2c where
 configured), unary and streaming calls, request/response metadata, `grpc-timeout`,
 cancellation, `grpc-status`/`grpc-message` trailing headers, rich status
-(`grpc-status-details-bin`), compression and flow control.
+(`grpc-status-details-bin`), health checking (`grpc.health.v1.Health`), reflection, compression
+and flow control.
 It must be interoperable with standard peers such as grpc-go and `grpcurl`; the exact
 HTTP/2/header/status rules belong to [http_protocol.md](http_protocol.md), and shared conformance
 fixtures will exercise both directions. Existing coverage:
 `tests/http2_grpc_test.cpp`, `tests/grpc_compression_test.cpp`, `tests/grpc_metadata_test.cpp`,
-`tests/grpc_status_details_test.cpp`, `tests/base64_test.cpp`,
+`tests/grpc_status_details_test.cpp`, `tests/grpc_wellknown_test.cpp`, `tests/base64_test.cpp`,
 `tests/http2_conformance_test.cpp`, `tests/http2_client_test.cpp`, `tests/http2_server_test.cpp`.
 
 ### Thrift interoperability (reserved contract, not yet shipped)

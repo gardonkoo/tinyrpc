@@ -530,6 +530,23 @@ numbers themselves are written down once, in
   truncated — the status itself still arrives — while a value the client cannot decode, or one
   that names a code outside the sixteen the protocol defines, fails the call instead of being
   quietly forgotten.
+- `grpc.health.v1.Health/Check` is served (#119). `include/tinyrpc/http2/grpc_wellknown.hpp`
+  carries `GrpcHealth`: a bounded table of `HealthStatus` per service, with the empty name as the
+  server's own health, attached to an endpoint as one route. An unset empty name answers
+  `SERVING` — the only claim an object that is reachable only while the endpoint answers can
+  keep — while a named service nobody registered answers `NOT_FOUND`, so a deployment that
+  forgets to register its services fails closed instead of claiming health it cannot check.
+  `HealthCheckRequest`/`HealthCheckResponse` are encoded and decoded in four lines rather than by
+  a protobuf runtime, and a request carrying a field the message does not have is
+  `INVALID_ARGUMENT` rather than a `SERVING` answer to something that was not understood. A
+  drain writes `NOT_SERVING` for the empty name by itself, through the new
+  `Http2Server::add_drain_observer`, which runs on the reactor thread before the listener is
+  unregistered — told first, a load balancer has somewhere else to send the next request; told
+  after GOAWAY, it retries on the connection that is going away.
+  `Health/Watch` and both versions of `grpc.reflection.v1(alpha).ServerReflection` are
+  registered as `UNIMPLEMENTED` with a message naming the gap (#121, and #120 for the descriptor
+  sets), so a client is told what is missing instead of "no handler for" — the timing of that
+  answer moves to HEADERS time with the stream-shaped handler, in #121.
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and

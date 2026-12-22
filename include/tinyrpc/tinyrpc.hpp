@@ -34,6 +34,7 @@
 #include "tinyrpc/http/http_stream.hpp"
 #include "tinyrpc/http2/client.hpp"
 #include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/grpc_wellknown.hpp"
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/idl/binary_codec.hpp"
 #include "tinyrpc/idl/descriptor.hpp"
