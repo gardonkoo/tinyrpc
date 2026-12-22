@@ -848,6 +848,34 @@ that pretended otherwise would only move them. A reply larger than
 `ClientOptions::max_message_size` fails the call with `LIMIT_EXCEEDED` instead of
 growing the buffer.
 
+### Reading a call before its stream ends
+
+`route()` runs a handler when the caller half-closes, because a unary call is over when the caller
+says it is. That is the wrong moment for a route whose caller never half-closes: a reflection
+client sends one message and waits, and an endpoint that insists on END_STREAM answers nothing
+until the connection goes idle. `route_after_first_message()` is the same route with an earlier
+trigger -- one complete message on the wire, not the end of the stream:
+
+```cpp
+grpc.route_after_first_message("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+                               reflection_handler);
+EXPECT_TRUE(grpc.answers_on_first_message("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"));
+```
+
+The message is complete when the bytes the five byte prefix declared have arrived, so a handler
+registered this way runs on a whole message and never on a partial one. `dispatch` is still the
+only place the handler runs, and it runs once per stream: a stream that was answered early ignores
+the DATA that follows, and a second message on the same stream does not call the handler again.
+That is the same guarantee a `route()` gives, only earlier, and it is why a route that wants the
+whole body -- decompression past a limit, a body read as a sequence of messages -- keeps using
+`route()`.
+
+Only routes that ask for it are looked up this way; `answers_on_first_message()` answers for a
+path that is registered that way and for no other, so a service name derived from the route table
+is unaffected. `scripts/grpc_interop.sh` is what keeps this honest: grpcurl and grpc-go are the
+clients that wait, and both legs fail if the answer comes at the idle timeout instead of at the
+message.
+
 ### Well-known services
 
 Two services every gRPC client asks for before it asks for anything else live in
@@ -909,11 +937,16 @@ named by `add_service()`, because a prefix route is the gateway's to describe. T
 and deduplicated, so a client comparing two answers is comparing sets rather than the order routes
 were registered in.
 
-One message per stream. grpcurl and grpc-go both open the reflection stream, send one
-`ServerReflectionRequest` and half-close, so answering the one message and ending the stream is the
-exchange they expect. A client that sends a second question on the same stream gets the first
-answer and an end of stream, which is a shape it already has to handle -- and the moment #121 lands
-a stream-shaped handler, this is the service that grows a loop instead of a single pass.
+One message per stream, answered as soon as it arrives. A reflection client opens the stream,
+sends one `ServerReflectionRequest` and then **waits**: grpcurl and grpc-go both keep the stream
+open, because the protocol lets them ask more than once, so the half-close this endpoint would
+otherwise wait for never comes. The route is therefore registered with
+`route_after_first_message()` rather than `route()`, and the endpoint answers the moment one
+complete message is in -- see
+[Reading a call before its stream ends](#reading-a-call-before-its-stream-ends).
+A client that does send a second question on the same stream gets the first answer and an end of
+stream, which is a shape it already has to handle -- and the moment #121 lands a stream-shaped
+handler, this is the service that grows a loop instead of a single pass.
 
 An error is inside the answer, not in the status: a query this server cannot answer comes back as
 `ServerReflectionResponse.error_response` with a gRPC code and a sentence, because that is where

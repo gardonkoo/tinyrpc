@@ -569,6 +569,17 @@ numbers themselves are written down once, in
   (`GRPC_REFLECTION_MAX_FILE_BYTES`), indexed symbols (`GRPC_REFLECTION_MAX_SYMBOLS`) and names
   per file, and a descriptor whose own lengths overrun it is refused instead of indexed as far as
   it parsed.
+- A grpcurl and grpc-go interoperability harness (#119): `TINYRPC_BUILD_INTEROP=ON` builds
+  `tools/grpc_interop/server.cpp`, a fixture endpoint that answers five methods of
+  `tinyrpc.interop.Interop` -- one per transport fact: bytes, a failing status with a detail, a
+  300 KB answer, metadata in both directions, and a sleep a deadline cuts -- with health and
+  reflection attached. `scripts/grpc_interop.sh` drives it with `grpcurl` (no `-proto`, so the
+  reflection legs are real) and with the `grpc-go` program in `tools/grpc_interop/client`, which
+  carries its own codec rather than generated stubs. The fixture's descriptor is assembled field by
+  field in C++, so nothing here depends on a `protoc` on the box or on a generator's version. The
+  new `grpc-interop` job in `ci-linux.yml` runs the same script with a pinned `grpcurl` archive and
+  the Go toolchain `go.mod` asks for; `docs/grpc_interop.md` records what each leg is the only
+  place to catch, and what the harness does not cover yet (TLS with ALPN, streaming).
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and
@@ -578,6 +589,15 @@ numbers themselves are written down once, in
   decision instead of in whatever environment the launcher happened to set.
 
 ### Changed
+- A gRPC route can answer before its caller half-closes (#119): `Http2Server::route_after_first_message()`
+  registers a handler that runs as soon as one complete message is on the wire, and
+  `answers_on_first_message()` reports which paths are registered that way. `route()` keeps the
+  old moment -- END_STREAM -- because a unary call really is over when the caller says so, and a
+  handler that wants the whole body still wants that. Reflection is the route that needed the
+  earlier trigger: grpcurl and grpc-go open the reflection stream, send one request and wait,
+  because the protocol lets them ask again, so an endpoint that waited for END_STREAM answered
+  them only at the connection's idle timeout. The handler still runs once per stream, and DATA
+  that arrives after an early answer is ignored rather than dispatched twice.
 - The socket ABI is derived from the backend selection instead of being inferred from
   whichever backend happened to be on (#111). `TINYRPC_IO_WINSOCK` marks a build whose
   sockets are Winsock `SOCKET` handles and `TINYRPC_IO_POSIX` marks a build whose sockets

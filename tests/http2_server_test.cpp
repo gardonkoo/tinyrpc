@@ -579,6 +579,14 @@ protected:
             reply.metadata.emplace_back("x-trace-id", "abc123");
             return reply;
         });
+        // The same handler on a route that answers on its first message: the streaming client a
+        // reflective call comes from never sends END_STREAM, and this is the switch that lets such
+        // a route answer it.
+        server_->route_after_first_message("/echo/Eager", [](const GrpcRequest& request) {
+            GrpcReply reply;
+            reply.message = "echo:" + request.message;
+            return reply;
+        });
         server_->route("/echo/Throws",
                        [](const GrpcRequest&) -> GrpcReply { throw std::runtime_error("boom"); });
         server_->route("/echo/ThrowsUnknown", [](const GrpcRequest&) -> GrpcReply { throw 42; });
@@ -681,6 +689,55 @@ TEST_F(Http2ServerTest, AnswersAUnaryCallWithAMessageAndATrailer) {
     EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:ping");
     EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0")
         << "the status belongs in the trailer, not in the headers";
+    EXPECT_EQ(server_->request_count(), 1U);
+}
+
+TEST_F(Http2ServerTest, AnswersAnEagerRouteWithoutTheRequestStreamEnding) {
+    // The shape grpcurl and grpc-go send a reflective call in: one message, and the stream stays
+    // open because the client expects to be able to send another. Nothing here half-closes, so an
+    // endpoint that waited for END_STREAM would answer after the idle timeout instead of now.
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    std::string request;
+    ::tinyrpc::http2::internal::append_frame(
+        request, ::tinyrpc::http2::internal::FrameType::Headers,
+        ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream, client.header_block("/echo/Eager"));
+    ::tinyrpc::http2::internal::append_frame(request, ::tinyrpc::http2::internal::FrameType::Data,
+                                             0, stream, grpc_body("ping"));
+    ASSERT_TRUE(client.write_raw(request));
+
+    const CallResult result = client.await_reply(stream);
+    EXPECT_EQ(field_or(result.headers, ":status", ""), "200");
+    ASSERT_GE(result.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:ping");
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+    EXPECT_EQ(server_->request_count(), 1U);
+}
+
+TEST_F(Http2ServerTest, WaitsForHalfCloseOnARouteThatDidNotAskToAnswerEarly) {
+    // The same frames against a plain route: the endpoint reads one message but the call is not
+    // over until the peer says so, and the answer arrives when the half-close does. A route that
+    // answered early here would be answering a body it had not finished reading.
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint32_t stream = client.next_stream();
+    std::string head;
+    ::tinyrpc::http2::internal::append_frame(head, ::tinyrpc::http2::internal::FrameType::Headers,
+                                             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream,
+                                             client.header_block("/echo/Echo"));
+    ::tinyrpc::http2::internal::append_frame(head, ::tinyrpc::http2::internal::FrameType::Data, 0,
+                                             stream, grpc_body("ping"));
+    ASSERT_TRUE(client.write_raw(head));
+    std::string closed;
+    ::tinyrpc::http2::internal::append_frame(closed, ::tinyrpc::http2::internal::FrameType::Data,
+                                             ::tinyrpc::http2::internal::FLAG_END_STREAM, stream,
+                                             std::string());
+    ASSERT_TRUE(client.write_raw(closed));
+
+    const CallResult result = client.await_reply(stream);
+    ASSERT_GE(result.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:ping");
     EXPECT_EQ(server_->request_count(), 1U);
 }
 

@@ -17,6 +17,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -162,6 +163,31 @@ public:
     // Exact match on the raw `:path`, which for a gRPC method is `/package.Service/Method`.
     void route(std::string path, Handler handler) {
         routes_.insert_or_assign(std::move(path), std::move(handler));
+    }
+
+    // A route the endpoint answers as soon as the request message is complete, without waiting for
+    // the peer to half-close.
+    //
+    // Pinned by a real client rather than by taste: grpcurl and grpc-go hold a reflective stream
+    // open -- they send one `ServerReflectionRequest` and read one answer -- and never send
+    // END_STREAM, so a route that answered only on half-close left them waiting until the idle
+    // timeout closed the connection, which the client reports as "error reading from server: EOF".
+    // The service that answers one message per stream is therefore the one that declares it does
+    // not need the stream to end.
+    //
+    // Everything else is unchanged: the message still has to be exactly one, a second message is
+    // still refused, and a route that is not registered here keeps the unary rule -- answer after
+    // the peer says the request is over, because a call whose body is still arriving has not been
+    // read yet.
+    void route_after_first_message(std::string path, Handler handler) {
+        answer_on_message_.insert(path);
+        route(std::move(path), std::move(handler));
+    }
+
+    // Whether `path` is answered on its first complete message. Asked once per DATA frame, so it
+    // is a lookup in the same table the route was registered in rather than a second registry.
+    bool answers_on_first_message(std::string_view path) const {
+        return answer_on_message_.find(std::string(path)) != answer_on_message_.end();
     }
 
     // One handler for every path under `prefix`, so a gateway that answers every method of a
@@ -801,6 +827,10 @@ private:
         bool headers_done = false;
         bool remote_closed = false;
         bool trailers_sent = false;
+        // The handler has been started for this stream. A route that answers on its first message
+        // and a peer that also half-closes would otherwise reach `dispatch` twice, and the second
+        // call would run the handler again only to have its answer dropped.
+        bool dispatched = false;
         // The declared message size has been read from the prefix and judged once. A flag
         // rather than a recomputation per frame: the prefix does not change.
         bool size_checked = false;
@@ -1800,6 +1830,19 @@ private:
                                                      ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
                 stream.remote_closed = true;
                 dispatch(frame.stream_id);
+                return true;
+            }
+            // A route that answers on its first message does not wait for the half-close a
+            // streaming client never sends. The message is complete when its own prefix says so
+            // and nothing follows it, which is the same test `dispatch` applies -- asking it here
+            // rather than loosening it there keeps a concatenated body refused on every route.
+            if (stream.body.size() >= GRPC_PREFIX_SIZE &&
+                server_.answers_on_first_message(stream.path)) {
+                const auto declared = peek_grpc_length(BufferView(stream.body));
+                if (declared.has_value() &&
+                    stream.body.size() == GRPC_PREFIX_SIZE + declared.value()) {
+                    dispatch(frame.stream_id);
+                }
             }
             return true;
         }
@@ -1811,6 +1854,10 @@ private:
             if (found == streams_.end()) {
                 return;
             }
+            if (found->second.dispatched) {
+                return;
+            }
+            found->second.dispatched = true;
             server_.requests_.fetch_add(1, std::memory_order_relaxed);
             // The request share, answered the way this endpoint answers every other refusal of
             // a complete call: a gRPC status rather than a reset, because the peer is owed a
@@ -2426,6 +2473,10 @@ private:
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, std::unique_ptr<H2Connection>> connections_;
     std::unordered_map<std::string, Handler> routes_;
+    // The subset of `routes_` answered on the first complete message instead of on half-close:
+    // a key rather than a second handler table, so the two cannot disagree about which paths
+    // exist.
+    std::unordered_set<std::string> answer_on_message_;
     // Kept as a vector, not a map: there are a handful, and the longest match has to be found
     // by comparison rather than by key lookup anyway.
     std::vector<std::pair<std::string, Handler>> prefix_routes_;

@@ -1,0 +1,33 @@
+// The fixture a real client calls. Nothing here is part of the library's API: this file is the
+// test corpus, and `server.cpp` builds its descriptor by hand so reflection can describe it
+// without protoc in the loop.
+//
+// The methods exist to make one transport fact each fail loudly:
+//   Echo     - a unary call round trips its bytes.
+//   Fail     - a status other than OK, with a message, reaches the client as one.
+//   Big      - 300 KB back crosses the 64 KiB default flow-control window several times.
+//   EchoMeta - request metadata is visible to the handler and reply metadata to the client.
+//   Sleep    - a deadline the server does not honour ends the call at the client.
+syntax = "proto3";
+
+package tinyrpc.interop;
+
+message Request {
+  bytes body = 1;
+  // How much `Big` returns, so the client picks the size rather than the fixture.
+  int32 size = 2;
+  // How long `Sleep` waits before answering.
+  int32 sleep_ms = 3;
+}
+
+message Reply {
+  bytes body = 1;
+}
+
+service Interop {
+  rpc Echo(Request) returns (Reply);
+  rpc Fail(Request) returns (Reply);
+  rpc Big(Request) returns (Reply);
+  rpc EchoMeta(Request) returns (Reply);
+  rpc Sleep(Request) returns (Reply);
+}

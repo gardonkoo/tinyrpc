@@ -68,11 +68,15 @@ public:
     // Registers both protocol versions. The object has to outlive the endpoint, since the routes
     // hold it, and it remembers the endpoint so the service list it reports is the one the
     // endpoint currently answers.
+    //
+    // Both routes answer on their first message rather than on half-close: grpcurl and grpc-go
+    // keep the reflective stream open across requests, and a route that waited for the peer to
+    // say the request was over would leave them waiting until the idle timeout.
     void attach(Http2Server& server) {
         server_ = &server;
         auto handler = [this](const GrpcRequest& request) { return handle(request); };
-        server.route(std::string(GRPC_REFLECTION_V1ALPHA_PATH), handler);
-        server.route(std::string(GRPC_REFLECTION_V1_PATH), std::move(handler));
+        server.route_after_first_message(std::string(GRPC_REFLECTION_V1ALPHA_PATH), handler);
+        server.route_after_first_message(std::string(GRPC_REFLECTION_V1_PATH), std::move(handler));
     }
 
     // A service the route table cannot imply, such as one served by a prefix route.
