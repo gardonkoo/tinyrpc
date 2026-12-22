@@ -77,6 +77,7 @@ public tinyrpc/rpc/idempotency.hpp
 public tinyrpc/rpc/identity_limit.hpp
 public tinyrpc/rpc/interceptor.hpp
 public tinyrpc/rpc/peer_limit.hpp
+public tinyrpc/rpc/peer_metadata.hpp
 public tinyrpc/rpc/reflection.hpp
 public tinyrpc/rpc/retry.hpp
 public tinyrpc/rpc/rpc_channel.hpp

@@ -78,6 +78,7 @@
 #include "tinyrpc/rpc/identity_limit.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/peer_limit.hpp"
+#include "tinyrpc/rpc/peer_metadata.hpp"
 #include "tinyrpc/rpc/reflection.hpp"
 #include "tinyrpc/rpc/retry.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"

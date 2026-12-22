@@ -504,6 +504,21 @@ inline constexpr std::size_t HTTP2_MAX_STREAM_BODY_SIZE = 6U * 1024U * 1024U;
 // Largest gRPC message, the payload behind the five byte prefix. Kept under the stream
 // budget so a message that fits the prefix always fits the stream.
 inline constexpr std::size_t GRPC_MAX_MESSAGE_SIZE = 4U * 1024U * 1024U;
+// What one call may carry as headers of its own, in each direction. The peer chooses the
+// request side, so it is bounded before a byte of it is copied anywhere: a caller that wants
+// to spend more than this on headers is not describing the call, it is testing the endpoint.
+// 32 entries and 4 KiB is what a gateway forwards without thinking about it, and it is larger
+// than any metadata set this library's own documentation asks a caller to send.
+inline constexpr std::size_t GRPC_METADATA_MAX_ENTRIES = 32;
+inline constexpr std::size_t GRPC_METADATA_MAX_BYTES = 4096;
+// One header's worth. An entry past either limit is dropped rather than cropped: half a
+// tracing id reads exactly like a whole one, and the difference would be invisible.
+inline constexpr std::size_t GRPC_METADATA_MAX_NAME_LENGTH = 64;
+inline constexpr std::size_t GRPC_METADATA_MAX_VALUE_LENGTH = 1024;
+// The reply side is smaller because the peer did not ask for it: these are the call's own
+// additions, and a reply that spends kilobytes on headers is one whose body arrived late.
+inline constexpr std::size_t GRPC_REPLY_METADATA_MAX_ENTRIES = 16;
+inline constexpr std::size_t GRPC_REPLY_METADATA_MAX_BYTES = 2048;
 // Idle gap after which a connection with no open stream is closed.
 inline constexpr std::uint32_t HTTP2_IDLE_TIMEOUT_SECONDS = 60;
 // How long a keepalive probe waits for its acknowledgement before the peer is taken for dead.

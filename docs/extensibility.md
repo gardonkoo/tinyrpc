@@ -405,7 +405,9 @@ Thrift and future protocols share one framework pipeline.
 The existing gRPC building blocks are `include/tinyrpc/http2/grpc.hpp`
 (`GrpcStatus`, five-byte message prefix, `GrpcRequest`/`GrpcReply`, Trailers-Only
 headers) and `include/tinyrpc/rpc/grpc_bridge.hpp` (`GrpcBridge`, mapping
-`authorization: Bearer` to `FrameMetadata::auth_token`, mapping `ErrorCode` to gRPC status
+`authorization: Bearer` to `FrameMetadata::auth_token`, carrying the caller's other headers as
+`rpc::PeerMetadata` and the call's own reply headers as `rpc::ReplyMetadata`
+(`include/tinyrpc/rpc/peer_metadata.hpp`), mapping `ErrorCode` to gRPC status
 and invoking the existing RPC server path). They establish the HTTP/2 + gRPC wire surface
 without changing the framework's service pipeline.
 
@@ -415,7 +417,7 @@ cancellation, `grpc-status`/`grpc-message` trailing headers, compression and flo
 It must be interoperable with standard peers such as grpc-go and `grpcurl`; the exact
 HTTP/2/header/status rules belong to [http_protocol.md](http_protocol.md), and shared conformance
 fixtures will exercise both directions. Existing coverage:
-`tests/http2_grpc_test.cpp`, `tests/http2_conformance_test.cpp`,
+`tests/http2_grpc_test.cpp`, `tests/grpc_metadata_test.cpp`, `tests/http2_conformance_test.cpp`,
 `tests/http2_client_test.cpp`, `tests/http2_server_test.cpp`.
 
 ### Thrift interoperability (reserved contract, not yet shipped)

@@ -786,3 +786,50 @@ the chain is mapped to its gRPC status. A service whose handler completes on a
 worker thread cannot be waited for by a caller on the reactor, so the bridge
 answers `UNIMPLEMENTED` for async and stream-only services rather than blocking
 the reactor; that is a contract, not a fallback.
+
+#### The caller's own headers, in and out
+
+The two credential headers are not the only thing a gRPC caller sends. A tracing
+id, a tenant, a request id: `include/tinyrpc/rpc/peer_metadata.hpp` carries them
+as `rpc::PeerMetadata` on the call, and a link reads them from the context it
+already has:
+
+```cpp
+tinyrpc::rpc::Interceptor link = [](tinyrpc::rpc::CallContext& context,
+                                    const tinyrpc::rpc::Next& next) {
+    const std::string_view request_id = context.peer_metadata().get("x-request-id");
+    // ...
+    return next();
+};
+```
+
+A handler written against `(method, request bytes)` has no context parameter, so
+the chain publishes the call it is running as `rpc::current_call()`. Inside a
+handler it answers with the call being served; outside one, and in work the chain
+has deferred (an asynchronous service's handler runs later, on a worker), it is
+null. Nothing has to be threaded through a signature that every service shares.
+
+```cpp
+tinyrpc::Expected<tinyrpc::Buffer> echo(std::string_view, tinyrpc::BufferView request) {
+    const tinyrpc::rpc::CallContext* call = tinyrpc::rpc::current_call();
+    if (call != nullptr) {
+        // Whatever this call wants the peer to see, in the reply's header block.
+        (void)call->reply_metadata()->set("x-tinyrpc-shard", "7");
+    }
+    // ...
+}
+```
+
+Both directions are bounded and filtered where they are taken, not where they are
+used: at most `GRPC_METADATA_MAX_ENTRIES` entries and `GRPC_METADATA_MAX_BYTES` on
+the request side, `GRPC_REPLY_METADATA_MAX_ENTRIES` / `GRPC_REPLY_METADATA_MAX_BYTES`
+on the reply side, an oversized entry dropped rather than cropped, and the fields
+the protocol owns (`grpc-*`, the pseudo headers, the connection-specific ones,
+`content-type`, the two credentials) never part of the view at all. A refused
+`set()` answers `false` and leaves the call alone.
+
+None of this travels in `codec::FrameMetadata`. That struct is the RPC metadata
+block, a wire contract shared with every other language binding; HTTP/2 headers
+exist only while a gRPC call is being carried, so they travel beside the call.
+`RpcServer::invoke_unary` takes both ends of that channel as one `CallHeaders`, and
+a transport without a header block passes neither.

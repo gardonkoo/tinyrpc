@@ -492,6 +492,18 @@ numbers themselves are written down once, in
 - [`docs/admin_hardening.md`](docs/admin_hardening.md) is the deployment side of the admin
   plane (#118): exposure and the proxy arrangements, rotation with windows, the `429`
   contract and what to alert on, the three browser rules, and which `Durability` to pick.
+- A gRPC caller's own headers reach the call, and the call's own headers reach the reply
+  (#119): `include/tinyrpc/rpc/peer_metadata.hpp` carries `PeerMetadata` (names folded,
+  repeated keys kept, `GRPC_METADATA_MAX_ENTRIES`/`GRPC_METADATA_MAX_BYTES`/per-value limits
+  enforced as entries are taken, and the fields the protocol owns — `grpc-*`, pseudo headers,
+  connection-specific fields, `content-type`, the two credential headers — never included) and
+  `ReplyMetadata` (a bounded, replacing `set()`, rendered into the reply's header block).
+  `GrpcBridge` fills the first from the request and the second becomes the reply's metadata.
+  `rpc::CallContext::peer_metadata()` and `reply_metadata()` expose the channel to links, and
+  `rpc::current_call()` publishes the call a thread is serving for the handlers whose signature
+  is `(method, bytes)` and has no room for context. `RpcServer::invoke_unary` takes both ends
+  as one `CallHeaders`. The RPC metadata block (`codec::FrameMetadata`) is unchanged: HTTP/2
+  headers are a transport fact and do not belong in a cross-language wire struct.
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and
