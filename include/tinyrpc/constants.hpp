@@ -600,6 +600,14 @@ inline constexpr std::size_t AUDIT_PAGE_MAX_ENTRIES = 256;
 inline constexpr std::size_t AUDIT_RECORD_MAX_TEXT = 256;
 inline constexpr std::size_t AUDIT_FILE_MAX_BYTES = 64U << 20U;
 inline constexpr std::uint32_t AUDIT_FILE_MAX_FILES = 4;
+// The durable copy is written by a thread of its own, so what a caller pays is a queue push
+// rather than a write. The queue is bounded for the same reason the ring is: a sink that grew
+// without end under a flood would be a memory leak with a pleasant name. Past capacity the
+// record is counted and dropped -- an audit sink never slows a caller down, it only reports.
+inline constexpr std::size_t AUDIT_ASYNC_QUEUE_CAPACITY = 4096;
+// How many queued records one write call carries. The batch is what turns a write per record
+// into a write per batch, which is the whole reason the file has a thread of its own.
+inline constexpr std::size_t AUDIT_ASYNC_BATCH_MAX = 64;
 
 // Who may call the admin plane. The identity table is a few people and a couple of automation
 // accounts, not a directory service, so the bound is small on purpose: a table that could grow
