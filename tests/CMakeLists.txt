@@ -102,6 +102,7 @@ add_executable(tinyrpc_tests
     admin_auth_throttle_test.cpp
     admin_audit_record_test.cpp
     admin_token_lifecycle_test.cpp
+    admin_csrf_test.cpp
     http2_frame_test.cpp
     http2_grpc_test.cpp
     http2_hpack_test.cpp

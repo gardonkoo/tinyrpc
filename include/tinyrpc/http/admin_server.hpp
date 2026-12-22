@@ -28,6 +28,7 @@
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
 #include "tinyrpc/http/internal/auth_throttle.hpp"
+#include "tinyrpc/http/internal/csrf_guard.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
@@ -574,6 +575,14 @@ public:
         return auth_expired_.load(std::memory_order_relaxed);
     }
 
+    // Mutations refused because they were shaped like something a page could have sent: a form
+    // content type, an Origin that disagrees with the Host, or browser evidence with no header.
+    // Its own counter because it answers a different question from the two above -- the caller was
+    // authenticated, and the request was not the plane's idea of a request.
+    std::uint64_t csrf_rejected_count() const noexcept {
+        return csrf_rejected_.load(std::memory_order_relaxed);
+    }
+
     // Replaces the whole table, which is the supported way to rotate a token: call this with the
     // new secret added to the identity, move the clients over, then call it again without the
     // old one. No restart, and no window in which a client that is mid-deploy cannot authenticate.
@@ -917,7 +926,77 @@ private:
         if (static_cast<int>(matched->role) < static_cast<int>(required)) {
             return forbidden_response(request, caller, required);
         }
+        // Last, and only for the caller who is otherwise allowed to do this: a stranger who is
+        // refused here for a browser's mistake would be told which of two things was wrong with a
+        // request that was never authenticated. The check is inside `authorize` rather than in
+        // each handler so a mutating route added later inherits it.
+        if (const auto refused = check_csrf(request, caller)) {
+            return refused;
+        }
         return std::nullopt;
+    }
+
+    // A mutation that a page could have produced. Answered with the status that names the fix --
+    // 415 for a form encoding, 403 for a page talking to the wrong host or one that cannot set a
+    // header -- and recorded with the identity that made it, because the interesting case is an
+    // operator's own browser, not an anonymous scanner.
+    std::optional<HttpResponse> refuse_csrf(const HttpRequest& request, const Caller& caller,
+                                            internal::CsrfVerdict verdict) {
+        csrf_rejected_.fetch_add(1, std::memory_order_relaxed);
+        const std::string_view reason = internal::CsrfGuard::reason(verdict);
+        TINYRPC_LOG_WARN("admin plane refused a cross-site shaped %s: %s",
+                         std::string(request_method(request)).c_str(), std::string(reason).c_str());
+        audit::Sink sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sink = audit_sink_;
+        }
+        if (sink) {
+            audit::Record record =
+                audit_record(request, caller, request_method(request), "admin.csrf");
+            record.detail = std::string(reason);
+            record.outcome = verdict == internal::CsrfVerdict::simple_form
+                                 ? ErrorCode::INVALID_ARGUMENT
+                                 : ErrorCode::PERMISSION_DENIED;
+            sink(record);
+        }
+        HttpResponse response;
+        response.content_type = "application/json";
+        if (verdict == internal::CsrfVerdict::simple_form) {
+            response.status = codes::UNSUPPORTED_MEDIA_TYPE;
+            response.body = R"({"error":"unsupported_media_type","required":"application/json"})";
+            return response;
+        }
+        response.status = codes::FORBIDDEN;
+        if (verdict == internal::CsrfVerdict::cross_origin) {
+            response.body = R"({"error":"cross_origin"})";
+            return response;
+        }
+        response.body = std::string(R"({"error":"missing_csrf_header","header":")") +
+                        std::string(ADMIN_CSRF_HEADER) + "\"}";
+        return response;
+    }
+
+    std::optional<HttpResponse> check_csrf(const HttpRequest& request, const Caller& caller) {
+        internal::CsrfRequest probe;
+        probe.method = request.method.token;
+        if (const std::string* value = request.header("content-type")) {
+            probe.content_type = *value;
+        }
+        if (const std::string* value = request.header("origin")) {
+            probe.origin = *value;
+        }
+        if (const std::string* value = request.header("host")) {
+            probe.host = *value;
+        }
+        if (const std::string* value = request.header(ADMIN_CSRF_HEADER)) {
+            probe.csrf_header = !value->empty();
+        }
+        const internal::CsrfVerdict verdict = internal::CsrfGuard::inspect(probe);
+        if (verdict == internal::CsrfVerdict::clean) {
+            return std::nullopt;
+        }
+        return refuse_csrf(request, caller, verdict);
     }
 
     // The label a token is known by in the log and on the status page. An unnamed token is
@@ -1824,6 +1903,9 @@ private:
     // because a wrong secret and a right secret presented at the wrong time are different
     // incidents: the first is an attack or a stale client, the second is always a rotation.
     std::atomic<std::uint64_t> auth_expired_{0};
+    // Mutations that looked like a page rather than a client. Not folded into the counters above:
+    // those count credentials and their timing, this counts the shape of the request.
+    std::atomic<std::uint64_t> csrf_rejected_{0};
 
     mutable std::mutex mutex_;
     std::map<std::string, std::string> config_;

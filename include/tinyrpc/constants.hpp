@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace tinyrpc {
 
@@ -642,6 +643,13 @@ inline constexpr std::size_t ADMIN_AUTH_MAX_SOURCES = 1024;
 // What a refused caller is told to wait. One second: the buckets refill in the same order, so a
 // longer hint would keep an honest client away for no reason.
 inline constexpr std::uint32_t ADMIN_AUTH_RETRY_AFTER_SECONDS = 1;
+
+// The header a browser cannot set on a cross-site request without a preflight, which this plane
+// never answers. It is required on a mutation that shows browser evidence -- an Origin -- and it is
+// named after the plane so a reverse proxy in front can allow exactly it by name. The name is
+// lower case because header lookup folds case: the constant is the wire spelling, not a
+// suggestion about how a client writes it.
+inline constexpr std::string_view ADMIN_CSRF_HEADER = "x-tinyrpc-admin";
 
 // One bucket per aggregated address block. The map is bounded because its key is chosen
 // by the peer, and the rate is generous because this sheds a peer that has stopped
