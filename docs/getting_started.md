@@ -185,6 +185,33 @@ A header-only build of the whole tree is `-DTINYRPC_HEADER_ONLY=ON`; the switch 
 build-wide, and CI builds it on every pull request from two translation units so a
 body that lost its `inline` fails there rather than in your tree.
 
+## Run the samples
+
+`examples/` holds the two configuration files and the two programs that read them -- the
+shortest path from "the file says `enabled = false`" to an answer on the wire:
+
+```bash
+cmake -S . -B build -DTINYRPC_BUILD_EXAMPLES=ON
+cmake --build build -j
+./build/examples/tinyrpc_example_tls_server &   # serves one GET / from examples/server.ini
+./build/examples/tinyrpc_example_tls_client     # dials it from examples/client.ini
+```
+
+Both programs find their file in the source tree without being told where the checkout is, and
+both take a different path as their first argument. The server serves one request and leaves,
+so the sample is a program that terminates; the client prints the status line, the body and the
+record layer it used, which is the difference between "a request succeeded" and "the `[tls]`
+section I wrote is the one that ran". Turning TLS on is the edit described in
+[config_spec.md](config_spec.md) section 2.7 -- `enabled`, a `provider`, and the PEM paths --
+and `scripts/tls_example_smoke.sh` makes exactly that edit on copies of the shipped files, with
+the certificate the tests already carry, then runs the pair on both providers plus the starts
+that must be refused. One CI leg runs it, on the tree it just built.
+
+The switch has one requirement: `TINYRPC_BUILD_EXAMPLES=ON` with `TINYRPC_ENABLE_TLS=OFF` is
+refused at configure time, naming both switches. `make_assembly` -- which is what turns the
+section into a record layer -- lives in the `tinyrpc_tls` archive, so a plaintext build would
+otherwise fail on two undefined references from a header and name neither switch.
+
 ## Packaging
 
 `cmake --install` produces a package a consumer reaches with `find_package` alone, and the
