@@ -68,6 +68,12 @@ inline Expected<std::shared_ptr<const Snapshot>> make_snapshot(const TlsSettings
     return std::shared_ptr<const Snapshot>(std::move(snapshot));
 }
 
+// An empty setting is a fact ("no trust anchor configured"), not a missing value: a log line
+// that prints an empty field reads like a truncated one.
+inline const char* path_or_none(const std::string& path) {
+    return path.empty() ? "<none>" : path.c_str();
+}
+
 }  // namespace detail
 
 // Resolves a configuration that has already been parsed.
@@ -129,6 +135,29 @@ inline Expected<void> Assembly::reload(const TlsSettings& next) {
     // A reload that succeeded silently would leave operators reading the boot line forever.
     TINYRPC_LOG_INFO("[tls] reloaded: %s", tinyrpc::tls::describe(next).c_str());
     return {};
+}
+
+// What an interval tick, an operator's admin call and a rotation script all end up in: resolve what
+// is live again, which re-reads the three files the configuration names. Written as a separate
+// entry point rather than left to the caller because `reload(settings())` reads like a no-op, and a
+// rotation path that looks like a no-op is one a reviewer will assume does nothing.
+inline Expected<void> Assembly::reload_from_files() {
+    if (state_ == nullptr) {
+        return ErrorCode::INVALID_ARGUMENT;  // moved from; there is no state to publish into
+    }
+    const TlsSettings settings = snapshot()->settings;
+    const Expected<void> result = reload(settings);
+    // The provider logs which file refused it and why when a reload fails, but a successful one
+    // used to say only "reloaded: tls=openssl(server,min=1.2)" -- no path. Three hours later
+    // nobody can answer "which chain is this process actually reading", which is the first
+    // question a rotation raises. Paths, never material: a PEM body in a log is a leaked key.
+    if (result && settings.enabled) {
+        TINYRPC_LOG_INFO("[tls] reloaded from certificate_chain=%s private_key=%s trusted_ca=%s",
+                         detail::path_or_none(settings.options.certificate_chain),
+                         detail::path_or_none(settings.options.private_key),
+                         detail::path_or_none(settings.options.trusted_ca));
+    }
+    return result;
 }
 
 }  // namespace tinyrpc::tls

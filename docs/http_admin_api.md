@@ -47,7 +47,7 @@ so it is closed by default:
 | Role | Routes |
 | --- | --- |
 | `viewer` | `GET /metrics`, `GET /admin/config`, `GET /admin/status`, `GET /admin/audit` |
-| `operator` | the above, plus `POST /admin/config` |
+| `operator` | the above, plus `POST /admin/config`, `POST /admin/tls/reload` |
 | `admin` | the above, plus `POST /admin/drain` |
 
 ```cpp
@@ -259,6 +259,46 @@ Drain requests are audited like configuration changes, with scope `admin.drain` 
 `grace_ms` in the detail, so `GET /admin/audit` answers "who took this instance out of the
 rotation".
 
+### `POST /admin/tls/reload`
+
+Re-reads the TLS material without restarting, which is what `[tls] reload_interval` does on a
+timer and what an operator wants the moment a secret manager has finished writing:
+
+```bash
+curl -s -X POST http://127.0.0.1:9100/admin/tls/reload
+# 200 {"reloaded":true,"tls":true,"provider":"openssl"}
+# 500 {"reloaded":false,"tls":true,"error":"INVALID_ARGUMENT"}
+```
+
+The body is ignored and there is nothing to send. `200` means the files opened and the engine was
+swapped; `500` means they did not, and the engine that was already serving is still serving -- the
+route is a diagnosis, not an outage. A plane with no material to read answers
+`200 {"reloaded":false,"tls":false}` rather than claiming a file was opened.
+
+What it re-reads is `AdminServerOptions::tls_reload`: a flag, a provider name to report, and the
+verb that does the work. The usual target is the workload's assembly rather than the plane's own --
+admin normally runs plaintext over the loopback, and the certificate that matters belongs to the
+RPC listeners:
+
+```cpp
+auto assembly = tinyrpc::tls::make_assembly(document).value();   // the section the servers read
+options.tls_reload.enabled  = assembly.enabled();
+options.tls_reload.provider = assembly.settings().provider;
+options.tls_reload.reload   = [assembly]() mutable { return assembly.reload_from_files(); };
+```
+
+A hook rather than the `Assembly` itself because `Assembly::reload_from_files()` needs a provider
+symbol that a `TINYRPC_ENABLE_TLS=OFF` build does not carry: calling it from the plane's own header
+would make a plaintext admin plane fail to link in exactly the build that has no TLS. The captured
+copy is what makes the rotation visible -- an assembly is a handle onto state a reload swaps, so
+every copy, including the one a server already holds, sees the new engine on its next handshake.
+Left at its default the target is empty, and the route answers `"tls":false` without pretending.
+
+A reload cannot change `enabled`, `provider` or `role`. Those describe a listener that is already
+running, so the library refuses the attempt instead of rebuilding the socket underneath live
+connections. Every attempt is audited with scope `admin.tls` and counted in
+`tinyrpc_tls_reload_total{trigger="admin",result="ok"|"failed"|"off"}`.
+
 ## Status codes
 
 | Code | When |
@@ -266,6 +306,7 @@ rotation".
 | 200 | Request served |
 | 202 | Drain request accepted (`POST /admin/drain`) |
 | 400 | Malformed request, invalid JSON, unknown key, out of range value or a `grace_ms` outside `0..300000` |
+| 500 | `POST /admin/tls/reload` could not load the material; the previous engine is still serving |
 | 404 | No route for the path |
 | 405 | Method other than `GET`/`POST` |
 | 413 | Body above 64 KiB |

@@ -3,12 +3,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "tinyrpc/config/ini.hpp"
+#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
@@ -35,12 +38,13 @@ inline constexpr std::string_view VERIFY_HOSTNAME = "verify_hostname";
 inline constexpr std::string_view MIN_VERSION = "min_version";
 inline constexpr std::string_view ALPN = "alpn";
 inline constexpr std::string_view SERVER_NAME = "server_name";
+inline constexpr std::string_view RELOAD_INTERVAL = "reload_interval";
 
 // Every key the section accepts. Anything else in `[tls]` is refused by name: a misspelled
 // `certificate_chn` would otherwise leave `certificate_chain` empty and quietly change what
 // the process does. No other section does this -- the INI dialect carries no schema -- but a
 // section that decides whether traffic is encrypted can afford to be the exception.
-inline constexpr std::array<std::string_view, 12> KNOWN_KEYS = {
+inline constexpr std::array<std::string_view, 13> KNOWN_KEYS = {
     ENABLED,
     PROVIDER,
     ROLE,
@@ -53,6 +57,7 @@ inline constexpr std::array<std::string_view, 12> KNOWN_KEYS = {
     MIN_VERSION,
     ALPN,
     SERVER_NAME,
+    RELOAD_INTERVAL,
 };
 
 }  // namespace keys
@@ -234,6 +239,30 @@ inline Expected<TlsSettings> parse_tls_settings(const config::IniDocument& docum
             return name.error();
         }
         settings.options.server_name.assign(name.value());
+    }
+    // Seconds. Zero is the documented "off", so it is accepted rather than refused; everything
+    // outside the range in `constants.hpp` is out of range, including a negative number, because a
+    // timer asked to fire every -5 seconds would either spin or silently do nothing.
+    if (document.has_key(section, keys::RELOAD_INTERVAL)) {
+        const auto seconds = document.get_int(section, keys::RELOAD_INTERVAL);
+        if (!seconds) {
+            return seconds.error();
+        }
+        if (seconds.value() < 0 ||
+            seconds.value() > static_cast<std::int64_t>(RPC_TLS_RELOAD_INTERVAL_MAX_SECONDS)) {
+            TINYRPC_LOG_ERROR("[tls] reload_interval %lld is outside 0..%u seconds",
+                              static_cast<long long>(seconds.value()),
+                              RPC_TLS_RELOAD_INTERVAL_MAX_SECONDS);
+            return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+        }
+        if (seconds.value() > 0 &&
+            seconds.value() < static_cast<std::int64_t>(RPC_TLS_RELOAD_INTERVAL_MIN_SECONDS)) {
+            TINYRPC_LOG_ERROR("[tls] reload_interval %lld is shorter than the %u second floor",
+                              static_cast<long long>(seconds.value()),
+                              RPC_TLS_RELOAD_INTERVAL_MIN_SECONDS);
+            return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
+        }
+        settings.reload_interval = std::chrono::seconds(seconds.value());
     }
 
     // `provider` is a name, and an empty name names nothing. Refused whether or not TLS is

@@ -267,8 +267,16 @@ tree and what it does not cover — so neither half is mistaken for the other:
    log marks such a process `chain-only`. What is still missing: a connection with
    no TLS context speaks plaintext; nothing ties the certificate subject to the
    credential a call carries, so an authenticated transport and an authenticated
-   call are two independent facts; and there is no rotation or reload of trust
-   material while the process runs. The refusals above are executed rather than described:
+   call are two independent facts. Rotating the material no longer needs a restart:
+   `[tls] reload_interval` re-reads the files on a timer (`tls::Reloader`),
+   `POST /admin/tls/reload` does it on demand, and both publish
+   `tinyrpc_tls_reload_total{trigger,result}`. A reload replaces the engine and nothing
+   else -- `enabled`, `provider` and `role` cannot move under a running listener -- and a
+   file that no longer loads leaves the previous engine serving, so a bad rotation is a
+   logged warning rather than an outage. What remains out of reach is revocation: a
+   certificate withdrawn by its CA keeps working here until it expires or the process
+   restarts with new anchors, because deciding "is this chain still vouched for" needs a
+   network this library does not reach out to on its own. The refusals above are executed rather than described:
    `examples/tls_server.cpp` and `examples/tls_client.cpp` start from the shipped ini files,
    and `scripts/tls_example_smoke.sh` asserts that each refusal names the file it read and
    leaves the port unbound.
