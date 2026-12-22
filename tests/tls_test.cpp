@@ -14,6 +14,7 @@
 #include "tls_fixture.hpp"
 
 #include <cerrno>  // IWYU pragma: keep
+#include <chrono>  // IWYU pragma: keep
 #include <cstdio>
 #include <deque>
 #include <memory>
@@ -246,7 +247,14 @@ struct Handshake {
 
 Handshake run_handshake(tinyrpc::tls::Context& server_context,
                         tinyrpc::tls::Context& client_context) {
-    constexpr int MAX_IDLE_ROUNDS = 4000;
+    // The handshake is a conversation over two sockets, so a round that has nothing to say has
+    // to wait for the peer rather than ask again at once: a loop that only counted iterations
+    // spent its whole budget in a few microseconds on a loaded runner and reported a handshake
+    // that never got its turn as one the peers refused. The budget is wall clock for the same
+    // reason -- the verdict has to mean "these two peers will not agree", not "this machine was
+    // busy", and a refusal still settles in microseconds.
+    constexpr auto HANDSHAKE_TIMEOUT = std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + HANDSHAKE_TIMEOUT;
     Handshake state;
     const auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
     if (!listener.has_value()) {
@@ -270,16 +278,13 @@ Handshake run_handshake(tinyrpc::tls::Context& server_context,
     std::unique_ptr<tinyrpc::tls::Session> client =
         client_context.create(std::move(dialed.value()));
 
-    int idle_rounds = 0;
-    while (idle_rounds < MAX_IDLE_ROUNDS) {
-        bool progressed = false;
+    while (std::chrono::steady_clock::now() < deadline) {
         for (tinyrpc::tls::Session* session : {server.get(), client.get()}) {
             HandshakeStatus& status = session == server.get() ? state.server : state.client;
             if (status != HandshakeStatus::InProgress) {
                 continue;
             }
             status = session->handshake();
-            progressed = true;
             while (session->pending_output() != 0) {
                 if (session->flush_pending() <= 0) {
                     break;
@@ -293,9 +298,14 @@ Handshake run_handshake(tinyrpc::tls::Context& server_context,
         if (state.server == HandshakeStatus::Failed || state.client == HandshakeStatus::Failed) {
             break;
         }
-        if (!progressed) {
+        // Both are still in flight with nothing left to write, so the next flight of records
+        // has to come from the peer. Blocking here for a few milliseconds is what turns the
+        // wait into a wait instead of a spin; a side that has already settled is not waited on.
+        if (state.client == HandshakeStatus::InProgress) {
             (void)tinyrpc::wait_socket_ready(client->fd(), true, true, 5);
-            ++idle_rounds;
+        }
+        if (state.server == HandshakeStatus::InProgress) {
+            (void)tinyrpc::wait_socket_ready(server->fd(), true, true, 5);
         }
     }
     if (state.server == HandshakeStatus::Done) {
