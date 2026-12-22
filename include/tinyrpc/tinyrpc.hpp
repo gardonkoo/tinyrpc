@@ -31,6 +31,7 @@
 #include "tinyrpc/http/http_client.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
+#include "tinyrpc/http/http_stream.hpp"
 #include "tinyrpc/http2/client.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/server.hpp"

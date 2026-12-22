@@ -23,6 +23,7 @@
 #include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/http/body.hpp"
 #include "tinyrpc/http/http_message.hpp"
+#include "tinyrpc/http/http_stream.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
@@ -97,6 +98,10 @@ public:
 
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
 
+    // The other shape of an answer: the handler writes the head and the body as it goes, for
+    // questions whose answer is not ready when the request arrives. See `HttpStream`.
+    using StreamHandler = std::function<Expected<void>(const HttpRequest&, HttpStream&)>;
+
     explicit HttpServer(Reactor& reactor) : HttpServer(reactor, Options{}) {}
 
     HttpServer(Reactor& reactor, Options options)
@@ -122,11 +127,26 @@ public:
             return ErrorCode::INVALID_ARGUMENT;
         }
         const std::string token(method.token);
-        const auto existing = routes_.find(path);
-        if (existing != routes_.end() && existing->second.find(token) != existing->second.end()) {
+        if (serves(path, token)) {
             return ErrorCode::INVALID_ARGUMENT;
         }
         routes_[path].emplace(token, std::move(handler));
+        return make_ok();
+    }
+
+    // Registers a streaming answer for one (method, path) pair, under the same one-entry-per-
+    // pair rule: the two kinds share a table so a path cannot quietly answer a verb twice and
+    // `Allow` still names every verb either kind serves.
+    Expected<void> route_stream(HttpMethod method, std::string path, StreamHandler handler) {
+        const bool usable_path = !path.empty() && (path.front() == '/' || path == "*");
+        if (method.empty() || !usable_path || !handler) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        const std::string token(method.token);
+        if (serves(path, token)) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        stream_routes_[path].emplace(token, std::move(handler));
         return make_ok();
     }
 
@@ -704,6 +724,10 @@ private:
             const bool keep_alive =
                 server_.options_.keep_alive_enabled && request.keep_alive() &&
                 requests_on_connection_ < server_.options_.max_requests_per_connection;
+            if (const StreamHandler* streaming = server_.stream_handler_for(request);
+                streaming != nullptr) {
+                return serve_stream(request, *streaming, keep_alive);
+            }
             // Counted from here until the answer is out, so drain() waits for what the peer
             // is still owed rather than for what a handler happens to be doing.
             server_.active_requests_.fetch_add(1, std::memory_order_acq_rel);
@@ -730,7 +754,88 @@ private:
                                            request.method != HttpMethod::HEAD);
             out_offset_ = 0;
             wants_keep_alive_ = stay_open;
+            return finish_answer(stay_open);
+        }
 
+        // The connection's half of a streaming answer. The bytes land in the same outgoing
+        // buffer every other answer uses, so one drain path serves both, and the accounting
+        // that lets drain() wait is the same.
+        class StreamSink final : public HttpStreamSink {
+        public:
+            explicit StreamSink(HttpConnection& connection) : connection_(connection) {}
+
+            bool append(std::string_view bytes) override {
+                if (connection_.closed_) {
+                    return false;
+                }
+                connection_.outgoing_.append(bytes.data(), bytes.size());
+                return true;
+            }
+
+            bool flush() override { return connection_.closed_ ? false : connection_.flush(); }
+
+            std::size_t backlog() const override {
+                return connection_.closed_ ? 0
+                                           : connection_.outgoing_.size() - connection_.out_offset_;
+            }
+
+            void abandon() override { connection_.finish(); }
+
+        private:
+            HttpConnection& connection_;
+        };
+
+        // A streaming handler writes the answer itself, so this side owns only the socket and
+        // the bookkeeping that decides whether the connection carries another request after
+        // it. An answer that began and did not end closes the connection: a chunked body whose
+        // terminator never comes leaves the peer waiting, and no later answer can repair it.
+        bool serve_stream(const HttpRequest& request, const StreamHandler& handler,
+                          bool keep_alive) {
+            server_.active_requests_.fetch_add(1, std::memory_order_acq_rel);
+            response_counted_ = true;
+            pending_response_ = true;
+            wants_keep_alive_ = keep_alive;
+            outgoing_.clear();
+            out_offset_ = 0;
+
+            StreamSink sink(*this);
+            HttpStream stream(sink, request.method == HttpMethod::HEAD, request.minor_version,
+                              keep_alive, body_limits());
+            bool threw = false;
+            try {
+                (void)handler(request, stream);
+            } catch (const std::exception& error) {
+                TINYRPC_LOG_ERROR("http streaming handler threw: %s", error.what());
+                threw = true;
+            } catch (...) {
+                TINYRPC_LOG_ERROR(
+                    "http streaming handler threw an exception that is not a std::exception");
+                threw = true;
+            }
+            if (threw) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (stream.finished()) {
+                // Whole, whatever the handler did afterwards.
+                return finish_answer(keep_alive);
+            }
+            if (!stream.started()) {
+                // Nothing reached the peer, so the answer can still be an ordinary one. This is
+                // also the shape of a handler that threw before writing anything.
+                HttpResponse failure = server_.reply(codes::INTERNAL_SERVER_ERROR);
+                wants_keep_alive_ = false;
+                outgoing_ = failure.serialize(request.minor_version, false);
+                out_offset_ = 0;
+                return finish_answer(false);
+            }
+            stream.abandon();
+            return false;
+        }
+
+        // Pushes what is queued and decides whether this connection carries the next request:
+        // drained and keep-alive means yes, anything owed to the peer means the write side
+        // finishes the answer first.
+        bool finish_answer(bool stay_open) {
             if (!flush()) {
                 finish();
                 return false;
@@ -920,7 +1025,8 @@ private:
         return output;
     }
 
-    static std::set<std::string> methods_of(const std::map<std::string, Handler>& methods) {
+    template <typename HandlerType>
+    static std::set<std::string> methods_of(const std::map<std::string, HandlerType>& methods) {
         std::set<std::string> tokens;
         for (const auto& entry : methods) {
             tokens.insert(entry.first);
@@ -928,9 +1034,62 @@ private:
         return tokens;
     }
 
+    // Whether this path already answers this method, by either kind of handler. One entry per
+    // pair is the rule for both tables; a second registration would be an overwrite nobody
+    // asked for.
+    bool serves(const std::string& path, const std::string& token) const {
+        if (const auto whole = routes_.find(path);
+            whole != routes_.end() && whole->second.find(token) != whole->second.end()) {
+            return true;
+        }
+        const auto streaming = stream_routes_.find(path);
+        return streaming != stream_routes_.end() &&
+               streaming->second.find(token) != streaming->second.end();
+    }
+
+    // The streaming handler this request resolves to, if any. HEAD falls back to the GET
+    // stream the way the whole-response table does: same head, no body.
+    const StreamHandler* stream_handler_for(const HttpRequest& request) const {
+        const auto path_entry = stream_routes_.find(request.path);
+        if (path_entry == stream_routes_.end()) {
+            return nullptr;
+        }
+        const std::string token(request.method.token);
+        const auto found = path_entry->second.find(token);
+        if (found != path_entry->second.end()) {
+            return &found->second;
+        }
+        if (token == HttpMethod::HEAD.token) {
+            const auto get_handler = path_entry->second.find(std::string(HttpMethod::GET.token));
+            if (get_handler != path_entry->second.end()) {
+                return &get_handler->second;
+            }
+        }
+        return nullptr;
+    }
+
+    // The methods a path answers at all. A path may own a whole-response handler for some
+    // verbs and a streaming one for others, and `Allow` has to name both.
+    std::set<std::string> methods_for(const std::string& path) const {
+        std::set<std::string> tokens;
+        if (const auto whole = routes_.find(path); whole != routes_.end()) {
+            tokens = methods_of(whole->second);
+        }
+        if (const auto streaming = stream_routes_.find(path); streaming != stream_routes_.end()) {
+            const std::set<std::string> more = methods_of(streaming->second);
+            tokens.insert(more.begin(), more.end());
+        }
+        return tokens;
+    }
+
     std::set<std::string> every_method() const {
         std::set<std::string> tokens;
         for (const auto& route_entry : routes_) {
+            for (const auto& method_entry : route_entry.second) {
+                tokens.insert(method_entry.first);
+            }
+        }
+        for (const auto& route_entry : stream_routes_) {
             for (const auto& method_entry : route_entry.second) {
                 tokens.insert(method_entry.first);
             }
@@ -944,27 +1103,30 @@ private:
         }
         const std::string token(request.method.token);
         const auto route_entry = routes_.find(request.path);
-        if (route_entry != routes_.end()) {
-            const auto& methods = route_entry->second;
-            const auto handler = methods.find(token);
-            if (handler != methods.end()) {
-                return handler->second(request);
-            }
-            // An explicit HEAD route was looked up above and wins; without one, HEAD is the
-            // GET answer with the body suppressed, which the serializer already does.
-            if (token == HttpMethod::HEAD.token) {
-                const auto get_handler = methods.find(std::string(HttpMethod::GET.token));
-                if (get_handler != methods.end()) {
-                    return get_handler->second(request);
+        const auto stream_entry = stream_routes_.find(request.path);
+        if (route_entry != routes_.end() || stream_entry != stream_routes_.end()) {
+            if (route_entry != routes_.end()) {
+                const auto& methods = route_entry->second;
+                const auto handler = methods.find(token);
+                if (handler != methods.end()) {
+                    return handler->second(request);
+                }
+                // An explicit HEAD route was looked up above and wins; without one, HEAD is the
+                // GET answer with the body suppressed, which the serializer already does.
+                if (token == HttpMethod::HEAD.token) {
+                    const auto get_handler = methods.find(std::string(HttpMethod::GET.token));
+                    if (get_handler != methods.end()) {
+                        return get_handler->second(request);
+                    }
                 }
             }
             if (token == HttpMethod::OPTIONS.token) {
                 HttpResponse response;
-                response.headers.emplace_back("Allow", allow_text(methods_of(methods)));
+                response.headers.emplace_back("Allow", allow_text(methods_for(request.path)));
                 return response;
             }
             HttpResponse response = reply(codes::METHOD_NOT_ALLOWED);
-            response.headers.emplace_back("Allow", allow_text(methods_of(methods)));
+            response.headers.emplace_back("Allow", allow_text(methods_for(request.path)));
             return response;
         }
         // `OPTIONS *` asks the server, not one path, which methods it speaks at all. A route
@@ -1135,6 +1297,7 @@ private:
     // one "METHOD path" string because `Allow` has to enumerate the methods of a path, and a
     // flat key would make that a scan of the whole table.
     std::unordered_map<std::string, std::map<std::string, Handler>> routes_;
+    std::unordered_map<std::string, std::map<std::string, StreamHandler>> stream_routes_;
     Options options_;
     // Built once in prepare() from `options_.transport_factory`, so the accept path copies a
     // reference instead of allocating a `std::function` per handshake.
