@@ -226,8 +226,9 @@ TEST_F(AdminIdentityTest, TheAuditLineNamesTheIdentityThatActed) {
     ASSERT_EQ(page.size(), 1U);
     EXPECT_EQ(page[0].second.caller, "writer");
     EXPECT_EQ(page[0].second.scope, "admin.config");
-    EXPECT_NE(page[0].second.detail.find("role=operator"), std::string::npos)
-        << page[0].second.detail;
+    // The role is a field of its own rather than a suffix inside `detail`: a reader that has to
+    // parse free text to learn the role is a reader that will one day parse it wrong.
+    EXPECT_EQ(page[0].second.role, "operator") << page[0].second.detail;
 }
 
 TEST_F(AdminIdentityTest, StatusNamesTheIdentitiesAndTheirRoles) {

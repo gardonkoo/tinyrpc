@@ -25,6 +25,14 @@ namespace tinyrpc::audit {
 // the call needed and `detail` is free text a producer may add -- both are empty when
 // nothing needed them, and both are bounded by AUDIT_RECORD_MAX_TEXT when written out.
 //
+// `caller` is who acted: for the admin plane the identity name, for a call the name the
+// transport attached. The four fields after it exist because folding them into `caller` or
+// `detail` is how "who changed this, from where, under which config" stops being a question
+// a reader can answer mechanically: `role` is the role the caller held at the time,
+// `token_id` names which of that identity's tokens was presented (empty until the
+// credential model carries ids), `peer` is the source address, and `config_version` is the
+// configuration version in force when the record was written.
+//
 // The type lives here rather than in the RPC layer because the admin plane writes audit
 // records too, and a plane that had to include the RPC header to log a config change
 // would make the dependency direction wrong.
@@ -32,6 +40,10 @@ struct Record {
     std::string service;
     std::string method;
     std::string caller;
+    std::string role;
+    std::string token_id;
+    std::string peer;
+    std::string config_version;
     std::string scope;
     std::string detail;
     std::uint64_t connection_id = 0;
@@ -99,6 +111,14 @@ inline std::string to_json(std::uint64_t sequence, const Record& record) {
     line += detail::text(record.method);
     line += "\",\"caller\":\"";
     line += detail::text(record.caller);
+    line += "\",\"role\":\"";
+    line += detail::text(record.role);
+    line += "\",\"token_id\":\"";
+    line += detail::text(record.token_id);
+    line += "\",\"peer\":\"";
+    line += detail::text(record.peer);
+    line += "\",\"config_version\":\"";
+    line += detail::text(record.config_version);
     line += "\",\"scope\":\"";
     line += detail::text(record.scope);
     line += "\",\"detail\":\"";

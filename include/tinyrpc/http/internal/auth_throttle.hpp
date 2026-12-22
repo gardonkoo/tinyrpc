@@ -33,18 +33,34 @@ namespace tinyrpc::http::internal {
 // still authenticate while the guesser is being slowed down.
 class AuthThrottle {
 public:
+    // What one charge decided. `allowed` answers the caller: false means 429 instead of 401.
+    // `announce` answers the audit trail: whether this failure should be written down. Both are
+    // needed because the two questions come apart once a source is cut off -- every attempt is
+    // refused, but writing a line per attempt would let a guesser flush the audit ring, so only
+    // the transition into refusal is announced and the 429 counter carries the rest.
+    struct Verdict {
+        bool allowed = true;
+        bool announce = true;
+    };
+
     // `source` is the peer address as text, or empty when the request did not carry one. An
     // empty source is one shared bucket rather than one bucket per request: a plane that cannot
     // tell callers apart must throttle them together, never give each of them a fresh budget.
     //
-    // Returns false when the attempt should be answered 429 rather than 401. Both buckets are
-    // charged on the way either way, so a refused caller does not get a free probe.
-    bool charge(std::string_view source, std::uint64_t now_ms) {
+    // Both buckets are charged on the way either way, so a refused caller does not get a free
+    // probe.
+    Verdict charge(std::string_view source, std::uint64_t now_ms) {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool plane_allows = plane_.try_acquire(now_ms);
         Bucket& bucket = bucket_for_locked(source, now_ms);
         const bool source_allows = bucket.limiter.try_acquire(now_ms);
-        return plane_allows && source_allows;
+        if (plane_allows && source_allows) {
+            bucket.refused = false;
+            return Verdict{true, true};
+        }
+        const bool announce = !bucket.refused;
+        bucket.refused = true;
+        return Verdict{false, announce};
     }
 
     // How many sources the table is keeping. Exposed because "the map is capped" is a claim a
@@ -60,6 +76,9 @@ private:
 
         governance::TokenBucketRateLimiter limiter;
         std::uint64_t last_ms = 0;
+        // Whether this source has already been refused without an allowed attempt in between,
+        // i.e. whether the current refusal episode has been announced already.
+        bool refused = false;
     };
 
     Bucket& bucket_for_locked(std::string_view source, std::uint64_t now_ms) {

@@ -104,10 +104,11 @@ TEST(AdminAuthThrottleUnitTest, SeparateSourcesDoNotSpendEachOthersBudget) {
     const auto now = 1'000ULL;
     const int burst = static_cast<int>(tinyrpc::ADMIN_AUTH_SOURCE_FAILURE_BURST);
     for (int index = 0; index < burst; ++index) {
-        ASSERT_TRUE(throttle.charge("10.0.0.1", now)) << "attempt " << index;
+        ASSERT_TRUE(throttle.charge("10.0.0.1", now).allowed) << "attempt " << index;
     }
-    EXPECT_FALSE(throttle.charge("10.0.0.1", now)) << "the source bucket never emptied";
-    EXPECT_TRUE(throttle.charge("10.0.0.2", now)) << "one source spent another source's budget";
+    EXPECT_FALSE(throttle.charge("10.0.0.1", now).allowed) << "the source bucket never emptied";
+    EXPECT_TRUE(throttle.charge("10.0.0.2", now).allowed)
+        << "one source spent another source's budget";
     EXPECT_EQ(throttle.tracked_sources(), 2U);
 }
 
@@ -118,9 +119,9 @@ TEST(AdminAuthThrottleUnitTest, RotatingTheGuessDoesNotBuyMoreBudget) {
     const auto now = 1'000ULL;
     const int burst = static_cast<int>(tinyrpc::ADMIN_AUTH_SOURCE_FAILURE_BURST);
     for (int index = 0; index < burst; ++index) {
-        ASSERT_TRUE(throttle.charge("10.0.0.7", now)) << "attempt " << index;
+        ASSERT_TRUE(throttle.charge("10.0.0.7", now).allowed) << "attempt " << index;
     }
-    EXPECT_FALSE(throttle.charge("10.0.0.7", now));
+    EXPECT_FALSE(throttle.charge("10.0.0.7", now).allowed);
     EXPECT_EQ(throttle.tracked_sources(), 1U) << "a per-secret dimension would grow the table here";
 }
 
@@ -132,9 +133,9 @@ TEST(AdminAuthThrottleUnitTest, ThePlaneBudgetIsSharedByEverySource) {
     const int budget = static_cast<int>(tinyrpc::ADMIN_AUTH_GLOBAL_FAILURE_BURST);
     for (int index = 0; index < budget; ++index) {
         const std::string source = "10.1.0." + std::to_string(index);
-        ASSERT_TRUE(throttle.charge(source, now)) << "source " << source;
+        ASSERT_TRUE(throttle.charge(source, now).allowed) << "source " << source;
     }
-    EXPECT_FALSE(throttle.charge("10.1.0.200", now)) << "the plane bucket never emptied";
+    EXPECT_FALSE(throttle.charge("10.1.0.200", now).allowed) << "the plane bucket never emptied";
 }
 
 // A request without a peer -- built in process, or a socket the kernel would not name -- is one
@@ -144,11 +145,38 @@ TEST(AdminAuthThrottleUnitTest, AnUnnamedSourceSharesOneBucket) {
     const auto now = 1'000ULL;
     const int burst = static_cast<int>(tinyrpc::ADMIN_AUTH_SOURCE_FAILURE_BURST);
     for (int index = 0; index < burst; ++index) {
-        ASSERT_TRUE(throttle.charge(std::string_view{}, now)) << "attempt " << index;
+        ASSERT_TRUE(throttle.charge(std::string_view{}, now).allowed) << "attempt " << index;
     }
-    EXPECT_FALSE(throttle.charge(std::string_view{}, now));
+    EXPECT_FALSE(throttle.charge(std::string_view{}, now).allowed);
     EXPECT_EQ(throttle.tracked_sources(), 1U);
-    EXPECT_TRUE(throttle.charge("10.0.0.9", now));
+    EXPECT_TRUE(throttle.charge("10.0.0.9", now).allowed);
+}
+
+// Refusal is one event, not one per attempt: a guesser that keeps knocking is refused every time,
+// but only the first refusal of a stretch is worth a line in the audit log -- otherwise the very
+// traffic the throttle exists to stop would be the traffic that fills the log.
+TEST(AdminAuthThrottleUnitTest, AStretchOfRefusalsIsAnnouncedOnce) {
+    tinyrpc::http::internal::AuthThrottle throttle;
+    const int burst = static_cast<int>(tinyrpc::ADMIN_AUTH_SOURCE_FAILURE_BURST);
+    std::uint64_t now = 1'000ULL;
+    for (int index = 0; index < burst; ++index) {
+        const auto verdict = throttle.charge("10.0.0.5", now);
+        ASSERT_TRUE(verdict.allowed) << "attempt " << index;
+        EXPECT_TRUE(verdict.announce) << "a charged attempt is a failure worth writing down";
+    }
+    const auto first = throttle.charge("10.0.0.5", now);
+    EXPECT_FALSE(first.allowed);
+    EXPECT_TRUE(first.announce) << "the transition into refusal must be written down";
+    EXPECT_FALSE(throttle.charge("10.0.0.5", now).announce)
+        << "a second refused attempt in the same stretch wrote a second line";
+    EXPECT_FALSE(throttle.charge("10.0.0.5", now).announce);
+
+    // The stretch ends when the bucket hands out budget again, so the next refusal is news again.
+    now += 2'000ULL;
+    EXPECT_TRUE(throttle.charge("10.0.0.5", now).allowed);
+    const auto again = throttle.charge("10.0.0.5", now);
+    EXPECT_FALSE(again.allowed);
+    EXPECT_TRUE(again.announce) << "a new stretch of refusals went unannounced";
 }
 
 // The seam the admin plane reads: a request that arrived over a socket carries the address it

@@ -199,8 +199,13 @@ public:
     // Who presented the credential on this request. `name` is empty on a plane that has no
     // identities at all -- the loopback default -- which is also the only case in which the
     // audit line falls back to the plane's own name.
+    //
+    // `token_id` names which of that identity's tokens was presented. It is empty today because
+    // tokens do not carry an id yet; the field exists so the audit schema does not change again
+    // when they do, and so "which key was used" is answered by the same line as "who used it".
     struct Caller {
         std::string name;
+        std::string token_id;
         AdminRole role = AdminRole::Admin;
     };
 
@@ -327,7 +332,7 @@ public:
             if (const auto denied = authorize(request, AdminRole::Operator, caller)) {
                 return *denied;
             }
-            return request_tls_reload(caller);
+            return request_tls_reload(request, caller);
         });
         // Leaving the rotation on purpose, without a signal and without closing the socket. A
         // rolling restart needs those two steps apart: stop being sent work, then die.
@@ -651,19 +656,62 @@ private:
         return response;
     }
 
-    // One failed attempt: counted, charged, and answered 401 or 429. Charging happens after the
-    // comparison and not before, which is what keeps a correct credential untouched no matter
-    // how much guessing the plane has seen -- and what makes it safe to charge a whole source
-    // address, since a caller sharing that address with a guesser is never refused for saying
-    // the right thing.
+    // What the audit trail calls the method: the verb and the path together, because two
+    // records that differ only by verb are the one pair a reader will confuse.
+    static std::string request_method(const HttpRequest& request) {
+        std::string method(request.method.token);
+        method += ' ';
+        method += request.path;
+        return method;
+    }
+
+    // A refused credential, written down. `announce` is the throttle's verdict: the first refusal
+    // of an episode is recorded, the rest are counted instead. That bound is not politeness -- the
+    // audit ring is finite, and a guesser able to flush it would erase the record of what the
+    // operator did, which is the one thing the ring exists for.
+    //
+    // The caller is "anonymous" on purpose: nobody authenticated, and naming the plane or leaving
+    // the field empty would both read as if somebody had.
+    void audit_auth_failure(const HttpRequest& request, ErrorCode outcome, std::string_view detail,
+                            bool announce) {
+        if (!announce) {
+            return;
+        }
+        audit::Sink sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sink = audit_sink_;
+        }
+        if (!sink) {
+            return;
+        }
+        audit::Record record =
+            audit_record(request, Caller{}, request_method(request), "admin.auth");
+        record.caller = "anonymous";
+        record.detail = std::string(detail);
+        record.outcome = outcome;
+        sink(record);
+    }
+
+    // One failed attempt: counted, charged, written down, and answered 401 or 429. Charging
+    // happens after the comparison and not before, which is what keeps a correct credential
+    // untouched no matter how much guessing the plane has seen -- and what makes it safe to
+    // charge a whole source address, since a caller sharing that address with a guesser is never
+    // refused for saying the right thing.
     HttpResponse refuse_credential(const HttpRequest& request) {
         auth_failures_.fetch_add(1, std::memory_order_relaxed);
-        if (!auth_throttle_.charge(request.peer, steady_now_ms())) {
+        const internal::AuthThrottle::Verdict verdict =
+            auth_throttle_.charge(request.peer, steady_now_ms());
+        if (!verdict.allowed) {
             auth_throttled_.fetch_add(1, std::memory_order_relaxed);
             TINYRPC_LOG_WARN("admin plane answered 429: too many failed attempts from %s",
                              request.peer.empty() ? "an unnamed source" : request.peer.c_str());
+            audit_auth_failure(request, ErrorCode::RESOURCE_EXHAUSTED,
+                               "attempt budget spent for this source", verdict.announce);
             return too_many_requests_response();
         }
+        audit_auth_failure(request, ErrorCode::UNAUTHENTICATED, "credential rejected",
+                           verdict.announce);
         return unauthorized_response();
     }
 
@@ -679,14 +727,29 @@ private:
     // A recognised caller asking for something its role does not cover. Separate from 401 on
     // purpose: the credential is valid, so a client should not rotate it -- the request is the
     // wrong one, and the answer names what it would have needed.
-    static HttpResponse forbidden_response(std::string_view identity, AdminRole held,
-                                           AdminRole required) {
+    HttpResponse forbidden_response(const HttpRequest& request, std::string_view identity,
+                                    AdminRole held, AdminRole required) {
         HttpResponse response;
         response.status = codes::FORBIDDEN;
         response.content_type = "application/json";
         response.body = std::string(R"({"error":"forbidden","identity":)") + "\"" +
                         json_escape(identity) + "\"" + R"(,"role":")" + admin_role_name(held) +
                         R"(","required":")" + admin_role_name(required) + "\"}";
+        // A valid credential used for the wrong verb is exactly the event a "who tried what"
+        // question is about, so it is always recorded rather than gated like a guess: the caller
+        // is authenticated, which puts it outside the flood the throttle bounds.
+        audit::Sink sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sink = audit_sink_;
+        }
+        if (sink) {
+            audit::Record record = audit_record(request, Caller{std::string(identity), {}, held},
+                                                request_method(request), "admin.auth");
+            record.detail = "required=" + std::string(admin_role_name(required));
+            record.outcome = ErrorCode::PERMISSION_DENIED;
+            sink(record);
+        }
         return response;
     }
 
@@ -744,7 +807,7 @@ private:
         caller.name = matched->name;
         caller.role = matched->role;
         if (static_cast<int>(matched->role) < static_cast<int>(required)) {
-            return forbidden_response(matched->name, matched->role, required);
+            return forbidden_response(request, matched->name, matched->role, required);
         }
         return std::nullopt;
     }
@@ -990,14 +1053,28 @@ private:
         return caller.name.empty() ? std::string("admin-plane") : caller.name;
     }
 
-    // The role an audit line records, as a suffix ready to append to `detail`. Empty on a plane
-    // with no identities: nobody was authorized there, so naming a role would invent a verdict
-    // that was never reached.
-    static std::string audit_role(const Caller& caller) {
-        if (caller.name.empty()) {
-            return {};
+    // The fields every admin audit line carries, filled in one place so no handler has to
+    // remember them and no two handlers disagree about what a field means. `role` is left empty
+    // on a plane with no identities: nobody was authorized there, so naming a role would invent
+    // a verdict that was never reached. The config version is read under the lock because a
+    // concurrent POST /admin/config may be bumping it while this record is built.
+    audit::Record audit_record(const HttpRequest& request, const Caller& caller, std::string method,
+                               std::string scope) const {
+        audit::Record record;
+        record.service = "admin";
+        record.method = std::move(method);
+        record.scope = std::move(scope);
+        record.caller = audit_caller(caller);
+        if (!caller.name.empty()) {
+            record.role = admin_role_name(caller.role);
         }
-        return " role=" + std::string(admin_role_name(caller.role));
+        record.token_id = caller.token_id;
+        record.peer = request.peer;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            record.config_version = std::to_string(version_);
+        }
+        return record;
     }
 
     // A JSON object from already normalized values, used for the before/after halves of
@@ -1182,7 +1259,7 @@ private:
     // can do is fail, and failing means one thing: the files on disk are not loadable right now.
     // The engine that is serving stays where it is, so the answer is a diagnosis rather than an
     // outage -- which is exactly why the route is worth having.
-    HttpResponse request_tls_reload(const Caller& caller) {
+    HttpResponse request_tls_reload(const HttpRequest& request, const Caller& caller) {
         HttpResponse response;
         response.content_type = "application/json";
         const bool enabled = options_.tls_reload.enabled;
@@ -1205,13 +1282,9 @@ private:
             sink = audit_sink_;
         }
         if (sink) {
-            audit::Record record;
-            record.service = "admin";
-            record.method = "POST /admin/tls/reload";
-            record.caller = audit_caller(caller);
-            record.scope = "admin.tls";
-            record.detail =
-                "provider=" + provider + (enabled ? "" : " tls=off") + audit_role(caller);
+            audit::Record record =
+                audit_record(request, caller, "POST /admin/tls/reload", "admin.tls");
+            record.detail = "provider=" + provider + (enabled ? "" : " tls=off");
             record.outcome = outcome;
             sink(record);
         }
@@ -1288,12 +1361,9 @@ private:
             handler(grace);
         }
         if (!already && sink) {
-            audit::Record record;
-            record.service = "admin";
-            record.method = "POST /admin/drain";
-            record.caller = audit_caller(caller);
-            record.scope = "admin.drain";
-            record.detail = "grace_ms=" + std::to_string(grace.count()) + audit_role(caller);
+            audit::Record record =
+                audit_record(request, caller, "POST /admin/drain", "admin.drain");
+            record.detail = "grace_ms=" + std::to_string(grace.count());
             record.outcome = ErrorCode::OK;
             sink(record);
         }
@@ -1348,7 +1418,8 @@ private:
     // reason the binder's refusal is: the operator who typed it needs to find the attempt,
     // and "nothing happened" is exactly the case where an empty audit log looks like the
     // request never arrived.
-    HttpResponse refuse_config(const Caller& caller, std::string message) {
+    HttpResponse refuse_config(const HttpRequest& request, const Caller& caller,
+                               std::string message) {
         note_config_attempt(CONFIG_OUTCOME_INVALID);
         audit::Sink sink;
         {
@@ -1356,12 +1427,9 @@ private:
             sink = audit_sink_;
         }
         if (sink) {
-            audit::Record record;
-            record.service = "admin";
-            record.method = "POST /admin/config";
-            record.caller = audit_caller(caller);
-            record.scope = "admin.config";
-            record.detail = "invalid=" + message + audit_role(caller);
+            audit::Record record =
+                audit_record(request, caller, "POST /admin/config", "admin.config");
+            record.detail = "invalid=" + message;
             record.outcome = ErrorCode::INVALID_ARGUMENT;
             sink(record);
         }
@@ -1377,20 +1445,21 @@ private:
         response.content_type = "application/json";
         const Expected<config::JsonValue> parsed = config::JsonParser::parse(request.body);
         if (!parsed.has_value() || !parsed.value().is_object()) {
-            return refuse_config(caller, "invalid json object");
+            return refuse_config(request, caller, "invalid json object");
         }
 
         std::map<std::string, std::string> staged;
         for (const auto& [fst, snd] : *parsed.value().object_items()) {
             if (is_read_only_key(fst)) {
-                return refuse_config(caller, "read only key: " + fst);
+                return refuse_config(request, caller, "read only key: " + fst);
             }
             if (!is_allowed_key(fst)) {
-                return refuse_config(caller, "unknown key: " + fst);
+                return refuse_config(request, caller, "unknown key: " + fst);
             }
             if (const Expected<void> valid = validate_value(fst, snd); !valid.has_value()) {
-                return refuse_config(caller, "invalid value for " + fst + ": " +
-                                                 std::string(tinyrpc::to_string(valid.error())));
+                return refuse_config(request, caller,
+                                     "invalid value for " + fst + ": " +
+                                         std::string(tinyrpc::to_string(valid.error())));
             }
             staged[fst] = normalize_value(snd);
         }
@@ -1416,13 +1485,9 @@ private:
                 const governance::RuntimeConfigBinder::Rejection& rejection =
                     bound.rejections.front();
                 if (refusal_sink) {
-                    audit::Record record;
-                    record.service = "admin";
-                    record.method = "POST /admin/config";
-                    record.caller = audit_caller(caller);
-                    record.scope = "admin.config";
-                    record.detail =
-                        "refused=" + rejection.key + ": " + rejection.reason + audit_role(caller);
+                    audit::Record record =
+                        audit_record(request, caller, "POST /admin/config", "admin.config");
+                    record.detail = "refused=" + rejection.key + ": " + rejection.reason;
                     record.outcome = ErrorCode::INVALID_ARGUMENT;
                     refusal_sink(record);
                 }
@@ -1482,13 +1547,14 @@ private:
             callback(version, snapshot);
         }
         if (sink) {
-            audit::Record record;
-            record.service = "admin";
-            record.method = "POST /admin/config";
-            record.caller = audit_caller(caller);
-            record.scope = "admin.config";
-            record.detail = "before=" + render_object(before_values) +
-                            " after=" + render_object(staged) + audit_role(caller);
+            audit::Record record =
+                audit_record(request, caller, "POST /admin/config", "admin.config");
+            record.detail =
+                "before=" + render_object(before_values) + " after=" + render_object(staged);
+            // The version this record describes is the one the request produced, not whatever is
+            // in force by the time the line is written: two config posts racing would otherwise
+            // both be filed under the later version.
+            record.config_version = std::to_string(version);
             record.outcome = ErrorCode::OK;
             sink(record);
         }
