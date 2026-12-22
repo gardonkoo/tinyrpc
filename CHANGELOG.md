@@ -19,6 +19,14 @@ numbers themselves are written down once, in
   decision instead of in whatever environment the launcher happened to set.
 
 ### Added
+- TLS trust material can be rotated without a restart (#151). `[tls] reload_interval` (seconds,
+  `0` meaning never, legal range `1..86400`) re-reads the configured files on a timer through
+  `tls::Reloader`; `POST /admin/tls/reload` does the same on demand and answers `200` or `500`
+  with the reason; `Assembly::reload_from_files()` is the one call both go through, and
+  `tinyrpc_tls_reload_total{trigger,result}` counts every attempt. A reload swaps the engine and
+  nothing else: `enabled`, `provider` and `role` stay as they were, and a file that no longer
+  loads leaves the previous engine serving instead of stopping the listener. A successful reload
+  now logs the paths it read, and a failed one names the file that refused it.
 - `examples/` became executable: `TINYRPC_BUILD_EXAMPLES` (off by default) builds
   `tinyrpc_example_tls_server` and `tinyrpc_example_tls_client`, which read `examples/server.ini`
   and `examples/client.ini` and serve one request or ask for one. The `[tls]` section those

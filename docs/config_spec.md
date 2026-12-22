@@ -180,6 +180,7 @@ is what keeps this section from drifting away from the only readers it has.
 | `min_version` | string | `1.2` | `1.2` \| `1.3`; refused at startup if the backend cannot reach it | `Options::min_version` |
 | `alpn` | string | empty | Comma separated protocol names, most wanted first. Empty entries are refused; the value is capped by `INI_MAX_VALUE_LENGTH` | `Options::alpn` |
 | `server_name` | string | empty | Client only: the name sent in SNI and checked against the certificate | `Options::server_name` |
+| `reload_interval` | int | `0` | Seconds between re-reads of the material; `0` means never. `1`-`86400`, anything else is `CONFIG_VALUE_OUT_OF_RANGE` | `TlsSettings::reload_interval` |
 
 Notes:
 
@@ -210,6 +211,19 @@ Notes:
 - The section is the only source of these settings. There is no environment
   variable and no `POST /admin/config` key for them: what a process trusts is a
   deployment decision, and it belongs in the same file as the rest of them.
+- `reload_interval` is the one key in this section a running process acts on more than once,
+  and it is a policy about the material rather than a property of the engine. `0` -- the default,
+  and what an absent key means -- reads the files once at startup and never again. A non-zero
+  value re-reads `certificate_chain`, `private_key` and `trusted_ca` every that many seconds
+  (`tls::Reloader`, which owns its thread), and `POST /admin/tls/reload` does the same on demand.
+  A reload replaces the engine and nothing else: `enabled`, `provider` and `role` describe a
+  listener that is already running, an attempt to change one is refused with `INVALID_ARGUMENT`,
+  and the engine in force keeps serving. That refusal is why the section stays the only source of
+  these settings -- rotation is not a second way to configure a process. A re-read that fails is
+  logged against the file that refused it and counted in
+  `tinyrpc_tls_reload_total{trigger,result}` (`ok`, `failed`, or `off` for a target with no
+  material); the previous engine stays in place, so a truncated certificate is a warning rather
+  than an outage.
 - `handshake_timeout_ms` has no key yet (`RPC_TLS_HANDSHAKE_TIMEOUT_MS` is the
   only value); it stays on `Options` for callers that build the struct directly.
 
