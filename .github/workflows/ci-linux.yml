@@ -93,6 +93,53 @@ jobs:
         env:
           BUILD_DIR: build/${{ matrix.toolchain }}/${{ matrix.mode }}
 
+  # The one leg that uses this library the way a caller does: a fixture server built from the
+  # header-only tree, then grpcurl and a grpc-go client talking to it. Every unit test in the
+  # suite asserts what the endpoint meant to say; only a foreign client can disagree, because it
+  # brings its own framing, its own compression negotiation and its own reading of the reflection
+  # protocol. The fixture is built here rather than in the test matrix because it needs the
+  # compression target, which that configure leaves off.
+  grpc-interop:
+    name: grpc interop (grpcurl + grpc-go)
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make util-linux
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/grpc_interop/client/go.mod
+          cache: false
+      # grpcurl is the client most often held up as "a real gRPC client", so the version is pinned
+      # and the archive is verified: an upstream release that quietly changes shape should fail
+      # here rather than be discovered by a caller.
+      - name: Install grpcurl
+        env:
+          GRPCURL_VERSION: 1.9.3
+          GRPCURL_SHA256: a926b62a85787ccf73ef8736b3ae554f1242e39d92bb8767a79d6dd23b11d1d5
+        run: |
+          curl -fsSL -o grpcurl.tar.gz \
+            "https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCURL_VERSION}/grpcurl_${GRPCURL_VERSION}_linux_x86_64.tar.gz"
+          echo "${GRPCURL_SHA256}  grpcurl.tar.gz" | sha256sum -c -
+          tar -xzf grpcurl.tar.gz grpcurl
+          mkdir -p "${RUNNER_TEMP}/bin"
+          install -m 0755 grpcurl "${RUNNER_TEMP}/bin/grpcurl"
+          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
+          rm -f grpcurl grpcurl.tar.gz
+      - name: Build the fixture server
+        run: |
+          cmake -S . -B build/interop -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_INTEROP=ON
+          cmake --build build/interop --target tinyrpc_interop_server -j "$(nproc)"
+      - name: Build the grpc-go client
+        run: go build -o "${RUNNER_TEMP}/bin/interop_client" .
+        working-directory: tools/grpc_interop/client
+      - name: Run the interoperability harness
+        run: bash scripts/grpc_interop.sh --build-dir build/interop --go-client "${RUNNER_TEMP}/bin/interop_client"
+
   macos:
     name: macos / clang
     if: inputs.code

@@ -31,6 +31,7 @@
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/net/transport.hpp"
+#include "tinyrpc/util/base64.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -71,8 +72,12 @@ struct CallResult {
     GrpcStatus status = GrpcStatus::Ok;
     std::string status_message;
     std::string message;
-    // The trailing header block, so a caller can read `grpc-status-details-bin` or a custom
-    // trailer without this layer deciding which trailers matter.
+    // The rich status, when the peer sent `grpc-status-details-bin`: base64 decoded and parsed
+    // back into the code, the message and the opaque details. Absent -- the usual case -- means
+    // the peer described its answer with the two plain trailers alone.
+    std::optional<GrpcStatusDetails> status_details;
+    // The trailing header block, so a caller can read a custom trailer without this layer
+    // deciding which trailers matter.
     std::vector<std::pair<std::string, std::string>> trailers;
 };
 
@@ -169,9 +174,12 @@ public:
         }
         // The handshake is the only point where both facts hold at once: the peer agreed on a
         // protocol, and not one application byte has left. A protocol this client does not
-        // speak is answered here, instead of by the peer's frame parser.
+        // speak is answered here, instead of by the peer's frame parser -- and over TLS, so is
+        // *no* protocol: RFC 9113 section 3.2 makes ALPN part of speaking h2 over `https`, so a
+        // handshake that settled on nothing is a server that declined, not an h2c endpoint.
+        // (A plaintext dial negotiates nothing by definition and must keep working.)
         protocol_ = std::string(transport_->negotiated_protocol());
-        if (!::tinyrpc::tls::alpn_permits_h2(protocol_)) {
+        if (!::tinyrpc::tls::alpn_permits_h2(protocol_) || (protocol_.empty() && tls_active())) {
             ::tinyrpc::tls::note_alpn_rejection(options_.metrics, ::tinyrpc::tls::AlpnRole::Client,
                                                 protocol_);
             close();
@@ -263,6 +271,12 @@ public:
             return ErrorCode::LIMIT_EXCEEDED;
         }
         if (reply_body_.size() < GRPC_PREFIX_SIZE + length.value()) {
+            return ErrorCode::GRPC_INVALID_MESSAGE;
+        }
+        if (reply_body_[0] != '\0') {
+            // The compressed flag set on a reply this client never asked to have compressed: it
+            // sends no `grpc-accept-encoding`, so a well behaved peer cannot set it, and reading
+            // the bytes as the message would hand back compressed data under a plain name.
             return ErrorCode::GRPC_INVALID_MESSAGE;
         }
         reply_.message = reply_body_.substr(GRPC_PREFIX_SIZE, length.value());
@@ -663,6 +677,25 @@ private:
             }
             if (field.name == "grpc-message") {
                 reply_.status_message = decode_grpc_message_text(field.value);
+                continue;
+            }
+            if (field.name == "grpc-status-details-bin") {
+                // A `-bin` trailer is base64 so that a protobuf message can travel in a header.
+                // A value that does not decode is not a detail this call can be described by,
+                // and answering the call as if the trailer were absent would hide a peer that is
+                // misencoding from the one place that would notice.
+                const auto decoded = base64_decode(field.value, GRPC_STATUS_DETAILS_MAX_BYTES);
+                if (!decoded.has_value()) {
+                    return decoded.error();
+                }
+                const auto parsed = parse_grpc_status_details(decoded.value().view());
+                if (!parsed.has_value()) {
+                    return parsed.error();
+                }
+                reply_.status_details = parsed.value();
+                // Kept in the raw trailer list as well: a caller with its own protobuf runtime
+                // reads the same bytes this layer just read, and nothing here is the only copy.
+                reply_.trailers.emplace_back(field.name, field.value);
                 continue;
             }
             if (::tinyrpc::http2::internal::is_pseudo_header(field.name)) {

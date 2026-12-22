@@ -17,9 +17,11 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -27,6 +29,7 @@
 #include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
+#include "tinyrpc/http2/internal/grpc_compression.hpp"
 #include "tinyrpc/http2/internal/grpc_timeout.hpp"
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
@@ -69,6 +72,17 @@ namespace tinyrpc::http2 {
 class Http2Server {
 public:
     using Handler = std::function<GrpcReply(const GrpcRequest&)>;
+
+    // The one payload encoding this endpoint speaks, and the name it answers to on the wire.
+    //
+    // Both fields or neither: a compressor with no name cannot be negotiated, and a name with
+    // no compressor is a promise the endpoint cannot keep. `encoding` is what a peer sees in
+    // `grpc-encoding`, so it has to be the name the compressor actually implements -- "gzip"
+    // for a gzip implementation, never a label chosen for how it looks.
+    struct GrpcCompression {
+        std::string encoding{};
+        std::shared_ptr<const codec::Compressor> compressor{};
+    };
 
     struct Options {
         // Builds the byte stream for an accepted socket; empty means plain TCP. A TLS
@@ -122,6 +136,13 @@ public:
         // plaintext path byte for byte. This is the field to set; `transport_factory` above
         // stays as the advanced seam, and setting both is refused when the server starts.
         tls::Assembly tls{};
+        // What compressed payloads this endpoint speaks. Empty -- the default -- is the
+        // identity only: a compressed request is refused with UNIMPLEMENTED, and every reply
+        // says `grpc-encoding: identity` exactly as it did before this field existed. Setting
+        // it lets the endpoint decode request bodies compressed with that encoding, bounded by
+        // GRPC_MESSAGE_LIMIT, and compress a reply when the caller listed the encoding in its
+        // `grpc-accept-encoding` -- the pair grpcurl and grpc-go negotiate without being told.
+        GrpcCompression grpc_compression{};
     };
 
     explicit Http2Server(Reactor& reactor) : Http2Server(reactor, Options{}) {}
@@ -144,6 +165,31 @@ public:
         routes_.insert_or_assign(std::move(path), std::move(handler));
     }
 
+    // A route the endpoint answers as soon as the request message is complete, without waiting for
+    // the peer to half-close.
+    //
+    // Pinned by a real client rather than by taste: grpcurl and grpc-go hold a reflective stream
+    // open -- they send one `ServerReflectionRequest` and read one answer -- and never send
+    // END_STREAM, so a route that answered only on half-close left them waiting until the idle
+    // timeout closed the connection, which the client reports as "error reading from server: EOF".
+    // The service that answers one message per stream is therefore the one that declares it does
+    // not need the stream to end.
+    //
+    // Everything else is unchanged: the message still has to be exactly one, a second message is
+    // still refused, and a route that is not registered here keeps the unary rule -- answer after
+    // the peer says the request is over, because a call whose body is still arriving has not been
+    // read yet.
+    void route_after_first_message(std::string path, Handler handler) {
+        answer_on_message_.insert(path);
+        route(std::move(path), std::move(handler));
+    }
+
+    // Whether `path` is answered on its first complete message. Asked once per DATA frame, so it
+    // is a lookup in the same table the route was registered in rather than a second registry.
+    bool answers_on_first_message(std::string_view path) const {
+        return answer_on_message_.find(std::string(path)) != answer_on_message_.end();
+    }
+
     // One handler for every path under `prefix`, so a gateway that answers every method of a
     // service registers one entry instead of enumerating methods it does not know. The longest
     // matching prefix wins, and an exact route always beats a prefix, which is what lets
@@ -156,6 +202,36 @@ public:
             }
         }
         prefix_routes_.emplace_back(std::move(prefix), std::move(handler));
+    }
+
+    // The services the route table implies: a gRPC path is `/package.Service/Method`, so what
+    // sits between the first and the second slash is a service this endpoint answers for. Sorted
+    // and deduplicated, because reflection sorts it too and a client comparing two lists should
+    // not see the order routes happened to be registered in.
+    //
+    // A path without that shape -- `/healthz`, a prefix route a gateway installed -- is not
+    // reported: reflection that named it would send a client to call something that is not a
+    // method of any service. A prefix route's services are the gateway's to register, since this
+    // layer never sees them.
+    std::vector<std::string> service_names() const {
+        std::vector<std::string> names;
+        for (const auto& entry : routes_) {
+            const std::string& path = entry.first;
+            const std::size_t first = path.find('/', 1);
+            if (first == std::string::npos || path.front() != '/') {
+                continue;
+            }
+            if (path.find('/', first + 1) != std::string::npos) {
+                continue;
+            }
+            if (first == 1 || first + 1 >= path.size()) {
+                continue;
+            }
+            names.push_back(path.substr(1, first - 1));
+        }
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        return names;
     }
 
     // Installs the policy that counts connections per peer and calls per connection. A
@@ -212,6 +288,17 @@ public:
         if (!wired) {
             return wired.error();
         }
+        // Whether this listener terminates TLS, asked once: `adopt` needs it to tell "the peer
+        // negotiated nothing because there was nothing to negotiate" (h2c) from "the peer is an
+        // https client that settled on no protocol at all", and those two must not share a verdict.
+        tls_listener_ = options_.tls.enabled() || options_.transport_factory != nullptr;
+        // A compression pair that cannot be honoured is refused here, before the socket opens,
+        // for the same reason the TLS wiring is: discovered at start, it is a configuration
+        // error with a message; discovered on the first call, it is a protocol failure that
+        // looks like the peer's fault.
+        if (!validate_compression()) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
         if (clock_ != nullptr ||
             (options_.idle_timeout_ms == 0 && options_.keepalive_probe_ms == 0 &&
              options_.default_call_deadline_ms == 0)) {
@@ -252,18 +339,26 @@ public:
     //
     // A transport whose ALPN settled on something other than `h2` is refused before a connection
     // exists, so not even our SETTINGS goes out to a peer that would never parse it.
+    //
+    // A TLS listener settles on *nothing* when the peer offers no protocol this endpoint speaks --
+    // an `http/1.1`-only client lands exactly here, with an empty negotiation rather than a
+    // mismatch -- and RFC 9113 section 3.2 puts `h2` in ALPN for `https`, so an empty negotiation
+    // from a TLS peer is a refusal too. On a plaintext listener the same empty string means "h2c,
+    // prior knowledge", which is why this verdict belongs to the listener and not to the value.
     bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded,
                governance::EdgeConnection edge = {}) {
         if (transport == nullptr) {
             return false;
         }
-        if (!::tinyrpc::tls::alpn_permits_h2(transport->negotiated_protocol())) {
-            ::tinyrpc::tls::note_alpn_rejection(metrics_.load(std::memory_order_acquire),
-                                                ::tinyrpc::tls::AlpnRole::Server,
-                                                transport->negotiated_protocol());
+        const std::string_view negotiated = transport->negotiated_protocol();
+        // `prepare` first: the verdict below needs to know whether this listener terminates TLS,
+        // and that is what `prepare` resolves.
+        if (!prepare().has_value()) {
             return false;
         }
-        if (!prepare().has_value()) {
+        if (!alpn_admits(negotiated)) {
+            ::tinyrpc::tls::note_alpn_rejection(metrics_.load(std::memory_order_acquire),
+                                                ::tinyrpc::tls::AlpnRole::Server, negotiated);
             return false;
         }
         if (connections_.size() >= SERVER_MAX_CONNECTION_COUNT) {
@@ -349,6 +444,14 @@ public:
 
     bool draining() const noexcept { return draining_.load(std::memory_order_acquire); }
 
+    // Called on the reactor thread as the drain begins, before the listener is unregistered, so a
+    // health table can say NOT_SERVING while the connection that a load balancer is still using
+    // is open. The order matters: flipping the answer first is what gives the balancer somewhere
+    // else to send the next request, and announcing GOAWAY first would have it retry here.
+    void add_drain_observer(std::function<void()> observer) {
+        drain_observers_.push_back(std::move(observer));
+    }
+
     // Streams accepted but not finished: a call whose body is still arriving, or whose reply
     // flow control has not let out yet. What drain() waits for.
     // Where a refused connection is counted. Set it before the listener starts; the pointer is
@@ -422,6 +525,35 @@ public:
     }
 
 private:
+    // The compression pair is either both empty -- the identity only -- or both set. A name
+    // without a compressor is a promise nothing behind it can keep, a compressor without a
+    // name cannot be negotiated, and "compress with identity" is a sentence with no meaning;
+    // all three are refused at prepare() rather than turned into a per-call surprise.
+    bool validate_compression() const {
+        const GrpcCompression& compression = options_.grpc_compression;
+        if (compression.encoding.empty() && compression.compressor == nullptr) {
+            return true;
+        }
+        if (compression.encoding.empty() || compression.compressor == nullptr) {
+            TINYRPC_LOG_ERROR(
+                "http2 compression needs both an encoding name and a compressor; got %s",
+                compression.encoding.empty() ? "a compressor without a name"
+                                             : "a name without a compressor");
+            return false;
+        }
+        if (::tinyrpc::http2::internal::is_identity_encoding(compression.encoding)) {
+            TINYRPC_LOG_ERROR("http2 compression cannot be named '%s': that is no compression",
+                              compression.encoding.c_str());
+            return false;
+        }
+        if (!::tinyrpc::http2::internal::is_valid_field_value(compression.encoding)) {
+            TINYRPC_LOG_ERROR("http2 compression encoding '%s' is not a valid header value",
+                              compression.encoding.c_str());
+            return false;
+        }
+        return true;
+    }
+
     // The question a worker asks before it reaches into the server: is this endpoint still here?
     // A handler on a pool can finish after its connection closed, after drain() and after stop(),
     // and the reply then has nowhere to go. The worker posts under this lock, the reactor writes
@@ -558,6 +690,9 @@ private:
     // has nothing to wait for, so a peer that is only holding the socket open is told and left
     // to close it; the descriptor itself goes with stop().
     void begin_draining() {
+        for (auto& observer : drain_observers_) {
+            observer();
+        }
         if (acceptor_ != nullptr) {
             (void)driver_holder_.get().remove(acceptor_->fd());
             acceptor_.reset();
@@ -704,6 +839,10 @@ private:
         bool headers_done = false;
         bool remote_closed = false;
         bool trailers_sent = false;
+        // The handler has been started for this stream. A route that answers on its first message
+        // and a peer that also half-closes would otherwise reach `dispatch` twice, and the second
+        // call would run the handler again only to have its answer dropped.
+        bool dispatched = false;
         // The declared message size has been read from the prefix and judged once. A flag
         // rather than a recomputation per frame: the prefix does not change.
         bool size_checked = false;
@@ -792,7 +931,7 @@ private:
                 close();
                 return;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
         }
@@ -816,7 +955,7 @@ private:
             if (!flush()) {
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
             return true;
@@ -893,6 +1032,24 @@ private:
                 close();
                 return false;
             }
+            // The record layer settles ALPN as it finishes its handshake, which happens inside the
+            // read above -- so this is the first moment the question can be answered, and the last
+            // one before a frame is parsed. A peer that negotiated something this endpoint does not
+            // speak, or over TLS nothing at all, is dropped here with our SETTINGS still queued:
+            // nothing this endpoint sends could be read by it, and a listener that answered anyway
+            // would be speaking h2 to a peer that never agreed to it. `plaintext_ready` is the
+            // gate: until the handshake is done the answer is not yet "nothing", it is "not yet".
+            if (!alpn_checked_ && transport_->plaintext_ready()) {
+                alpn_checked_ = true;
+                const std::string_view negotiated = transport_->negotiated_protocol();
+                if (!server_.alpn_admits(negotiated)) {
+                    ::tinyrpc::tls::note_alpn_rejection(
+                        server_.metrics_.load(std::memory_order_acquire),
+                        ::tinyrpc::tls::AlpnRole::Server, negotiated);
+                    close();
+                    return false;
+                }
+            }
             if (received_total != 0) {
                 const std::uint64_t now = governance::edge_now_ms();
                 if (fresh_transfer) {
@@ -916,7 +1073,7 @@ private:
                 close();
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
             return true;
@@ -927,7 +1084,7 @@ private:
                 close();
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 return true;
             }
             // The ending has been handed to the kernel, which is all a failed connection was
@@ -961,7 +1118,7 @@ private:
                 close();
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
             return true;
@@ -974,7 +1131,7 @@ private:
                 close();
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
             return true;
@@ -991,7 +1148,7 @@ private:
                 last_stream_id, ::tinyrpc::http2::internal::FrameError::NoError,
                 "server shutting down");
             (void)flush();
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
         }
@@ -1000,6 +1157,15 @@ private:
         bool flush() {
             if (transport_ == nullptr) {
                 return false;
+            }
+            // Nothing this endpoint says may precede the record layer knowing what was negotiated.
+            // A TLS handshake finishes on the peer's bytes -- those arrive as reads, and the read
+            // batch flushes what they unblock -- so a queued SETTINGS waits for that batch. Writing
+            // earlier would let the first write *drive* the handshake to completion and then hand
+            // our SETTINGS to a peer whose ALPN was never looked at, which is the one ordering the
+            // check in `handle_read` exists to prevent.
+            if (!transport_->plaintext_ready()) {
+                return true;
             }
             while (out_offset_ < outgoing_.size()) {
                 const IoResult sent = server_.driver_holder_.get().write(
@@ -1027,6 +1193,14 @@ private:
                 out_offset_ = 0;
             }
             return true;
+        }
+
+        // Whether a leftover backlog is worth asking the reactor to watch for writability: a
+        // record layer still shaking hands can take nothing, and watching the socket for it would
+        // put the handshake behind an event only the peer's bytes can bring.
+        bool wants_writable() const noexcept {
+            return transport_ != nullptr && transport_->plaintext_ready() &&
+                   out_offset_ < outgoing_.size();
         }
 
         // Waiting on writability alone stops the read side, and a record layer's handshake needs
@@ -1703,6 +1877,19 @@ private:
                                                      ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
                 stream.remote_closed = true;
                 dispatch(frame.stream_id);
+                return true;
+            }
+            // A route that answers on its first message does not wait for the half-close a
+            // streaming client never sends. The message is complete when its own prefix says so
+            // and nothing follows it, which is the same test `dispatch` applies -- asking it here
+            // rather than loosening it there keeps a concatenated body refused on every route.
+            if (stream.body.size() >= GRPC_PREFIX_SIZE &&
+                server_.answers_on_first_message(stream.path)) {
+                const auto declared = peek_grpc_length(BufferView(stream.body));
+                if (declared.has_value() &&
+                    stream.body.size() == GRPC_PREFIX_SIZE + declared.value()) {
+                    dispatch(frame.stream_id);
+                }
             }
             return true;
         }
@@ -1714,6 +1901,10 @@ private:
             if (found == streams_.end()) {
                 return;
             }
+            if (found->second.dispatched) {
+                return;
+            }
+            found->second.dispatched = true;
             server_.requests_.fetch_add(1, std::memory_order_relaxed);
             // The request share, answered the way this endpoint answers every other refusal of
             // a complete call: a gRPC status rather than a reset, because the peer is owed a
@@ -1762,9 +1953,52 @@ private:
                                     std::string("no handler for ") + found->second.path);
                 return;
             }
+            // A compressed body is decoded here, before anything downstream can read it as a
+            // message. The prefix already said those bytes are not the message, so handing them
+            // to a handler that parses protobuf would answer a transport question with a status
+            // that blames the message.
+            const std::string* encoding = metadata_value(found->second.metadata, "grpc-encoding");
+            const auto compression = ::tinyrpc::http2::internal::decide_request_compression(
+                prefix.value().compressed,
+                encoding == nullptr ? std::string_view{} : std::string_view(*encoding),
+                server_.options_.grpc_compression.encoding);
+            if (compression.refusal != GrpcStatus::Ok) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, compression.refusal, compression.reason);
+                return;
+            }
+            const std::string_view wire_message =
+                std::string_view(found->second.body)
+                    .substr(GRPC_PREFIX_SIZE, prefix.value().length);
+            Buffer unpacked_bytes;
+            std::string_view message = wire_message;
+            if (compression.decode) {
+                // Bounded by the receiver, not by what the block claims: the compressed size was
+                // already held to GRPC_MESSAGE_LIMIT by the prefix parser, and this is the second
+                // half of the same budget -- what it expands into.
+                const auto unpacked = server_.options_.grpc_compression.compressor->decompress(
+                    BufferView(wire_message.data(), wire_message.size()), GRPC_MESSAGE_LIMIT,
+                    unpacked_bytes);
+                if (!unpacked) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    // The peer can act on one of these and not the other: a block that expands
+                    // past the limit may be sent smaller, a block that is not valid at all may
+                    // not be retried unchanged.
+                    if (unpacked.error() == ErrorCode::LIMIT_EXCEEDED) {
+                        write_trailers_only(
+                            stream_id, GrpcStatus::ResourceExhausted,
+                            "decompressed message larger than the endpoint accepts");
+                    } else {
+                        write_trailers_only(stream_id, GrpcStatus::Internal,
+                                            "malformed compressed message");
+                    }
+                    return;
+                }
+                message = unpacked_bytes.view().as_string_view();
+            }
             GrpcRequest request;
             request.path = found->second.path;
-            request.message = found->second.body.substr(GRPC_PREFIX_SIZE, prefix.value().length);
+            request.message.assign(message.data(), message.size());
             for (const auto& entry : found->second.metadata) {
                 request.metadata.push_back(HeaderField{entry.first, entry.second});
             }
@@ -1904,6 +2138,20 @@ private:
             return refused;
         }
 
+        // The value of one request header, or null when it did not arrive. Request header names
+        // reach this endpoint already folded to lowercase by parse_request_head, and gRPC defines
+        // one of each, so the first match is the whole answer.
+        static const std::string* metadata_value(
+            const std::vector<std::pair<std::string, std::string>>& metadata,
+            std::string_view name) {
+            for (const auto& entry : metadata) {
+                if (entry.first == name) {
+                    return &entry.second;
+                }
+            }
+            return nullptr;
+        }
+
         // Reply metadata is a handler's claim that each entry is a valid header field. One
         // that is not -- an empty or uppercase name, a pseudo-header, a field the connection
         // owns, a value with a line break -- would put a malformed header on the wire, and
@@ -1940,7 +2188,10 @@ private:
 
         void write_reply(std::uint32_t stream_id, const GrpcReply& reply) {
             if (reply.status != GrpcStatus::Ok && reply.message.empty()) {
-                write_trailers_only(stream_id, reply.status, reply.status_message);
+                // Trailers-Only still carries the rich status: it is the same answer stated in
+                // one frame instead of three, and a peer reading it learns exactly as much.
+                write_trailers_only(stream_id, reply.status, reply.status_message,
+                                    reply.status_details);
                 return;
             }
             // The stream is looked up before anything is encoded, because a reply can arrive after
@@ -1972,28 +2223,76 @@ private:
                 server_.expire_call(id_, stream_id);
                 return;
             }
+            // The reply encoding follows from three facts and nothing else: what the caller said
+            // it accepts, what this endpoint speaks, and whether the message is worth the
+            // wrapper. A caller that never sent `grpc-accept-encoding` -- every client this build
+            // ships -- keeps getting exactly the plain reply it always got.
+            const std::string* accept = metadata_value(stream.metadata, "grpc-accept-encoding");
+            const std::string_view chosen_encoding =
+                ::tinyrpc::http2::internal::choose_reply_encoding(
+                    accept == nullptr ? std::string_view{} : std::string_view(*accept),
+                    server_.options_.grpc_compression.encoding, reply.message.size());
+            std::string pending_message = reply.message;
+            bool compressed = false;
+            if (!::tinyrpc::http2::internal::is_identity_encoding(chosen_encoding)) {
+                Buffer packed;
+                const auto packed_result = server_.options_.grpc_compression.compressor->compress(
+                    BufferView(reply.message), packed);
+                if (packed_result) {
+                    pending_message.assign(packed.view().as_string_view());
+                    compressed = true;
+                } else {
+                    // Compression is an optimisation, not part of the answer, so a refuser does
+                    // not fail the call. The header and the flag stay consistent with the bytes
+                    // that actually go out -- both say identity -- and the shortfall is counted.
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    TINYRPC_LOG_WARN("http2 reply for %s not compressible as %s; sent as identity",
+                                     stream.path.c_str(),
+                                     server_.options_.grpc_compression.encoding.c_str());
+                }
+            }
             std::vector<std::pair<std::string, std::string>> headers{
                 {":status", "200"},
                 {"content-type", std::string(GRPC_CONTENT_TYPE)},
-                {"grpc-encoding", "identity"},
+                {"grpc-encoding",
+                 compressed ? std::string(chosen_encoding) : std::string("identity")},
             };
             append_reply_metadata(headers, reply.metadata);
             const std::string block = encoder_.encode(headers);
             ::tinyrpc::http2::internal::append_frame(
                 outgoing_, ::tinyrpc::http2::internal::FrameType::Headers,
                 ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, block);
-            stream.pending = encode_grpc_message(BufferView(reply.message));
-            stream.trailers = grpc_trailers(reply.status, reply.status_message);
+            stream.pending = encode_grpc_message(BufferView(pending_message), compressed);
+            stream.trailers =
+                reply_trailers(reply.status, reply.status_message, reply.status_details);
             flush_stream(stream_id, stream);
         }
 
+        // The trailers one reply carries, rich status included when it fits.
+        //
+        // A Status past GRPC_STATUS_DETAILS_MAX_BYTES is dropped whole and counted, the way a
+        // reply metadata entry that is not a header is: the code and the message are still a
+        // complete answer, whereas a truncated protobuf decodes to a different, wrong one.
+        std::vector<std::pair<std::string, std::string>> reply_trailers(
+            GrpcStatus status, std::string_view message,
+            const std::vector<GrpcStatusDetail>& details) {
+            if (details.empty() || grpc_status_details_fit(status, message, details)) {
+                return grpc_trailers(status, message, details);
+            }
+            server_.errors_.fetch_add(1, std::memory_order_relaxed);
+            TINYRPC_LOG_WARN("http2 reply carries a status details value past %zu bytes; dropped",
+                             GRPC_STATUS_DETAILS_MAX_BYTES);
+            return grpc_trailers(status, message);
+        }
+
         void write_trailers_only(std::uint32_t stream_id, GrpcStatus status,
-                                 std::string_view message) {
+                                 std::string_view message,
+                                 const std::vector<GrpcStatusDetail>& details = {}) {
             std::vector<std::pair<std::string, std::string>> headers{
                 {":status", "200"},
                 {"content-type", std::string(GRPC_CONTENT_TYPE)},
             };
-            for (auto& trailer : grpc_trailers(status, message)) {
+            for (auto& trailer : reply_trailers(status, message, details)) {
                 headers.push_back(std::move(trailer));
             }
             const std::string block = encoder_.encode(headers);
@@ -2113,6 +2412,9 @@ private:
         bool header_block_self_dependency_ = false;
         bool header_block_open_ = false;
         bool preface_done_ = false;
+        // The ALPN verdict has been asked and answered, so a second read does not ask again: the
+        // negotiation cannot change, and a peer that passed keeps passing.
+        bool alpn_checked_ = false;
         bool closed_ = false;
         // The keepalive probe this endpoint is waiting on, if any: set when the PING goes out,
         // cleared when the matching acknowledgement arrives. A connection has at most one in
@@ -2134,6 +2436,16 @@ private:
         std::uint32_t continuations_in_window_ = 0;
         std::uint32_t priority_in_window_ = 0;
     };
+
+    // The one ALPN verdict this listener applies, wherever a transport reaches it: its own accept
+    // loop, or `adopt` from a mux. A protocol this endpoint does not speak is a refusal, and so is
+    // an empty negotiation *over TLS* -- RFC 9113 section 3.2 makes `h2` the ALPN of `https`, so a
+    // handshake that settled on nothing is a peer that declined. Plaintext negotiates nothing by
+    // definition; there the same empty string means "h2c, prior knowledge" and must stay usable.
+    bool alpn_admits(std::string_view negotiated) const noexcept {
+        return ::tinyrpc::tls::alpn_permits_h2(negotiated) &&
+               !(negotiated.empty() && tls_listener_);
+    }
 
     bool accept_pending() {
         for (;;) {
@@ -2221,13 +2533,21 @@ private:
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, std::unique_ptr<H2Connection>> connections_;
     std::unordered_map<std::string, Handler> routes_;
+    // The subset of `routes_` answered on the first complete message instead of on half-close:
+    // a key rather than a second handler table, so the two cannot disagree about which paths
+    // exist.
+    std::unordered_set<std::string> answer_on_message_;
     // Kept as a vector, not a map: there are a handful, and the longest match has to be found
     // by comparison rather than by key lookup anyway.
     std::vector<std::pair<std::string, Handler>> prefix_routes_;
+    std::vector<std::function<void()>> drain_observers_;
     Options options_;
     // Built once in prepare() from `options_.transport_factory`, so the accept path copies a
     // reference instead of allocating a `std::function` per handshake.
     tls::Custom custom_layer_;
+    // Whether `prepare()` resolved a record layer for this listener: a peer that negotiated no
+    // ALPN is refused on one of these and admitted on a plaintext one (h2c).
+    bool tls_listener_ = false;
     std::atomic<metrics::Registry*> metrics_{nullptr};
     std::atomic<std::size_t> live_connections_{0};
     std::atomic<std::size_t> open_streams_{0};

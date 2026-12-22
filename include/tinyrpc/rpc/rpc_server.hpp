@@ -267,9 +267,12 @@ public:
     std::vector<std::string> service_names() const;
 
     // Runs one unary call through the same interceptor chain and handler table
-    // a native frame takes, and returns the reply payload.
+    // a native frame takes, and returns the reply payload. `headers` is the transport's own
+    // header channel: the caller's headers in, the reply's headers out. A transport without
+    // one passes nothing, and the call then has no headers in either direction.
     Expected<Buffer> invoke_unary(std::string_view service, std::string_view method,
-                                  BufferView request, codec::FrameMetadata metadata = {});
+                                  BufferView request, codec::FrameMetadata metadata = {},
+                                  CallHeaders headers = {});
 
     Expected<void> start(std::string_view ip, std::uint16_t port);
 

@@ -16,6 +16,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
+#include "tinyrpc/util/base64.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
 namespace tinyrpc::http2 {
@@ -157,9 +158,17 @@ inline GrpcStatus grpc_status_from_error(ErrorCode error) noexcept {
 
 inline constexpr std::size_t GRPC_PREFIX_SIZE = 5;
 
-// The five byte prefix: one compressed flag, then the message length in four bytes. A
-// compressed flag of 1 would mean the payload is in an encoding the message does not name
-// in a way this endpoint decodes, so it is refused rather than guessed at.
+// The five byte prefix: one compressed flag, then the message length in four bytes.
+//
+// The flag is reported, not judged. Whether a compressed body may arrive at all is a question
+// about `grpc-encoding` and about what this build can decode, and neither is visible from the
+// bytes: the parser answers what the wire says and leaves the verdict to the endpoint, which
+// does hold both (http2/internal/grpc_compression.hpp). Refusing here would also refuse a
+// request the endpoint can legitimately decode.
+//
+// `length` counts the bytes in DATA, which for a compressed message is the compressed size:
+// the limit is therefore on what a peer may send, and the decompressed size is bounded
+// separately where it is decoded.
 struct GrpcPrefix {
     bool compressed = false;
     std::uint32_t length = 0;
@@ -175,9 +184,6 @@ inline Expected<GrpcPrefix> parse_grpc_prefix(BufferView bytes) {
                     (static_cast<std::uint32_t>(bytes[2]) << 16U) |
                     (static_cast<std::uint32_t>(bytes[3]) << 8U) |
                     static_cast<std::uint32_t>(bytes[4]);
-    if (prefix.compressed) {
-        return ErrorCode::GRPC_INVALID_MESSAGE;
-    }
     if (prefix.length > GRPC_MESSAGE_LIMIT) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
@@ -199,11 +205,14 @@ inline Expected<std::uint32_t> peek_grpc_length(BufferView bytes) {
            (static_cast<std::uint32_t>(bytes[3]) << 8U) | static_cast<std::uint32_t>(bytes[4]);
 }
 
-// Prefixes `message` the way a gRPC peer expects to find it in DATA.
-inline std::string encode_grpc_message(BufferView message) {
+// Prefixes `message` the way a gRPC peer expects to find it in DATA. `compressed` says the
+// bytes are already in the encoding the reply's `grpc-encoding` names; the flag and that
+// header are one statement in two places, and setting one without the other is how a peer
+// ends up decoding plain bytes.
+inline std::string encode_grpc_message(BufferView message, bool compressed) {
     std::string out;
     out.reserve(GRPC_PREFIX_SIZE + message.size());
-    out.push_back(0);
+    out.push_back(static_cast<char>(compressed ? 1 : 0));
     const std::uint32_t length = static_cast<std::uint32_t>(message.size());
     out.push_back(static_cast<char>((length >> 24U) & 0xFFU));
     out.push_back(static_cast<char>((length >> 16U) & 0xFFU));
@@ -211,6 +220,12 @@ inline std::string encode_grpc_message(BufferView message) {
     out.push_back(static_cast<char>(length & 0xFFU));
     out.append(message.as_string_view());
     return out;
+}
+
+// The same for a message that travels as it is, which is still every message this build
+// sends unless an endpoint was handed a compressor.
+inline std::string encode_grpc_message(BufferView message) {
+    return encode_grpc_message(message, false);
 }
 
 // What a handler may ask about the call it is running, and the one part of that call which
@@ -279,6 +294,24 @@ struct GrpcRequest {
     std::shared_ptr<CallContext> context;
 };
 
+// One entry of `google.rpc.Status.details`: a `google.protobuf.Any`, which is a type url that
+// names a message and that message's own bytes. This layer never looks inside `value` -- it
+// cannot, without the descriptor -- so it carries the pair and leaves the meaning to whoever
+// wrote it and whoever asked for it.
+struct GrpcStatusDetail {
+    std::string type_url;
+    std::string value;
+};
+
+// `google.rpc.Status`, the message `grpc-status-details-bin` carries: the same code and message
+// the plain trailers state, plus the structured detail a string cannot hold. `code` repeats
+// `grpc-status` because a peer may read either and the two must never disagree.
+struct GrpcStatusDetails {
+    GrpcStatus code = GrpcStatus::Ok;
+    std::string message;
+    std::vector<GrpcStatusDetail> details;
+};
+
 // What the handler answers. A non-OK status with an empty message is a Trailers-Only reply;
 // a non-OK status with a message sends the message and then the status, which is what a
 // handler that already started producing output would do.
@@ -286,8 +319,171 @@ struct GrpcReply {
     GrpcStatus status = GrpcStatus::Ok;
     std::string message;
     std::string status_message;
+    // Structured detail for a failed call, rendered into `grpc-status-details-bin`. Empty --
+    // the default -- sends no such trailer at all, so a reply that has nothing structured to
+    // say puts exactly the bytes on the wire it always did.
+    std::vector<GrpcStatusDetail> status_details;
     std::vector<std::pair<std::string, std::string>> metadata;
 };
+
+// How large a `google.rpc.Status` may be before it is dropped, and how many `Any` entries it may
+// carry. Both are the receiver's budget as much as the sender's: a details trailer is a header
+// value, every proxy in the path holds it, and 4 KiB is already eleven times a `grpc-message`.
+inline constexpr std::size_t GRPC_STATUS_DETAILS_MAX_BYTES = 4096;
+inline constexpr std::size_t GRPC_STATUS_DETAILS_MAX_ENTRIES = 16;
+
+// The protobuf wire format of `google.rpc.Status`, written by hand because that is the whole
+// dependency: three fields, two wire types, no descriptor, no runtime. Anything richer belongs
+// to a real protobuf implementation on the handler's side of the seam, which is why `value`
+// stays opaque here.
+//
+// The fields a default value would write are omitted, as every protobuf encoder does: a status
+// of OK with no message and no details encodes to nothing at all, and a reader fills the
+// defaults in.
+inline void append_protobuf_varint(std::string& out, std::uint64_t value) {
+    while (value > 0x7FU) {
+        out.push_back(static_cast<char>((value & 0x7FU) | 0x80U));
+        value >>= 7U;
+    }
+    out.push_back(static_cast<char>(value));
+}
+
+inline std::string encode_grpc_status_details(const GrpcStatusDetails& status) {
+    std::string out;
+    if (status.code != GrpcStatus::Ok) {
+        out.push_back(static_cast<char>(0x08));  // field 1, varint: code
+        append_protobuf_varint(out, static_cast<std::uint64_t>(status.code));
+    }
+    if (!status.message.empty()) {
+        out.push_back(static_cast<char>(0x12));  // field 2, length delimited: message
+        append_protobuf_varint(out, status.message.size());
+        out.append(status.message);
+    }
+    for (const GrpcStatusDetail& detail : status.details) {
+        std::string any;
+        if (!detail.type_url.empty()) {
+            any.push_back(static_cast<char>(0x0A));  // field 1, length delimited: type_url
+            append_protobuf_varint(any, detail.type_url.size());
+            any.append(detail.type_url);
+        }
+        if (!detail.value.empty()) {
+            any.push_back(static_cast<char>(0x12));  // field 2, length delimited: value
+            append_protobuf_varint(any, detail.value.size());
+            any.append(detail.value);
+        }
+        out.push_back(static_cast<char>(0x1A));  // field 3, length delimited: details
+        append_protobuf_varint(out, any.size());
+        out.append(any);
+    }
+    return out;
+}
+
+// One varint, and how many bytes it took. TRUNCATED when the bytes run out mid field, and
+// INVALID_ARGUMENT for an encoding longer than ten bytes, which no 64 bit value needs.
+inline Expected<std::uint64_t> read_protobuf_varint(std::string_view bytes, std::size_t& offset) {
+    std::uint64_t value = 0;
+    for (unsigned shift = 0; shift < 70U; shift += 7U) {
+        if (offset >= bytes.size()) {
+            return ErrorCode::TRUNCATED;
+        }
+        const auto byte = static_cast<unsigned char>(bytes[offset]);
+        ++offset;
+        value |= static_cast<std::uint64_t>(byte & 0x7FU) << shift;
+        if ((byte & 0x80U) == 0) {
+            return value;
+        }
+    }
+    return ErrorCode::INVALID_ARGUMENT;
+}
+
+// The bytes of a `grpc-status-details-bin` value, back into the message they describe.
+//
+// Bounded and strict in the same breath: the value may not exceed GRPC_STATUS_DETAILS_MAX_BYTES,
+// may not carry more than GRPC_STATUS_DETAILS_MAX_ENTRIES details, and may not name a code that
+// is not a gRPC status. A field this build does not know is skipped by its wire type, which is
+// what keeps a newer server's Status readable here instead of turning it into a failed call.
+inline Expected<GrpcStatusDetails> parse_grpc_status_details(BufferView bytes) {
+    if (bytes.size() > GRPC_STATUS_DETAILS_MAX_BYTES) {
+        return ErrorCode::LIMIT_EXCEEDED;
+    }
+    const std::string_view input = bytes.as_string_view();
+    GrpcStatusDetails status;
+    std::size_t offset = 0;
+    while (offset < input.size()) {
+        const auto tag = read_protobuf_varint(input, offset);
+        if (!tag.has_value()) {
+            return tag.error();
+        }
+        const std::uint32_t field = static_cast<std::uint32_t>(tag.value() >> 3U);
+        const std::uint32_t wire_type = static_cast<std::uint32_t>(tag.value() & 0x07U);
+        if (wire_type == 0) {
+            const auto value = read_protobuf_varint(input, offset);
+            if (!value.has_value()) {
+                return value.error();
+            }
+            if (field != 1) {
+                continue;  // an unknown varint field, skipped as protobuf asks
+            }
+            if (value.value() > static_cast<std::uint64_t>(GrpcStatus::Unauthenticated)) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            status.code = static_cast<GrpcStatus>(value.value());
+            continue;
+        }
+        if (wire_type != 2) {
+            // 64 bit, 32 bit and the deprecated groups are not fields Status has, and a sender
+            // that mixes them in is not describing a status this endpoint can read.
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        const auto length = read_protobuf_varint(input, offset);
+        if (!length.has_value()) {
+            return length.error();
+        }
+        if (length.value() > input.size() - offset) {
+            return ErrorCode::TRUNCATED;
+        }
+        const std::string_view chunk = input.substr(offset, length.value());
+        offset += length.value();
+        if (field == 2) {
+            status.message = std::string(chunk);
+            continue;
+        }
+        if (field != 3) {
+            continue;  // an unknown length delimited field
+        }
+        if (status.details.size() >= GRPC_STATUS_DETAILS_MAX_ENTRIES) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        GrpcStatusDetail detail;
+        std::size_t inner = 0;
+        while (inner < chunk.size()) {
+            const auto inner_tag = read_protobuf_varint(chunk, inner);
+            if (!inner_tag.has_value()) {
+                return inner_tag.error();
+            }
+            const std::uint32_t inner_field = static_cast<std::uint32_t>(inner_tag.value() >> 3U);
+            if (static_cast<std::uint32_t>(inner_tag.value() & 0x07U) != 2) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            const auto inner_length = read_protobuf_varint(chunk, inner);
+            if (!inner_length.has_value()) {
+                return inner_length.error();
+            }
+            if (inner_length.value() > chunk.size() - inner) {
+                return ErrorCode::TRUNCATED;
+            }
+            const std::string_view inner_chunk = chunk.substr(inner, inner_length.value());
+            inner += inner_length.value();
+            if (inner_field == 1) {
+                detail.type_url = std::string(inner_chunk);
+            } else if (inner_field == 2) {
+                detail.value = std::string(inner_chunk);
+            }
+        }
+        status.details.push_back(std::move(detail));
+    }
+    return status;
+}
 
 // Largest `grpc-message` on the wire, counted after percent-encoding. The cap bounds what
 // one failing call can put in a trailer; it is not a protocol limit.
@@ -352,14 +548,52 @@ inline std::string decode_grpc_message_text(std::string_view text) {
     return out;
 }
 
-// The two headers a Trailers-Only reply carries beyond `:status` and `content-type`.
-inline std::vector<std::pair<std::string, std::string>> grpc_trailers(GrpcStatus status,
-                                                                      std::string_view message) {
+// True when a Status carrying these details fits the trailer budget. The endpoint asks before it
+// builds the reply, so an oversized Status is dropped and counted rather than discarded in
+// silence -- truncating a protobuf message would produce bytes that decode to something else.
+inline bool grpc_status_details_fit(GrpcStatus status, std::string_view message,
+                                    const std::vector<GrpcStatusDetail>& details) {
+    if (details.empty()) {
+        return true;
+    }
+    if (details.size() > GRPC_STATUS_DETAILS_MAX_ENTRIES) {
+        return false;
+    }
+    GrpcStatusDetails rich;
+    rich.code = status;
+    // The Status repeats the code and message the plain trailers state, and the two must agree
+    // byte for byte. The message therefore travels through the same percent-encoding the
+    // `grpc-message` header does and back, which is what makes "the same text" true even when
+    // the cap shortened one of them.
+    rich.message = decode_grpc_message_text(encode_grpc_message_text(message));
+    rich.details = details;
+    return encode_grpc_status_details(rich).size() <= GRPC_STATUS_DETAILS_MAX_BYTES;
+}
+
+// The two headers a Trailers-Only reply carries beyond `:status` and `content-type`, plus the
+// rich status when the handler had one to give.
+//
+// `grpc-status-details-bin` is base64 of a `google.rpc.Status`, because a header field carries
+// text and the message carries bytes. It is only sent when there are details: an error that is
+// fully described by its code and message puts nothing extra on the wire, which is every error
+// this build raised before this existed.
+inline std::vector<std::pair<std::string, std::string>> grpc_trailers(
+    GrpcStatus status, std::string_view message,
+    const std::vector<GrpcStatusDetail>& details = {}) {
     std::vector<std::pair<std::string, std::string>> trailers;
     trailers.emplace_back("grpc-status", std::to_string(static_cast<std::uint32_t>(status)));
     if (!message.empty()) {
         trailers.emplace_back("grpc-message", encode_grpc_message_text(message));
     }
+    if (details.empty() || !grpc_status_details_fit(status, message, details)) {
+        return trailers;
+    }
+    GrpcStatusDetails rich;
+    rich.code = status;
+    rich.message = decode_grpc_message_text(encode_grpc_message_text(message));
+    rich.details = details;
+    const std::string bytes = encode_grpc_status_details(rich);
+    trailers.emplace_back("grpc-status-details-bin", base64_encode(BufferView(bytes)));
     return trailers;
 }
 

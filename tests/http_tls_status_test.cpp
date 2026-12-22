@@ -17,6 +17,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/client.hpp"
+#include "tinyrpc/net/tls/alpn.hpp"
 #include "tls_scripted_session.hpp"
 
 namespace {
@@ -76,6 +77,9 @@ TEST(HttpTlsStatusTest, TheHttp2ClientRetriesATryLaterRead) {
 
     auto context = std::make_shared<FakeContext>();
     context->script = [](FakeSession& session) {
+        // An h2 peer that answered with h2: what this test is about is the read that follows, and
+        // since the client treats "over TLS, negotiated nothing" as a refusal it has to agree.
+        session.alpn = std::string(tinyrpc::tls::ALPN_H2);
         session.read_result = -1;
         session.read_error = EAGAIN;
     };
@@ -95,7 +99,10 @@ TEST(HttpTlsStatusTest, TheHttp2ClientReportsAPeerClosedStream) {
     ASSERT_NE(listener.port(), 0);
 
     auto context = std::make_shared<FakeContext>();
-    context->script = [](FakeSession& session) { session.read_result = 0; };
+    context->script = [](FakeSession& session) {
+        session.alpn = std::string(tinyrpc::tls::ALPN_H2);
+        session.read_result = 0;
+    };
     tinyrpc::http2::ClientOptions options;
     options.connect_timeout_ms = 1000;
     options.request_timeout_ms = 40;

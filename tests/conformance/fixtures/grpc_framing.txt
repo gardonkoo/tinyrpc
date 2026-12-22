@@ -4,10 +4,11 @@
 encode_message_hello | grpc_encode_message | text:hello | hex:000000000568656c6c6f
 encode_message_empty | grpc_encode_message | hex: | hex:0000000000
 prefix_decode_uncompressed | grpc_prefix_decode | hex:00000000036869 | ok;compressed=0;length=3
-prefix_decode_compressed_refused | grpc_prefix_decode | hex:01000000056869 | GRPC_INVALID_MESSAGE
+prefix_decode_compressed_reported | grpc_prefix_decode | hex:01000000056869 | ok;compressed=1;length=5
 prefix_decode_truncated | grpc_prefix_decode | hex:00000000 | TRUNCATED
 prefix_decode_over_limit | grpc_prefix_decode | hex:0000400001 | LIMIT_EXCEEDED
 prefix_decode_at_limit | grpc_prefix_decode | hex:0000400000 | ok;compressed=0;length=4194304
+prefix_decode_compressed_over_limit | grpc_prefix_decode | hex:0140000001 | LIMIT_EXCEEDED
 prefix_peek_ignores_compressed_flag | grpc_prefix_peek | hex:0100000005 | 5
 prefix_peek_truncated | grpc_prefix_peek | hex:000000 | TRUNCATED
 status_name_ok | grpc_status_name | 0 | OK

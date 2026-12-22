@@ -492,6 +492,105 @@ numbers themselves are written down once, in
 - [`docs/admin_hardening.md`](docs/admin_hardening.md) is the deployment side of the admin
   plane (#118): exposure and the proxy arrangements, rotation with windows, the `429`
   contract and what to alert on, the three browser rules, and which `Durability` to pick.
+- A gRPC caller's own headers reach the call, and the call's own headers reach the reply
+  (#119): `include/tinyrpc/rpc/peer_metadata.hpp` carries `PeerMetadata` (names folded,
+  repeated keys kept, `GRPC_METADATA_MAX_ENTRIES`/`GRPC_METADATA_MAX_BYTES`/per-value limits
+  enforced as entries are taken, and the fields the protocol owns — `grpc-*`, pseudo headers,
+  connection-specific fields, `content-type`, the two credential headers — never included) and
+  `ReplyMetadata` (a bounded, replacing `set()`, rendered into the reply's header block).
+  `GrpcBridge` fills the first from the request and the second becomes the reply's metadata.
+  `rpc::CallContext::peer_metadata()` and `reply_metadata()` expose the channel to links, and
+  `rpc::current_call()` publishes the call a thread is serving for the handlers whose signature
+  is `(method, bytes)` and has no room for context. `RpcServer::invoke_unary` takes both ends
+  as one `CallHeaders`. The RPC metadata block (`codec::FrameMetadata`) is unchanged: HTTP/2
+  headers are a transport fact and do not belong in a cross-language wire struct.
+- gRPC messages negotiate compression instead of refusing it (#119). `Http2Server::Options::
+  grpc_compression` names one payload encoding together with the compressor that implements it;
+  a request body whose prefix says compressed is decoded with it, bounded by
+  `GRPC_MESSAGE_LIMIT` on the way in, and a request that names an encoding this endpoint does
+  not speak is answered `UNIMPLEMENTED` rather than `INVALID_ARGUMENT` (a compressed message
+  that names no encoding at all stays `INVALID_ARGUMENT`, and a block that expands past the
+  limit is `RESOURCE_EXHAUSTED`). Replies use the encoding when the caller listed it in
+  `grpc-accept-encoding`, the message is at least `RPC_COMPRESSION_MIN_PAYLOAD_SIZE`, and the
+  compressor agrees; the flag in the prefix and `grpc-encoding` move together, so a caller that
+  never sent `grpc-accept-encoding` still gets byte for byte the plain reply it got before.
+  `parse_grpc_prefix` now reports the flag instead of judging it — the verdict needs the
+  header and the build, neither of which a parser holds — and `encode_grpc_message` takes the
+  flag to set.
+- The rich status a handler writes reaches the caller (#119). `GrpcReply::status_details`
+  carries `GrpcStatusDetail` entries, a `type_url` and an opaque `value`, which the HTTP/2
+  endpoint renders as a `google.rpc.Status` — the code, the message and the repeated `Any` —
+  base64 encoded into `grpc-status-details-bin`: in the trailing block of a message reply and
+  in the head block of a trailers-only reply, so both shapes carry it. The message inside the
+  Status is the text the `grpc-message` trailer states, so a caller reading either reads the
+  same sentence. `include/tinyrpc/util/base64.hpp` is the encoder and decoder the tree lacked.
+  `http2::Client` parses the trailer into `CallResult::status_details` and keeps the raw
+  trailer too, for a caller with its own protobuf runtime. A status past
+  `GRPC_STATUS_DETAILS_MAX_BYTES` or `GRPC_STATUS_DETAILS_MAX_ENTRIES` is dropped rather than
+  truncated — the status itself still arrives — while a value the client cannot decode, or one
+  that names a code outside the sixteen the protocol defines, fails the call instead of being
+  quietly forgotten.
+- `grpc.health.v1.Health/Check` is served (#119). `include/tinyrpc/http2/grpc_wellknown.hpp`
+  carries `GrpcHealth`: a bounded table of `HealthStatus` per service, with the empty name as the
+  server's own health, attached to an endpoint as one route. An unset empty name answers
+  `SERVING` — the only claim an object that is reachable only while the endpoint answers can
+  keep — while a named service nobody registered answers `NOT_FOUND`, so a deployment that
+  forgets to register its services fails closed instead of claiming health it cannot check.
+  `HealthCheckRequest`/`HealthCheckResponse` are encoded and decoded in four lines rather than by
+  a protobuf runtime, and a request carrying a field the message does not have is
+  `INVALID_ARGUMENT` rather than a `SERVING` answer to something that was not understood. A
+  drain writes `NOT_SERVING` for the empty name by itself, through the new
+  `Http2Server::add_drain_observer`, which runs on the reactor thread before the listener is
+  unregistered — told first, a load balancer has somewhere else to send the next request; told
+  after GOAWAY, it retries on the connection that is going away.
+  `Health/Watch` answers `UNIMPLEMENTED` with a message naming the gap (#121) — the timing of
+  that answer moves to HEADERS time with the stream-shaped handler, in #121.
+- `grpc.reflection.v1(alpha).ServerReflection` is served, one message per stream (#119).
+  `include/tinyrpc/http2/grpc_reflection.hpp` carries the two messages and their wire form, and
+  `include/tinyrpc/http2/grpc_reflection_service.hpp` carries `GrpcReflection`, attached as both
+  protocol versions at once. The service list is what the route table implies — a gRPC path is
+  `/package.Service/Method`, so the part between the first two slashes is a service the endpoint
+  answers for — so a deployment that routes `/tinyrpc.Echo/Once` is described without a second
+  registry to keep in step; `/healthz` is not a service and what a gateway installed as one prefix
+  route is named by `add_service()`. A query this tree cannot answer comes back inside
+  `error_response`, where the protocol puts it, rather than as a failed call; a request that asks
+  no question or two questions at once is `INVALID_ARGUMENT`, because the message has one `oneof`
+  and an answer to both would be attributable to neither. `refuse_reflection()` and its two path
+  constants are gone.
+- The file half of reflection: `GrpcReflection::add_file()` takes the serialized
+  `FileDescriptorProto` a deployment already generates and serves it to `file_by_filename` and
+  `file_containing_symbol` byte for byte, along with the files it declares in `dependency`, first,
+  so a client that indexes in order has the types before the importer. Registering a file indexes
+  the package-qualified names inside it once, which is what makes a symbol query a lookup; a
+  re-registration replaces the entry and drops the names the old bytes declared. `NotFound` for a
+  file or symbol this endpoint does not describe, `Unimplemented` for the two extension queries --
+  this tree models no extensions, and `NotFound` there would read as a symbol left unregistered.
+  The table is bounded by file count (`GRPC_REFLECTION_MAX_FILES`), file size
+  (`GRPC_REFLECTION_MAX_FILE_BYTES`), indexed symbols (`GRPC_REFLECTION_MAX_SYMBOLS`) and names
+  per file, and a descriptor whose own lengths overrun it is refused instead of indexed as far as
+  it parsed.
+- A grpcurl and grpc-go interoperability harness (#119): `TINYRPC_BUILD_INTEROP=ON` builds
+  `tools/grpc_interop/server.cpp`, a fixture endpoint that answers five methods of
+  `tinyrpc.interop.Interop` -- one per transport fact: bytes, a failing status with a detail, a
+  300 KB answer, metadata in both directions, and a sleep a deadline cuts -- with health and
+  reflection attached. `scripts/grpc_interop.sh` drives it with `grpcurl` (no `-proto`, so the
+  reflection legs are real) and with the `grpc-go` program in `tools/grpc_interop/client`, which
+  carries its own codec rather than generated stubs. The fixture's descriptor is assembled field by
+  field in C++, so nothing here depends on a `protoc` on the box or on a generator's version. The
+  new `grpc-interop` job in `ci-linux.yml` runs the same script with a pinned `grpcurl` archive and
+  the Go toolchain `go.mod` asks for; `docs/grpc_interop.md` records what each leg is the only
+  place to catch, and what the harness does not cover yet (streaming, client certificates).
+- The same harness over TLS (#119): the fixture takes `--tls-cert` / `--tls-key` and serves the same
+  methods as an https listener that offers ALPN `h2` and nothing else, and `scripts/grpc_interop.sh`
+  now runs three legs against it -- `grpcurl -cacert` with `-authority localhost` (the handshake,
+  ALPN and reflection in one call), the same call with no trust anchor, which must fail, and
+  `openssl s_client -alpn http/1.1`, which must be answered with nothing at all rather than with
+  HTTP/2. The
+  certificate is the one `tests/tls_fixture.hpp` already carries, extracted at run time exactly as
+  `scripts/tls_example_smoke.sh` does, so no second private key enters the tree. A TLS-enabled build
+  is now a configure-time requirement of `TINYRPC_BUILD_INTEROP=ON`, alongside compression: the
+  fixture links `tinyrpc::tls` to assemble its record layer, and a plaintext build has no provider
+  symbol to do it with.
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and
@@ -501,6 +600,29 @@ numbers themselves are written down once, in
   decision instead of in whatever environment the launcher happened to set.
 
 ### Changed
+- An HTTP/2 endpoint refuses a transport whose ALPN it did not agree with, including the empty
+  negotiation a TLS peer produces when it offers no protocol this endpoint speaks (#119). The
+  verdict used to exist only on `Http2Server::adopt`, so a transport that arrived through the
+  server's own accept loop was served without one: an `http/1.1`-only client over TLS got 39 bytes
+  of HTTP/2 -- SETTINGS, sent before anything was parsed -- and the connection was then closed for
+  the reason it should have been refused at the door. `Http2Server::alpn_admits()` now holds the
+  one rule (a protocol it does not speak, and *over TLS* an empty negotiation, since RFC 9113
+  section 3.2 makes `h2` the ALPN of `https`; plaintext keeps reading empty as h2c, prior
+  knowledge), and it is applied both in the accept loop, once the record layer's handshake settles,
+  and by `adopt`. An h2 connection also stays silent until that handshake settles, so nothing it
+  queued can leave before the question is answered -- previously the first write was itself what
+  could finish the handshake, which made "not even SETTINGS" impossible to keep. `http2::Client`
+  applies the same rule to a dial whose handshake settled on nothing, where it used to send its
+  preface to an `https` server that had declined.
+- A gRPC route can answer before its caller half-closes (#119): `Http2Server::route_after_first_message()`
+  registers a handler that runs as soon as one complete message is on the wire, and
+  `answers_on_first_message()` reports which paths are registered that way. `route()` keeps the
+  old moment -- END_STREAM -- because a unary call really is over when the caller says so, and a
+  handler that wants the whole body still wants that. Reflection is the route that needed the
+  earlier trigger: grpcurl and grpc-go open the reflection stream, send one request and wait,
+  because the protocol lets them ask again, so an endpoint that waited for END_STREAM answered
+  them only at the connection's idle timeout. The handler still runs once per stream, and DATA
+  that arrives after an early answer is ignored rather than dispatched twice.
 - The socket ABI is derived from the backend selection instead of being inferred from
   whichever backend happened to be on (#111). `TINYRPC_IO_WINSOCK` marks a build whose
   sockets are Winsock `SOCKET` handles and `TINYRPC_IO_POSIX` marks a build whose sockets

@@ -34,6 +34,9 @@ public tinyrpc/http/http_stream.hpp
 public tinyrpc/http/protocol_mux.hpp
 public tinyrpc/http2/client.hpp
 public tinyrpc/http2/grpc.hpp
+public tinyrpc/http2/grpc_wellknown.hpp
+public tinyrpc/http2/grpc_reflection.hpp
+public tinyrpc/http2/grpc_reflection_service.hpp
 public tinyrpc/http2/server.hpp
 public tinyrpc/idl/binary_codec.hpp
 public tinyrpc/idl/descriptor.hpp
@@ -77,6 +80,7 @@ public tinyrpc/rpc/idempotency.hpp
 public tinyrpc/rpc/identity_limit.hpp
 public tinyrpc/rpc/interceptor.hpp
 public tinyrpc/rpc/peer_limit.hpp
+public tinyrpc/rpc/peer_metadata.hpp
 public tinyrpc/rpc/reflection.hpp
 public tinyrpc/rpc/retry.hpp
 public tinyrpc/rpc/rpc_channel.hpp
@@ -89,6 +93,7 @@ public tinyrpc/trace/exporter.hpp
 public tinyrpc/trace/otlp_exporter.hpp
 public tinyrpc/trace/sampler.hpp
 public tinyrpc/trace/span.hpp
+public tinyrpc/util/base64.hpp
 public tinyrpc/util/buffer.hpp
 public tinyrpc/util/buffer_view.hpp
 public tinyrpc/version.hpp
@@ -104,6 +109,7 @@ internal tinyrpc/governance/internal/config_apply.hpp
 internal tinyrpc/http/internal/auth_throttle.hpp
 internal tinyrpc/http/internal/csrf_guard.hpp
 internal tinyrpc/http2/internal/frame.hpp
+internal tinyrpc/http2/internal/grpc_compression.hpp
 internal tinyrpc/http2/internal/grpc_timeout.hpp
 internal tinyrpc/http2/internal/headers.hpp
 internal tinyrpc/http2/internal/hpack.hpp

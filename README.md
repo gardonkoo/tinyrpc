@@ -172,6 +172,7 @@ job's `benchmark-report` artifact by `scripts/bench_gate.py chart`.
 | [docs/config_spec.md](docs/config_spec.md) | Every static and dynamic key with defaults, ranges and read-only parameters |
 | [docs/http_usage.md](docs/http_usage.md) | Admin server and metrics, HTTP/1.x client, HTTP/2 and gRPC interop |
 | [docs/http_protocol.md](docs/http_protocol.md) | HTTP/1.x and HTTP/2 contract, status mapping, gap matrix |
+| [docs/grpc_interop.md](docs/grpc_interop.md) | The grpcurl and grpc-go harness: fixture, legs, what each proves, what it does not cover |
 | [docs/payload_copies.md](docs/payload_copies.md) | Where a request or response payload is copied, per surface, and which copies are deliberate |
 | [docs/wire_protocol.md](docs/wire_protocol.md) | Native wire semantics, protocol-neutral session model, gRPC/Thrift mapping |
 | [docs/codec_spec.md](docs/codec_spec.md) | Frame header layout, varint/ZigZag encoding, message limits, validation checkpoints |

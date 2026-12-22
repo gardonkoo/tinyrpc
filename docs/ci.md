@@ -54,6 +54,12 @@ Linux test legs run through `.github/actions/linux-build-test`, which owns depen
 and ccache keys per arch/toolchain/mode and prints `ccache --show-stats` on every run.
 MSVC and MinGW cache `_deps`; MSVC and Cygwin run `ctest --parallel`.
 
+The `grpc-interop` job is the one leg whose client is not built from this tree: a fixture server
+with `TINYRPC_BUILD_INTEROP=ON`, a pinned `grpcurl` and the `grpc-go` program under
+`tools/grpc_interop/`. It is what turns "our client accepts what we send" into a claim about a real
+client. The job lives in `ci-linux.yml`, so `ci-required` depends on it; the harness it runs is
+described in [docs/grpc_interop.md](grpc_interop.md).
+
 ## Local reproduction
 
 ```bash

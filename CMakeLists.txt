@@ -82,6 +82,10 @@ option(TINYRPC_BUILD_BENCHMARK "Build performance benchmarks" OFF)
 option(TINYRPC_BUILD_FUZZ "Build the honggfuzz targets (either compiler)" OFF)
 option(TINYRPC_BUILD_EXAMPLES "Build the sample programs under examples/" OFF)
 option(TINYRPC_BUILD_IDLC "Build the IDL compiler" ON)
+#Builds the gRPC interop fixture under tools/grpc_interop: an endpoint real clients call, driven by
+#`scripts/grpc_interop.sh`. OFF by default -- a consumer of the installed package has no use for a
+#test corpus, and the Go half of the harness needs a toolchain CMake should not require.
+option(TINYRPC_BUILD_INTEROP "Build the gRPC interop fixture under tools/grpc_interop" OFF)
 option(TINYRPC_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(TINYRPC_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(TINYRPC_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
@@ -603,6 +607,10 @@ endif()
 
 if(TINYRPC_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+if(TINYRPC_BUILD_INTEROP AND EXISTS "${PROJECT_SOURCE_DIR}/tools/grpc_interop/CMakeLists.txt")
+    add_subdirectory(tools/grpc_interop)
 endif()
 
 #examples / holds the sample configuration files and the two programs that read them.

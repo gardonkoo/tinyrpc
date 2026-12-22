@@ -20,6 +20,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/rpc/peer_metadata.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -56,11 +57,14 @@ class InterceptorChain;
 // view of what the peer actually sent.
 struct CallContext {
     CallContext(std::string_view service_name, std::string_view method_name,
-                codec::FrameMetadata& call_metadata, BufferView request_bytes)
+                codec::FrameMetadata& call_metadata, BufferView request_bytes,
+                const PeerMetadata* peer_headers = nullptr, ReplyMetadata* reply_headers = nullptr)
         : service(service_name),
           method(method_name),
           metadata(call_metadata),
-          request(request_bytes) {}
+          request(request_bytes),
+          peer_headers_(peer_headers),
+          reply_headers_(reply_headers) {}
 
     std::string_view service;
     std::string_view method;
@@ -77,6 +81,19 @@ struct CallContext {
     // decision a later link reads. Keys and values are short by construction; a link
     // that needs more than a line belongs in the metadata or in the payload.
     std::map<std::string, std::string> attributes;
+
+    // The headers the transport carried, for the transports that carry any: a gRPC call over
+    // HTTP/2 has them, a native frame does not. The empty case is a real object rather than a
+    // null pointer, so a link does not have to know which transport delivered the call before
+    // it can read a tracing id.
+    const PeerMetadata& peer_metadata() const noexcept {
+        return peer_headers_ != nullptr ? *peer_headers_ : PeerMetadata::none();
+    }
+
+    // Where the call may put headers of its own that travel back to the peer: a reply id, the
+    // shard that answered. Null when the transport has no header block -- the native frame
+    // path -- which is the one case a link has to test before writing.
+    ReplyMetadata* reply_metadata() const noexcept { return reply_headers_; }
 
     // Registers a callback for the final outcome. Sync chains run it before invoke()
     // returns; deferred chains transfer it to the caller with take_completion_hooks().
@@ -107,9 +124,65 @@ private:
 
     bool deferred_completion_ = false;
     std::vector<CompletionHook> completion_hooks_;
+    const PeerMetadata* peer_headers_ = nullptr;
+    ReplyMetadata* reply_headers_ = nullptr;
 };
 
-// The rest of the chain, or the handler when a link is the last one.
+namespace internal {
+
+// The thread-local slot behind current_call(): one object per thread, shared by every
+// translation unit that includes this header, because a function-local thread_local in an
+// inline function has exactly that linkage.
+inline const CallContext*& running_call_slot() noexcept {
+    thread_local const CallContext* running = nullptr;
+    return running;
+}
+
+}  // namespace internal
+
+// The call the current thread is running, or nullptr outside one.
+//
+// A handler answers from `(method, request bytes)` and nothing else -- the signature every
+// service in this tree is written against -- so a handler that needs something the chain
+// knows about the call (the peer's headers, where its own reply headers go) has no parameter
+// to read it from. Changing that signature would rewrite every service to solve a problem
+// only the transports that carry metadata have, so the chain publishes the call it is running
+// here for as long as it runs it.
+//
+// Set while the terminal handler runs and inside every link; null for work the chain has
+// deferred (an asynchronous service's handler runs after `invoke_deferred` has returned), and
+// for anything on another thread. A pointer rather than a reference, so "there is no call"
+// is spelled by the null check.
+inline const CallContext* current_call() noexcept {
+    // Defined below, where the scope that writes it lives; the slot has to be one object
+    // shared by both, and a function-local thread_local in an inline function is exactly that
+    // across every translation unit.
+    return internal::running_call_slot();
+}
+
+// Publishes one call for the length of a scope, on the thread that runs it. Restores the
+// previous value rather than clearing, so a link that calls another server -- a chain inside a
+// chain -- leaves the outer call readable when its own has finished.
+class CurrentCallScope {
+public:
+    explicit CurrentCallScope(const CallContext& call) noexcept
+        : previous_(internal::running_call_slot()) {
+        internal::running_call_slot() = &call;
+    }
+
+    ~CurrentCallScope() { internal::running_call_slot() = previous_; }
+
+    CurrentCallScope(const CurrentCallScope&) = delete;
+    CurrentCallScope& operator=(const CurrentCallScope&) = delete;
+    CurrentCallScope(CurrentCallScope&&) = delete;
+    CurrentCallScope& operator=(CurrentCallScope&&) = delete;
+
+private:
+    const CallContext* previous_;
+};
+
+// The Next a link calls: the rest of the chain, or the handler when a link is the last one.
+
 using Next = std::function<Expected<Buffer>()>;
 
 // A link either calls `next` and passes the outcome through, or answers without calling
@@ -188,6 +261,9 @@ public:
     // per level exists only when there is at least one link to hand it to.
     template <typename Tail>
     Expected<Buffer> invoke(CallContext& context, Tail&& tail) const {
+        // The handler is about to run on this thread, and it has no parameter to be told so:
+        // this is where current_call() starts answering.
+        const CurrentCallScope running(context);
         const auto call_chain = [&]() -> Expected<Buffer> {
             if (links_.empty()) {
                 return std::forward<Tail>(tail)();
@@ -211,6 +287,11 @@ public:
     // marker while the chain runs, and the marker is restored however the chain exits.
     template <typename Tail>
     Expected<Buffer> invoke_deferred(CallContext& context, Tail&& tail) const {
+        // Published for the admission pass only: the handler an asynchronous service runs
+        // later does so after this returns, on whichever worker took the work, and
+        // current_call() is honestly null there. Whatever such a handler needs from the call
+        // is the admission links' job to copy.
+        const CurrentCallScope running(context);
         const bool previous = context.deferred_completion();
         context.set_deferred_completion(true);
         try {

@@ -581,8 +581,9 @@ The layers are separate files, because each one is worth reading on its own:
   and indexes only the static table, so nothing it sends can grow a peer's
   table.
 - `http2/grpc.hpp` -- the five byte length prefix, the sixteen gRPC statuses,
-  the mapping from `ErrorCode` to one of them, and the `grpc-status` /
-  `grpc-message` trailer pair.
+  the mapping from `ErrorCode` to one of them, the `grpc-status` /
+  `grpc-message` trailer pair, and the `google.rpc.Status` codec behind
+  `grpc-status-details-bin`.
 
 A unary call arrives as HEADERS naming `:path` and `content-type:
 application/grpc`, one DATA frame with the length prefixed message, and then
@@ -688,8 +689,88 @@ deliberately does not do, each of which would be its own piece of work:
   need the handler signature to be a stream, not a call.
 - gRPC-Web and the plain GET probe a `grpcurl -plaintext` sends, which is a
   different framing in front of the same handlers.
-- Reflection. A `grpcurl` that is asked for a method list needs the descriptor
-  set; the IDL compiler has the information, the wiring is not there yet.
+
+Health checking and reflection are not on that list: `grpc.health.v1.Health/Check` is a unary
+call, so it is served, and `grpc.reflection.v1(alpha).ServerReflection` is answered one message at
+a time, which is the exchange grpcurl and grpc-go actually send (see
+[Well-known services](#well-known-services) and [Reflection](#reflection)). What is not served is
+streaming: `Health/Watch` answers `UNIMPLEMENTED` with a reason rather than going unanswered.
+
+### Compressed messages
+
+Compression is off until an endpoint is handed one encoding, because a name and an
+implementation have to agree or neither means anything:
+
+```cpp
+Http2Server::Options options;
+options.grpc_compression.encoding = "gzip";                 // what goes on the wire
+options.grpc_compression.compressor = gzip_compressor;      // what decodes and encodes it
+Http2Server grpc(reactor, options);
+```
+
+Both fields or neither: a name with no compressor, a compressor with no name, and the name
+`identity` are all refused by `start()`, so a deployment either speaks an encoding or does not
+claim to.
+
+With one attached, a request whose five byte prefix says compressed is decoded with
+`grpc-encoding` before the handler runs. The two budget halves are enforced separately: the
+prefix's length, which for a compressed message counts the compressed bytes, must fit
+`GRPC_MAX_MESSAGE_SIZE`, and the block must not expand past it either -- the first is what a
+peer may send, the second what it may make this process allocate. A request that names an
+encoding the endpoint does not speak is `UNIMPLEMENTED`; one whose prefix says compressed and
+names no encoding at all is `INVALID_ARGUMENT`; a block that expands past the limit is
+`RESOURCE_EXHAUSTED`, and one that is not a valid block at all is `INTERNAL`. A plain message
+is still a plain message whatever `grpc-encoding` announces, so a peer may name an encoding and
+send one message compressed and the next one not.
+
+Replies follow the caller: `grpc-accept-encoding` lists what it can decode (or `*`), and the
+reply is compressed only when the encoding is in that list, the message is at least
+`RPC_COMPRESSION_MIN_PAYLOAD_SIZE` bytes, and the compressor succeeds. The flag in the prefix
+and the `grpc-encoding` header are written together, so a caller never sees a compressed block
+it was not told about. A caller that never sends the header -- including every client this
+build ships -- keeps receiving byte for byte the plain reply it received before compression
+existed, and a compressor that fails turns into an identity reply rather than a failed call,
+counted in `error_count()`.
+
+LZ4 and zstd, which the frame codec also speaks, are deliberately not exposed here: gRPC
+defines `identity` and `gzip`, and a `grpc-encoding` a foreign client has never heard of is
+worse than no compression at all.
+
+### A status with details
+
+`grpc-message` carries one sentence. The richer status a real service sends -- a retry hint, a
+field violation, a `BadRequest` naming the argument -- lives in `grpc-status-details-bin`, which
+is a base64 encoded `google.rpc.Status` message. An endpoint now writes it:
+
+```cpp
+GrpcReply reply;
+reply.status = GrpcStatus::PermissionDenied;
+reply.status_message = "the quota is spent";
+reply.status_details.push_back({"type.googleapis.com/google.rpc.RetryInfo",
+                                std::string("\x0A\x02\x08\x3C", 4)});  // retry_delay
+```
+
+The detail is a `type_url` and the serialized message it names; this module never looks inside
+`value`, because the point of `Any` is that it does not have to. What it does build is the
+`google.rpc.Status` wrapper -- the code, the message, and the repeated `Any` -- rendered into the
+trailer pair, and it puts the same text in the Status's message field that it puts in
+`grpc-message`, so a caller that reads either field reads the same sentence rather than two
+sentences that are supposed to match.
+
+It goes out in both reply shapes: the trailing HEADERS of a reply that carries a message, and the
+single HEADERS of a Trailers-Only reply. A status that would exceed `GRPC_STATUS_DETAILS_MAX_BYTES`
+(4096) or `GRPC_STATUS_DETAILS_MAX_ENTRIES` (16) is dropped whole, with a warning and an
+`error_count()`, and the status itself still arrives -- a truncated protobuf would be worse than
+no details, because a caller would read half of it and believe the half. Details are optional in
+both directions: a handler that sets none writes no trailer at all, and a reply without one reads
+exactly as it did before.
+
+The client parses the trailer into `CallResult::status_details` and keeps the raw trailer in
+`trailers` as well, so a caller with its own protobuf runtime can decode the same bytes against
+its own descriptor pool. A value that is not base64, not a `google.rpc.Status`, or that names a
+code outside the sixteen the protocol defines fails the call with the reader's error rather than
+being dropped: what arrives here was sent deliberately, and half-understanding it silently is how
+a caller ends up acting on a status it never got.
 
 ### One port for both versions
 
@@ -754,7 +835,8 @@ consumes, and reads `grpc-status` / `grpc-message` from the trailers or from a
 Trailers-Only reply alike. A response header block split across CONTINUATION frames is
 reassembled before it is decoded, DATA padding is stripped from the reply body, and
 `grpc-message` is decoded from its percent encoding, so the client reads what a gRPC
-server sends the way grpc-go would. `set_tls(assembly)` -- or `use_tls(context)` with a
+server sends the way grpc-go would, and `grpc-status-details-bin` is base64 decoded
+into `CallResult::status_details` while the raw trailer stays in `trailers`. `set_tls(assembly)` -- or `use_tls(context)` with a
 context handed over directly -- puts it behind a handshake: `connect()`
 drives that handshake to completion before it writes the preface, and refuses a negotiated
 protocol other than `h2` with `TLS_ALPN_MISMATCH` (`ClientOptions::metrics` counts it, one
@@ -765,6 +847,147 @@ there is no streaming -- both are the server side's gaps as well, and a client
 that pretended otherwise would only move them. A reply larger than
 `ClientOptions::max_message_size` fails the call with `LIMIT_EXCEEDED` instead of
 growing the buffer.
+
+### Reading a call before its stream ends
+
+`route()` runs a handler when the caller half-closes, because a unary call is over when the caller
+says it is. That is the wrong moment for a route whose caller never half-closes: a reflection
+client sends one message and waits, and an endpoint that insists on END_STREAM answers nothing
+until the connection goes idle. `route_after_first_message()` is the same route with an earlier
+trigger -- one complete message on the wire, not the end of the stream:
+
+```cpp
+grpc.route_after_first_message("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+                               reflection_handler);
+EXPECT_TRUE(grpc.answers_on_first_message("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"));
+```
+
+The message is complete when the bytes the five byte prefix declared have arrived, so a handler
+registered this way runs on a whole message and never on a partial one. `dispatch` is still the
+only place the handler runs, and it runs once per stream: a stream that was answered early ignores
+the DATA that follows, and a second message on the same stream does not call the handler again.
+That is the same guarantee a `route()` gives, only earlier, and it is why a route that wants the
+whole body -- decompression past a limit, a body read as a sequence of messages -- keeps using
+`route()`.
+
+Only routes that ask for it are looked up this way; `answers_on_first_message()` answers for a
+path that is registered that way and for no other, so a service name derived from the route table
+is unaffected. `scripts/grpc_interop.sh` is what keeps this honest: grpcurl and grpc-go are the
+clients that wait, and both legs fail if the answer comes at the idle timeout instead of at the
+message.
+
+### Well-known services
+
+Two services every gRPC client asks for before it asks for anything else live in
+`include/tinyrpc/http2/grpc_wellknown.hpp`. One is served, the other is honestly refused.
+
+`grpc.health.v1.Health/Check` is a unary call, so it is a route like any other and the file is a
+small table in front of it:
+
+```cpp
+tinyrpc::http2::GrpcHealth health;
+health.set_status("", tinyrpc::http2::HealthStatus::Serving);      // the whole server
+health.set_status("orders", tinyrpc::http2::HealthStatus::NotServing);
+health.attach(grpc);        // /grpc.health.v1.Health/Check
+```
+
+Two statuses exist because the two questions are different. The empty service name is the
+server's own health, and the answer to it is a claim this object can keep: it is only reachable
+while the endpoint is up and answering, so an unset empty name answers `SERVING`. A named service
+nobody registered answers `NOT_FOUND`, which is what the protocol asks for and what a load
+balancer reads as "do not send me here"; a deployment that never registers its services
+therefore fails closed rather than claiming health it cannot check. A table entry is bounded by
+`GRPC_HEALTH_MAX_SERVICES` and a name by `GRPC_HEALTH_MAX_SERVICE_NAME`, and a name past either
+is refused rather than truncated into a different service. The object has to outlive the
+endpoint, because the route holds it.
+
+A drain is the one fact the table learns by itself. `attach` registers a drain observer --
+`Http2Server::add_drain_observer`, run on the reactor thread before the listener is unregistered
+-- which writes `NOT_SERVING` for the empty name: the endpoint is still finishing the calls it has
+and will take no new ones, and a load balancer told that first has somewhere else to send the next
+request. Per-service entries stay as the deployment set them, and the reactor thread is the safe
+thread to write from, since it is where the handlers run.
+
+The request and response are spelled out by hand, like `google.rpc.Status` in `http2/grpc.hpp`:
+`HealthCheckRequest` is one optional string and `HealthCheckResponse` is one enum, which is four
+bytes of encoder against a protobuf runtime this tree does not carry. A request with a field the
+message does not have is `INVALID_ARGUMENT` rather than a `SERVING` answer to something the
+endpoint did not understand.
+
+`Health/Watch` is server streaming, so it answers `UNIMPLEMENTED` until the handler signature is a
+stream (#121), with a sentence naming the gap rather than a bare status.
+
+### Reflection
+
+`grpc.reflection.v1alpha.ServerReflection` and its `v1` successor live in
+`include/tinyrpc/http2/grpc_reflection.hpp` (the messages) and
+`include/tinyrpc/http2/grpc_reflection_service.hpp` (the answer). Attaching it is one call:
+
+```cpp
+tinyrpc::http2::GrpcReflection reflection(&grpc);
+reflection.add_service("tinyrpc.Behind.A.Gateway");   // if a prefix route serves it
+reflection.attach(grpc);                              // both protocol versions
+```
+
+The service list is what the route table implies: a gRPC path is `/package.Service/Method`, so
+the part between the first two slashes is a service this endpoint answers for. `/healthz` is not
+a service and is not listed, the endpoint's own reflection service is listed -- a client that
+asks is asking a service that exists -- and a service a gateway installed as one prefix route is
+named by `add_service()`, because a prefix route is the gateway's to describe. The list is sorted
+and deduplicated, so a client comparing two answers is comparing sets rather than the order routes
+were registered in.
+
+One message per stream, answered as soon as it arrives. A reflection client opens the stream,
+sends one `ServerReflectionRequest` and then **waits**: grpcurl and grpc-go both keep the stream
+open, because the protocol lets them ask more than once, so the half-close this endpoint would
+otherwise wait for never comes. The route is therefore registered with
+`route_after_first_message()` rather than `route()`, and the endpoint answers the moment one
+complete message is in -- see
+[Reading a call before its stream ends](#reading-a-call-before-its-stream-ends).
+A client that does send a second question on the same stream gets the first answer and an end of
+stream, which is a shape it already has to handle -- and the moment #121 lands a stream-shaped
+handler, this is the service that grows a loop instead of a single pass.
+
+An error is inside the answer, not in the status: a query this server cannot answer comes back as
+`ServerReflectionResponse.error_response` with a gRPC code and a sentence, because that is where
+the protocol puts it and a client reads it without confusing it with a broken call. A request that
+asks no question at all -- only a `host` -- fails the call with `INVALID_ARGUMENT`, and one that
+asks two questions at once does the same: the message has one `oneof`, and a reply that tried to
+answer both would be attributable to neither.
+
+The service list is enough for `grpcurl list`. Calling a method by name needs the file that
+declares it, and that is registered, not inferred: `add_file()` takes the serialized
+`FileDescriptorProto` a deployment already generates, and the bytes go back out exactly as they
+came in.
+
+```cpp
+reflection.add_file("echo.proto", descriptor_bytes);   // protoc --descriptor_set_out wrote these
+```
+
+Registering a file also indexes the names inside it -- the package-qualified messages, enums,
+services and service methods -- so `file_containing_symbol` is a map lookup rather than a scan of
+every file, and `grpcurl describe tinyrpc.Echo.Once` resolves to the file that declared it. Only
+the file's own top-level names are indexed: a nested type is reachable through the name its
+enclosing message carries, and a client that wants one starts from a symbol it saw in a
+descriptor. Reading the file also picks up its `dependency` list, and `file_by_filename` and
+`file_containing_symbol` answer with the dependencies first, so a client that indexes in order has
+the types before the file that imports them. A dependency the deployment never registered is left
+out rather than invented; the alternative would be refusing the whole answer for a file the client
+may not need.
+
+`NotFound` for a file or a symbol this endpoint does not describe, `Unimplemented` for the two
+extension queries: protobuf extensions are not modeled in this tree, and answering `NotFound`
+there would read as a symbol the deployment forgot. The table is bounded -- by file count, by file
+size, by indexed symbols -- and past a bound `add_file()` returns false rather than storing
+something it has only half indexed. Registering a name twice replaces it and drops the names the
+old bytes declared, which is what a rebuild expects and what keeps a renamed method from resolving
+to bytes that no longer declare it.
+
+The bytes are trusted only as far as the framing goes: a descriptor whose lengths overrun its own
+body is refused at `add_file()`, since a file that cannot be read is one whose symbols would be
+indexed wrong. Nothing else in it is interpreted -- no options, no field types, no nested
+messages -- so a descriptor set this layer accepts is one a protobuf runtime in the client will
+parse the same way.
 
 ### Reaching the services `RpcServer` already has
 
@@ -786,3 +1009,50 @@ the chain is mapped to its gRPC status. A service whose handler completes on a
 worker thread cannot be waited for by a caller on the reactor, so the bridge
 answers `UNIMPLEMENTED` for async and stream-only services rather than blocking
 the reactor; that is a contract, not a fallback.
+
+#### The caller's own headers, in and out
+
+The two credential headers are not the only thing a gRPC caller sends. A tracing
+id, a tenant, a request id: `include/tinyrpc/rpc/peer_metadata.hpp` carries them
+as `rpc::PeerMetadata` on the call, and a link reads them from the context it
+already has:
+
+```cpp
+tinyrpc::rpc::Interceptor link = [](tinyrpc::rpc::CallContext& context,
+                                    const tinyrpc::rpc::Next& next) {
+    const std::string_view request_id = context.peer_metadata().get("x-request-id");
+    // ...
+    return next();
+};
+```
+
+A handler written against `(method, request bytes)` has no context parameter, so
+the chain publishes the call it is running as `rpc::current_call()`. Inside a
+handler it answers with the call being served; outside one, and in work the chain
+has deferred (an asynchronous service's handler runs later, on a worker), it is
+null. Nothing has to be threaded through a signature that every service shares.
+
+```cpp
+tinyrpc::Expected<tinyrpc::Buffer> echo(std::string_view, tinyrpc::BufferView request) {
+    const tinyrpc::rpc::CallContext* call = tinyrpc::rpc::current_call();
+    if (call != nullptr) {
+        // Whatever this call wants the peer to see, in the reply's header block.
+        (void)call->reply_metadata()->set("x-tinyrpc-shard", "7");
+    }
+    // ...
+}
+```
+
+Both directions are bounded and filtered where they are taken, not where they are
+used: at most `GRPC_METADATA_MAX_ENTRIES` entries and `GRPC_METADATA_MAX_BYTES` on
+the request side, `GRPC_REPLY_METADATA_MAX_ENTRIES` / `GRPC_REPLY_METADATA_MAX_BYTES`
+on the reply side, an oversized entry dropped rather than cropped, and the fields
+the protocol owns (`grpc-*`, the pseudo headers, the connection-specific ones,
+`content-type`, the two credentials) never part of the view at all. A refused
+`set()` answers `false` and leaves the call alone.
+
+None of this travels in `codec::FrameMetadata`. That struct is the RPC metadata
+block, a wire contract shared with every other language binding; HTTP/2 headers
+exist only while a gRPC call is being carried, so they travel beside the call.
+`RpcServer::invoke_unary` takes both ends of that channel as one `CallHeaders`, and
+a transport without a header block passes neither.

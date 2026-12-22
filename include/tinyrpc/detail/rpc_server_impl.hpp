@@ -638,7 +638,8 @@ public:
     // ServerStream, and a synchronous caller has no way to wait for that without blocking the
     // reactor every connection on it shares.
     Expected<Buffer> invoke_unary(std::string_view service, std::string_view method,
-                                  BufferView request, codec::FrameMetadata metadata = {}) {
+                                  BufferView request, codec::FrameMetadata metadata = {},
+                                  CallHeaders headers = {}) {
         if (failed_ || endpoints_.empty()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
@@ -649,7 +650,7 @@ public:
         if (entry->handler == nullptr && entry->in_place_handler == nullptr) {
             return ErrorCode::NOT_SUPPORTED;
         }
-        CallContext call(service, method, metadata, request);
+        CallContext call(service, method, metadata, request, headers.peer, headers.reply);
         Buffer in_place;
         return except_guard(
             [&]() {
@@ -3602,8 +3603,9 @@ TINYRPC_CORE_INLINE std::vector<std::string> RpcServer::service_names() const {
 TINYRPC_CORE_INLINE Expected<Buffer> RpcServer::invoke_unary(std::string_view service,
                                                              std::string_view method,
                                                              BufferView request,
-                                                             codec::FrameMetadata metadata) {
-    return core_->invoke_unary(service, method, request, std::move(metadata));
+                                                             codec::FrameMetadata metadata,
+                                                             CallHeaders headers) {
+    return core_->invoke_unary(service, method, request, std::move(metadata), headers);
 }
 TINYRPC_CORE_INLINE Expected<void> RpcServer::start(std::string_view ip, std::uint16_t port) {
     return core_->start(ip, port);
