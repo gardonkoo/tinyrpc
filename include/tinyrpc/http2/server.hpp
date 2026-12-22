@@ -178,6 +178,36 @@ public:
         prefix_routes_.emplace_back(std::move(prefix), std::move(handler));
     }
 
+    // The services the route table implies: a gRPC path is `/package.Service/Method`, so what
+    // sits between the first and the second slash is a service this endpoint answers for. Sorted
+    // and deduplicated, because reflection sorts it too and a client comparing two lists should
+    // not see the order routes happened to be registered in.
+    //
+    // A path without that shape -- `/healthz`, a prefix route a gateway installed -- is not
+    // reported: reflection that named it would send a client to call something that is not a
+    // method of any service. A prefix route's services are the gateway's to register, since this
+    // layer never sees them.
+    std::vector<std::string> service_names() const {
+        std::vector<std::string> names;
+        for (const auto& entry : routes_) {
+            const std::string& path = entry.first;
+            const std::size_t first = path.find('/', 1);
+            if (first == std::string::npos || path.front() != '/') {
+                continue;
+            }
+            if (path.find('/', first + 1) != std::string::npos) {
+                continue;
+            }
+            if (first == 1 || first + 1 >= path.size()) {
+                continue;
+            }
+            names.push_back(path.substr(1, first - 1));
+        }
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        return names;
+    }
+
     // Installs the policy that counts connections per peer and calls per connection. A
     // connection keeps the handle it was admitted as, so swapping this while the server runs is
     // safe: the old connections give their quota back to the policy that took it and new ones

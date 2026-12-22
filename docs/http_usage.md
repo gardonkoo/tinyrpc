@@ -690,10 +690,11 @@ deliberately does not do, each of which would be its own piece of work:
 - gRPC-Web and the plain GET probe a `grpcurl -plaintext` sends, which is a
   different framing in front of the same handlers.
 
-Health checking is not on that list: `grpc.health.v1.Health/Check` is a unary
-call, so it is served (see [Well-known services](#well-known-services)). What is
-not served is streaming, and the three stream-shaped methods of the well-known
-services answer `UNIMPLEMENTED` with a reason rather than going unanswered.
+Health checking and reflection are not on that list: `grpc.health.v1.Health/Check` is a unary
+call, so it is served, and `grpc.reflection.v1(alpha).ServerReflection` is answered one message at
+a time, which is the exchange grpcurl and grpc-go actually send (see
+[Well-known services](#well-known-services) and [Reflection](#reflection)). What is not served is
+streaming: `Health/Watch` answers `UNIMPLEMENTED` with a reason rather than going unanswered.
 
 ### Compressed messages
 
@@ -885,20 +886,41 @@ bytes of encoder against a protobuf runtime this tree does not carry. A request 
 message does not have is `INVALID_ARGUMENT` rather than a `SERVING` answer to something the
 endpoint did not understand.
 
-`Health/Watch` (server streaming) and `grpc.reflection.v1(alpha).ServerReflection` (bidirectional
-streaming) cannot be served until the handler signature is a stream, and reflection also needs
-the descriptor sets #120 is about. Both are registered instead of left unknown, so the answer is
-`UNIMPLEMENTED` with a sentence naming the gap rather than `no handler for ...`, which reads as a
-server that has never heard of reflection:
+`Health/Watch` is server streaming, so it answers `UNIMPLEMENTED` until the handler signature is a
+stream (#121), with a sentence naming the gap rather than a bare status.
+
+### Reflection
+
+`grpc.reflection.v1alpha.ServerReflection` and its `v1` successor live in
+`include/tinyrpc/http2/grpc_reflection.hpp` (the messages) and
+`include/tinyrpc/http2/grpc_reflection_service.hpp` (the answer). Attaching it is one call:
 
 ```cpp
-tinyrpc::http2::refuse_reflection(grpc);   // both reflection versions, both UNIMPLEMENTED
+tinyrpc::http2::GrpcReflection reflection(&grpc);
+reflection.add_service("tinyrpc.Behind.A.Gateway");   // if a prefix route serves it
+reflection.attach(grpc);                              // both protocol versions
 ```
 
-Answering a stream at HEADERS time, before the request message arrives, would be better than
-answering it after, and that belongs to #121 together with the handler shape that would then have
-something to stream. Until then the timing is the same as any unary refusal -- the message is read
-before the status is written -- which is also the order grpcurl and grpc-go send in.
+The service list is what the route table implies: a gRPC path is `/package.Service/Method`, so
+the part between the first two slashes is a service this endpoint answers for. `/healthz` is not
+a service and is not listed, the endpoint's own reflection service is listed -- a client that
+asks is asking a service that exists -- and a service a gateway installed as one prefix route is
+named by `add_service()`, because a prefix route is the gateway's to describe. The list is sorted
+and deduplicated, so a client comparing two answers is comparing sets rather than the order routes
+were registered in.
+
+One message per stream. grpcurl and grpc-go both open the reflection stream, send one
+`ServerReflectionRequest` and half-close, so answering the one message and ending the stream is the
+exchange they expect. A client that sends a second question on the same stream gets the first
+answer and an end of stream, which is a shape it already has to handle -- and the moment #121 lands
+a stream-shaped handler, this is the service that grows a loop instead of a single pass.
+
+An error is inside the answer, not in the status: a query this server cannot answer comes back as
+`ServerReflectionResponse.error_response` with a gRPC code and a sentence, because that is where
+the protocol puts it and a client reads it without confusing it with a broken call. A request that
+asks no question at all -- only a `host` -- fails the call with `INVALID_ARGUMENT`, and one that
+asks two questions at once does the same: the message has one `oneof`, and a reply that tried to
+answer both would be attributable to neither.
 
 ### Reaching the services `RpcServer` already has
 

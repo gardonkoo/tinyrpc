@@ -117,6 +117,7 @@ add_executable(tinyrpc_tests
     grpc_compression_test.cpp
     grpc_status_details_test.cpp
     grpc_wellknown_test.cpp
+    grpc_reflection_test.cpp
     tls_transport_test.cpp
     http_tls_status_test.cpp
     tls_alpn_test.cpp

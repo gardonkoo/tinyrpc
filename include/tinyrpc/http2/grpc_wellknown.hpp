@@ -17,21 +17,16 @@
 
 namespace tinyrpc::http2 {
 
-// The two services every gRPC client asks for before it asks for anything else.
+// `grpc.health.v1.Health`, the one well-known service this endpoint serves in full.
 //
-// `grpc.health.v1.Health` is answerable today: `Check` is a unary call, so it is a route like
-// any other and this file is a small state holder in front of it. `Watch` is server streaming
-// and `grpc.reflection.v1(alpha).ServerReflection` is bidirectional streaming, so neither can be
-// served until #121 lands the stream-shaped handler -- and reflection additionally needs the
-// descriptor sets #120 is about.
+// `Check` is a unary call, so it is a route like any other and this file is a small state holder
+// in front of it. `Watch` is server streaming, so it answers `UNIMPLEMENTED` until #121 lands the
+// stream-shaped handler: a health stream that silently never updates is worse than an honest
+// refusal, and the sentence names the issue rather than leaving a caller to guess.
 //
-// The three stream-shaped methods are registered rather than left to the endpoint's unknown-route
-// answer. Timing is the same either way -- this endpoint has no stream-shaped handler, so it
-// reads the request message before it answers, which is also what grpcurl and grpc-go send before
-// they wait -- but the sentence is not: "reflection needs streaming (#121)" tells a caller what
-// the gap is, and "no handler for /grpc.reflection..." tells it the server has never heard of the
-// service. Answering a stream at HEADERS time, before any message, belongs to #121 with the
-// handler shape that would then have something to stream.
+// The other well-known service, `grpc.reflection.v1(alpha).ServerReflection`, is served by
+// `http2/grpc_reflection_service.hpp`. It is not here because it is not a state holder: it answers
+// out of the endpoint's own route table and its own file descriptors.
 
 // `grpc.health.v1.HealthCheckResponse.ServingStatus`, in the order the protocol numbers them.
 enum class HealthStatus : int {
@@ -44,10 +39,6 @@ enum class HealthStatus : int {
 inline constexpr std::string_view GRPC_HEALTH_SERVICE = "grpc.health.v1.Health";
 inline constexpr std::string_view GRPC_HEALTH_CHECK_PATH = "/grpc.health.v1.Health/Check";
 inline constexpr std::string_view GRPC_HEALTH_WATCH_PATH = "/grpc.health.v1.Health/Watch";
-inline constexpr std::string_view GRPC_REFLECTION_V1ALPHA_PATH =
-    "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo";
-inline constexpr std::string_view GRPC_REFLECTION_V1_PATH =
-    "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
 
 // How many services one `GrpcHealth` may track, and how long a name may be. A health table is
 // written by the deployment, not by a peer, so this is a guard against a typo loop rather than
@@ -253,21 +244,6 @@ private:
     mutable std::mutex mutex_;
     std::map<std::string, HealthStatus, std::less<>> statuses_;
 };
-
-// Registers both reflection versions against `UNIMPLEMENTED`, with a message that says why. Left
-// as unknown paths the endpoint answers the same status, but with "no handler for ..." -- which
-// reads as a server that has never heard of reflection rather than one that knows exactly what it
-// is missing. A client that reads the reason can decide to retry with a descriptor set.
-inline void refuse_reflection(Http2Server& server) {
-    auto refusal = [](const GrpcRequest&) {
-        GrpcReply reply;
-        reply.status = GrpcStatus::Unimplemented;
-        reply.status_message = "reflection needs streaming (#121) and descriptor sets (#120)";
-        return reply;
-    };
-    server.route(std::string(GRPC_REFLECTION_V1ALPHA_PATH), refusal);
-    server.route(std::string(GRPC_REFLECTION_V1_PATH), std::move(refusal));
-}
 
 }  // namespace tinyrpc::http2
 

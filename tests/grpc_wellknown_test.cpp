@@ -177,7 +177,6 @@ protected:
         health_ = std::make_unique<GrpcHealth>();
         health_->set_status("db", HealthStatus::NotServing);
         health_->attach(*server_);
-        tinyrpc::http2::refuse_reflection(*server_);
         ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }
@@ -246,7 +245,7 @@ TEST_F(HealthServerTest, SaysTheServerIsNotServingOnceItStartsDraining) {
     EXPECT_EQ(health_->status("db"), HealthStatus::Serving) << "still what it was set to";
 }
 
-TEST_F(HealthServerTest, SaysWatchAndReflectionAreNotServedYet) {
+TEST_F(HealthServerTest, SaysWatchIsNotServedYet) {
     Client client;
     ASSERT_TRUE(client.connect("127.0.0.1", port()).has_value());
 
@@ -254,17 +253,8 @@ TEST_F(HealthServerTest, SaysWatchAndReflectionAreNotServedYet) {
     const auto watch = client.unary("/grpc.health.v1.Health/Watch", view_of(request));
     ASSERT_TRUE(watch.has_value());
     EXPECT_EQ(watch.value().status, GrpcStatus::Unimplemented);
+    // The reason, not a bare status: a caller reading this learns which gap it hit.
     EXPECT_NE(watch.value().status_message.find("#121"), std::string::npos);
-
-    for (const char* path : {"/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
-                             "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"}) {
-        const auto refused = client.unary(path, view_of(request));
-        ASSERT_TRUE(refused.has_value()) << path;
-        EXPECT_EQ(refused.value().status, GrpcStatus::Unimplemented) << path;
-        // The reason, not "no handler for": a caller reading this learns it may retry with a
-        // descriptor set instead of concluding the server has no reflection at all.
-        EXPECT_NE(refused.value().status_message.find("#120"), std::string::npos) << path;
-    }
 }
 
 }  // namespace

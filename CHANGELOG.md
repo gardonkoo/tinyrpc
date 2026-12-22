@@ -543,10 +543,20 @@ numbers themselves are written down once, in
   `Http2Server::add_drain_observer`, which runs on the reactor thread before the listener is
   unregistered — told first, a load balancer has somewhere else to send the next request; told
   after GOAWAY, it retries on the connection that is going away.
-  `Health/Watch` and both versions of `grpc.reflection.v1(alpha).ServerReflection` are
-  registered as `UNIMPLEMENTED` with a message naming the gap (#121, and #120 for the descriptor
-  sets), so a client is told what is missing instead of "no handler for" — the timing of that
-  answer moves to HEADERS time with the stream-shaped handler, in #121.
+  `Health/Watch` answers `UNIMPLEMENTED` with a message naming the gap (#121) — the timing of
+  that answer moves to HEADERS time with the stream-shaped handler, in #121.
+- `grpc.reflection.v1(alpha).ServerReflection` is served, one message per stream (#119).
+  `include/tinyrpc/http2/grpc_reflection.hpp` carries the two messages and their wire form, and
+  `include/tinyrpc/http2/grpc_reflection_service.hpp` carries `GrpcReflection`, attached as both
+  protocol versions at once. The service list is what the route table implies — a gRPC path is
+  `/package.Service/Method`, so the part between the first two slashes is a service the endpoint
+  answers for — so a deployment that routes `/tinyrpc.Echo/Once` is described without a second
+  registry to keep in step; `/healthz` is not a service and what a gateway installed as one prefix
+  route is named by `add_service()`. A query this tree cannot answer comes back inside
+  `error_response`, where the protocol puts it, rather than as a failed call; a request that asks
+  no question or two questions at once is `INVALID_ARGUMENT`, because the message has one `oneof`
+  and an answer to both would be attributable to neither. `refuse_reflection()` and its two path
+  constants are gone.
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and
