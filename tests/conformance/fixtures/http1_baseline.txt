@@ -1,7 +1,10 @@
 # HTTP/1.x parser conformance vectors for the currently implemented baseline.
 # Format and operations are defined in README.md in this directory.
 # The method is carried as a token: the nine standard methods parse, and an extension
-# token such as PROPFIND survives verbatim. Chunked, redirects, interim responses,
+# token such as PROPFIND survives verbatim. A chunked request body is decoded here and a
+# transfer coding this server does not implement is refused as HTTP_PROTOCOL_UNSUPPORTED.
+# Redirects, interim responses, Upgrade and request-target forms beyond origin-form are
+# still not represented; they belong to #141.
 # Upgrade and request-target forms beyond origin-form are intentionally not represented
 # here until implemented (#112/#116).
 get_http11_default_keep_alive | http_request_parse | text:GET /hello?x=1 HTTP/1.1\r\nHost: example.com\r\n\r\n | ok;method=GET;target=/hello?x=1;minor=1;keep_alive=1;body=hex:;consumed=46;header=Host:example.com
@@ -21,7 +24,9 @@ extension_method_is_carried | http_request_parse | text:PROPFIND /x HTTP/1.1\r\n
 method_token_case_is_preserved | http_request_parse | text:get /x HTTP/1.1\r\n\r\n | ok;method=get;target=/x;minor=1;keep_alive=1;body=hex:;consumed=19
 malformed_header_without_colon | http_request_parse | text:GET / HTTP/1.1\r\nBadHeader\r\n\r\n | HTTP_MALFORMED_REQUEST
 empty_header_name | http_request_parse | text:GET / HTTP/1.1\r\n: value\r\n\r\n | HTTP_MALFORMED_REQUEST
-transfer_encoding_rejected | http_request_parse | text:POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n | HTTP_MALFORMED_REQUEST
+transfer_encoding_chunked_is_decoded | http_request_parse | text:POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n | ok;method=POST;target=/;minor=1;keep_alive=1;body=hex:68656c6c6f;consumed=62;header=Transfer-Encoding:chunked
+transfer_encoding_unsupported_coding | http_request_parse | text:POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n | HTTP_PROTOCOL_UNSUPPORTED
+transfer_encoding_with_content_length_rejected | http_request_parse | text:POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n | HTTP_MALFORMED_REQUEST
 duplicate_content_length_rejected | http_request_parse | text:POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n | HTTP_MALFORMED_REQUEST
 non_numeric_content_length_rejected | http_request_parse | text:POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n | HTTP_MALFORMED_REQUEST
 body_over_limit_rejected | http_request_parse | text:POST / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n | HTTP_BODY_TOO_LARGE

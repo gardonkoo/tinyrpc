@@ -11,14 +11,34 @@ numbers themselves are written down once, in
 
 ## [Unreleased]
 
-### Removed
-- The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and
-  `tls::tls_settings_from_environment()` are gone, with no compatibility layer: the
-  `[tls]` section of the startup INI is the only way to enable TLS, choose a backend or
-  name material, so what a process trusts is in the same file as every other deployment
-  decision instead of in whatever environment the launcher happened to set.
-
 ### Added
+- HTTP/1.x reads and writes bodies through one framing seam (#141): `http/body.hpp` carries
+  `BodyReader`/`BodyWriter` over the five framings (`Content-Length`, chunked, close-delimited,
+  bodyless, upgrade), with the read-ahead, limit and trailer rules in one place instead of three.
+  `BodyReader::next()` reports "need more" as `TRUNCATED` and every limit as its own error, and a
+  bodyless reader consumes nothing, so the bytes of the next request stay where they are.
+- A chunked request body is decoded as it arrives (#141). `Transfer-Encoding` became a framing
+  decision instead of a blanket `400`: a coding the server does not implement is a `501`, both
+  framings at once is still a `400`, chunk extensions are validated and ignored, and the trailer
+  section reaches the handler on `HttpRequest::trailers`. `Expect: 100-continue` is answered with
+  `100` before a body byte is read, and an expectation the server cannot honour with `417`.
+- Streamed responses (#141): `HttpServer::route_stream()` hands the handler an `HttpStream`, which
+  writes the head early, the body in chunks and the trailers at the end, so an event feed or a
+  large download no longer has to be buffered whole. HEAD gets the head and no body, a handler
+  that writes nothing gets a `500`, and a peer slower than the handler is bounded rather than
+  queued without limit.
+- `HttpServer::Options::upgrade` (#141) receives a connection whose peer asked for `101` or
+  `CONNECT`, together with the bytes already read past the head, after the switch answer has gone
+  out. `ProtocolMux` wires `Upgrade: h2c` to its HTTP/2 arm through that hook, so a version switch
+  no longer loses the bytes the peer sent with the request. With no hook registered the answer
+  stays `501`.
+- The HTTP/1.x client reads the framings it used to refuse (#141): interim `1xx` answers are
+  skipped up to `HTTP_MAX_INTERIM_RESPONSES` instead of being returned, a body with no length and
+  no chunking is read to the peer's close, and the trailer section of a chunked answer is exposed
+  on `HttpResponseMessage::trailers`. `HttpClientOptions::chunked_upload` sends a body chunked,
+  framed by the same writer the server decodes with.
+- `docs/payload_copies.md` records where a payload is copied on each surface and which copies are
+  deliberate (#141).
 - TLS trust material can be rotated without a restart (#151). `[tls] reload_interval` (seconds,
   `0` meaning never, legal range `1..86400`) re-reads the configured files on a timer through
   `tls::Reloader`; `POST /admin/tls/reload` does the same on demand and answers `200` or `500`
@@ -443,6 +463,13 @@ numbers themselves are written down once, in
   `tinyrpc_rpc_accept_divergence_total` publish the decision. Documented in
   [`docs/rpc_usage.md`](docs/rpc_usage.md) and
   [`docs/http_admin_api.md`](docs/http_admin_api.md).
+
+### Removed
+- The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and
+  `tls::tls_settings_from_environment()` are gone, with no compatibility layer: the
+  `[tls]` section of the startup INI is the only way to enable TLS, choose a backend or
+  name material, so what a process trusts is in the same file as every other deployment
+  decision instead of in whatever environment the launcher happened to set.
 
 ### Changed
 - The socket ABI is derived from the backend selection instead of being inferred from

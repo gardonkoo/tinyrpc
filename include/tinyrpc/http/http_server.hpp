@@ -21,7 +21,9 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/edge_policy.hpp"
+#include "tinyrpc/http/body.hpp"
 #include "tinyrpc/http/http_message.hpp"
+#include "tinyrpc/http/http_stream.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
@@ -62,6 +64,22 @@ namespace tinyrpc::http {
 // the legacy one-request-per-connection behavior.
 class HttpServer {
 public:
+    // A connection whose peer asked to stop speaking HTTP/1 after one request: an `Upgrade`,
+    // or the `CONNECT` tunnel a proxy is asked for. The fields are the connection itself and
+    // the bytes already read past the head -- those belong to whatever protocol starts there,
+    // and a handover that re-read the socket would lose them.
+    struct Upgrade {
+        // What the peer asked for, and for whom. A reference into the connection, valid for
+        // the call.
+        const HttpRequest& request;
+        std::unique_ptr<Transport> transport;
+        std::string buffered;
+    };
+
+    // False means the callee could not use the connection and closed it. True means it owns
+    // both the transport and the bytes; the server keeps neither.
+    using UpgradeHandler = std::function<bool(Upgrade)>;
+
     struct Options {
         // Master switch for connection reuse. When false every response carries
         // Connection: close and the socket closes after the response is out.
@@ -92,9 +110,18 @@ public:
         // caller that builds its own record layer, and setting both is refused when the server
         // starts rather than resolved by preference.
         tls::Assembly tls{};
+        // Where a connection that asked to become something else goes. Empty -- the default --
+        // means this server has nowhere to put it, and the request is answered 501: a switch
+        // nobody honours is better refused than half-performed, because the bytes after the
+        // head would then be parsed as HTTP by a peer that stopped sending HTTP.
+        UpgradeHandler upgrade{};
     };
 
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
+
+    // The other shape of an answer: the handler writes the head and the body as it goes, for
+    // questions whose answer is not ready when the request arrives. See `HttpStream`.
+    using StreamHandler = std::function<Expected<void>(const HttpRequest&, HttpStream&)>;
 
     explicit HttpServer(Reactor& reactor) : HttpServer(reactor, Options{}) {}
 
@@ -121,13 +148,33 @@ public:
             return ErrorCode::INVALID_ARGUMENT;
         }
         const std::string token(method.token);
-        const auto existing = routes_.find(path);
-        if (existing != routes_.end() && existing->second.find(token) != existing->second.end()) {
+        if (serves(path, token)) {
             return ErrorCode::INVALID_ARGUMENT;
         }
         routes_[path].emplace(token, std::move(handler));
         return make_ok();
     }
+
+    // Registers a streaming answer for one (method, path) pair, under the same one-entry-per-
+    // pair rule: the two kinds share a table so a path cannot quietly answer a verb twice and
+    // `Allow` still names every verb either kind serves.
+    Expected<void> route_stream(HttpMethod method, std::string path, StreamHandler handler) {
+        const bool usable_path = !path.empty() && (path.front() == '/' || path == "*");
+        if (method.empty() || !usable_path || !handler) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        const std::string token(method.token);
+        if (serves(path, token)) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        stream_routes_[path].emplace(token, std::move(handler));
+        return make_ok();
+    }
+
+    // Installs where an upgrade goes, for a listener that was built before its consumer
+    // existed: a mux learns which HTTP/2 server takes the switched connections only after it
+    // has been handed the HTTP/1 one.
+    void set_upgrade_handler(UpgradeHandler handler) { options_.upgrade = std::move(handler); }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
         const Expected<void> prepared = prepare();
@@ -415,6 +462,17 @@ private:
                     if (incoming_.size() > input_cap) {
                         return reject_overfull_input();
                     }
+                    // Decode before asking the socket for more: a body streamed at line rate
+                    // is consumed as it arrives instead of being buffered until the socket
+                    // runs dry, which is what keeps a large upload from costing the cap.
+                    if (!process_incoming()) {
+                        return false;
+                    }
+                    if (out_offset_ < outgoing_.size()) {
+                        // An answer is half out; the rest is the write event's business, and
+                        // reading on would answer a peer that has not been answered yet.
+                        break;
+                    }
                     continue;
                 }
                 if (received.peer_closed()) {
@@ -497,6 +555,12 @@ private:
             if (error == ErrorCode::HTTP_BODY_TOO_LARGE) {
                 return codes::PAYLOAD_TOO_LARGE;
             }
+            // A transfer coding this endpoint does not implement is not a malformed request:
+            // the client spoke a legal shape of the protocol that this server cannot decode,
+            // which is exactly what 501 says.
+            if (error == ErrorCode::HTTP_PROTOCOL_UNSUPPORTED) {
+                return codes::NOT_IMPLEMENTED;
+            }
             const bool header_overflow = error == ErrorCode::HTTP_HEADER_TOO_LARGE ||
                                          error == ErrorCode::HTTP_TOO_MANY_HEADERS;
             if (header_overflow) {
@@ -505,23 +569,133 @@ private:
             return codes::BAD_REQUEST;
         }
 
-        bool process_incoming() {
-            while (!closed_ && !incoming_.empty()) {
-                const Expected<HttpRequest> parsed =
-                    parse_http_request(incoming_.view(), server_.options_.limits);
-                if (!parsed.has_value()) {
-                    if (parsed.error() == ErrorCode::TRUNCATED) {
-                        // Partial request: keep the bytes, wait for the remainder.
+        // How a body pump step left the connection: the body is whole and the request can be
+        // answered, the buffer ran out and the rest is still on the wire, or the connection
+        // answered an error and is finished.
+        enum class BodyPump { COMPLETE, NEED_MORE, CLOSED };
+
+        // Moves whatever the buffer holds through the seam into the request body. Decoding
+        // happens per `next()` call, so a body never has to fit in the read buffer and the
+        // bytes of one chunk are copied exactly once.
+        BodyPump pump_body() {
+            for (;;) {
+                const Expected<BodyChunk> chunk = reader_.next(incoming_);
+                if (!chunk.has_value()) {
+                    if (chunk.error() == ErrorCode::TRUNCATED) {
+                        // The cap is reached only by a peer whose framing overhead outruns
+                        // what it promises, or by one pushing a body this server will not
+                        // hold; either way the answer is about the payload.
+                        if (incoming_.size() > server_.options_.limits.max_pending_input_size) {
+                            server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                            respond_status(codes::PAYLOAD_TOO_LARGE);
+                            finish();
+                            return BodyPump::CLOSED;
+                        }
                         server_.arm_idle_timer(id_);
-                        return true;
+                        return BodyPump::NEED_MORE;
                     }
                     server_.errors_.fetch_add(1, std::memory_order_relaxed);
-                    respond_error(parsed.error());
+                    respond_error(chunk.error());
                     finish();
+                    return BodyPump::CLOSED;
+                }
+                const BodyChunk& piece = chunk.value();
+                pending_request_.body.append(piece.data.data(), piece.data.size());
+                if (piece.end) {
+                    pending_request_.trailers = reader_.trailers();
+                    reading_body_ = false;
+                    return BodyPump::COMPLETE;
+                }
+            }
+        }
+
+        // A 1xx answer goes out on its own, before the body is read: it tells the client to
+        // go ahead. It is not the answer this connection owes, so it touches neither the
+        // in-flight count nor the keep-alive decision.
+        void write_interim(HttpStatus status) {
+            HttpResponse interim;
+            interim.status = status;
+            outgoing_ = interim.serialize(1, true, false);
+            out_offset_ = 0;
+            if (!flush()) {
+                finish();
+                return;
+            }
+            if (out_offset_ < outgoing_.size()) {
+                // A 25-byte interim that the socket would not take is a connection this
+                // server cannot answer on; keeping it would mean holding half an interim in
+                // front of the real answer.
+                finish();
+                return;
+            }
+            outgoing_.clear();
+            out_offset_ = 0;
+        }
+
+        BodyLimits body_limits() const {
+            BodyLimits limits;
+            limits.max_body_size = server_.options_.limits.max_body_size;
+            return limits;
+        }
+
+        bool process_incoming() {
+            for (;;) {
+                if (closed_) {
                     return false;
                 }
-                const HttpRequest& request = parsed.value();
-                incoming_.consume(request.encoded_size);
+                if (!reading_body_) {
+                    if (incoming_.empty()) {
+                        break;
+                    }
+                    Expected<HttpHeadOutcome> parsed =
+                        parse_http_request_head(incoming_.view(), server_.options_.limits);
+                    if (!parsed.has_value()) {
+                        if (parsed.error() == ErrorCode::TRUNCATED) {
+                            // Partial head: keep the bytes, wait for the remainder.
+                            server_.arm_idle_timer(id_);
+                            return true;
+                        }
+                        server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                        respond_error(parsed.error());
+                        finish();
+                        return false;
+                    }
+                    // Taken by value and moved from, so the head's request is handed to the
+                    // connection instead of copied; the scalar members read below survive the
+                    // partial move of the request.
+                    HttpHeadOutcome head = std::move(parsed.value());
+                    incoming_.consume(head.head_bytes);
+                    pending_request_ = std::move(head.request);
+                    reader_ = BodyReader(head.policy, head.content_length, body_limits());
+                    reading_body_ = true;
+
+                    if (head.unsupported_expectation) {
+                        // Answered before a body is read, which is the whole point of Expect:
+                        // the client does not upload what this server was never going to take.
+                        server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                        respond_status(codes::EXPECTATION_FAILED);
+                        finish();
+                        return false;
+                    }
+                    if (head.policy == FramingPolicy::UPGRADE) {
+                        return handover();
+                    }
+                    if (head.expects_continue && head.policy != FramingPolicy::BODYLESS) {
+                        write_interim(codes::CONTINUE);
+                        if (closed_) {
+                            return false;
+                        }
+                    }
+                }
+
+                const BodyPump pump = pump_body();
+                if (pump == BodyPump::CLOSED) {
+                    return false;
+                }
+                if (pump == BodyPump::NEED_MORE) {
+                    return true;
+                }
+
                 server_.requests_.fetch_add(1, std::memory_order_relaxed);
                 ++requests_on_connection_;
                 ++pipelined_answered_;
@@ -549,10 +723,11 @@ private:
                     return false;
                 }
 
-                if (!serve(request)) {
+                if (!serve(pending_request_)) {
                     return false;
                 }
-                // Reused connection: loop to parse any pipelined leftover bytes.
+                pending_request_ = HttpRequest{};
+                // Reused connection: loop for any pipelined leftover bytes.
             }
             // The burst is answered: the next request starts the depth over, so a long-lived
             // connection is not retired just for having been busy earlier.
@@ -569,6 +744,10 @@ private:
             const bool keep_alive =
                 server_.options_.keep_alive_enabled && request.keep_alive() &&
                 requests_on_connection_ < server_.options_.max_requests_per_connection;
+            if (const StreamHandler* streaming = server_.stream_handler_for(request);
+                streaming != nullptr) {
+                return serve_stream(request, *streaming, keep_alive);
+            }
             // Counted from here until the answer is out, so drain() waits for what the peer
             // is still owed rather than for what a handler happens to be doing.
             server_.active_requests_.fetch_add(1, std::memory_order_acq_rel);
@@ -595,7 +774,88 @@ private:
                                            request.method != HttpMethod::HEAD);
             out_offset_ = 0;
             wants_keep_alive_ = stay_open;
+            return finish_answer(stay_open);
+        }
 
+        // The connection's half of a streaming answer. The bytes land in the same outgoing
+        // buffer every other answer uses, so one drain path serves both, and the accounting
+        // that lets drain() wait is the same.
+        class StreamSink final : public HttpStreamSink {
+        public:
+            explicit StreamSink(HttpConnection& connection) : connection_(connection) {}
+
+            bool append(std::string_view bytes) override {
+                if (connection_.closed_) {
+                    return false;
+                }
+                connection_.outgoing_.append(bytes.data(), bytes.size());
+                return true;
+            }
+
+            bool flush() override { return connection_.closed_ ? false : connection_.flush(); }
+
+            std::size_t backlog() const override {
+                return connection_.closed_ ? 0
+                                           : connection_.outgoing_.size() - connection_.out_offset_;
+            }
+
+            void abandon() override { connection_.finish(); }
+
+        private:
+            HttpConnection& connection_;
+        };
+
+        // A streaming handler writes the answer itself, so this side owns only the socket and
+        // the bookkeeping that decides whether the connection carries another request after
+        // it. An answer that began and did not end closes the connection: a chunked body whose
+        // terminator never comes leaves the peer waiting, and no later answer can repair it.
+        bool serve_stream(const HttpRequest& request, const StreamHandler& handler,
+                          bool keep_alive) {
+            server_.active_requests_.fetch_add(1, std::memory_order_acq_rel);
+            response_counted_ = true;
+            pending_response_ = true;
+            wants_keep_alive_ = keep_alive;
+            outgoing_.clear();
+            out_offset_ = 0;
+
+            StreamSink sink(*this);
+            HttpStream stream(sink, request.method == HttpMethod::HEAD, request.minor_version,
+                              keep_alive, body_limits());
+            bool threw = false;
+            try {
+                (void)handler(request, stream);
+            } catch (const std::exception& error) {
+                TINYRPC_LOG_ERROR("http streaming handler threw: %s", error.what());
+                threw = true;
+            } catch (...) {
+                TINYRPC_LOG_ERROR(
+                    "http streaming handler threw an exception that is not a std::exception");
+                threw = true;
+            }
+            if (threw) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (stream.finished()) {
+                // Whole, whatever the handler did afterwards.
+                return finish_answer(keep_alive);
+            }
+            if (!stream.started()) {
+                // Nothing reached the peer, so the answer can still be an ordinary one. This is
+                // also the shape of a handler that threw before writing anything.
+                HttpResponse failure = server_.reply(codes::INTERNAL_SERVER_ERROR);
+                wants_keep_alive_ = false;
+                outgoing_ = failure.serialize(request.minor_version, false);
+                out_offset_ = 0;
+                return finish_answer(false);
+            }
+            stream.abandon();
+            return false;
+        }
+
+        // Pushes what is queued and decides whether this connection carries the next request:
+        // drained and keep-alive means yes, anything owed to the peer means the write side
+        // finishes the answer first.
+        bool finish_answer(bool stay_open) {
             if (!flush()) {
                 finish();
                 return false;
@@ -610,6 +870,74 @@ private:
                 return false;
             }
             return true;
+        }
+
+        // The peer asked to speak something else after this request. The switch answer goes out
+        // while the socket is still ours, because after it the bytes on the wire are no longer
+        // HTTP and nothing above may format them; then the transport and whatever was already
+        // read go to the handler, which owns both.
+        //
+        // The connection retires before the handler runs: the descriptor belongs to someone
+        // else from that point, and a reactor that delivered one more event to this object
+        // would be reading bytes the new owner is about to read.
+        bool handover() {
+            if (!server_.options_.upgrade) {
+                // Nowhere to put it. 501 is the honest answer while the bytes after the head
+                // belong to a protocol this server does not speak.
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                respond_status(codes::NOT_IMPLEMENTED);
+                finish();
+                return false;
+            }
+            const bool tunnel =
+                std::string_view(pending_request_.method.token) == HttpMethod::CONNECT.token;
+            // Written by hand rather than through `HttpResponse::serialize`, because a switch
+            // answer says `Connection: Upgrade` and the serializer always names what happens
+            // after the answer -- which here is not a connection, it is somebody else's.
+            const HttpStatus status = tunnel ? codes::OK : codes::SWITCHING_PROTOCOLS;
+            std::string answer;
+            answer.reserve(96);
+            answer += pending_request_.minor_version >= 1 ? "HTTP/1.1 " : "HTTP/1.0 ";
+            answer += std::to_string(status.code);
+            answer += ' ';
+            answer += status.phrase;
+            answer += "\r\n";
+            if (!tunnel) {
+                // A switch names what it switched to; a tunnel answer is bare by definition.
+                const std::string* protocol = pending_request_.header("Upgrade");
+                if (protocol != nullptr && is_http_field_value(*protocol)) {
+                    answer += "Upgrade: ";
+                    answer += *protocol;
+                    answer += "\r\n";
+                }
+                answer += "Connection: Upgrade\r\n";
+            }
+            answer += "\r\n";
+            outgoing_ = std::move(answer);
+            out_offset_ = 0;
+            if (!flush() || out_offset_ < outgoing_.size() || pending_output() > 0) {
+                // The peer has to be told it switched before the new owner writes a byte; if
+                // that cannot be finished, the connection is not worth handing over.
+                finish();
+                return false;
+            }
+            std::unique_ptr<Transport> owned = release_transport();
+            if (owned == nullptr) {
+                finish();
+                return false;
+            }
+            const int fd = owned->fd();
+            if (is_valid_native_socket(fd)) {
+                (void)server_.driver_.remove(fd);
+            }
+            Upgrade offer{pending_request_, std::move(owned),
+                          std::string(incoming_.as_string_view())};
+            incoming_.clear();
+            // `close()` finds no transport from here, so it leaves the descriptor to its new
+            // owner and only gives back what this connection had charged.
+            server_.retire(id_);
+            (void)server_.options_.upgrade(std::move(offer));
+            return false;
         }
 
         void respond_error(ErrorCode error) { respond_status(status_for_error(error)); }
@@ -630,11 +958,17 @@ private:
         // Refuses what the connection buffered past its cap, then disconnects. A header block
         // that never ended is 431, the code for "your headers are too much"; a peer whose
         // headers are complete is pipelining faster than it is answered, which is 503 -- the
-        // size is not the request's fault, the pace is.
+        // size is not the request's fault, the pace is. A body that is still being read is the
+        // payload's own answer: 413.
         bool reject_overfull_input() {
             const std::string_view buffered = incoming_.as_string_view();
             const bool headers_complete = buffered.find("\r\n\r\n") != std::string_view::npos;
             server_.errors_.fetch_add(1, std::memory_order_relaxed);
+            if (reading_body_) {
+                respond_status(codes::PAYLOAD_TOO_LARGE);
+                finish();
+                return false;
+            }
             respond_status(headers_complete ? codes::SERVICE_UNAVAILABLE
                                             : codes::REQUEST_HEADER_FIELDS_TOO_LARGE);
             finish();
@@ -718,6 +1052,12 @@ private:
         // release of a connection it never admitted. Empty when nothing was charged for it.
         governance::EdgeConnection edge_;
         Buffer incoming_;
+        // The request being assembled: head fields once the head is parsed, then the body as
+        // the seam hands it over, then the trailers. Kept per connection rather than per call
+        // because a body arrives across read events.
+        HttpRequest pending_request_;
+        BodyReader reader_{FramingPolicy::BODYLESS};
+        bool reading_body_ = false;
         std::string outgoing_;
         std::size_t out_offset_ = 0;
         std::size_t requests_on_connection_ = 0;
@@ -773,7 +1113,8 @@ private:
         return output;
     }
 
-    static std::set<std::string> methods_of(const std::map<std::string, Handler>& methods) {
+    template <typename HandlerType>
+    static std::set<std::string> methods_of(const std::map<std::string, HandlerType>& methods) {
         std::set<std::string> tokens;
         for (const auto& entry : methods) {
             tokens.insert(entry.first);
@@ -781,9 +1122,62 @@ private:
         return tokens;
     }
 
+    // Whether this path already answers this method, by either kind of handler. One entry per
+    // pair is the rule for both tables; a second registration would be an overwrite nobody
+    // asked for.
+    bool serves(const std::string& path, const std::string& token) const {
+        if (const auto whole = routes_.find(path);
+            whole != routes_.end() && whole->second.find(token) != whole->second.end()) {
+            return true;
+        }
+        const auto streaming = stream_routes_.find(path);
+        return streaming != stream_routes_.end() &&
+               streaming->second.find(token) != streaming->second.end();
+    }
+
+    // The streaming handler this request resolves to, if any. HEAD falls back to the GET
+    // stream the way the whole-response table does: same head, no body.
+    const StreamHandler* stream_handler_for(const HttpRequest& request) const {
+        const auto path_entry = stream_routes_.find(request.path);
+        if (path_entry == stream_routes_.end()) {
+            return nullptr;
+        }
+        const std::string token(request.method.token);
+        const auto found = path_entry->second.find(token);
+        if (found != path_entry->second.end()) {
+            return &found->second;
+        }
+        if (token == HttpMethod::HEAD.token) {
+            const auto get_handler = path_entry->second.find(std::string(HttpMethod::GET.token));
+            if (get_handler != path_entry->second.end()) {
+                return &get_handler->second;
+            }
+        }
+        return nullptr;
+    }
+
+    // The methods a path answers at all. A path may own a whole-response handler for some
+    // verbs and a streaming one for others, and `Allow` has to name both.
+    std::set<std::string> methods_for(const std::string& path) const {
+        std::set<std::string> tokens;
+        if (const auto whole = routes_.find(path); whole != routes_.end()) {
+            tokens = methods_of(whole->second);
+        }
+        if (const auto streaming = stream_routes_.find(path); streaming != stream_routes_.end()) {
+            const std::set<std::string> more = methods_of(streaming->second);
+            tokens.insert(more.begin(), more.end());
+        }
+        return tokens;
+    }
+
     std::set<std::string> every_method() const {
         std::set<std::string> tokens;
         for (const auto& route_entry : routes_) {
+            for (const auto& method_entry : route_entry.second) {
+                tokens.insert(method_entry.first);
+            }
+        }
+        for (const auto& route_entry : stream_routes_) {
             for (const auto& method_entry : route_entry.second) {
                 tokens.insert(method_entry.first);
             }
@@ -797,27 +1191,30 @@ private:
         }
         const std::string token(request.method.token);
         const auto route_entry = routes_.find(request.path);
-        if (route_entry != routes_.end()) {
-            const auto& methods = route_entry->second;
-            const auto handler = methods.find(token);
-            if (handler != methods.end()) {
-                return handler->second(request);
-            }
-            // An explicit HEAD route was looked up above and wins; without one, HEAD is the
-            // GET answer with the body suppressed, which the serializer already does.
-            if (token == HttpMethod::HEAD.token) {
-                const auto get_handler = methods.find(std::string(HttpMethod::GET.token));
-                if (get_handler != methods.end()) {
-                    return get_handler->second(request);
+        const auto stream_entry = stream_routes_.find(request.path);
+        if (route_entry != routes_.end() || stream_entry != stream_routes_.end()) {
+            if (route_entry != routes_.end()) {
+                const auto& methods = route_entry->second;
+                const auto handler = methods.find(token);
+                if (handler != methods.end()) {
+                    return handler->second(request);
+                }
+                // An explicit HEAD route was looked up above and wins; without one, HEAD is the
+                // GET answer with the body suppressed, which the serializer already does.
+                if (token == HttpMethod::HEAD.token) {
+                    const auto get_handler = methods.find(std::string(HttpMethod::GET.token));
+                    if (get_handler != methods.end()) {
+                        return get_handler->second(request);
+                    }
                 }
             }
             if (token == HttpMethod::OPTIONS.token) {
                 HttpResponse response;
-                response.headers.emplace_back("Allow", allow_text(methods_of(methods)));
+                response.headers.emplace_back("Allow", allow_text(methods_for(request.path)));
                 return response;
             }
             HttpResponse response = reply(codes::METHOD_NOT_ALLOWED);
-            response.headers.emplace_back("Allow", allow_text(methods_of(methods)));
+            response.headers.emplace_back("Allow", allow_text(methods_for(request.path)));
             return response;
         }
         // `OPTIONS *` asks the server, not one path, which methods it speaks at all. A route
@@ -988,6 +1385,7 @@ private:
     // one "METHOD path" string because `Allow` has to enumerate the methods of a path, and a
     // flat key would make that a scan of the whole table.
     std::unordered_map<std::string, std::map<std::string, Handler>> routes_;
+    std::unordered_map<std::string, std::map<std::string, StreamHandler>> stream_routes_;
     Options options_;
     // Built once in prepare() from `options_.transport_factory`, so the accept path copies a
     // reference instead of allocating a `std::function` per handshake.

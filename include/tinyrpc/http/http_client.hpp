@@ -47,6 +47,10 @@ struct HttpClientOptions {
     bool follow_redirects = true;
     // How many hops a redirect chain may take before it is reported as non-terminating.
     std::size_t max_redirects = HTTP_MAX_REDIRECTS;
+    // Upload the body chunked instead of announcing its length. The bytes on the wire are the
+    // same either way; the difference is that a chunked upload does not have to know how large
+    // the body will be, which is what a caller streaming a body it has not finished needs.
+    bool chunked_upload = false;
 };
 
 // One parsed HTTP response handed back to the caller.
@@ -55,6 +59,9 @@ struct HttpResponseMessage {
     std::string reason_phrase;
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
+    // The trailer section of a chunked body, in the order the peer sent it. Empty for any
+    // other framing: there is nowhere to put a field after a body that had no terminator.
+    std::vector<std::pair<std::string, std::string>> trailers;
 
     const std::string* header(std::string_view name) const {
         for (const auto& entry : headers) {
@@ -393,7 +400,11 @@ private:
             }
         }
 
-        const std::string wire = build_request(method, target, body, content_type);
+        const Expected<std::string> built = build_request(method, target, body, content_type);
+        if (!built.has_value()) {
+            return built.error();
+        }
+        const std::string& wire = built.value();
         const Clock::time_point write_deadline =
             Clock::now() + std::chrono::milliseconds(options_.write_timeout_ms);
         const Expected<void> sent = send_all(BufferView(wire), write_deadline);
@@ -617,8 +628,9 @@ private:
         }
     }
 
-    std::string build_request(HttpMethod method, std::string_view target, std::string_view body,
-                              std::string_view content_type) const {
+    Expected<std::string> build_request(HttpMethod method, std::string_view target,
+                                        std::string_view body,
+                                        std::string_view content_type) const {
         std::string output;
         output.reserve(128 + body.size());
         output += method.token;
@@ -656,6 +668,11 @@ private:
             output += entry.second;
             output += "\r\n";
         }
+        // One decision, read twice: the head names the framing and the body is written in it,
+        // and a head that promised a length while the body arrived in chunks would be two
+        // different requests on one wire.
+        const bool chunked_upload =
+            options_.chunked_upload && !body.empty() && !has_custom_header("transfer-encoding");
         if (!body.empty()) {
             if (!has_custom_header("content-type")) {
                 const std::string_view type =
@@ -666,18 +683,54 @@ private:
                 output += type;
                 output += "\r\n";
             }
-            if (!has_custom_header("content-length")) {
+            if (!has_custom_header("content-length") && !chunked_upload) {
                 output += "Content-Length: ";
                 output += std::to_string(body.size());
                 output += "\r\n";
             }
         }
+        if (chunked_upload) {
+            // Framed by the same writer the server decodes with, so the two cannot disagree
+            // about where a chunk ends.
+            output += "Transfer-Encoding: chunked\r\n";
+        }
         output += "\r\n";
-        output += body;
+        if (chunked_upload) {
+            BodyWriter writer{FramingPolicy::CHUNKED};
+            const Expected<void> written = writer.write(body);
+            if (!written) {
+                return written.error();
+            }
+            const Expected<void> ended = writer.finish();
+            if (!ended) {
+                return ended.error();
+            }
+            output += writer.pending();
+        } else {
+            output += body;
+        }
         return output;
     }
 
+    // The final answer, past any interim ones: a `100` while a body uploads, a `103` with
+    // hints. They are read and dropped rather than handed back, because a caller that received
+    // an interim answer as its answer would act on a document the peer never sent.
     Expected<HttpResponseMessage> receive_response(HttpMethod method) {
+        for (std::size_t interim = 0; interim < HTTP_MAX_INTERIM_RESPONSES; ++interim) {
+            Expected<HttpResponseMessage> response = receive_one_response(method);
+            if (!response.has_value()) {
+                return response;
+            }
+            if (response.value().status >= 200 || response.value().status == 101) {
+                return response;
+            }
+        }
+        // A peer that kept answering "not yet" has not answered. Bounded so the wait ends.
+        return ErrorCode::HTTP_MALFORMED_RESPONSE;
+    }
+
+    // One head and the body it announces, interim or final.
+    Expected<HttpResponseMessage> receive_one_response(HttpMethod method) {
         const Clock::time_point deadline =
             Clock::now() + std::chrono::milliseconds(options_.read_timeout_ms);
 
@@ -809,16 +862,17 @@ private:
             response.headers.emplace_back(std::string(name), std::string(value));
         }
 
-        // A 101 answer upgrades the connection to another protocol; the client
-        // has no handshake to continue with, so refuse it explicitly.
+        // A `101` answer upgrades the connection to another protocol; the client has no
+        // handshake to continue with, so refuse it explicitly. Anything else in the 1xx range
+        // says the final answer is still coming: read past it, because handing an interim
+        // document back as the answer would describe a response the peer never meant as its last.
         if (status == 101) {
             return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
         }
-        // 100/102/103 announce that the final response is still coming. Skipping to it
-        // needs the streaming seam kept for #116; handing an interim document back as the
-        // answer would describe a response the peer never meant as its last word.
         if (status >= 100 && status < 200) {
-            return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
+            incoming_.consume(header_end + 4);
+            response.body.clear();
+            return response;
         }
         if (unsupported_coding) {
             return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
@@ -832,21 +886,44 @@ private:
                               status == codes::RESET_CONTENT.code ||
                               status == codes::NOT_MODIFIED.code || method == HttpMethod::HEAD;
         // Neither bodyless nor length-delimited: RFC 9112 reads such a body until the peer
-        // closes, and that close-delimited policy belongs to #116. Answering with an empty
-        // body here would drop whatever the peer sent, so it is refused instead.
+        // closes. That is the HTTP/1.0 shape and the shape of anything written by hand, and
+        // refusing it dropped bytes the peer did send.
         if (!bodyless && !chunked && !has_content_length) {
-            return ErrorCode::HTTP_MALFORMED_RESPONSE;
+            const std::size_t body_start = header_end + 4;
+            for (;;) {
+                if (incoming_.size() > body_start + options_.limits.max_body_size) {
+                    return ErrorCode::HTTP_BODY_TOO_LARGE;
+                }
+                bool peer_closed = false;
+                const Expected<void> got = recv_into(incoming_, peer_closed, deadline);
+                if (!got.has_value()) {
+                    return got.error();
+                }
+                if (peer_closed) {
+                    break;
+                }
+            }
+            response.body = incoming_.as_string_view().substr(body_start);
+            incoming_.clear();
+            // The body ended where the peer closed, so there is no socket left to reuse.
+            reusable_ = false;
+            return response;
         }
         const std::size_t body_start = header_end + 4;
         if (bodyless) {
             response.body.clear();
             incoming_.consume(body_start);
         } else if (chunked) {
-            Expected<std::string> decoded = decode_chunked(body_start, deadline);
+            HttpTrailerList trailers;
+            Expected<std::string> decoded = decode_chunked(body_start, deadline, trailers);
             if (!decoded.has_value()) {
                 return decoded.error();
             }
             response.body = std::move(decoded.value());
+            response.trailers.reserve(trailers.size());
+            for (auto& field : trailers) {
+                response.trailers.emplace_back(std::move(field.first), std::move(field.second));
+            }
         } else {
             while (incoming_.size() - body_start < content_length) {
                 bool peer_closed = false;
@@ -960,10 +1037,12 @@ private:
         return value;
     }
 
-    // Decodes a chunked body that starts at `start`, reading as much as it needs. The
-    // trailers after the zero chunk are read and dropped: they are not part of the body,
-    // and leaving them in the buffer would corrupt the next response on a reused socket.
-    Expected<std::string> decode_chunked(std::size_t start, const Clock::time_point& deadline) {
+    // Decodes a chunked body that starts at `start`, reading as much as it needs. The trailers
+    // after the zero chunk are collected rather than dropped: they are not part of the body,
+    // but they are part of the answer, and leaving them in the buffer would corrupt the next
+    // response on a reused socket.
+    Expected<std::string> decode_chunked(std::size_t start, const Clock::time_point& deadline,
+                                         HttpTrailerList& trailers) {
         std::string body;
         std::size_t cursor = start;
         for (;;) {
@@ -978,15 +1057,31 @@ private:
             cursor += line.value().size() + 2;
             if (size.value() == 0) {
                 // Trailers: zero or more header lines, ended by an empty one.
+                std::size_t trailer_bytes = 0;
                 for (;;) {
                     Expected<std::string_view> trailer = read_line(cursor, deadline);
                     if (!trailer.has_value()) {
                         return trailer.error();
                     }
                     cursor += trailer.value().size() + 2;
+                    trailer_bytes += trailer.value().size() + 2;
                     if (trailer.value().empty()) {
                         break;
                     }
+                    if (trailer_bytes > HTTP_MAX_TRAILER_BYTES ||
+                        trailers.size() >= options_.limits.max_header_count) {
+                        return ErrorCode::HTTP_TOO_MANY_HEADERS;
+                    }
+                    const std::size_t colon = trailer.value().find(':');
+                    if (colon == std::string_view::npos) {
+                        return ErrorCode::HTTP_MALFORMED_RESPONSE;
+                    }
+                    const std::string_view name = trim(trailer.value().substr(0, colon));
+                    const std::string_view value = trim(trailer.value().substr(colon + 1));
+                    if (!is_http_token(name) || !is_http_field_value(value)) {
+                        return ErrorCode::HTTP_MALFORMED_RESPONSE;
+                    }
+                    trailers.emplace_back(std::string(name), std::string(value));
                 }
                 incoming_.consume(cursor);
                 return body;

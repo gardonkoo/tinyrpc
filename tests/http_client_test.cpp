@@ -790,6 +790,44 @@ TEST(HttpClientEdgeTest, ReplacesRepeatedCustomHeaders) {
     EXPECT_EQ(response->header("x-missing"), nullptr);
 }
 
+// A body whose length the caller does not have to know: the head names the framing and the
+// bytes carry it. The framing is the same writer the server decodes with, so this also checks
+// the two halves agree on where a chunk ends.
+TEST(HttpClientRequestTest, UploadsABodyChunkedWhenAsked) {
+    ScriptedServer server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    server.start();
+    HttpClientOptions options{200, 500, 500};
+    options.chunked_upload = true;
+    HttpClient client("127.0.0.1", server.port(), options);
+    const auto response = client.post("/", "hello", "text/plain");
+    server.join();
+
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    const std::string& sent = server.request();
+    EXPECT_NE(sent.find("Transfer-Encoding: chunked\r\n"), std::string::npos) << sent;
+    EXPECT_EQ(sent.find("Content-Length"), std::string::npos)
+        << "a chunked upload that also named a length would be two framings at once: " << sent;
+    EXPECT_NE(sent.find("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), std::string::npos) << sent;
+}
+
+// The trailers are part of the answer, not decoration: a digest cannot be checked by a caller
+// that never sees it.
+TEST(HttpClientResponseTest, ExposesTheTrailersOfAChunkedAnswer) {
+    ScriptedServer server(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "5\r\nhello\r\n0\r\nDigest: sha-256=abc\r\n\r\n");
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto response = client.get("/");
+    server.join();
+
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(response->body, "hello");
+    ASSERT_EQ(response->trailers.size(), 1U);
+    EXPECT_EQ(response->trailers[0].first, "Digest");
+    EXPECT_EQ(response->trailers[0].second, "sha-256=abc");
+}
+
 TEST(HttpClientResponseTest, RejectsMalformedStatusLines) {
     {
         ScriptedServer server("HTTP/1.1\r\n\r\n");
@@ -885,11 +923,19 @@ TEST(HttpClientResponseTest, RefusesUpgradesAndUnknownCodings) {
     }
 }
 
-TEST(HttpClientResponseTest, RejectsAResponseWithNoFrame) {
-    // RFC 9112 would read this body until the peer closes; that policy is #116's. Until
-    // then an unbounded body must be refused, because returning it as empty truncates it.
+TEST(HttpClientResponseTest, ReadsAResponseWithNoFrameUntilThePeerCloses) {
+    // RFC 9112: no length and no chunking means the body ends where the peer closes. The
+    // socket is gone by then, so the answer is the last one this connection can carry.
     ScriptedServer server("HTTP/1.1 200 OK\r\nX-Done: 1\r\n\r\ntrailing");
-    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto response = client.get("/");
+    EXPECT_FALSE(server.request().empty()) << "the request has to have been sent";
+    server.join();
+
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(response->status, 200);
+    EXPECT_EQ(response->body, "trailing");
 }
 
 TEST(HttpClientResponseTest, AcceptsAHeadResponseWithoutLength) {
@@ -1063,11 +1109,30 @@ TEST(HttpClientRequestTest, RefusesACallerLengthThatIsNotACount) {
     }
 }
 
-TEST(HttpClientResponseTest, RefusesAnInterimResponse) {
-    // 100 announces that the final answer is still coming. Skipping to it needs the
-    // streaming seam kept for #116, so it is refused rather than handed back as the answer.
-    ScriptedServer server("HTTP/1.1 100 Continue\r\n\r\n");
-    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_PROTOCOL_UNSUPPORTED);
+TEST(HttpClientResponseTest, SkipsAnInterimResponseToTheFinalOne) {
+    // 100 announces that the final answer is still coming: it is read and dropped, because a
+    // caller handed an interim document would act on a response the peer never sent.
+    ScriptedServer server(
+        "HTTP/1.1 100 Continue\r\n\r\n"
+        "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok");
+    server.start();
+    HttpClient client("127.0.0.1", server.port(), HttpClientOptions{200, 500, 500});
+    const auto response = client.get("/");
+    server.join();
+
+    ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    EXPECT_EQ(response->status, 201);
+    EXPECT_EQ(response->body, "ok");
+}
+
+TEST(HttpClientResponseTest, StopsSkippingInterimAnswersThatNeverEnd) {
+    // A peer that keeps saying "not yet" has not answered; the bound is what ends the wait.
+    std::string reply;
+    for (std::size_t i = 0; i < tinyrpc::HTTP_MAX_INTERIM_RESPONSES + 2; ++i) {
+        reply += "HTTP/1.1 100 Continue\r\n\r\n";
+    }
+    ScriptedServer server(reply);
+    EXPECT_EQ(failure_of(server), ErrorCode::HTTP_MALFORMED_RESPONSE);
 }
 
 TEST(HttpClientResponseTest, BoundsAChunkSizeLineByTheHeaderLimit) {
