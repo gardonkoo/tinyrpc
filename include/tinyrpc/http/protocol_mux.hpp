@@ -148,6 +148,15 @@ public:
                 return prepared.error();
             }
         }
+        // An `Upgrade: h2c` ends HTTP/1 at that request: the rest of the socket speaks HTTP/2,
+        // and the bytes already read go with it. This is the only place the mux can learn both
+        // halves -- the HTTP/1 server it handed out and the HTTP/2 one that takes the switch --
+        // so the handover is installed here rather than left for a caller to wire twice.
+        if (http1_ != nullptr && http2_ != nullptr) {
+            http1_->set_upgrade_handler([this](HttpServer::Upgrade upgrade) {
+                return http2_->adopt(upgrade.transport, upgrade.buffered);
+            });
+        }
         // Asked once, for the same reasons the version servers ask: a section beside a
         // hand-built factory, and a client-side assembly on a listener.
         custom_layer_ = options_.transport_factory

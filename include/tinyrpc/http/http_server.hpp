@@ -64,6 +64,22 @@ namespace tinyrpc::http {
 // the legacy one-request-per-connection behavior.
 class HttpServer {
 public:
+    // A connection whose peer asked to stop speaking HTTP/1 after one request: an `Upgrade`,
+    // or the `CONNECT` tunnel a proxy is asked for. The fields are the connection itself and
+    // the bytes already read past the head -- those belong to whatever protocol starts there,
+    // and a handover that re-read the socket would lose them.
+    struct Upgrade {
+        // What the peer asked for, and for whom. A reference into the connection, valid for
+        // the call.
+        const HttpRequest& request;
+        std::unique_ptr<Transport> transport;
+        std::string buffered;
+    };
+
+    // False means the callee could not use the connection and closed it. True means it owns
+    // both the transport and the bytes; the server keeps neither.
+    using UpgradeHandler = std::function<bool(Upgrade)>;
+
     struct Options {
         // Master switch for connection reuse. When false every response carries
         // Connection: close and the socket closes after the response is out.
@@ -94,6 +110,11 @@ public:
         // caller that builds its own record layer, and setting both is refused when the server
         // starts rather than resolved by preference.
         tls::Assembly tls{};
+        // Where a connection that asked to become something else goes. Empty -- the default --
+        // means this server has nowhere to put it, and the request is answered 501: a switch
+        // nobody honours is better refused than half-performed, because the bytes after the
+        // head would then be parsed as HTTP by a peer that stopped sending HTTP.
+        UpgradeHandler upgrade{};
     };
 
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
@@ -149,6 +170,11 @@ public:
         stream_routes_[path].emplace(token, std::move(handler));
         return make_ok();
     }
+
+    // Installs where an upgrade goes, for a listener that was built before its consumer
+    // existed: a mux learns which HTTP/2 server takes the switched connections only after it
+    // has been handed the HTTP/1 one.
+    void set_upgrade_handler(UpgradeHandler handler) { options_.upgrade = std::move(handler); }
 
     Expected<void> start(std::string_view ip, std::uint16_t port) {
         const Expected<void> prepared = prepare();
@@ -652,13 +678,7 @@ private:
                         return false;
                     }
                     if (head.policy == FramingPolicy::UPGRADE) {
-                        // A protocol switch hands the connection over, and that handover is
-                        // not wired yet: refusing is the honest answer while the bytes after
-                        // the head still belong to whatever the peer asked for.
-                        server_.errors_.fetch_add(1, std::memory_order_relaxed);
-                        respond_status(codes::NOT_IMPLEMENTED);
-                        finish();
-                        return false;
+                        return handover();
                     }
                     if (head.expects_continue && head.policy != FramingPolicy::BODYLESS) {
                         write_interim(codes::CONTINUE);
@@ -850,6 +870,74 @@ private:
                 return false;
             }
             return true;
+        }
+
+        // The peer asked to speak something else after this request. The switch answer goes out
+        // while the socket is still ours, because after it the bytes on the wire are no longer
+        // HTTP and nothing above may format them; then the transport and whatever was already
+        // read go to the handler, which owns both.
+        //
+        // The connection retires before the handler runs: the descriptor belongs to someone
+        // else from that point, and a reactor that delivered one more event to this object
+        // would be reading bytes the new owner is about to read.
+        bool handover() {
+            if (!server_.options_.upgrade) {
+                // Nowhere to put it. 501 is the honest answer while the bytes after the head
+                // belong to a protocol this server does not speak.
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                respond_status(codes::NOT_IMPLEMENTED);
+                finish();
+                return false;
+            }
+            const bool tunnel =
+                std::string_view(pending_request_.method.token) == HttpMethod::CONNECT.token;
+            // Written by hand rather than through `HttpResponse::serialize`, because a switch
+            // answer says `Connection: Upgrade` and the serializer always names what happens
+            // after the answer -- which here is not a connection, it is somebody else's.
+            const HttpStatus status = tunnel ? codes::OK : codes::SWITCHING_PROTOCOLS;
+            std::string answer;
+            answer.reserve(96);
+            answer += pending_request_.minor_version >= 1 ? "HTTP/1.1 " : "HTTP/1.0 ";
+            answer += std::to_string(status.code);
+            answer += ' ';
+            answer += status.phrase;
+            answer += "\r\n";
+            if (!tunnel) {
+                // A switch names what it switched to; a tunnel answer is bare by definition.
+                const std::string* protocol = pending_request_.header("Upgrade");
+                if (protocol != nullptr && is_http_field_value(*protocol)) {
+                    answer += "Upgrade: ";
+                    answer += *protocol;
+                    answer += "\r\n";
+                }
+                answer += "Connection: Upgrade\r\n";
+            }
+            answer += "\r\n";
+            outgoing_ = std::move(answer);
+            out_offset_ = 0;
+            if (!flush() || out_offset_ < outgoing_.size() || pending_output() > 0) {
+                // The peer has to be told it switched before the new owner writes a byte; if
+                // that cannot be finished, the connection is not worth handing over.
+                finish();
+                return false;
+            }
+            std::unique_ptr<Transport> owned = release_transport();
+            if (owned == nullptr) {
+                finish();
+                return false;
+            }
+            const int fd = owned->fd();
+            if (is_valid_native_socket(fd)) {
+                (void)server_.driver_.remove(fd);
+            }
+            Upgrade offer{pending_request_, std::move(owned),
+                          std::string(incoming_.as_string_view())};
+            incoming_.clear();
+            // `close()` finds no transport from here, so it leaves the descriptor to its new
+            // owner and only gives back what this connection had charged.
+            server_.retire(id_);
+            (void)server_.options_.upgrade(std::move(offer));
+            return false;
         }
 
         void respond_error(ErrorCode error) { respond_status(status_for_error(error)); }
