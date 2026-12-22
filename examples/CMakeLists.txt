@@ -16,17 +16,18 @@ endif()
 
 find_package(Threads REQUIRED)
 
-add_executable(tinyrpc_example_tls_server tls_server.cpp)
-
-tinyrpc_apply_build_options(tinyrpc_example_tls_server)
-#The default path of the sample file, the same way the tests reach their fixtures: a run out
-#of a build directory then needs no copy step.
-target_compile_definitions(tinyrpc_example_tls_server
-    PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(tinyrpc_example_tls_server PRIVATE Threads::Threads)
-
 #The record layer lives in its own archive -- `make_context` and `available_providers` are
 #there, behind the registry that keeps provider headers out of the public include tree -- so a
-#program that assembles a `[tls]` section links the component. The configure check above is
+#program that assembles a `[tls]` section links the component .The configure check above is
 #what makes this a bare link rather than a `TARGET` guard.
-target_link_libraries(tinyrpc_example_tls_server PRIVATE tinyrpc::tls)
+function(tinyrpc_add_example name)
+    add_executable(${name} ${ARGN})
+    tinyrpc_apply_build_options(${name})
+    #The default path of the sample file, the same way the tests reach their fixtures: a run
+    #out of a build directory then needs no copy step.
+    target_compile_definitions(${name} PRIVATE TINYRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_link_libraries(${name} PRIVATE Threads::Threads tinyrpc::tls)
+endfunction()
+
+tinyrpc_add_example(tinyrpc_example_tls_server tls_server.cpp)
+tinyrpc_add_example(tinyrpc_example_tls_client tls_client.cpp)
