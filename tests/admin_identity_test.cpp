@@ -233,9 +233,12 @@ TEST_F(AdminIdentityTest, TheAuditLineNamesTheIdentityThatActed) {
 
 TEST_F(AdminIdentityTest, StatusNamesTheIdentitiesAndTheirRoles) {
     const std::string status = get("/admin/status", "reader-token");
-    EXPECT_NE(status.find(R"("name":"reader","role":"viewer")"), std::string::npos) << status;
-    EXPECT_NE(status.find(R"("name":"writer","role":"operator")"), std::string::npos) << status;
-    EXPECT_NE(status.find(R"("name":"oncall","role":"admin")"), std::string::npos) << status;
+    EXPECT_NE(status.find(R"("name":"reader","role":"viewer","tokens":)"), std::string::npos)
+        << status;
+    EXPECT_NE(status.find(R"("name":"writer","role":"operator","tokens":)"), std::string::npos)
+        << status;
+    EXPECT_NE(status.find(R"("name":"oncall","role":"admin","tokens":)"), std::string::npos)
+        << status;
     // The secrets themselves never appear on the status page.
     EXPECT_EQ(status.find("reader-token"), std::string::npos) << status;
 }
@@ -252,7 +255,8 @@ TEST(AdminIdentityOptionsTest, ASingleTokenBecomesTheDefaultIdentity) {
 
     const std::string status = http_exchange(
         admin.port(), "GET /admin/status HTTP/1.0\r\nAuthorization: Bearer s3cret\r\n\r\n");
-    EXPECT_NE(status.find(R"("name":"default","role":"admin")"), std::string::npos) << status;
+    EXPECT_NE(status.find(R"("name":"default","role":"admin","tokens":)"), std::string::npos)
+        << status;
     const std::string drain = http_exchange(
         admin.port(), "POST /admin/drain HTTP/1.0\r\nAuthorization: Bearer s3cret\r\n\r\n");
     EXPECT_NE(drain.find("202"), std::string::npos) << drain;

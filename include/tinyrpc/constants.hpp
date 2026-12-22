@@ -621,6 +621,9 @@ inline constexpr std::size_t ADMIN_MAX_IDENTITY_NAME_LENGTH = 64;
 // Long enough for any base64 or hex secret a secret store hands out, short enough that a
 // pasted blob cannot become the identity table's memory budget.
 inline constexpr std::size_t ADMIN_MAX_TOKEN_LENGTH = 512;
+// A token id is a label an operator types, not a secret: it goes into every audit line that the
+// token authenticates, so it is bounded like the other text fields rather than trusted to be short.
+inline constexpr std::size_t ADMIN_MAX_TOKEN_ID_LENGTH = 64;
 
 // What a wrong credential costs the caller. Two dimensions, because the two attacks differ:
 // one caller working through a word list is bounded per source address (half a token per second,
