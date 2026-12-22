@@ -2053,7 +2053,10 @@ private:
 
         void write_reply(std::uint32_t stream_id, const GrpcReply& reply) {
             if (reply.status != GrpcStatus::Ok && reply.message.empty()) {
-                write_trailers_only(stream_id, reply.status, reply.status_message);
+                // Trailers-Only still carries the rich status: it is the same answer stated in
+                // one frame instead of three, and a peer reading it learns exactly as much.
+                write_trailers_only(stream_id, reply.status, reply.status_message,
+                                    reply.status_details);
                 return;
             }
             // The stream is looked up before anything is encoded, because a reply can arrive after
@@ -2125,17 +2128,36 @@ private:
                 outgoing_, ::tinyrpc::http2::internal::FrameType::Headers,
                 ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, block);
             stream.pending = encode_grpc_message(BufferView(pending_message), compressed);
-            stream.trailers = grpc_trailers(reply.status, reply.status_message);
+            stream.trailers =
+                reply_trailers(reply.status, reply.status_message, reply.status_details);
             flush_stream(stream_id, stream);
         }
 
+        // The trailers one reply carries, rich status included when it fits.
+        //
+        // A Status past GRPC_STATUS_DETAILS_MAX_BYTES is dropped whole and counted, the way a
+        // reply metadata entry that is not a header is: the code and the message are still a
+        // complete answer, whereas a truncated protobuf decodes to a different, wrong one.
+        std::vector<std::pair<std::string, std::string>> reply_trailers(
+            GrpcStatus status, std::string_view message,
+            const std::vector<GrpcStatusDetail>& details) {
+            if (details.empty() || grpc_status_details_fit(status, message, details)) {
+                return grpc_trailers(status, message, details);
+            }
+            server_.errors_.fetch_add(1, std::memory_order_relaxed);
+            TINYRPC_LOG_WARN("http2 reply carries a status details value past %zu bytes; dropped",
+                             GRPC_STATUS_DETAILS_MAX_BYTES);
+            return grpc_trailers(status, message);
+        }
+
         void write_trailers_only(std::uint32_t stream_id, GrpcStatus status,
-                                 std::string_view message) {
+                                 std::string_view message,
+                                 const std::vector<GrpcStatusDetail>& details = {}) {
             std::vector<std::pair<std::string, std::string>> headers{
                 {":status", "200"},
                 {"content-type", std::string(GRPC_CONTENT_TYPE)},
             };
-            for (auto& trailer : grpc_trailers(status, message)) {
+            for (auto& trailer : reply_trailers(status, message, details)) {
                 headers.push_back(std::move(trailer));
             }
             const std::string block = encoder_.encode(headers);

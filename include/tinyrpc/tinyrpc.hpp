@@ -91,6 +91,7 @@
 #include "tinyrpc/trace/otlp_exporter.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/trace/span.hpp"
+#include "tinyrpc/util/base64.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"

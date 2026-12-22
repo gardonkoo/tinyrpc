@@ -581,8 +581,9 @@ The layers are separate files, because each one is worth reading on its own:
   and indexes only the static table, so nothing it sends can grow a peer's
   table.
 - `http2/grpc.hpp` -- the five byte length prefix, the sixteen gRPC statuses,
-  the mapping from `ErrorCode` to one of them, and the `grpc-status` /
-  `grpc-message` trailer pair.
+  the mapping from `ErrorCode` to one of them, the `grpc-status` /
+  `grpc-message` trailer pair, and the `google.rpc.Status` codec behind
+  `grpc-status-details-bin`.
 
 A unary call arrives as HEADERS naming `:path` and `content-type:
 application/grpc`, one DATA frame with the length prefixed message, and then
@@ -731,6 +732,42 @@ LZ4 and zstd, which the frame codec also speaks, are deliberately not exposed he
 defines `identity` and `gzip`, and a `grpc-encoding` a foreign client has never heard of is
 worse than no compression at all.
 
+### A status with details
+
+`grpc-message` carries one sentence. The richer status a real service sends -- a retry hint, a
+field violation, a `BadRequest` naming the argument -- lives in `grpc-status-details-bin`, which
+is a base64 encoded `google.rpc.Status` message. An endpoint now writes it:
+
+```cpp
+GrpcReply reply;
+reply.status = GrpcStatus::PermissionDenied;
+reply.status_message = "the quota is spent";
+reply.status_details.push_back({"type.googleapis.com/google.rpc.RetryInfo",
+                                std::string("\x0A\x02\x08\x3C", 4)});  // retry_delay
+```
+
+The detail is a `type_url` and the serialized message it names; this module never looks inside
+`value`, because the point of `Any` is that it does not have to. What it does build is the
+`google.rpc.Status` wrapper -- the code, the message, and the repeated `Any` -- rendered into the
+trailer pair, and it puts the same text in the Status's message field that it puts in
+`grpc-message`, so a caller that reads either field reads the same sentence rather than two
+sentences that are supposed to match.
+
+It goes out in both reply shapes: the trailing HEADERS of a reply that carries a message, and the
+single HEADERS of a Trailers-Only reply. A status that would exceed `GRPC_STATUS_DETAILS_MAX_BYTES`
+(4096) or `GRPC_STATUS_DETAILS_MAX_ENTRIES` (16) is dropped whole, with a warning and an
+`error_count()`, and the status itself still arrives -- a truncated protobuf would be worse than
+no details, because a caller would read half of it and believe the half. Details are optional in
+both directions: a handler that sets none writes no trailer at all, and a reply without one reads
+exactly as it did before.
+
+The client parses the trailer into `CallResult::status_details` and keeps the raw trailer in
+`trailers` as well, so a caller with its own protobuf runtime can decode the same bytes against
+its own descriptor pool. A value that is not base64, not a `google.rpc.Status`, or that names a
+code outside the sixteen the protocol defines fails the call with the reader's error rather than
+being dropped: what arrives here was sent deliberately, and half-understanding it silently is how
+a caller ends up acting on a status it never got.
+
 ### One port for both versions
 
 `include/tinyrpc/http/protocol_mux.hpp` answers HTTP/1 and HTTP/2 on the same
@@ -794,7 +831,8 @@ consumes, and reads `grpc-status` / `grpc-message` from the trailers or from a
 Trailers-Only reply alike. A response header block split across CONTINUATION frames is
 reassembled before it is decoded, DATA padding is stripped from the reply body, and
 `grpc-message` is decoded from its percent encoding, so the client reads what a gRPC
-server sends the way grpc-go would. `set_tls(assembly)` -- or `use_tls(context)` with a
+server sends the way grpc-go would, and `grpc-status-details-bin` is base64 decoded
+into `CallResult::status_details` while the raw trailer stays in `trailers`. `set_tls(assembly)` -- or `use_tls(context)` with a
 context handed over directly -- puts it behind a handshake: `connect()`
 drives that handshake to completion before it writes the preface, and refuses a negotiated
 protocol other than `h2` with `TLS_ALPN_MISMATCH` (`ClientOptions::metrics` counts it, one

@@ -29,6 +29,7 @@ add_executable(tinyrpc_tests
     fd_guard_test.cpp
     buffer_view_test.cpp
     buffer_test.cpp
+    base64_test.cpp
     varint_test.cpp
     frame_test.cpp
     idl_codec_test.cpp
@@ -114,6 +115,7 @@ add_executable(tinyrpc_tests
     http2_call_deadline_test.cpp
     grpc_metadata_test.cpp
     grpc_compression_test.cpp
+    grpc_status_details_test.cpp
     tls_transport_test.cpp
     http_tls_status_test.cpp
     tls_alpn_test.cpp

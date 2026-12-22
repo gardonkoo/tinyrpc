@@ -517,6 +517,19 @@ numbers themselves are written down once, in
   `parse_grpc_prefix` now reports the flag instead of judging it — the verdict needs the
   header and the build, neither of which a parser holds — and `encode_grpc_message` takes the
   flag to set.
+- The rich status a handler writes reaches the caller (#119). `GrpcReply::status_details`
+  carries `GrpcStatusDetail` entries, a `type_url` and an opaque `value`, which the HTTP/2
+  endpoint renders as a `google.rpc.Status` — the code, the message and the repeated `Any` —
+  base64 encoded into `grpc-status-details-bin`: in the trailing block of a message reply and
+  in the head block of a trailers-only reply, so both shapes carry it. The message inside the
+  Status is the text the `grpc-message` trailer states, so a caller reading either reads the
+  same sentence. `include/tinyrpc/util/base64.hpp` is the encoder and decoder the tree lacked.
+  `http2::Client` parses the trailer into `CallResult::status_details` and keeps the raw
+  trailer too, for a caller with its own protobuf runtime. A status past
+  `GRPC_STATUS_DETAILS_MAX_BYTES` or `GRPC_STATUS_DETAILS_MAX_ENTRIES` is dropped rather than
+  truncated — the status itself still arrives — while a value the client cannot decode, or one
+  that names a code outside the sixteen the protocol defines, fails the call instead of being
+  quietly forgotten.
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and

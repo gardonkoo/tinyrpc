@@ -90,6 +90,7 @@ public tinyrpc/trace/exporter.hpp
 public tinyrpc/trace/otlp_exporter.hpp
 public tinyrpc/trace/sampler.hpp
 public tinyrpc/trace/span.hpp
+public tinyrpc/util/base64.hpp
 public tinyrpc/util/buffer.hpp
 public tinyrpc/util/buffer_view.hpp
 public tinyrpc/version.hpp

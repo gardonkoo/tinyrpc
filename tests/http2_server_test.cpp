@@ -582,6 +582,31 @@ protected:
         server_->route("/echo/Throws",
                        [](const GrpcRequest&) -> GrpcReply { throw std::runtime_error("boom"); });
         server_->route("/echo/ThrowsUnknown", [](const GrpcRequest&) -> GrpcReply { throw 42; });
+        server_->route("/echo/Rich", [](const GrpcRequest&) {
+            GrpcReply reply;
+            reply.status = GrpcStatus::PermissionDenied;
+            reply.status_message = "not allowed";
+            reply.status_details.push_back(
+                tinyrpc::http2::GrpcStatusDetail{"type.googleapis.com/tinyrpc.Debug", "why"});
+            return reply;
+        });
+        server_->route("/echo/RichTooLarge", [](const GrpcRequest&) {
+            GrpcReply reply;
+            reply.status = GrpcStatus::Internal;
+            reply.status_message = "boom";
+            reply.status_details.push_back(tinyrpc::http2::GrpcStatusDetail{
+                "type.googleapis.com/tinyrpc.Debug", std::string(5000, 'x')});
+            return reply;
+        });
+        server_->route("/echo/RichWithMessage", [](const GrpcRequest&) {
+            GrpcReply reply;
+            reply.status = GrpcStatus::PermissionDenied;
+            reply.status_message = "not allowed";
+            reply.message = "half an answer";
+            reply.status_details.push_back(
+                tinyrpc::http2::GrpcStatusDetail{"type.googleapis.com/tinyrpc.Debug", "why"});
+            return reply;
+        });
         ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }
@@ -1895,6 +1920,59 @@ TEST_F(Http2ServerTest, RefusesACompressedRequestAtAnEndpointWithoutCompression)
     // not about the call.
     const CallResult plain = client.call("/echo/Echo", grpc_body("ping"));
     EXPECT_EQ(field_or(plain.trailers, "grpc-status", ""), "0");
+}
+
+// A handler that has something structured to say about a failure sends it in the details
+// trailer: base64 of a `google.rpc.Status`, which is what a peer that reads `grpc-status` and a
+// peer that reads the Status both get an answer from.
+TEST_F(Http2ServerTest, SendsTheRichStatusTheHandlerGaveIt) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+
+    // A Trailers-Only reply still carries the Status: it is the same answer in one frame.
+    const CallResult result = client.call("/echo/Rich", grpc_body("x"));
+    const std::string* trailer = field_value(result.headers, "grpc-status-details-bin");
+    ASSERT_NE(trailer, nullptr);
+    const auto decoded =
+        tinyrpc::base64_decode(*trailer, tinyrpc::http2::GRPC_STATUS_DETAILS_MAX_BYTES);
+    ASSERT_TRUE(decoded.has_value());
+    const auto parsed = tinyrpc::http2::parse_grpc_status_details(decoded.value().view());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "7");
+    EXPECT_EQ(parsed.value().code, GrpcStatus::PermissionDenied);
+    EXPECT_EQ(parsed.value().message, "not allowed");
+    ASSERT_EQ(parsed.value().details.size(), 1U);
+    EXPECT_EQ(parsed.value().details[0].type_url, "type.googleapis.com/tinyrpc.Debug");
+    EXPECT_EQ(parsed.value().details[0].value, "why");
+}
+
+// The same Status on the other shape: a reply that produced a message keeps its trailers in the
+// trailing HEADERS block, and the details travel with them rather than with the head.
+TEST_F(Http2ServerTest, SendsTheRichStatusInTheTrailingBlockOfAMessageReply) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+
+    const CallResult result = client.call("/echo/RichWithMessage", grpc_body("x"));
+    ASSERT_GE(result.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "half an answer");
+    const std::string* trailer = field_value(result.trailers, "grpc-status-details-bin");
+    ASSERT_NE(trailer, nullptr) << "the details belong to the trailer, not to the head block";
+    EXPECT_EQ(field_value(result.headers, "grpc-status-details-bin"), nullptr);
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "7");
+}
+
+// A Status past the budget is dropped whole and counted, because the code and the message are
+// still a complete answer while a truncated protobuf is a different, wrong one.
+TEST_F(Http2ServerTest, DropsARichStatusPastTheBudgetAndKeepsTheStatus) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+    const std::uint64_t before = server_->error_count();
+
+    const CallResult result = client.call("/echo/RichTooLarge", grpc_body("x"));
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""), "13");
+    EXPECT_EQ(field_or(result.headers, "grpc-message", ""), "boom");
+    EXPECT_EQ(field_value(result.headers, "grpc-status-details-bin"), nullptr);
+    EXPECT_GT(server_->error_count(), before) << "the drop is a finding, not a silence";
 }
 
 }  // namespace

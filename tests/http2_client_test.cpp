@@ -221,6 +221,15 @@ protected:
             reply.status_message = "not allowed";
             return reply;
         });
+        server_->route("/echo/Rich", [](const GrpcRequest&) {
+            GrpcReply reply;
+            reply.status = GrpcStatus::PermissionDenied;
+            reply.status_message = "not allowed";
+            reply.message = "half an answer";
+            reply.status_details.push_back(
+                tinyrpc::http2::GrpcStatusDetail{"type.googleapis.com/tinyrpc.Debug", "why"});
+            return reply;
+        });
         ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }
@@ -262,6 +271,38 @@ TEST_F(ClientTest, ReportsTheStatusOfARefusedCall) {
     EXPECT_EQ(result.value().status, GrpcStatus::PermissionDenied);
     EXPECT_EQ(result.value().status_message, "not allowed");
     EXPECT_TRUE(result.value().message.empty());
+}
+
+// The rich status the server put in `grpc-status-details-bin` arrives as a `google.rpc.Status`
+// the caller can read: base64 decoded, protobuf parsed, the code and message the trailers state
+// repeated inside it, and the opaque details kept as the sender wrote them.
+TEST_F(ClientTest, ExposesTheRichStatusTheServerSent) {
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", port()).has_value());
+    const auto result = client.unary("/echo/Rich", BufferView(std::string_view("x")));
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value().status, GrpcStatus::PermissionDenied);
+    EXPECT_EQ(result.value().status_message, "not allowed");
+    // `status_details` is a std::optional, and clang-tidy's optional check follows control flow
+    // rather than the gtest assertion, so the absence branch is spelled out.
+    const auto details = result.value().status_details;
+    if (!details.has_value()) {
+        FAIL() << "the reply carried no google.rpc.Status";
+        return;
+    }
+    EXPECT_EQ(details.value().code, GrpcStatus::PermissionDenied);
+    EXPECT_EQ(details.value().message, "not allowed");
+    ASSERT_EQ(details.value().details.size(), 1U);
+    EXPECT_EQ(details.value().details[0].type_url, "type.googleapis.com/tinyrpc.Debug");
+    EXPECT_EQ(details.value().details[0].value, "why");
+
+    // The raw trailer is still handed over, so a caller that has its own protobuf runtime reads
+    // the same bytes this layer did.
+    bool raw = false;
+    for (const auto& trailer : result.value().trailers) {
+        raw = raw || trailer.first == "grpc-status-details-bin";
+    }
+    EXPECT_TRUE(raw);
 }
 
 TEST_F(ClientTest, ReportsAnUnknownMethodAsUnimplemented) {
