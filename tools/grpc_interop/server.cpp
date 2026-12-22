@@ -32,6 +32,7 @@
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/tls/assembly.hpp"
 
 namespace {
 
@@ -273,11 +274,36 @@ std::uint16_t parse_port(std::string_view text, bool& ok) {
     return static_cast<std::uint16_t>(port);
 }
 
+// The `[tls]` section a deployment would write, built from the two files a harness can hand over
+// instead: a fixture that read an INI would move the interesting part of the test -- which
+// material, which ALPN -- into a file the script has to write anyway. The three material fields are
+// paths, the same strings the `[tls]` section carries, so the provider opens them itself and a
+// missing file fails where a deployment's would.
+tinyrpc::Expected<tinyrpc::tls::Assembly> make_tls(const std::string& certificate,
+                                                   const std::string& key,
+                                                   const std::string& provider) {
+    tinyrpc::tls::TlsSettings settings;
+    settings.enabled = true;
+    if (!provider.empty()) {
+        settings.provider = provider;
+    }
+    settings.options.role = tinyrpc::tls::Role::Server;
+    settings.options.certificate_chain = certificate;
+    settings.options.private_key = key;
+    // `h2` and nothing else. The endpoint refuses a negotiation it cannot speak, so offering
+    // `http/1.1` here would turn a client's version mistake into a fixture-side one.
+    settings.options.alpn = {"h2"};
+    return tinyrpc::tls::make_assembly(settings);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string host = "127.0.0.1";
     std::uint16_t port = 0;
+    std::string certificate;
+    std::string key;
+    std::string provider;
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument = argv[index];
         if (argument == "--listen" && index + 1 < argc) {
@@ -293,8 +319,30 @@ int main(int argc, char** argv) {
             }
             continue;
         }
-        std::fprintf(stderr, "usage: %s [--listen HOST] [--port PORT]\n", argv[0]);
+        if (argument == "--tls-cert" && index + 1 < argc) {
+            certificate = argv[++index];
+            continue;
+        }
+        if (argument == "--tls-key" && index + 1 < argc) {
+            key = argv[++index];
+            continue;
+        }
+        if (argument == "--tls-provider" && index + 1 < argc) {
+            provider = argv[++index];
+            continue;
+        }
+        std::fprintf(stderr,
+                     "usage: %s [--listen HOST] [--port PORT] [--tls-cert PEM --tls-key PEM "
+                     "[--tls-provider NAME]]\n",
+                     argv[0]);
         std::fprintf(stderr, "  --port 0 asks the kernel for a free port and prints it\n");
+        std::fprintf(stderr,
+                     "  the two --tls files turn the fixture into an https listener with alpn "
+                     "h2; giving one without the other is refused\n");
+        return 2;
+    }
+    if (certificate.empty() != key.empty()) {
+        std::fprintf(stderr, "--tls-cert and --tls-key are given together or not at all\n");
         return 2;
     }
 
@@ -307,7 +355,21 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    Http2Server server(reactor);
+    Http2Server::Options options;
+    bool tls_on = !certificate.empty();
+    if (tls_on) {
+        const auto assembly = make_tls(certificate, key, provider);
+        if (!assembly) {
+            tinyrpc::log::logger().flush();
+            const std::string_view why = tinyrpc::to_string(assembly.error());
+            std::fprintf(stderr, "the [tls] material does not resolve: %.*s\n",
+                         static_cast<int>(why.size()), why.data());
+            return 1;
+        }
+        options.tls = assembly.value();
+    }
+
+    Http2Server server(reactor, options);
     // One route per method, so `/grpc.reflection`-style discovery derives the same service the
     // descriptor names: the table and the file are two views of one fixture.
     for (const std::string_view method : {"Echo", "Fail", "Big", "EchoMeta", "Sleep"}) {
@@ -349,9 +411,13 @@ int main(int argc, char** argv) {
     }
 
     // The line the script waits for, and the only thing it parses out of this program: the port
-    // the kernel chose when `--port 0` was asked for, so two runs cannot collide.
+    // the kernel chose when `--port 0` was asked for, so two runs cannot collide. `tls` follows on
+    // a second line rather than in the address, so the parser stays the one it already was.
     std::fprintf(stdout, "grpc interop fixture listening on %s:%u\n", host.c_str(),
                  static_cast<unsigned>(server.port()));
+    if (tls_on) {
+        std::fprintf(stdout, "grpc interop fixture is serving over tls, alpn h2\n");
+    }
     std::fflush(stdout);
 
     // The loop owns the reactor thread for the rest of the run. The harness kills this process
