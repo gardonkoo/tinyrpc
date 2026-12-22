@@ -265,6 +265,12 @@ public:
         if (reply_body_.size() < GRPC_PREFIX_SIZE + length.value()) {
             return ErrorCode::GRPC_INVALID_MESSAGE;
         }
+        if (reply_body_[0] != '\0') {
+            // The compressed flag set on a reply this client never asked to have compressed: it
+            // sends no `grpc-accept-encoding`, so a well behaved peer cannot set it, and reading
+            // the bytes as the message would hand back compressed data under a plain name.
+            return ErrorCode::GRPC_INVALID_MESSAGE;
+        }
         reply_.message = reply_body_.substr(GRPC_PREFIX_SIZE, length.value());
         return reply_;
     }

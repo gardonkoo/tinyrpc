@@ -504,6 +504,19 @@ numbers themselves are written down once, in
   is `(method, bytes)` and has no room for context. `RpcServer::invoke_unary` takes both ends
   as one `CallHeaders`. The RPC metadata block (`codec::FrameMetadata`) is unchanged: HTTP/2
   headers are a transport fact and do not belong in a cross-language wire struct.
+- gRPC messages negotiate compression instead of refusing it (#119). `Http2Server::Options::
+  grpc_compression` names one payload encoding together with the compressor that implements it;
+  a request body whose prefix says compressed is decoded with it, bounded by
+  `GRPC_MESSAGE_LIMIT` on the way in, and a request that names an encoding this endpoint does
+  not speak is answered `UNIMPLEMENTED` rather than `INVALID_ARGUMENT` (a compressed message
+  that names no encoding at all stays `INVALID_ARGUMENT`, and a block that expands past the
+  limit is `RESOURCE_EXHAUSTED`). Replies use the encoding when the caller listed it in
+  `grpc-accept-encoding`, the message is at least `RPC_COMPRESSION_MIN_PAYLOAD_SIZE`, and the
+  compressor agrees; the flag in the prefix and `grpc-encoding` move together, so a caller that
+  never sent `grpc-accept-encoding` still gets byte for byte the plain reply it got before.
+  `parse_grpc_prefix` now reports the flag instead of judging it — the verdict needs the
+  header and the build, neither of which a parser holds — and `encode_grpc_message` takes the
+  flag to set.
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and

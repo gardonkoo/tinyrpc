@@ -105,16 +105,19 @@ TEST(Http2GrpcTest, RefusesAPrefixItCannotTrust) {
     ASSERT_FALSE(truncated.has_value());
     EXPECT_EQ(truncated.error(), ErrorCode::TRUNCATED);
 
-    // One byte in front of the length: the payload is in an encoding this endpoint does not
-    // decode, and guessing is worse than refusing.
+    // One byte in front of the length: the flag is reported rather than judged. Whether a
+    // compressed body may arrive is a question about `grpc-encoding` and about what this build
+    // decodes, and the parser holds neither, so it says what the wire says.
     std::string compressed("\x01\x00\x00\x00\x04", GRPC_PREFIX_SIZE);
-    const auto refused = parse_grpc_prefix(BufferView(compressed));
-    ASSERT_FALSE(refused.has_value());
-    EXPECT_EQ(refused.error(), ErrorCode::GRPC_INVALID_MESSAGE);
+    const auto flagged = parse_grpc_prefix(BufferView(compressed));
+    ASSERT_TRUE(flagged.has_value());
+    EXPECT_TRUE(flagged.value().compressed);
+    EXPECT_EQ(flagged.value().length, 4U);
 
-    // One byte past the ceiling: a peer must not be able to make us allocate it.
+    // The length limit applies to a compressed message too, which is the bound on what a peer
+    // may send; what it expands into is bounded where it is decoded.
     const std::uint32_t oversize = static_cast<std::uint32_t>(GRPC_MESSAGE_LIMIT) + 1U;
-    std::string too_big("\x00", 1);
+    std::string too_big("\x01", 1);
     too_big.push_back(static_cast<char>((oversize >> 24U) & 0xFFU));
     too_big.push_back(static_cast<char>((oversize >> 16U) & 0xFFU));
     too_big.push_back(static_cast<char>((oversize >> 8U) & 0xFFU));

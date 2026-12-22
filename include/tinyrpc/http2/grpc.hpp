@@ -157,9 +157,17 @@ inline GrpcStatus grpc_status_from_error(ErrorCode error) noexcept {
 
 inline constexpr std::size_t GRPC_PREFIX_SIZE = 5;
 
-// The five byte prefix: one compressed flag, then the message length in four bytes. A
-// compressed flag of 1 would mean the payload is in an encoding the message does not name
-// in a way this endpoint decodes, so it is refused rather than guessed at.
+// The five byte prefix: one compressed flag, then the message length in four bytes.
+//
+// The flag is reported, not judged. Whether a compressed body may arrive at all is a question
+// about `grpc-encoding` and about what this build can decode, and neither is visible from the
+// bytes: the parser answers what the wire says and leaves the verdict to the endpoint, which
+// does hold both (http2/internal/grpc_compression.hpp). Refusing here would also refuse a
+// request the endpoint can legitimately decode.
+//
+// `length` counts the bytes in DATA, which for a compressed message is the compressed size:
+// the limit is therefore on what a peer may send, and the decompressed size is bounded
+// separately where it is decoded.
 struct GrpcPrefix {
     bool compressed = false;
     std::uint32_t length = 0;
@@ -175,9 +183,6 @@ inline Expected<GrpcPrefix> parse_grpc_prefix(BufferView bytes) {
                     (static_cast<std::uint32_t>(bytes[2]) << 16U) |
                     (static_cast<std::uint32_t>(bytes[3]) << 8U) |
                     static_cast<std::uint32_t>(bytes[4]);
-    if (prefix.compressed) {
-        return ErrorCode::GRPC_INVALID_MESSAGE;
-    }
     if (prefix.length > GRPC_MESSAGE_LIMIT) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
@@ -199,11 +204,14 @@ inline Expected<std::uint32_t> peek_grpc_length(BufferView bytes) {
            (static_cast<std::uint32_t>(bytes[3]) << 8U) | static_cast<std::uint32_t>(bytes[4]);
 }
 
-// Prefixes `message` the way a gRPC peer expects to find it in DATA.
-inline std::string encode_grpc_message(BufferView message) {
+// Prefixes `message` the way a gRPC peer expects to find it in DATA. `compressed` says the
+// bytes are already in the encoding the reply's `grpc-encoding` names; the flag and that
+// header are one statement in two places, and setting one without the other is how a peer
+// ends up decoding plain bytes.
+inline std::string encode_grpc_message(BufferView message, bool compressed) {
     std::string out;
     out.reserve(GRPC_PREFIX_SIZE + message.size());
-    out.push_back(0);
+    out.push_back(static_cast<char>(compressed ? 1 : 0));
     const std::uint32_t length = static_cast<std::uint32_t>(message.size());
     out.push_back(static_cast<char>((length >> 24U) & 0xFFU));
     out.push_back(static_cast<char>((length >> 16U) & 0xFFU));
@@ -211,6 +219,12 @@ inline std::string encode_grpc_message(BufferView message) {
     out.push_back(static_cast<char>(length & 0xFFU));
     out.append(message.as_string_view());
     return out;
+}
+
+// The same for a message that travels as it is, which is still every message this build
+// sends unless an endpoint was handed a compressor.
+inline std::string encode_grpc_message(BufferView message) {
+    return encode_grpc_message(message, false);
 }
 
 // What a handler may ask about the call it is running, and the one part of that call which

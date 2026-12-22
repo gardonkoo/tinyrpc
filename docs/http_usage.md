@@ -691,6 +691,46 @@ deliberately does not do, each of which would be its own piece of work:
 - Reflection. A `grpcurl` that is asked for a method list needs the descriptor
   set; the IDL compiler has the information, the wiring is not there yet.
 
+### Compressed messages
+
+Compression is off until an endpoint is handed one encoding, because a name and an
+implementation have to agree or neither means anything:
+
+```cpp
+Http2Server::Options options;
+options.grpc_compression.encoding = "gzip";                 // what goes on the wire
+options.grpc_compression.compressor = gzip_compressor;      // what decodes and encodes it
+Http2Server grpc(reactor, options);
+```
+
+Both fields or neither: a name with no compressor, a compressor with no name, and the name
+`identity` are all refused by `start()`, so a deployment either speaks an encoding or does not
+claim to.
+
+With one attached, a request whose five byte prefix says compressed is decoded with
+`grpc-encoding` before the handler runs. The two budget halves are enforced separately: the
+prefix's length, which for a compressed message counts the compressed bytes, must fit
+`GRPC_MAX_MESSAGE_SIZE`, and the block must not expand past it either -- the first is what a
+peer may send, the second what it may make this process allocate. A request that names an
+encoding the endpoint does not speak is `UNIMPLEMENTED`; one whose prefix says compressed and
+names no encoding at all is `INVALID_ARGUMENT`; a block that expands past the limit is
+`RESOURCE_EXHAUSTED`, and one that is not a valid block at all is `INTERNAL`. A plain message
+is still a plain message whatever `grpc-encoding` announces, so a peer may name an encoding and
+send one message compressed and the next one not.
+
+Replies follow the caller: `grpc-accept-encoding` lists what it can decode (or `*`), and the
+reply is compressed only when the encoding is in that list, the message is at least
+`RPC_COMPRESSION_MIN_PAYLOAD_SIZE` bytes, and the compressor succeeds. The flag in the prefix
+and the `grpc-encoding` header are written together, so a caller never sees a compressed block
+it was not told about. A caller that never sends the header -- including every client this
+build ships -- keeps receiving byte for byte the plain reply it received before compression
+existed, and a compressor that fails turns into an identity reply rather than a failed call,
+counted in `error_count()`.
+
+LZ4 and zstd, which the frame codec also speaks, are deliberately not exposed here: gRPC
+defines `identity` and `gzip`, and a `grpc-encoding` a foreign client has never heard of is
+worse than no compression at all.
+
 ### One port for both versions
 
 `include/tinyrpc/http/protocol_mux.hpp` answers HTTP/1 and HTTP/2 on the same

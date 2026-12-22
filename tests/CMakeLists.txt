@@ -113,6 +113,7 @@ add_executable(tinyrpc_tests
     http2_handler_pool_test.cpp
     http2_call_deadline_test.cpp
     grpc_metadata_test.cpp
+    grpc_compression_test.cpp
     tls_transport_test.cpp
     http_tls_status_test.cpp
     tls_alpn_test.cpp

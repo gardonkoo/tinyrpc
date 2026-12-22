@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -27,6 +28,7 @@
 #include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
+#include "tinyrpc/http2/internal/grpc_compression.hpp"
 #include "tinyrpc/http2/internal/grpc_timeout.hpp"
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
@@ -69,6 +71,17 @@ namespace tinyrpc::http2 {
 class Http2Server {
 public:
     using Handler = std::function<GrpcReply(const GrpcRequest&)>;
+
+    // The one payload encoding this endpoint speaks, and the name it answers to on the wire.
+    //
+    // Both fields or neither: a compressor with no name cannot be negotiated, and a name with
+    // no compressor is a promise the endpoint cannot keep. `encoding` is what a peer sees in
+    // `grpc-encoding`, so it has to be the name the compressor actually implements -- "gzip"
+    // for a gzip implementation, never a label chosen for how it looks.
+    struct GrpcCompression {
+        std::string encoding{};
+        std::shared_ptr<const codec::Compressor> compressor{};
+    };
 
     struct Options {
         // Builds the byte stream for an accepted socket; empty means plain TCP. A TLS
@@ -122,6 +135,13 @@ public:
         // plaintext path byte for byte. This is the field to set; `transport_factory` above
         // stays as the advanced seam, and setting both is refused when the server starts.
         tls::Assembly tls{};
+        // What compressed payloads this endpoint speaks. Empty -- the default -- is the
+        // identity only: a compressed request is refused with UNIMPLEMENTED, and every reply
+        // says `grpc-encoding: identity` exactly as it did before this field existed. Setting
+        // it lets the endpoint decode request bodies compressed with that encoding, bounded by
+        // GRPC_MESSAGE_LIMIT, and compress a reply when the caller listed the encoding in its
+        // `grpc-accept-encoding` -- the pair grpcurl and grpc-go negotiate without being told.
+        GrpcCompression grpc_compression{};
     };
 
     explicit Http2Server(Reactor& reactor) : Http2Server(reactor, Options{}) {}
@@ -211,6 +231,13 @@ public:
         const auto wired = resolve_tls(options_.tls, custom_layer_, tls::Endpoint::accept());
         if (!wired) {
             return wired.error();
+        }
+        // A compression pair that cannot be honoured is refused here, before the socket opens,
+        // for the same reason the TLS wiring is: discovered at start, it is a configuration
+        // error with a message; discovered on the first call, it is a protocol failure that
+        // looks like the peer's fault.
+        if (!validate_compression()) {
+            return ErrorCode::INVALID_ARGUMENT;
         }
         if (clock_ != nullptr ||
             (options_.idle_timeout_ms == 0 && options_.keepalive_probe_ms == 0 &&
@@ -422,6 +449,35 @@ public:
     }
 
 private:
+    // The compression pair is either both empty -- the identity only -- or both set. A name
+    // without a compressor is a promise nothing behind it can keep, a compressor without a
+    // name cannot be negotiated, and "compress with identity" is a sentence with no meaning;
+    // all three are refused at prepare() rather than turned into a per-call surprise.
+    bool validate_compression() const {
+        const GrpcCompression& compression = options_.grpc_compression;
+        if (compression.encoding.empty() && compression.compressor == nullptr) {
+            return true;
+        }
+        if (compression.encoding.empty() || compression.compressor == nullptr) {
+            TINYRPC_LOG_ERROR(
+                "http2 compression needs both an encoding name and a compressor; got %s",
+                compression.encoding.empty() ? "a compressor without a name"
+                                             : "a name without a compressor");
+            return false;
+        }
+        if (::tinyrpc::http2::internal::is_identity_encoding(compression.encoding)) {
+            TINYRPC_LOG_ERROR("http2 compression cannot be named '%s': that is no compression",
+                              compression.encoding.c_str());
+            return false;
+        }
+        if (!::tinyrpc::http2::internal::is_valid_field_value(compression.encoding)) {
+            TINYRPC_LOG_ERROR("http2 compression encoding '%s' is not a valid header value",
+                              compression.encoding.c_str());
+            return false;
+        }
+        return true;
+    }
+
     // The question a worker asks before it reaches into the server: is this endpoint still here?
     // A handler on a pool can finish after its connection closed, after drain() and after stop(),
     // and the reply then has nowhere to go. The worker posts under this lock, the reactor writes
@@ -1762,9 +1818,52 @@ private:
                                     std::string("no handler for ") + found->second.path);
                 return;
             }
+            // A compressed body is decoded here, before anything downstream can read it as a
+            // message. The prefix already said those bytes are not the message, so handing them
+            // to a handler that parses protobuf would answer a transport question with a status
+            // that blames the message.
+            const std::string* encoding = metadata_value(found->second.metadata, "grpc-encoding");
+            const auto compression = ::tinyrpc::http2::internal::decide_request_compression(
+                prefix.value().compressed,
+                encoding == nullptr ? std::string_view{} : std::string_view(*encoding),
+                server_.options_.grpc_compression.encoding);
+            if (compression.refusal != GrpcStatus::Ok) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, compression.refusal, compression.reason);
+                return;
+            }
+            const std::string_view wire_message =
+                std::string_view(found->second.body)
+                    .substr(GRPC_PREFIX_SIZE, prefix.value().length);
+            Buffer unpacked_bytes;
+            std::string_view message = wire_message;
+            if (compression.decode) {
+                // Bounded by the receiver, not by what the block claims: the compressed size was
+                // already held to GRPC_MESSAGE_LIMIT by the prefix parser, and this is the second
+                // half of the same budget -- what it expands into.
+                const auto unpacked = server_.options_.grpc_compression.compressor->decompress(
+                    BufferView(wire_message.data(), wire_message.size()), GRPC_MESSAGE_LIMIT,
+                    unpacked_bytes);
+                if (!unpacked) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    // The peer can act on one of these and not the other: a block that expands
+                    // past the limit may be sent smaller, a block that is not valid at all may
+                    // not be retried unchanged.
+                    if (unpacked.error() == ErrorCode::LIMIT_EXCEEDED) {
+                        write_trailers_only(
+                            stream_id, GrpcStatus::ResourceExhausted,
+                            "decompressed message larger than the endpoint accepts");
+                    } else {
+                        write_trailers_only(stream_id, GrpcStatus::Internal,
+                                            "malformed compressed message");
+                    }
+                    return;
+                }
+                message = unpacked_bytes.view().as_string_view();
+            }
             GrpcRequest request;
             request.path = found->second.path;
-            request.message = found->second.body.substr(GRPC_PREFIX_SIZE, prefix.value().length);
+            request.message.assign(message.data(), message.size());
             for (const auto& entry : found->second.metadata) {
                 request.metadata.push_back(HeaderField{entry.first, entry.second});
             }
@@ -1904,6 +2003,20 @@ private:
             return refused;
         }
 
+        // The value of one request header, or null when it did not arrive. Request header names
+        // reach this endpoint already folded to lowercase by parse_request_head, and gRPC defines
+        // one of each, so the first match is the whole answer.
+        static const std::string* metadata_value(
+            const std::vector<std::pair<std::string, std::string>>& metadata,
+            std::string_view name) {
+            for (const auto& entry : metadata) {
+                if (entry.first == name) {
+                    return &entry.second;
+                }
+            }
+            return nullptr;
+        }
+
         // Reply metadata is a handler's claim that each entry is a valid header field. One
         // that is not -- an empty or uppercase name, a pseudo-header, a field the connection
         // owns, a value with a line break -- would put a malformed header on the wire, and
@@ -1972,17 +2085,46 @@ private:
                 server_.expire_call(id_, stream_id);
                 return;
             }
+            // The reply encoding follows from three facts and nothing else: what the caller said
+            // it accepts, what this endpoint speaks, and whether the message is worth the
+            // wrapper. A caller that never sent `grpc-accept-encoding` -- every client this build
+            // ships -- keeps getting exactly the plain reply it always got.
+            const std::string* accept = metadata_value(stream.metadata, "grpc-accept-encoding");
+            const std::string_view chosen_encoding =
+                ::tinyrpc::http2::internal::choose_reply_encoding(
+                    accept == nullptr ? std::string_view{} : std::string_view(*accept),
+                    server_.options_.grpc_compression.encoding, reply.message.size());
+            std::string pending_message = reply.message;
+            bool compressed = false;
+            if (!::tinyrpc::http2::internal::is_identity_encoding(chosen_encoding)) {
+                Buffer packed;
+                const auto packed_result = server_.options_.grpc_compression.compressor->compress(
+                    BufferView(reply.message), packed);
+                if (packed_result) {
+                    pending_message.assign(packed.view().as_string_view());
+                    compressed = true;
+                } else {
+                    // Compression is an optimisation, not part of the answer, so a refuser does
+                    // not fail the call. The header and the flag stay consistent with the bytes
+                    // that actually go out -- both say identity -- and the shortfall is counted.
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    TINYRPC_LOG_WARN("http2 reply for %s not compressible as %s; sent as identity",
+                                     stream.path.c_str(),
+                                     server_.options_.grpc_compression.encoding.c_str());
+                }
+            }
             std::vector<std::pair<std::string, std::string>> headers{
                 {":status", "200"},
                 {"content-type", std::string(GRPC_CONTENT_TYPE)},
-                {"grpc-encoding", "identity"},
+                {"grpc-encoding",
+                 compressed ? std::string(chosen_encoding) : std::string("identity")},
             };
             append_reply_metadata(headers, reply.metadata);
             const std::string block = encoder_.encode(headers);
             ::tinyrpc::http2::internal::append_frame(
                 outgoing_, ::tinyrpc::http2::internal::FrameType::Headers,
                 ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, block);
-            stream.pending = encode_grpc_message(BufferView(reply.message));
+            stream.pending = encode_grpc_message(BufferView(pending_message), compressed);
             stream.trailers = grpc_trailers(reply.status, reply.status_message);
             flush_stream(stream_id, stream);
         }

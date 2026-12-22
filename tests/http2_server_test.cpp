@@ -21,6 +21,9 @@
 #include <gtest/gtest.h>
 
 #include "scripted_transport.hpp"
+#include "tinyrpc/codec/compression.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
@@ -28,6 +31,7 @@
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
+#include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace {
@@ -190,13 +194,15 @@ public:
     }
 
     // One unary call. `body` is the raw DATA payload, so a test can send a message that is
-    // not a well formed length prefixed one.
+    // not a well formed length prefixed one. `extra` adds request headers, which is how a
+    // test speaks `grpc-encoding` and `grpc-accept-encoding` the way grpcurl does.
     CallResult call(std::string_view path, std::string_view body,
-                    std::string_view content_type = "application/grpc") {
+                    std::string_view content_type = "application/grpc", Fields extra = {}) {
         const std::uint32_t stream = next_stream_;
         next_stream_ += 2;
         std::string request;
-        const std::string block = encoder_.encode(request_fields(path, content_type));
+        const std::string block =
+            encoder_.encode(request_fields(path, content_type, "POST", extra));
         ::tinyrpc::http2::internal::append_frame(
             request, ::tinyrpc::http2::internal::FrameType::Headers,
             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream, block);
@@ -342,13 +348,17 @@ public:
 
 private:
     static Fields request_fields(std::string_view path, std::string_view content_type,
-                                 std::string_view method = "POST") {
-        return Fields{{":method", std::string(method)},
+                                 std::string_view method = "POST", Fields extra = {}) {
+        Fields fields{{":method", std::string(method)},
                       {":scheme", "http"},
                       {":path", std::string(path)},
                       {":authority", "127.0.0.1"},
                       {"content-type", std::string(content_type)},
                       {"te", "trailers"}};
+        for (auto& field : extra) {
+            fields.push_back(std::move(field));
+        }
+        return fields;
     }
 
     CallResult drain(std::uint32_t stream) {
@@ -1717,6 +1727,174 @@ TEST_F(Http2ServerTest, RefusesAStreamOpenedAfterTheGoAway) {
     EXPECT_TRUE(refused.reset) << "a stream past the GOAWAY is refused, not served";
     EXPECT_EQ(refused.reset_code,
               static_cast<int>(::tinyrpc::http2::internal::FrameError::RefusedStream));
+}
+
+// A compressor whose only qualification is being reversible, so the endpoint's plumbing is
+// exercised without making this binary depend on the optional compression component. The block
+// is a four byte big endian original length followed by the bytes xored with 0x5A: enough for a
+// decoder to bound what it expands into, and to refuse a block that lies about its own size,
+// which is all the endpoint asks of a compressor.
+std::string xor_block(std::string_view plain) {
+    std::string block;
+    const std::uint32_t length = static_cast<std::uint32_t>(plain.size());
+    block.push_back(static_cast<char>((length >> 24U) & 0xFFU));
+    block.push_back(static_cast<char>((length >> 16U) & 0xFFU));
+    block.push_back(static_cast<char>((length >> 8U) & 0xFFU));
+    block.push_back(static_cast<char>(length & 0xFFU));
+    for (const char ch : plain) {
+        block.push_back(static_cast<char>(ch ^ 0x5A));
+    }
+    return block;
+}
+
+std::string unxor_block(std::string_view block) {
+    std::string plain;
+    for (std::size_t index = 4; index < block.size(); ++index) {
+        plain.push_back(static_cast<char>(block[index] ^ 0x5A));
+    }
+    return plain;
+}
+
+class XorCompressor final : public tinyrpc::codec::Compressor {
+public:
+    tinyrpc::Expected<void> compress(BufferView input, tinyrpc::Buffer& output) const override {
+        if (input.empty()) {
+            return tinyrpc::ErrorCode::INVALID_ARGUMENT;
+        }
+        output.clear();
+        output.append(BufferView(xor_block(input.as_string_view())));
+        return tinyrpc::make_ok();
+    }
+
+    tinyrpc::Expected<void> decompress(BufferView input, std::size_t bound,
+                                       tinyrpc::Buffer& output) const override {
+        if (input.size() < 4) {
+            return tinyrpc::ErrorCode::MALFORMED_FRAME;
+        }
+        const std::string_view bytes = input.as_string_view();
+        const auto declared =
+            (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[0])) << 24U) |
+            (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[1])) << 16U) |
+            (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[2])) << 8U) |
+            static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[3]));
+        if (declared > bound) {
+            return tinyrpc::ErrorCode::LIMIT_EXCEEDED;
+        }
+        if (bytes.size() - 4 != declared) {
+            return tinyrpc::ErrorCode::MALFORMED_FRAME;
+        }
+        output.clear();
+        output.append(BufferView(unxor_block(bytes)));
+        return tinyrpc::make_ok();
+    }
+
+    std::uint32_t feature() const noexcept override { return 0; }
+};
+
+// The same endpoint with one payload encoding attached, which is what a deployment behind
+// grpcurl configures.
+class GrpcCompressionServerTest : public Http2ServerTest {
+protected:
+    Http2Server::Options server_options() override {
+        Http2Server::Options options;
+        options.grpc_compression.encoding = "xor";
+        options.grpc_compression.compressor = std::make_shared<XorCompressor>();
+        return options;
+    }
+};
+
+TEST_F(GrpcCompressionServerTest, DecodesACompressedRequestBeforeTheHandler) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+
+    const std::string block = xor_block("ping");
+    const CallResult result =
+        client.call("/echo/Echo", encode_grpc_message(BufferView(block), true), "application/grpc",
+                    {{"grpc-encoding", "xor"}, {"grpc-accept-encoding", "xor"}});
+    ASSERT_GE(result.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), "echo:ping")
+        << "the handler must see the message, not the block";
+    EXPECT_EQ(field_or(result.headers, "grpc-encoding", ""), "identity")
+        << "a reply below the threshold is not worth the wrapper";
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+TEST_F(GrpcCompressionServerTest, CompressesAReplyTheCallerAccepts) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+
+    const CallResult result = client.call("/echo/Large", grpc_body("go"), "application/grpc",
+                                          {{"grpc-accept-encoding", "identity, xor"}});
+    ASSERT_GE(result.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(field_or(result.headers, "grpc-encoding", ""), "xor");
+    EXPECT_EQ(result.data[0], '\x01') << "the flag and the header are one statement";
+    const auto prefix = tinyrpc::http2::parse_grpc_prefix(BufferView(result.data));
+    ASSERT_TRUE(prefix.has_value());
+    ASSERT_EQ(prefix.value().length, result.data.size() - GRPC_PREFIX_SIZE);
+    EXPECT_EQ(unxor_block(result.data.substr(GRPC_PREFIX_SIZE, prefix.value().length)),
+              std::string(100U * 1024U, 'z'));
+    EXPECT_EQ(field_or(result.trailers, "grpc-status", ""), "0");
+}
+
+TEST_F(GrpcCompressionServerTest, KeepsAReplyPlainWhenTheCallerCannotTakeIt) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+
+    const CallResult result = client.call("/echo/Large", grpc_body("go"));
+    ASSERT_GE(result.data.size(), GRPC_PREFIX_SIZE);
+    EXPECT_EQ(field_or(result.headers, "grpc-encoding", ""), "identity");
+    EXPECT_EQ(result.data[0], '\0');
+    EXPECT_EQ(result.data.substr(GRPC_PREFIX_SIZE), std::string(100U * 1024U, 'z'));
+}
+
+TEST_F(GrpcCompressionServerTest, AnswersResourceExhaustedWhenABlockExpandsTooFar) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+
+    // The block's own header claims one byte more than a message may hold, and the wire length
+    // is honest about the four bytes it actually carries -- which is the peer claiming an
+    // expansion the receiver refuses to allocate.
+    const std::uint32_t declared =
+        static_cast<std::uint32_t>(tinyrpc::http2::GRPC_MESSAGE_LIMIT) + 1U;
+    std::string block;
+    block.push_back(static_cast<char>((declared >> 24U) & 0xFFU));
+    block.push_back(static_cast<char>((declared >> 16U) & 0xFFU));
+    block.push_back(static_cast<char>((declared >> 8U) & 0xFFU));
+    block.push_back(static_cast<char>(declared & 0xFFU));
+
+    const CallResult result =
+        client.call("/echo/Echo", encode_grpc_message(BufferView(block), true), "application/grpc",
+                    {{"grpc-encoding", "xor"}});
+    EXPECT_EQ(field_or(result.headers, "grpc-status", ""),
+              std::to_string(static_cast<int>(GrpcStatus::ResourceExhausted)));
+    EXPECT_TRUE(result.data.empty()) << "a refusal before the handler produces no message";
+}
+
+// An endpoint that speaks no compression keeps the old answer for a compressed body -- and now
+// says which of the two reasons applies, because a peer that named an encoding should be told
+// the feature is missing rather than that its request was malformed.
+TEST_F(Http2ServerTest, RefusesACompressedRequestAtAnEndpointWithoutCompression) {
+    H2Client client(port());
+    ASSERT_TRUE(client.handshake());
+
+    const std::string block = xor_block("ping");
+    const std::string framed = encode_grpc_message(BufferView(block), true);
+
+    const CallResult unnamed = client.call("/echo/Echo", framed);
+    EXPECT_EQ(field_or(unnamed.headers, "grpc-status", ""),
+              std::to_string(static_cast<int>(GrpcStatus::InvalidArgument)))
+        << "a compressed flag with no usable encoding is the peer contradicting itself";
+
+    const CallResult named =
+        client.call("/echo/Echo", framed, "application/grpc", {{"grpc-encoding", "gzip"}});
+    EXPECT_EQ(field_or(named.headers, "grpc-status", ""),
+              std::to_string(static_cast<int>(GrpcStatus::Unimplemented)))
+        << "an encoding this build does not have is a missing feature, not a bad request";
+
+    // The same endpoint still answers a plain message, so the refusal is about compression and
+    // not about the call.
+    const CallResult plain = client.call("/echo/Echo", grpc_body("ping"));
+    EXPECT_EQ(field_or(plain.trailers, "grpc-status", ""), "0");
 }
 
 }  // namespace
