@@ -177,103 +177,39 @@ if [ "${#units[@]}" -eq 0 ]; then
 fi
 
 # tidy-select: begin
+# The walk lives in scripts/changed_tus.py because include-what-you-use narrows its
+# pass the same way, and a narrowed pass that misses a unit reports a vacuous pass
+# while looking green. The exit status is the instruction: 10 re-aims every unit,
+# 11 leaves nothing to check, and anything else this driver cannot answer ends in
+# the full pass, which is slower and therefore safe.
 if [ "${only_changed}" = 1 ]; then
-    if ! base_commit=$(git rev-parse --verify --quiet "${base}^{commit}"); then
-        echo "tidy: --base ${base} is not a commit in this clone; run the full check" >&2
-        exit 2
-    fi
-
-    mapfile -t touched < <(
-        {
-            git diff --name-only "${base_commit}"
-            git status --porcelain | sed 's/^...//'
-        } | sed '/^$/d' | sort -u
-    )
-    echo "tidy: ${#touched[@]} path(s) changed against ${base}"
-
-    # Each of these re-aims every translation unit at once: the build definition,
-    # the check set, the driver itself, and the IDL documents, whose fixtures are
-    # generated headers no include in the tree names.
-    full=0
-    for path in "${touched[@]}"; do
-        case ${path} in
-            .clang-tidy | CMakeLists.txt | cmake/* | scripts/* | tests/CMakeLists.txt | *.idl)
-                echo "tidy: ${path} re-aims every translation unit, running the full check"
-                full=1
-                ;;
-        esac
-    done
-
-    if [ "${full}" -eq 0 ]; then
-        # The compile database stores absolute paths and git reports repository
-        # relative ones; the graph is built in the repository's terms.
-        declare -A edges=()
-        declare -A dirty=()
-        graph=()
-        for unit in "${units[@]}"; do
-            graph+=("${unit#"${PWD}"/}")
-        done
-        while IFS= read -r header; do
-            graph+=("${header}")
-        done < <(find include -name '*.hpp' -o -name '*.h' | sort)
-
-        for file in "${graph[@]}"; do
-            edges["${file}"]=$(
-                grep -o '#include[[:space:]]*"[^"]*"' "${file}" 2>/dev/null |
+    selection=$(mktemp)
+    python3 scripts/changed_tus.py --base "${base}" --database "${database}" --root . \
+        >"${selection}"
+    status=$?
+    mapfile -t units <"${selection}"
+    rm -f "${selection}"
+    case "${status}" in
+        0)
+            if [ "${#units[@]}" -eq 0 ]; then
+                echo "tidy: nothing to check"
+                exit 0
+            fi
+            ;;
+        11)
+            echo "tidy: nothing to check, no translation unit reaches what changed"
+            exit 0
+            ;;
+        *)
+            echo "tidy: running the full check" >&2
+            mapfile -t units < <(
+                grep -o '"file": *"[^"]*"' "${database}" |
                     sed 's/.*"\(.*\)"$/\1/' |
-                    sort -u | tr '\n' ' '
+                    grep -v '/_deps/' |
+                    sort -u
             )
-        done
-
-        for path in "${touched[@]}"; do
-            dirty["${path}"]=1
-        done
-
-        # A public header is named tinyrpc/x.hpp and lives at include/tinyrpc/x.hpp;
-        # a header next to its includer is named bare and git reports it with a
-        # directory. Both resolve to the same key here.
-        depends_on_touched() {
-            case $1 in
-                tinyrpc/*) [ "${dirty["include/$1"]:-0}" -eq 1 ] ;;
-                *)
-                    for path in "${touched[@]}"; do
-                        case ${path} in
-                            "$1" | */"$1") return 0 ;;
-                        esac
-                    done
-                    return 1
-                    ;;
-            esac
-        }
-
-        # A header included through another header still drags its includers in,
-        # which one direct grep per changed header would miss.
-        again=1
-        while [ "${again}" -eq 1 ]; do
-            again=0
-            for file in "${graph[@]}"; do
-                [ "${dirty[${file}]:-0}" -eq 1 ] && continue
-                for dep in ${edges[${file}]:-}; do
-                    if depends_on_touched "${dep}"; then
-                        dirty["${file}"]=1
-                        again=1
-                        break
-                    fi
-                done
-            done
-        done
-
-        picked=()
-        for unit in "${units[@]}"; do
-            [ "${dirty[${unit#"${PWD}"/}]:-0}" -eq 1 ] && picked+=("${unit}")
-        done
-        units=("${picked[@]}")
-    fi
-
-    if [ "${#units[@]}" -eq 0 ]; then
-        echo "tidy: nothing to check, no translation unit reaches what changed"
-        exit 0
-    fi
+            ;;
+    esac
 fi
 # tidy-select: end
 

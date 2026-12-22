@@ -161,12 +161,16 @@ being listed here.
   `GET` `/admin/audit`, allowlist and range validation with read only keys,
   version bumped snapshots and a change callback, an identity table with
   viewer / operator / admin roles, per identity token sets that can be rotated at
-  runtime through `set_identities`, a single `auth_token` shorthand for the
+  runtime through `set_identities` with a per-token id and validity window
+  (`not_before`/`expires_at`), a single `auth_token` shorthand for the
   one-secret deployment plus a
-  loopback-only default for the admin plane, an audit record per mutating route
-  naming the identity that acted
+  loopback-only default for the admin plane, a source-keyed throttle that answers
+  `429` with `Retry-After` once a guesser's budget is spent, a CSRF guard that
+  refuses a mutation shaped like a page, an audit record per mutating route
+  naming the identity, the token id, the peer and the config version
   into a `RingLog` (paged by `/admin/audit`, redirectable through
-  `set_audit_sink`), an optional TLS context for that
+  `set_audit_sink` to a durable `AsyncFileSink` with a `Durability` policy), an
+  optional TLS context for that
   plane (a remote bind needs either TLS or an explicit plaintext opt-in), a
   `/ready` probe that turns `503` as soon as `drain()` begins, and
   `RpcServer::set_metrics` / `publish_metrics` wiring request, failure, status,

@@ -100,8 +100,12 @@ element count and string/bytes length limits during encode and decode.
 HTTP error mapping: `405` for unsupported methods, `413` for body above
 64 KiB, `431` for header block above 8 KiB or more than 64 headers, `400`
 for other malformed requests, `401` for a missing or wrong bearer token on a
-guarded route, `403` for a recognised identity whose role is below what the
-route requires, `404` for unknown paths.
+guarded route (and for a token outside its validity window), `429` for a
+credential attempt refused by the throttle, `403` for a recognised identity
+whose role is below what the route requires, `404` for unknown paths. A
+mutation that a page could have produced is refused before its handler runs:
+`415` for one of the three form encodings, `403` for an `Origin` that
+disagrees with `Host` or for browser evidence without the custom header.
 
 ### 3.3 Config input
 
@@ -205,6 +209,19 @@ route requires, `404` for unknown paths.
     configuration is not the one that writes it. `start()` refuses an address
     outside the loopback interface unless `allow_remote` and at least one
     identity are both set. A refused request applies nothing.
+  - A credential attempt that fails is charged against a per-source-address
+    bucket and one plane-wide bucket, and a spent budget is answered `429` with
+    `Retry-After` instead of `401`; the two counters are separate
+    (`auth_failure_count`, `auth_throttled_count`), so a guesser and a
+    misconfigured client do not look the same on a dashboard. The charge happens
+    after the comparison, never before it, so a correct credential is not refused
+    however much guessing preceded it. See `docs/admin_hardening.md` for the
+    numbers and what to alert on.
+  - A mutation is checked for shape as well: a form content type is `415`, an
+    `Origin` that disagrees with `Host` is `403 cross_origin`, and browser
+    evidence without `x-tinyrpc-admin` is `403 missing_csrf_header`. The guard is
+    the last step of `authorize`, so it covers every mutating route including one
+    added later, and it has no off switch.
 
 ### 4.6 Log flooding
 
@@ -280,7 +297,8 @@ tree and what it does not cover — so neither half is mistaken for the other:
    `examples/tls_server.cpp` and `examples/tls_client.cpp` start from the shipped ini files,
    and `scripts/tls_example_smoke.sh` asserts that each refusal names the file it read and
    leaves the port unbound.
-2. **The admin endpoint authenticates a named identity; it never expires one.** A
+2. **The admin endpoint authenticates a named identity, and a token can be given a
+   window.** A
    credential is an identity table: each entry carries a name, a role and a list of
    tokens, and the plain `auth_token` shortcut becomes one identity named `default`
    with the `admin` role (setting both is refused at `start()`, because two answers
@@ -291,19 +309,35 @@ tree and what it does not cover — so neither half is mistaken for the other:
    recognised identity below the route's requirement is `403` naming the identity, the
    role held and the role required. Every token of every identity is compared in
    constant time and a match does not end the scan, so the timing reflects how many
-   secrets are configured rather than which one matched. `set_identities()` replaces
-   the table at runtime — that is how a token is rotated without a restart, and the
-   list of tokens per identity is what makes a rotation a two-step edit instead of a
-   coordinated one — and the audit record names the identity that acted instead of the
-   plane. `/admin/status` renders the names and roles in force; tokens are never
+   secrets are configured rather than which one matched.
+
+   A token is `AdminToken{id, secret, not_before, expires_at}`, the two instants in
+   epoch seconds with `0` meaning "no bound on that side". The window is judged after
+   the comparison and an unusable token is still answered `401`, never a distinct
+   status, so a caller cannot learn that a secret it guessed is real but expired. That
+   refusal is counted apart (`auth_expired_count`) and audited with the identity and
+   the token id, and it is **not** charged to the throttle: presenting a token that
+   just expired is a rotation that went wrong, not a guess. The clock is the wall
+   clock, because "valid until the end of the quarter" is a calendar fact; a step
+   backwards can therefore extend a token by the size of the step, which is a visible
+   misconfiguration rather than a token that never dies because the host rebooted.
+
+   `set_identities()` replaces the table at runtime — that is how a token is rotated
+   without a restart, and the list of tokens per identity is what makes a rotation a
+   two-step edit instead of a coordinated one — and the audit record names the identity
+   and the token id that acted instead of the plane. `/admin/status` renders each
+   identity's name, role, token ids and windows; the secrets themselves are never
    rendered anywhere. `/health` and `/ready` stay public unless `protect_health` is
-   set. What is still missing: no expiry, no issue time and no revocation list, so a
-   leaked token works until the table is replaced and every secret is static; no
-   per-token or per-IP attempt accounting, so offline guessing of a short token is not
-   slowed down (use a long random secret); no CSRF defence, which matters only if a
-   browser can reach the port; and admin identities are not connected to RPC call
-   identity, so a `viewer` token says nothing about which callers may call which
-   service.
+   set. Failed attempts are throttled by source address and by the plane as a whole
+   (`429` plus `Retry-After`), and a mutation is refused when its shape is one a page
+   could have produced. What is still missing: no revocation list, so a leaked token
+   works until the table is replaced or its window closes; no at-rest protection,
+   because the tree has no SHA-256 and TLS is optional, so a presented secret is
+   compared against the plaintext the configuration holds; the attempt accounting is
+   per source address rather than per token, so guessing spread across many addresses
+   meets the plane-wide bucket instead of a per-secret budget; and admin identities are
+   not connected to RPC call identity, so a `viewer` token says nothing about which
+   callers may call which service.
 3. **Per-peer and per-identity quotas ship, and only one of them is installed for you.**
    `governance::PeerRateLimiter` keys a bucket by network block — IPv4 reduced to its
    /24 and IPv6 to its /64, so a client that opens a hundred sockets is still one
@@ -390,16 +424,29 @@ tree and what it does not cover — so neither half is mistaken for the other:
    handed to reactors in accept order, so a reactor slowed by a long handler
    still queues behind its own peers; established connections are never
    rebalanced.
-10. **The audit trail is in memory and does not name a principal.** Every
-    mutating `/admin/*` route appends a record — route, key, the value that was
-    written, the peer, the config version and the outcome — to an `audit::RingLog`
-    that `GET /admin/audit` pages over, and `set_audit_sink` sends those records
-    wherever an application wants them instead. What is missing: the default ring
-    is process memory, so it is lost on restart and its retention is its capacity
-    (`AUDIT_RING_CAPACITY`); records carry no principal because the plane has one
-    token, so "who" is unavailable rather than merely unauthenticated; and a
-    deployment that wants durability has to attach a sink and ship the records
-    itself.
+10. **The audit trail names a principal, and the durable copy is a sink you attach
+    with a durability policy.** Every administrative decision appends a record —
+    `service`, `method`, `caller`, `role`, `token_id`, `peer`, `config_version`,
+    `scope`, `detail`, the connection and request ids and the outcome — to an
+    `audit::RingLog` that `GET /admin/audit` pages over, and `set_audit_sink` sends
+    the same records wherever an application wants them. A refused credential is
+    written too, with the caller spelled `anonymous`; one refusal episode leaves one
+    line rather than one per attempt, because a guesser able to flush a bounded ring
+    would erase the record of what the operator did, which is the one thing the ring
+    exists for.
+    `audit::AsyncFileSink` is the shipped durable copy: a bounded queue
+    (`AUDIT_ASYNC_QUEUE_CAPACITY`), one writer thread, one `fwrite` per batch, size
+    rotation keeping `AUDIT_FILE_MAX_FILES` files, and `Durability` choosing when a
+    line is `fsync`ed — `EveryRecord`, `SyncCritical` (the default: the non-OK
+    outcomes, which are the lines an operator reads after an incident),
+    `OnRotation`, `OnShutdown`. A full queue is a counted drop, and the dropped
+    record still consumes its sequence number, so the gap in the file is how a
+    reader learns something is missing. What is still missing: those drop counters
+    are on the sink and not published to a metrics registry, so a scrape cannot see
+    them yet; the ring is still process memory, so `/admin/audit` answers nothing
+    after a restart and its retention is its capacity (`AUDIT_RING_CAPACITY`); and
+    the durability of the default is "one batch plus whatever was not synced", which
+    is a bounded loss rather than an acknowledgement per line.
 11. **Deduplication is bounded, and not exactly-once.** The idempotency store
     replays the first answer for a repeated key within its TTL on the process
     that answered it: an evicted entry, a retry that arrives after the TTL, or a

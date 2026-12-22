@@ -226,15 +226,19 @@ TEST_F(AdminIdentityTest, TheAuditLineNamesTheIdentityThatActed) {
     ASSERT_EQ(page.size(), 1U);
     EXPECT_EQ(page[0].second.caller, "writer");
     EXPECT_EQ(page[0].second.scope, "admin.config");
-    EXPECT_NE(page[0].second.detail.find("role=operator"), std::string::npos)
-        << page[0].second.detail;
+    // The role is a field of its own rather than a suffix inside `detail`: a reader that has to
+    // parse free text to learn the role is a reader that will one day parse it wrong.
+    EXPECT_EQ(page[0].second.role, "operator") << page[0].second.detail;
 }
 
 TEST_F(AdminIdentityTest, StatusNamesTheIdentitiesAndTheirRoles) {
     const std::string status = get("/admin/status", "reader-token");
-    EXPECT_NE(status.find(R"("name":"reader","role":"viewer")"), std::string::npos) << status;
-    EXPECT_NE(status.find(R"("name":"writer","role":"operator")"), std::string::npos) << status;
-    EXPECT_NE(status.find(R"("name":"oncall","role":"admin")"), std::string::npos) << status;
+    EXPECT_NE(status.find(R"("name":"reader","role":"viewer","tokens":)"), std::string::npos)
+        << status;
+    EXPECT_NE(status.find(R"("name":"writer","role":"operator","tokens":)"), std::string::npos)
+        << status;
+    EXPECT_NE(status.find(R"("name":"oncall","role":"admin","tokens":)"), std::string::npos)
+        << status;
     // The secrets themselves never appear on the status page.
     EXPECT_EQ(status.find("reader-token"), std::string::npos) << status;
 }
@@ -251,7 +255,8 @@ TEST(AdminIdentityOptionsTest, ASingleTokenBecomesTheDefaultIdentity) {
 
     const std::string status = http_exchange(
         admin.port(), "GET /admin/status HTTP/1.0\r\nAuthorization: Bearer s3cret\r\n\r\n");
-    EXPECT_NE(status.find(R"("name":"default","role":"admin")"), std::string::npos) << status;
+    EXPECT_NE(status.find(R"("name":"default","role":"admin","tokens":)"), std::string::npos)
+        << status;
     const std::string drain = http_exchange(
         admin.port(), "POST /admin/drain HTTP/1.0\r\nAuthorization: Bearer s3cret\r\n\r\n");
     EXPECT_NE(drain.find("202"), std::string::npos) << drain;

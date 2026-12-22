@@ -321,12 +321,17 @@ Existing coverage: `tests/trace_test.cpp`, `tests/batch_exporter_test.cpp`,
   cannot change a call result. Exceptions must not escape; implementations must be safe
   for the thread on which the audit interceptor invokes them and should avoid blocking
   request threads.
-- `Record` fields (`service`, `method`, `caller`, `scope`, `detail`, `connection_id`,
-  `request_id`, `outcome`) and `AUDIT_RECORD_MAX_TEXT` bounds are the record schema.
-  `fan_out` forwards to multiple sinks; `RingLog` and `RotatingFile` are shipped sinks.
+- `Record` fields (`service`, `method`, `caller`, `role`, `token_id`, `peer`,
+  `config_version`, `scope`, `detail`, `connection_id`, `request_id`, `outcome`) and
+  `AUDIT_RECORD_MAX_TEXT` bounds are the record schema.
+  `fan_out` forwards to multiple sinks (`fan_out({a, b})`); `RingLog`,
+  `RotatingFile` and `AsyncFileSink` are shipped sinks, and the last one is the
+  durable copy with a `Durability` policy.
 - The audit interceptor is installed like any other interceptor
-  (`make_audit_interceptor`). Admin-plane throttling/CSRF, token lifecycle and durable
-  audit implementation are out of scope for this contract (#118).
+  (`make_audit_interceptor`). Admin-plane throttling, the CSRF guard, token validity
+  windows and the durable file sink landed in #118, but they are the admin plane's own
+  machinery rather than part of this sink contract: a sink still only ever sees a
+  `Record`.
 
 Existing coverage: `tests/audit_log_test.cpp`, `tests/interceptor_test.cpp`,
 `tests/authorization_test.cpp`.

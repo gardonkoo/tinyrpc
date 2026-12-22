@@ -317,6 +317,11 @@ effect.
   zero too, and on the admin side `tinyrpc_admin_config_apply_total{outcome=…}`
   with `tinyrpc_admin_config_version`. See `docs/security.md` §3.4 for the
   default wiring these describe.
-- The admin endpoint has no built-in authentication or authorization; it is
-  meant to be bound to `127.0.0.1`. See `docs/security.md` for the full
-  threat model and known gaps.
+- The admin endpoint authenticates every route but `/health`: a credential is a
+  table of identities with roles, `401`/`403` are distinguished on purpose, and
+  `start()` refuses an address outside the loopback interface unless
+  `allow_remote` and at least one identity are both configured. What it does not
+  do is terminate TLS itself -- bind it to `127.0.0.1`, or put it behind a proxy
+  that does. See `docs/security.md` for the threat model and known gaps, and
+  `docs/admin_hardening.md` for the deployment rules (throttle, CSRF, token
+  windows, audit durability).

@@ -212,4 +212,44 @@ TEST(ThreadPoolTest, CountsFailingTasksWithoutKillingWorkers) {
     pool.stop();
 }
 
+// A worker is not interruptible once it is inside a task, so a bounded stop has to report
+// what it could not collect instead of waiting for it. The pool stays alive afterwards: its
+// threads are detached, and the owner is the one that knows when they came back.
+TEST(ThreadPoolTest, StopForReportsAWorkerThatIsStillInsideATask) {
+    ThreadPool pool({1, 1, 4, 50});
+    ASSERT_TRUE(pool.start().has_value());
+
+    std::atomic<bool> parked{false};
+    std::atomic<bool> release{false};
+    ASSERT_TRUE(submit_with_retry(pool, [&parked, &release] {
+        parked.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }));
+    ASSERT_TRUE(wait_until([&parked] { return parked.load(std::memory_order_acquire); },
+                           std::chrono::seconds(5)));
+
+    const auto started = std::chrono::steady_clock::now();
+    EXPECT_FALSE(pool.stop_for(std::chrono::milliseconds(20)));
+    const auto waited = std::chrono::steady_clock::now() - started;
+    EXPECT_LT(waited, std::chrono::seconds(5));
+    // Stopping is already the decision: no new task is accepted while the old one runs.
+    EXPECT_FALSE(pool.running());
+    EXPECT_FALSE(pool.submit([] {}).has_value());
+
+    release.store(true, std::memory_order_release);
+    ASSERT_TRUE(wait_until([&pool] { return pool.worker_count() == 0; }, std::chrono::seconds(5)));
+}
+
+// Nothing to collect is a success, not a timeout: the same call on an idle pool returns
+// true, and calling it twice is not an error.
+TEST(ThreadPoolTest, StopForJoinsAnIdlePool) {
+    ThreadPool pool({2, 2, 16, 50});
+    ASSERT_TRUE(pool.start().has_value());
+    EXPECT_TRUE(pool.stop_for(std::chrono::milliseconds(500)));
+    EXPECT_EQ(pool.worker_count(), 0U);
+    EXPECT_TRUE(pool.stop_for(std::chrono::milliseconds(500)));
+}
+
 }  // namespace

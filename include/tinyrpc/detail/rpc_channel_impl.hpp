@@ -332,9 +332,12 @@ private:
         const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
         const auto deadline = Clock::now() + std::chrono::milliseconds(budget);
 
-        // Version 3 is what lets several calls share the connection; below it the calls
-        // take turns, because a peer that reads one answer per write would otherwise
-        // receive answers belonging to calls it is not serving yet.
+        // Several calls share the connection: each registers its request id, writes its
+        // frame and waits for its own slot, so the peer answers in whatever order it
+        // finishes and a slow call does not hold a fast one back. Nothing about that is
+        // version dependent -- the tree speaks one protocol version and has no serial
+        // mode to fall back to -- so what bounds a caller is
+        // CLIENT_MAX_INFLIGHT_PER_CONNECTION, not a negotiation result.
         //
         // The metadata block is built before the chain rather than inside the transport,
         // so a link can add a tag to it; the block is what a token or a dedup key

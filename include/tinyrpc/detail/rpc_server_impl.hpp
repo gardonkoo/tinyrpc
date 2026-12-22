@@ -783,6 +783,12 @@ public:
         if (failed_ || endpoints_.empty()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
+        // A restart reopens the stream registry: stop() closed it so a START could not slip
+        // in behind the sweep, and that refusal must not outlive the shutdown it belonged to.
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex_);
+            streams_closed_ = false;
+        }
         if (endpoints_.size() == 1) {
             const Expected<void> started = endpoints_[0].manager->start(ip, port);
             if (!started) {
@@ -973,19 +979,48 @@ public:
         return make_ok();
     }
 
-    // Empties both tables under the lock. A caller that already holds a pool keeps it alive
-    // through the shared_ptr it holds, so this is the point where new dispatches stop finding
-    // pools, not the point where running work is pulled out from under them.
+    // Empties both tables under the lock, then joins every pool it dropped. Joining is
+    // bounded: a worker is not interruptible once it is inside a task, and the task that
+    // can outlive a shutdown is a stream handler parked on a peer that never speaks again.
+    // A pool that does not come back is kept alive (and reported) instead of destroyed,
+    // because its threads are detached and still point at it -- the alternative is a
+    // shutdown that waits for the stream's own deadline, or worse, forever.
     void release_pools() {
-        std::unordered_map<std::string, std::shared_ptr<ThreadPool>> dropped;
+        std::vector<std::shared_ptr<ThreadPool>> dropped;
         {
             std::lock_guard<std::mutex> lock(pools_mutex_);
-            dropped.swap(service_pools_);
+            for (auto& entry : service_pools_) {
+                dropped.push_back(std::move(entry.second));
+            }
+            service_pools_.clear();
+            if (workers_ != nullptr) {
+                dropped.push_back(std::move(workers_));
+            }
             workers_.reset();
         }
-        // `dropped` dies here, outside the lock: a pool destructor joins its threads, and a
-        // worker finishing a task may still want the table for nothing at all -- but it must
-        // never wait for a mutex its own destructor path could hold.
+        for (const std::shared_ptr<ThreadPool>& pool : dropped) {
+            if (pool == nullptr) {
+                continue;
+            }
+            if (!pool->stop_for(std::chrono::milliseconds(THREAD_POOL_STOP_GRACE_MS))) {
+                TINYRPC_LOG_WARN(
+                    "worker pool did not come back within %u ms, leaving it alive rather "
+                    "than blocking the shutdown",
+                    THREAD_POOL_STOP_GRACE_MS);
+                park_pool(pool);
+            }
+        }
+    }
+
+    // Holds on to a pool a shutdown could not join. The list is deliberately immortal and
+    // process wide: the detached worker threads of such a pool point at it, so destroying it
+    // would be the one thing worse than leaking it. Only a shutdown that hit a handler which
+    // could not be woken ever reaches this, and that shutdown already logged.
+    static void park_pool(std::shared_ptr<ThreadPool> pool) {
+        static std::mutex mutex;
+        static auto* parked = new std::vector<std::shared_ptr<ThreadPool>>();  // NOLINT
+        std::lock_guard<std::mutex> lock(mutex);
+        parked->push_back(std::move(pool));
     }
 
     // The pool that runs a service's handlers, held for the length of the dispatch. A service
@@ -2094,6 +2129,17 @@ private:
                                  connection.id(), RPC_STREAM_MAX_PER_CONNECTION);
                 return send_stream_end(connection, request_id, codec::RpcStatus::OVERLOADED);
             }
+            case StreamRegistration::closed: {
+                // The server started shutting down while this START was being admitted. The
+                // handler is not dispatched: nothing would ever fail a stream the sweep has
+                // already passed, and a parked handler is exactly what the sweep is for.
+                note_failure(counters);
+                const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+                run_completion_hooks(call.take_completion_hooks(), refused);
+                TINYRPC_LOG_DEBUG("connection id=%llu opened stream id=%llu during shutdown",
+                                  connection.id(), request_id);
+                return send_stream_end(connection, request_id, codec::RpcStatus::OVERLOADED);
+            }
         }
         state->completion_hooks = call.take_completion_hooks();
         note_request(counters);
@@ -2244,15 +2290,23 @@ private:
         return stream == connection->second.end() ? nullptr : stream->second;
     }
 
-    enum class StreamRegistration { admitted, duplicate, over_limit };
+    enum class StreamRegistration { admitted, duplicate, over_limit, closed };
 
-    // Adds a stream to the registry, unless the connection already holds its share or
-    // already holds this id. The cap is per connection, so one peer cannot fill the
-    // registry on its own. An id that is already open is refused instead of replaced:
-    // replacing it would drop the stream that owns the id and leave its handler running
-    // with nothing left to answer.
+    // Adds a stream to the registry, unless the connection already holds its share, already
+    // holds this id, or the registry has been closed for a shutdown. The cap is per
+    // connection, so one peer cannot fill the registry on its own. An id that is already
+    // open is refused instead of replaced: replacing it would drop the stream that owns the
+    // id and leave its handler running with nothing left to answer.
+    //
+    // The closed check happens under the same lock as the insert, which is what makes it
+    // worth anything: the sweep that closes the registry and the insert below are ordered
+    // by streams_mutex_, so a stream is either swept or never admitted, and no handler is
+    // dispatched for a stream the shutdown has already forgotten.
     StreamRegistration register_stream(const std::shared_ptr<ServerStream::State>& state) {
         std::lock_guard<std::mutex> lock(streams_mutex_);
+        if (streams_closed_) {
+            return StreamRegistration::closed;
+        }
         auto& per_connection = streams_[state->connection_id];
         if (per_connection.find(state->request_id) != per_connection.end()) {
             return StreamRegistration::duplicate;
@@ -2309,10 +2363,14 @@ private:
 
     // Ends every stream, which is what shutdown needs: a handler parked in recv() would
     // otherwise keep the worker pool from being joined until the stream's own deadline.
+    // The registry is closed in the same critical section, so a START that was already in
+    // flight when the sweep ran is refused by register_stream() instead of being added to
+    // the table this function has just emptied.
     void cancel_all_streams() {
         std::vector<std::shared_ptr<ServerStream::State>> doomed;
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
+            streams_closed_ = true;
             for (auto& connection : streams_) {
                 for (auto& entry : connection.second) {
                     doomed.push_back(std::move(entry.second));
@@ -3464,6 +3522,11 @@ private:
     std::unordered_map<std::uint64_t,
                        std::unordered_map<std::uint64_t, std::shared_ptr<ServerStream::State>>>
         streams_;
+    // Set once the registry has been swept for a shutdown, under streams_mutex_ so that a
+    // START racing that sweep is refused rather than registered into the emptied table.
+    // Without it a stream could be admitted between the sweep and the pool join, and its
+    // handler would then park in recv() with nothing left to fail it.
+    bool streams_closed_ = false;
     // Copied out of Options at construction: the chain is read on every request and
     // never mutated afterwards, so a request pays a vector walk and no lock.
     InterceptorChain interceptors_;

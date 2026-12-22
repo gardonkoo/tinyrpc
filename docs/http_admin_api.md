@@ -40,6 +40,26 @@ so it is closed by default:
   `{"error":"forbidden","identity":<name>,"role":<held>,"required":<needed>}`.
   The two answers are deliberately different: `401` says the secret is wrong,
   `403` says the request is, and only one of them is worth rotating a token over.
+- A failed attempt is charged against two buckets — one keyed on the source address
+  of the connection, one shared by the whole plane — and once its budget is spent
+  the answer becomes `429` with `Retry-After: 1`
+  (`ADMIN_AUTH_RETRY_AFTER_SECONDS`) and `{"error":"too_many_requests"}`. A
+  distinct status because the client's next move differs: `401` means the secret is
+  wrong, `429` means stop and wait. The charge happens after the comparison and
+  never before it, so a bucket that guessing armed cannot refuse a correct token.
+  `auth_failure_count()` counts rejected attempts, `auth_throttled_count()` the ones
+  answered `429`, and `auth_expired_count()` the valid-but-unusable ones described
+  below.
+- A mutation has to look like a client rather than like a page. Three rules, and no
+  switch to turn them off: a form content type (`text/plain`,
+  `application/x-www-form-urlencoded`, `multipart/form-data`) is `415` with
+  `{"error":"unsupported_media_type","required":"application/json"}`; an `Origin`
+  that disagrees with the `Host` it reached is `403 {"error":"cross_origin"}`; and a
+  request that carries an `Origin` without the custom header is
+  `403 {"error":"missing_csrf_header","header":"x-tinyrpc-admin"}`. The check is the
+  last step of authorisation, so a stranger's cross-site POST is still `401` and
+  every mutation, including one added later, inherits it. A client with no `Origin`
+  (curl, a supervisor, an ops script) is unaffected.
 - `/health` stays public because its answer is a constant and probes usually have
   no credentials. `AdminServerOptions::protect_health` puts it behind a
   credential too.
@@ -75,10 +95,25 @@ published -- names must be unique and non-empty, every identity needs at least o
 token, and no token may appear twice, since a secret that resolves to two roles is
 ambiguous. A refused rotation leaves the previous table serving.
 
+A token is `AdminToken{id, secret, not_before, expires_at}`: the two instants are
+epoch seconds and `0` means "no bound on that side", and the constructors still take
+a plain secret, so a table written against the older shape compiles unchanged. `id`
+is the label the token is known by in logs, in the audit trail and on the status
+page; it must be unique inside its identity and no longer than
+`ADMIN_MAX_TOKEN_ID_LENGTH` (64). A token presented outside its window fails like any
+other bad credential — `401`, never a distinct status, so a caller cannot learn that a
+secret it guessed is real but expired — and that refusal is counted in
+`auth_expired_count()` and **not** charged to the throttle, because a key that just
+expired is a rotation that went wrong, not a guess. The window is read against the
+wall clock: "valid until the end of the quarter" is a calendar fact, so a clock that
+steps backwards extends a token by the size of the step rather than a token that never
+expires because the host rebooted.
+
 Limits: `ADMIN_MAX_IDENTITIES` (32), `ADMIN_MAX_TOKENS_PER_IDENTITY` (4),
-`ADMIN_MAX_IDENTITY_NAME_LENGTH` (64) and `ADMIN_MAX_TOKEN_LENGTH` (512).
-`GET /admin/status` reports the names and roles in force; the tokens themselves
-are never rendered anywhere, and an audit record names the identity that acted.
+`ADMIN_MAX_IDENTITY_NAME_LENGTH` (64), `ADMIN_MAX_TOKEN_LENGTH` (512) and
+`ADMIN_MAX_TOKEN_ID_LENGTH` (64). `GET /admin/status` reports each identity's name,
+role, token ids and windows; the secrets themselves are never rendered anywhere, and an
+audit record names the identity and the token id that acted.
 
 ## Routes
 
@@ -210,6 +245,8 @@ package version, a process table and three other endpoints:
 {"build":"0.9.0","uptime_seconds":41,"config_version":3,"draining":false,"ready":true,
  "requests_total":128,"errors_total":0,"connections":1,"active_requests":1,
  "audit_records":12,"audit_dropped":0,"log_level":"debug",
+ "identities":[{"name":"oncall","role":"admin",
+                "tokens":[{"id":"2026q4","not_before":0,"expires_at":1798761600}]}],
  "extra":{"rpc_inflight":"2","peer":"10.0.0.7"}}
 ```
 
@@ -223,6 +260,7 @@ package version, a process table and three other endpoints:
 | `requests_total`, `errors_total`, `connections`, `active_requests` | The admin plane's own traffic, not the RPC server's |
 | `audit_records`, `audit_dropped` | Omitted when no audit ring is attached: "nothing recorded" and "nothing attached" are different answers |
 | `log_level` | The level this plane last accepted, omitted until one was set through it; the level the process started with is reported through `extra` |
+| `identities` | Each identity's name, role, and the id and validity window of every token it holds; empty on a plane with no credential. Secrets are never rendered, here or anywhere else |
 | `extra` | Whatever `AdminServer::set_status_source` returns, as strings |
 
 The plane counts the status request itself, so `requests_total` is off by one in a
@@ -306,10 +344,17 @@ connections. Every attempt is audited with scope `admin.tls` and counted in
 | 200 | Request served |
 | 202 | Drain request accepted (`POST /admin/drain`) |
 | 400 | Malformed request, invalid JSON, unknown key, out of range value or a `grace_ms` outside `0..300000` |
-| 500 | `POST /admin/tls/reload` could not load the material; the previous engine is still serving |
+| 401 | Missing, malformed or unrecognised credential, or a token outside its validity window |
+| 403 | `forbidden` (role below the route's requirement), `cross_origin`, or `missing_csrf_header` |
 | 404 | No route for the path |
 | 405 | Method other than `GET`/`POST` |
 | 413 | Body above 64 KiB |
+| 415 | A mutation sent with a form content type |
+| 429 | Credential attempt refused by the throttle; carries `Retry-After` |
 | 431 | Header block above 8 KiB or more than 64 headers |
+| 500 | `POST /admin/tls/reload` could not load the material; the previous engine is still serving |
 
-Error bodies are plain text, so `curl -i` is enough to see the reason.
+A refusal that a client is meant to fix carries a JSON body naming what to fix —
+`{"error":"forbidden",...}`, `{"error":"unsupported_media_type","required":"application/json"}`,
+`{"error":"missing_csrf_header","header":"x-tinyrpc-admin"}`,
+`{"error":"too_many_requests"}` — so `curl -i` shows both the status and the reason.

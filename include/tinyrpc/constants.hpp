@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace tinyrpc {
 
@@ -359,11 +360,13 @@ inline constexpr std::size_t REGISTRY_MAX_DELTAS_PER_APPLY = 8;
 inline constexpr std::size_t REFLECTION_MAX_SERVICES = 256;
 inline constexpr std::size_t REFLECTION_MAX_METHODS = 1'024;
 inline constexpr std::size_t REFLECTION_MAX_RESPONSE_BYTES = 64U * 1024U;
-// Calls one connection may keep in flight once its peer speaks version 3. One number
-// for both ends of the pipe: the client stops registering new calls at this size, and a
-// server that reaches the same size stops reading, so neither side is the only one
-// under pressure. Sized for a few hundred microseconds of pipelining, not for bulk
-// transfer, which is what streams are for.
+// Calls one connection may keep in flight. One number for both ends of the pipe: the
+// client stops registering new calls at this size, and a server that reaches the same
+// size stops reading, so neither side is the only one under pressure. Every call is
+// multiplexed on the connection -- there is one protocol version in the tree and no
+// serial mode to fall back to -- so this cap is the only thing that keeps a caller from
+// running arbitrarily far ahead of a peer. Sized for a few hundred microseconds of
+// pipelining, not for bulk transfer, which is what streams are for.
 inline constexpr std::size_t CLIENT_MAX_INFLIGHT_PER_CONNECTION = 64;
 inline constexpr std::uint32_t CLIENT_CONNECTION_IDLE_TIMEOUT_MS = 30000;
 // Default process wide ceiling on pooled client channels. A per node cap alone
@@ -385,6 +388,12 @@ inline constexpr std::size_t THREAD_POOL_MIN_WORKER_COUNT = 2;
 inline constexpr std::size_t THREAD_POOL_MAX_WORKER_COUNT = 64;
 inline constexpr std::size_t THREAD_POOL_MAX_PENDING_TASK_COUNT = 65536;
 inline constexpr std::uint32_t THREAD_POOL_IDLE_TIMEOUT_MS = 60000;
+// How long a shutdown waits for the workers of one pool to come back before it gives up
+// on them. A worker that is inside a task is not interruptible, and the one task that can
+// stay inside forever is a stream handler parked on a peer that owes it nothing -- so the
+// wait is bounded and the pool is leaked instead of joined, which keeps stop() from
+// turning one lost frame into a shutdown that never returns.
+inline constexpr std::uint32_t THREAD_POOL_STOP_GRACE_MS = 5000;
 
 // ---------------------------------------------------------------------------
 // Configuration input limits
@@ -505,6 +514,12 @@ inline constexpr std::uint32_t HTTP2_KEEPALIVE_PROBE_TIMEOUT_MS = 10000;
 // digits, which in hours is far past any call a deployment means to serve, and the cap is what
 // keeps the deadline arithmetic on the request path bounded.
 inline constexpr std::uint32_t HTTP2_CALL_DEADLINE_MAX_MS = 86400000;
+// How long a connection that has failed may keep the socket open waiting for the kernel to take
+// the frames already queued -- the GOAWAY that says why, and the acknowledgements queued before it.
+// A peer that has stopped reading is the case this bounds: the ending is worth a moment, not a
+// connection's lifetime, and one second is longer than a blocking write of a frame takes on every
+// path this library runs on.
+inline constexpr std::uint32_t HTTP2_GOAWAY_FLUSH_GRACE_MS = 1000;
 
 // ---------------------------------------------------------------------------
 // Runtime component limits
@@ -600,6 +615,14 @@ inline constexpr std::size_t AUDIT_PAGE_MAX_ENTRIES = 256;
 inline constexpr std::size_t AUDIT_RECORD_MAX_TEXT = 256;
 inline constexpr std::size_t AUDIT_FILE_MAX_BYTES = 64U << 20U;
 inline constexpr std::uint32_t AUDIT_FILE_MAX_FILES = 4;
+// The durable copy is written by a thread of its own, so what a caller pays is a queue push
+// rather than a write. The queue is bounded for the same reason the ring is: a sink that grew
+// without end under a flood would be a memory leak with a pleasant name. Past capacity the
+// record is counted and dropped -- an audit sink never slows a caller down, it only reports.
+inline constexpr std::size_t AUDIT_ASYNC_QUEUE_CAPACITY = 4096;
+// How many queued records one write call carries. The batch is what turns a write per record
+// into a write per batch, which is the whole reason the file has a thread of its own.
+inline constexpr std::size_t AUDIT_ASYNC_BATCH_MAX = 64;
 
 // Who may call the admin plane. The identity table is a few people and a couple of automation
 // accounts, not a directory service, so the bound is small on purpose: a table that could grow
@@ -613,6 +636,34 @@ inline constexpr std::size_t ADMIN_MAX_IDENTITY_NAME_LENGTH = 64;
 // Long enough for any base64 or hex secret a secret store hands out, short enough that a
 // pasted blob cannot become the identity table's memory budget.
 inline constexpr std::size_t ADMIN_MAX_TOKEN_LENGTH = 512;
+// A token id is a label an operator types, not a secret: it goes into every audit line that the
+// token authenticates, so it is bounded like the other text fields rather than trusted to be short.
+inline constexpr std::size_t ADMIN_MAX_TOKEN_ID_LENGTH = 64;
+
+// What a wrong credential costs the caller. Two dimensions, because the two attacks differ:
+// one caller working through a word list is bounded per source address (half a token per second,
+// five in hand), while a spray that moves between sources is bounded only by the plane-wide
+// bucket. There is no per-secret dimension on purpose: a bucket per presented secret would mint a
+// fresh one for every new guess, so guessing more would buy more budget. Both are small on
+// purpose: this sheds a caller working through a word list, it is not a quota for an operator who
+// mistyped.
+inline constexpr double ADMIN_AUTH_SOURCE_FAILURE_RATE_PER_SECOND = 0.5;
+inline constexpr double ADMIN_AUTH_SOURCE_FAILURE_BURST = 5.0;
+inline constexpr double ADMIN_AUTH_GLOBAL_FAILURE_RATE_PER_SECOND = 5.0;
+inline constexpr double ADMIN_AUTH_GLOBAL_FAILURE_BURST = 20.0;
+// Source buckets kept at once. Oldest goes first, so a sprayer cycling addresses still cannot make
+// the map grow: the plane-wide bucket is what stops the spray, this is only the memory ceiling.
+inline constexpr std::size_t ADMIN_AUTH_MAX_SOURCES = 1024;
+// What a refused caller is told to wait. One second: the buckets refill in the same order, so a
+// longer hint would keep an honest client away for no reason.
+inline constexpr std::uint32_t ADMIN_AUTH_RETRY_AFTER_SECONDS = 1;
+
+// The header a browser cannot set on a cross-site request without a preflight, which this plane
+// never answers. It is required on a mutation that shows browser evidence -- an Origin -- and it is
+// named after the plane so a reverse proxy in front can allow exactly it by name. The name is
+// lower case because header lookup folds case: the constant is the wire spelling, not a
+// suggestion about how a client writes it.
+inline constexpr std::string_view ADMIN_CSRF_HEADER = "x-tinyrpc-admin";
 
 // One bucket per aggregated address block. The map is bounded because its key is chosen
 // by the peer, and the rate is generous because this sheds a peer that has stopped

@@ -2,6 +2,8 @@
 #define TINYRPC_AUDIT_AUDIT_LOG_HPP
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -10,8 +12,15 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -25,6 +34,14 @@ namespace tinyrpc::audit {
 // the call needed and `detail` is free text a producer may add -- both are empty when
 // nothing needed them, and both are bounded by AUDIT_RECORD_MAX_TEXT when written out.
 //
+// `caller` is who acted: for the admin plane the identity name, for a call the name the
+// transport attached. The four fields after it exist because folding them into `caller` or
+// `detail` is how "who changed this, from where, under which config" stops being a question
+// a reader can answer mechanically: `role` is the role the caller held at the time,
+// `token_id` names which of that identity's tokens was presented (empty until the
+// credential model carries ids), `peer` is the source address, and `config_version` is the
+// configuration version in force when the record was written.
+//
 // The type lives here rather than in the RPC layer because the admin plane writes audit
 // records too, and a plane that had to include the RPC header to log a config change
 // would make the dependency direction wrong.
@@ -32,6 +49,10 @@ struct Record {
     std::string service;
     std::string method;
     std::string caller;
+    std::string role;
+    std::string token_id;
+    std::string peer;
+    std::string config_version;
     std::string scope;
     std::string detail;
     std::uint64_t connection_id = 0;
@@ -99,6 +120,14 @@ inline std::string to_json(std::uint64_t sequence, const Record& record) {
     line += detail::text(record.method);
     line += "\",\"caller\":\"";
     line += detail::text(record.caller);
+    line += "\",\"role\":\"";
+    line += detail::text(record.role);
+    line += "\",\"token_id\":\"";
+    line += detail::text(record.token_id);
+    line += "\",\"peer\":\"";
+    line += detail::text(record.peer);
+    line += "\",\"config_version\":\"";
+    line += detail::text(record.config_version);
     line += "\",\"scope\":\"";
     line += detail::text(record.scope);
     line += "\",\"detail\":\"";
@@ -238,22 +267,63 @@ public:
             ++dropped_;
             return sequence;
         }
-        std::string line = to_json(sequence, record);
-        line.push_back('\n');
-        if (written_ + line.size() > max_bytes_ && written_ > 0) {
-            rotate_locked();
-        }
+        write_locked(to_line(sequence, record));
+        return sequence;
+    }
+
+    // One already formatted line, numbered by the caller. A sink that queues has to number a
+    // record when it accepts it rather than when it writes it, otherwise a record dropped in
+    // the queue would leave no gap and the file would read as if nothing were missing.
+    bool write_line(std::string_view line) {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (file_ == nullptr) {
             ++dropped_;
-            return sequence;
+            return false;
         }
-        if (std::fwrite(line.data(), 1, line.size(), file_) != line.size()) {
+        return write_locked(line);
+    }
+
+    // Several formatted lines in one write. Rotation is decided before the block, so a batch
+    // is never split across two files: half a line at the end of `.1` would make the history
+    // unreadable by anything that reads it back line by line.
+    bool write_block(std::string_view block) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (file_ == nullptr) {
             ++dropped_;
-            return sequence;
+            return false;
         }
-        std::fflush(file_);
-        written_ += line.size();
-        return sequence;
+        return write_locked(block);
+    }
+
+    // Pushes what has been written out of the process buffer. Cheap, and what "the file has
+    // the line" means today.
+    bool flush() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (file_ == nullptr) {
+            return false;
+        }
+        return std::fflush(file_) == 0;
+    }
+
+    // Flushes and then syncs, which is what survives the machine rather than the process.
+    // A caller chooses when to pay it; the audit trail is worth the syscall at the points
+    // where it matters, not on every line at the points where it does not.
+    bool durable() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (file_ == nullptr) {
+            return false;
+        }
+        if (std::fflush(file_) != 0) {
+            return false;
+        }
+        return sync_locked();
+    }
+
+    // How many times the live file has been rotated. A sink that syncs on rotation has to be
+    // able to notice one happened.
+    std::uint32_t rotations() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return rotations_;
     }
 
     std::uint64_t dropped() const {
@@ -264,6 +334,40 @@ public:
     const std::string& path() const noexcept { return path_; }
 
 private:
+    static std::string to_line(std::uint64_t sequence, const Record& record) {
+        std::string line = to_json(sequence, record);
+        line.push_back('\n');
+        return line;
+    }
+
+    // Rotation, the write, and the flush, all under the lock the callers already hold. The
+    // block is written as one piece: `fwrite` of a single buffer is one call to the kernel
+    // instead of one per record, which is the cost the queue exists to amortise.
+    bool write_locked(std::string_view block) {
+        if (file_ == nullptr) {
+            return false;
+        }
+        if (written_ + block.size() > max_bytes_ && written_ > 0) {
+            rotate_locked();
+        }
+        if (file_ == nullptr) {
+            return false;
+        }
+        if (std::fwrite(block.data(), 1, block.size(), file_) != block.size()) {
+            ++dropped_;
+            return false;
+        }
+        std::fflush(file_);
+        written_ += block.size();
+        return true;
+    }
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    bool sync_locked() { return ::_commit(::_fileno(file_)) == 0; }
+#else
+    bool sync_locked() { return ::fsync(::fileno(file_)) == 0; }
+#endif
+
     std::size_t file_size_locked() const {
         if (file_ == nullptr) {
             return 0;
@@ -287,6 +391,7 @@ private:
     // handle on a name that now belongs to history.
     void rotate_locked() {
         close_locked();
+        ++rotations_;
         if (max_files_ == 1) {
             std::remove(path_.c_str());
         } else {
@@ -308,6 +413,261 @@ private:
     std::size_t written_ = 0;
     std::uint64_t next_sequence_ = 1;
     std::uint64_t dropped_ = 0;
+    std::uint32_t rotations_ = 0;
+};
+
+// When the bytes a sink has accepted are made to survive the machine rather than the process.
+// `fflush` hands a line to the kernel; only `fsync` survives the box losing power, and only
+// the caller knows which records are worth that syscall.
+enum class Durability {
+    // Sync every record. The strongest promise and the most expensive: one sync per line.
+    EveryRecord,
+    // Sync the records whose outcome is not OK -- a refusal, a denial, a failed change -- and
+    // let the bulk of successful traffic ride the queue. This is the default because the lines
+    // an operator reads after an incident are exactly the non-OK ones.
+    SyncCritical,
+    // Sync when the live file rotates, so an incident's window is bounded by the rotation size
+    // rather than by the queue. Cheapest that still bounds loss by something other than luck.
+    OnRotation,
+    // Sync only on close. The weakest promise; correct when the file is on a filesystem that
+    // already orders writes (a journaling fs with `commit=0` disabled) or when the shipping
+    // pipeline elsewhere is the real durable copy.
+    OnShutdown,
+};
+
+// A durable audit sink that a caller never waits on: records are queued and one thread writes
+// them, a batch per write, so the thread that just refused a call pays a queue push instead of
+// a `fwrite`.
+//
+// The queue is bounded. An audit sink must never be a way to exhaust memory -- the traffic that
+// fills the queue is precisely the traffic an attacker chooses -- so a full queue is a counted
+// drop, and the record still consumes its sequence number: the gap in the file is how a reader
+// learns that something is missing, which is more honest than a file that reads as complete.
+//
+// What a caller gives up is bounded loss on a crash: up to one batch plus whatever the writer
+// had not synced. `Durability` is where that trade is made explicit, and the default syncs the
+// refusals and denials -- the lines that matter afterwards -- before the writer moves on.
+//
+// The class is a sink by shape (`operator()`), so it wires in beside `RingLog` through
+// `fan_out` or `AdminServer::set_audit_sink` without the admin plane learning about threads.
+class AsyncFileSink {
+public:
+    struct Options {
+        std::size_t max_bytes = AUDIT_FILE_MAX_BYTES;
+        std::uint32_t max_files = AUDIT_FILE_MAX_FILES;
+        std::size_t queue_capacity = AUDIT_ASYNC_QUEUE_CAPACITY;
+        std::size_t batch_max = AUDIT_ASYNC_BATCH_MAX;
+        Durability durability = Durability::SyncCritical;
+    };
+
+    explicit AsyncFileSink(std::string path) : AsyncFileSink(std::move(path), Options{}) {}
+
+    AsyncFileSink(std::string path, Options options)
+        : file_(std::move(path), options.max_bytes, options.max_files),
+          options_(options),
+          batch_max_(options.batch_max == 0 ? 1 : options.batch_max),
+          queue_capacity_(options.queue_capacity == 0 ? 1 : options.queue_capacity) {}
+
+    // Draining on the way out is the whole "flush on shutdown" promise: the writer is asked to
+    // stop only after the queue is empty, and the last bytes are synced after it has stopped.
+    ~AsyncFileSink() { close(); }
+
+    AsyncFileSink(const AsyncFileSink&) = delete;
+    AsyncFileSink& operator=(const AsyncFileSink&) = delete;
+
+    // Opens the live file and starts the writer. Until this succeeds everything submitted is
+    // counted as dropped, because a sink with nowhere to write has nothing better to say.
+    bool open() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (opened_) {
+            return true;
+        }
+        if (!file_.open()) {
+            return false;
+        }
+        opened_ = true;
+        stopping_ = false;
+        writer_ = std::thread([this] { run(); });
+        return true;
+    }
+
+    // Stops the writer after it has drained what was already accepted, syncs, and leaves the
+    // sink closed. Idempotent: the destructor and an explicit call can both ask.
+    void close() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!opened_) {
+                return;
+            }
+            stopping_ = true;
+        }
+        wake_.notify_all();
+        if (writer_.joinable()) {
+            writer_.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            opened_ = false;
+            stopping_ = false;
+        }
+        file_.durable();
+    }
+
+    bool is_open() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return opened_;
+    }
+
+    // Accepts one record. Returns false when it was dropped -- queue full, or the sink is not
+    // open. A caller is free to ignore the answer: losing an audit line must not change what a
+    // request is answered, which is why this is not an error.
+    bool write(const Record& record) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++submitted_;
+            const std::uint64_t sequence = next_sequence_++;
+            if (!opened_ || queue_.size() >= queue_capacity_) {
+                ++dropped_;
+                return false;
+            }
+            queue_.push_back(Entry{sequence, record});
+        }
+        wake_.notify_one();
+        return true;
+    }
+
+    void operator()(const Record& record) { (void)write(record); }
+
+    // Waits until everything accepted before the call has been written and flushed. Returns
+    // false on timeout, which is the answer a shutdown path needs in order to decide whether to
+    // report a loss rather than hang on it.
+    bool flush(std::chrono::milliseconds timeout) {
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            const bool drained =
+                idle_.wait_for(lock, timeout, [this] { return queue_.empty() && !writing_; });
+            if (!drained) {
+                return false;
+            }
+        }
+        return file_.flush();
+    }
+
+    // What has been accepted, what has reached the file, and what was lost on the way. The
+    // three add up, which is the only property a reader of these counters actually needs.
+    std::uint64_t submitted() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return submitted_;
+    }
+
+    std::uint64_t written() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return written_;
+    }
+
+    std::uint64_t dropped() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return dropped_;
+    }
+
+    // How many times the writer paid for a sync. Exposed because "the refusals are synced" is a
+    // claim a test can check without strace.
+    std::uint64_t syncs() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return syncs_;
+    }
+
+    const std::string& path() const noexcept { return file_.path(); }
+
+private:
+    struct Entry {
+        std::uint64_t sequence = 0;
+        Record record;
+    };
+
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+            if (queue_.empty()) {
+                if (stopping_) {
+                    return;
+                }
+                continue;
+            }
+            std::vector<Entry> batch;
+            batch.reserve(std::min(batch_max_, queue_.size()));
+            while (!queue_.empty() && batch.size() < batch_max_) {
+                batch.push_back(std::move(queue_.front()));
+                queue_.pop_front();
+            }
+            writing_ = true;
+            lock.unlock();
+
+            bool written = true;
+            std::uint64_t sync_count = 0;
+            if (options_.durability == Durability::EveryRecord) {
+                for (const Entry& entry : batch) {
+                    std::string line = to_json(entry.sequence, entry.record);
+                    line.push_back('\n');
+                    written = file_.write_line(line) && written;
+                    if (written && file_.durable()) {
+                        ++sync_count;
+                    }
+                }
+            } else {
+                bool critical = false;
+                std::string block;
+                for (const Entry& entry : batch) {
+                    if (entry.record.outcome != ErrorCode::OK) {
+                        critical = true;
+                    }
+                    block += to_json(entry.sequence, entry.record);
+                    block.push_back('\n');
+                }
+                const std::uint32_t before = file_.rotations();
+                written = file_.write_block(block);
+                if (written) {
+                    const bool sync_now =
+                        (critical && options_.durability == Durability::SyncCritical) ||
+                        (options_.durability == Durability::OnRotation &&
+                         file_.rotations() != before);
+                    if (sync_now && file_.durable()) {
+                        ++sync_count;
+                    }
+                }
+            }
+
+            lock.lock();
+            if (written) {
+                written_ += batch.size();
+            } else {
+                dropped_ += batch.size();
+            }
+            syncs_ += sync_count;
+            writing_ = false;
+            idle_.notify_all();
+        }
+    }
+
+    RotatingFile file_;
+    Options options_;
+    std::size_t batch_max_;
+    std::size_t queue_capacity_;
+
+    mutable std::mutex mutex_;
+    std::condition_variable wake_;
+    std::condition_variable idle_;
+    std::deque<Entry> queue_;
+    std::thread writer_;
+    bool opened_ = false;
+    bool writing_ = false;
+    bool stopping_ = false;
+    std::uint64_t next_sequence_ = 1;
+    std::uint64_t submitted_ = 0;
+    std::uint64_t written_ = 0;
+    std::uint64_t dropped_ = 0;
+    std::uint64_t syncs_ = 0;
 };
 
 // Sends every record to several sinks in order. Wired in front of a ring and a file so

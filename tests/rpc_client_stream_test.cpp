@@ -4,6 +4,8 @@
 // and not at idlc.
 #include "tinyrpc/rpc/rpc_client.hpp"
 
+#include <atomic>
+#include <chrono>  // IWYU pragma: keep
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -245,6 +247,53 @@ TEST_F(RpcClientStreamTest, ACancelledStreamDoesNotIsolateTheNode) {
     // Still selectable: one failure would have isolated a node with threshold 1.
     Expected<RpcClient::ClientStream> again = client.open_stream("Stream", "Echo");
     ASSERT_TRUE(again.has_value());
+}
+
+// A handler parked on a stream nobody speaks on must not hold the shutdown: the sweep
+// fails every open stream before the worker pool is joined, so stop() returns in the time
+// it takes to wake the handler rather than in the time it takes the peer to time out.
+TEST_F(RpcClientStreamTest, StopDoesNotWaitForAStreamWhoseHandlerIsParked) {
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("node", "127.0.0.1", server_->port()).has_value());
+
+    Expected<RpcClient::ClientStream> opened = client.open_stream("Stream", "Echo");
+    ASSERT_TRUE(opened.has_value());
+
+    const auto started = std::chrono::steady_clock::now();
+    server_->stop();
+    server_.reset();
+    const auto waited = std::chrono::steady_clock::now() - started;
+    EXPECT_LT(waited, std::chrono::seconds(5));
+
+    // The handle still closes cleanly after the server went away.
+    opened.value().cancel();
+}
+
+// The sweep and the admission of a START are ordered by one mutex, so a stream that
+// arrives while stop() runs is either swept or refused. Without that, a handler could be
+// dispatched for a stream the sweep had already passed, park in recv(), and hold the join
+// until the stream's own deadline.
+TEST_F(RpcClientStreamTest, StopIsBoundedWhileStreamsAreStillOpening) {
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("node", "127.0.0.1", server_->port()).has_value());
+
+    std::atomic<bool> stop_opening{false};
+    std::thread opener([&client, &stop_opening] {
+        for (int index = 0; index < 200 && !stop_opening.load(std::memory_order_acquire); ++index) {
+            Expected<RpcClient::ClientStream> opened = client.open_stream("Stream", "Echo");
+            if (!opened.has_value()) {
+                return;
+            }
+        }
+    });
+
+    const auto started = std::chrono::steady_clock::now();
+    server_->stop();
+    const auto waited = std::chrono::steady_clock::now() - started;
+    stop_opening.store(true, std::memory_order_release);
+    opener.join();
+    server_.reset();
+    EXPECT_LT(waited, std::chrono::seconds(10));
 }
 
 // The refusal at the open is a real outcome and feeds the health state: a node that

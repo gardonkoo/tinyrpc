@@ -68,6 +68,25 @@ durable are not an either-or decision.
 log is attached and says which it is (`404` with `audit log not attached`): an empty page
 and a missing log are different answers.
 
+Both halves have since grown, in the #118 hardening work:
+
+- **The record names a principal.** `role`, `token_id` and `peer` joined the type, and
+  `caller` is the identity a credential resolved to (`anonymous` for a refusal, never the
+  plane, because that would read as if somebody had authenticated).
+- **The durable copy can be asynchronous.** `AsyncFileSink` queues records on a bounded
+  queue and writes them from one thread, a batch per `fwrite`, so the caller that just
+  refused a call pays a push instead of a syscall. `Durability` is where the loss trade is
+  made explicit: `EveryRecord`, `SyncCritical` (the default, and the reason `RotatingFile`
+  flushing every line was never the same promise as surviving the machine), `OnRotation`
+  and `OnShutdown`. A full queue is a counted drop that still consumes its sequence
+  number, so the gap in the file is how a reader learns something is missing.
+- `RotatingFile` itself still flushes every line and is unchanged otherwise; the shipping
+  policy is a property of the sink in front of it.
+
+The deployment rules that follow from this — exposure, rotation with windows, the `429`
+contract, the CSRF guard and which durability to pick — are in
+[`admin_hardening.md`](admin_hardening.md).
+
 ## 4. E3: per-peer and per-connection limits
 
 - `peer_text()` reads the peer address at accept, before a TLS transport takes the

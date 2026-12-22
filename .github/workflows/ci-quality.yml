@@ -80,12 +80,25 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make clang iwyu perl
+          packages: g++ cmake make clang iwyu perl python3
+      # Same shape as the tidy job below: a pull request is judged by what it reaches, a
+      # push to main by the whole tree. The driver falls back to the full pass by itself
+      # whenever the narrowed question cannot be answered, so the fast path can only cost
+      # time, never coverage.
       - name: Check for unused includes
-        run: bash scripts/build.sh iwyu
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            bash scripts/iwyu.sh --changed --base "${BASE_SHA}"
+          else
+            bash scripts/iwyu.sh
+          fi
 
   tidy:
     name: clang-tidy (${{ matrix.shard }})
@@ -103,7 +116,7 @@ jobs:
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make clang-tidy-18 perl
+          packages: g++ cmake make clang-tidy-18 perl python3
       - name: Cache fetched dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

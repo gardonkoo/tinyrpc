@@ -27,6 +27,8 @@
 #include "tinyrpc/governance/runtime_config_binder.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
+#include "tinyrpc/http/internal/auth_throttle.hpp"
+#include "tinyrpc/http/internal/csrf_guard.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
@@ -70,6 +72,39 @@ inline const char* admin_role_name(AdminRole role) noexcept {
     return "viewer";
 }
 
+// One bearer secret, plus the two facts about it that a rotation needs and a secret alone cannot
+// carry: what to call it, and when it stops working.
+//
+// `id` is a label, not a derivation. It is what the audit line names, so "which of this identity's
+// keys was used" is answered by the log rather than by a guess, and so a rotation is visible as
+// `tokens.added=k2 tokens.removed=k1` instead of two identical lines. Deriving the label from the
+// secret would put secret-derived bytes in the log, which is the same thing the throttle table and
+// the status page already refuse to do.
+//
+// The window is absolute epoch seconds and zero means "unbounded on this side": a secret without a
+// lifetime is not the same as one that expired in 1970. Expiry takes effect for new requests; a
+// request already inside the plane finishes on the authority it was admitted with.
+struct AdminToken {
+    std::string id;
+    std::string secret;
+    std::int64_t not_before = 0;
+    std::int64_t expires_at = 0;
+
+    AdminToken() = default;
+
+    // Implicit on purpose: `{"secret"}`, `push_back(secret)` and `options.auth_token` all keep
+    // working, so the lifecycle is an addition rather than a migration. Three sources because a
+    // literal, a `std::string` and a `std::string_view` each need their own: only the literal can
+    // reach `const char*` by a standard conversion, and the other two would otherwise tie.
+    AdminToken(const char* value) : secret(value) {}
+    AdminToken(std::string_view value) : secret(value) {}
+    AdminToken(std::string value) : secret(std::move(value)) {}
+
+    bool usable_at(std::int64_t now) const noexcept {
+        return (not_before == 0 || now >= not_before) && (expires_at == 0 || now < expires_at);
+    }
+};
+
 // One named caller of the admin plane.
 //
 // `tokens` is a set rather than a single secret so that a rotation is two edits instead of a
@@ -78,7 +113,7 @@ inline const char* admin_role_name(AdminRole role) noexcept {
 // which is why the field is a list and why the list is bounded.
 struct AdminIdentity {
     std::string name;
-    std::vector<std::string> tokens;
+    std::vector<AdminToken> tokens;
     AdminRole role = AdminRole::Admin;
 };
 
@@ -198,8 +233,14 @@ public:
     // Who presented the credential on this request. `name` is empty on a plane that has no
     // identities at all -- the loopback default -- which is also the only case in which the
     // audit line falls back to the plane's own name.
+    //
+    // `token_id` names which of that identity's tokens was presented, and is empty when the token
+    // was configured without an id. It exists so "which key was used" is answered by the same line
+    // as "who used it", which is the difference between seeing a rotation in the log and guessing
+    // at one.
     struct Caller {
         std::string name;
+        std::string token_id;
         AdminRole role = AdminRole::Admin;
     };
 
@@ -326,7 +367,7 @@ public:
             if (const auto denied = authorize(request, AdminRole::Operator, caller)) {
                 return *denied;
             }
-            return request_tls_reload(caller);
+            return request_tls_reload(request, caller);
         });
         // Leaving the rotation on purpose, without a signal and without closing the socket. A
         // rolling restart needs those two steps apart: stop being sent work, then die.
@@ -513,6 +554,35 @@ public:
         return identities_ == nullptr ? std::vector<AdminIdentity>() : *identities_;
     }
 
+    // Credential attempts that failed, and of those, the ones answered `429` instead of `401`.
+    // Two numbers because they answer different questions: a steady failure count is a client
+    // holding the wrong secret, a refusal count that climbs is somebody working through a list.
+    // Neither is reset by a rotation -- a plane that forgets an attempt when the table changes
+    // would forget exactly the attempts that matter.
+    std::uint64_t auth_failure_count() const noexcept {
+        return auth_failures_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t auth_throttled_count() const noexcept {
+        return auth_throttled_.load(std::memory_order_relaxed);
+    }
+
+    // Credentials that matched a configured secret but could not be used: expired, or not valid
+    // yet. Counted apart from `auth_failure_count` because the two mean different things -- a
+    // failure is a wrong secret, this is the right secret presented at the wrong time, which is
+    // what a rotation in progress looks like from the plane's side.
+    std::uint64_t auth_expired_count() const noexcept {
+        return auth_expired_.load(std::memory_order_relaxed);
+    }
+
+    // Mutations refused because they were shaped like something a page could have sent: a form
+    // content type, an Origin that disagrees with the Host, or browser evidence with no header.
+    // Its own counter because it answers a different question from the two above -- the caller was
+    // authenticated, and the request was not the plane's idea of a request.
+    std::uint64_t csrf_rejected_count() const noexcept {
+        return csrf_rejected_.load(std::memory_order_relaxed);
+    }
+
     // Replaces the whole table, which is the supported way to rotate a token: call this with the
     // new secret added to the identity, move the clients over, then call it again without the
     // old one. No restart, and no window in which a client that is mid-deploy cannot authenticate.
@@ -520,19 +590,33 @@ public:
     // Everything is validated before anything is published, so a rejected rotation leaves the
     // previous table serving. A plane that had only the single `auth_token` loses it here: after
     // this call the table is exactly what was passed.
+    //
+    // Either outcome is an audit event. A rotation is the moment a secret gains or loses
+    // authority, and it arrives from the application rather than from a bearer -- which is why
+    // this is the one event the plane records without a request, and why its caller is "process".
     Expected<void> set_identities(std::vector<AdminIdentity> table) {
         if (const auto valid = validate_identities(table); !valid) {
+            record_identity_change("refused=" + std::string(tinyrpc::to_string(valid.error())) +
+                                       " identities=" + std::to_string(table.size()),
+                                   valid.error());
             return valid.error();
         }
+        std::vector<AdminIdentity> previous;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            identities_ = std::make_shared<const std::vector<AdminIdentity>>(std::move(table));
+            if (identities_ != nullptr) {
+                previous = *identities_;
+            }
+            // A copy rather than a move: the table is small and the audit line describing the
+            // change needs it after it is published.
+            identities_ = std::make_shared<const std::vector<AdminIdentity>>(table);
         }
         if (!options_.auth_token.empty()) {
             TINYRPC_LOG_WARN(
                 "the admin plane's single auth_token has been replaced by the identity table: "
                 "the old token no longer authenticates");
         }
+        record_identity_change(rotation_detail(previous, table), ErrorCode::OK);
         return {};
     }
 
@@ -617,6 +701,96 @@ private:
         return difference == 0;
     }
 
+    // The clock the buckets are charged against. Monotonic, because a wall clock that steps
+    // backwards would hand a caller a full bucket every time the host resynchronised.
+    static std::uint64_t steady_now_ms() noexcept {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+    }
+
+    // The clock expiry is read against, and the only place the plane consults a clock that can
+    // step. It has to be the wall clock: "this key is valid until the end of the quarter" is a
+    // calendar fact, not an interval, and a monotonic clock has no calendar. A step backwards can
+    // therefore extend a token by the size of the step -- a bounded, visible misconfiguration,
+    // which is the right trade against a token that never expires because the host rebooted.
+    static std::int64_t now_seconds() noexcept {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    // Answered instead of 401 once the attempt budget is spent. A distinct status because the
+    // client's next move differs: a 401 means the secret is wrong, this means stop and wait.
+    static HttpResponse too_many_requests_response() {
+        HttpResponse response;
+        response.status = codes::TOO_MANY_REQUESTS;
+        response.content_type = "application/json";
+        response.headers.emplace_back("Retry-After",
+                                      std::to_string(ADMIN_AUTH_RETRY_AFTER_SECONDS));
+        response.body = "{\"error\":\"too_many_requests\"}";
+        return response;
+    }
+
+    // What the audit trail calls the method: the verb and the path together, because two
+    // records that differ only by verb are the one pair a reader will confuse.
+    static std::string request_method(const HttpRequest& request) {
+        std::string method(request.method.token);
+        method += ' ';
+        method += request.path;
+        return method;
+    }
+
+    // A refused credential, written down. `announce` is the throttle's verdict: the first refusal
+    // of an episode is recorded, the rest are counted instead. That bound is not politeness -- the
+    // audit ring is finite, and a guesser able to flush it would erase the record of what the
+    // operator did, which is the one thing the ring exists for.
+    //
+    // The caller is "anonymous" on purpose: nobody authenticated, and naming the plane or leaving
+    // the field empty would both read as if somebody had.
+    void audit_auth_failure(const HttpRequest& request, ErrorCode outcome, std::string_view detail,
+                            bool announce) {
+        if (!announce) {
+            return;
+        }
+        audit::Sink sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sink = audit_sink_;
+        }
+        if (!sink) {
+            return;
+        }
+        audit::Record record =
+            audit_record(request, Caller{}, request_method(request), "admin.auth");
+        record.caller = "anonymous";
+        record.detail = std::string(detail);
+        record.outcome = outcome;
+        sink(record);
+    }
+
+    // One failed attempt: counted, charged, written down, and answered 401 or 429. Charging
+    // happens after the comparison and not before, which is what keeps a correct credential
+    // untouched no matter how much guessing the plane has seen -- and what makes it safe to
+    // charge a whole source address, since a caller sharing that address with a guesser is never
+    // refused for saying the right thing.
+    HttpResponse refuse_credential(const HttpRequest& request) {
+        auth_failures_.fetch_add(1, std::memory_order_relaxed);
+        const internal::AuthThrottle::Verdict verdict =
+            auth_throttle_.charge(request.peer, steady_now_ms());
+        if (!verdict.allowed) {
+            auth_throttled_.fetch_add(1, std::memory_order_relaxed);
+            TINYRPC_LOG_WARN("admin plane answered 429: too many failed attempts from %s",
+                             request.peer.empty() ? "an unnamed source" : request.peer.c_str());
+            audit_auth_failure(request, ErrorCode::RESOURCE_EXHAUSTED,
+                               "attempt budget spent for this source", verdict.announce);
+            return too_many_requests_response();
+        }
+        audit_auth_failure(request, ErrorCode::UNAUTHENTICATED, "credential rejected",
+                           verdict.announce);
+        return unauthorized_response();
+    }
+
     static HttpResponse unauthorized_response() {
         HttpResponse response;
         response.status = codes::UNAUTHORIZED;
@@ -629,15 +803,59 @@ private:
     // A recognised caller asking for something its role does not cover. Separate from 401 on
     // purpose: the credential is valid, so a client should not rotate it -- the request is the
     // wrong one, and the answer names what it would have needed.
-    static HttpResponse forbidden_response(std::string_view identity, AdminRole held,
-                                           AdminRole required) {
+    HttpResponse forbidden_response(const HttpRequest& request, const Caller& caller,
+                                    AdminRole required) {
         HttpResponse response;
         response.status = codes::FORBIDDEN;
         response.content_type = "application/json";
         response.body = std::string(R"({"error":"forbidden","identity":)") + "\"" +
-                        json_escape(identity) + "\"" + R"(,"role":")" + admin_role_name(held) +
-                        R"(","required":")" + admin_role_name(required) + "\"}";
+                        json_escape(caller.name) + "\"" + R"(,"role":")" +
+                        admin_role_name(caller.role) + R"(","required":")" +
+                        admin_role_name(required) + "\"}";
+        // A valid credential used for the wrong verb is exactly the event a "who tried what"
+        // question is about, so it is always recorded rather than gated like a guess: the caller
+        // is authenticated, which puts it outside the flood the throttle bounds.
+        audit::Sink sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sink = audit_sink_;
+        }
+        if (sink) {
+            audit::Record record =
+                audit_record(request, caller, request_method(request), "admin.auth");
+            record.detail = "required=" + std::string(admin_role_name(required));
+            record.outcome = ErrorCode::PERMISSION_DENIED;
+            sink(record);
+        }
         return response;
+    }
+
+    // A credential that matched but cannot be used yet, or any more. Answered like a wrong secret
+    // -- 401, nothing reveals whether the token exists -- and recorded like an authenticated
+    // event, because it is one: the identity and the token id are known, and during a rotation the
+    // operator needs exactly that pair in the log.
+    HttpResponse refuse_unusable_token(const HttpRequest& request, const AdminIdentity& identity,
+                                       const AdminToken& token, std::int64_t now) {
+        auth_expired_.fetch_add(1, std::memory_order_relaxed);
+        const bool expired = token.expires_at != 0 && now >= token.expires_at;
+        TINYRPC_LOG_WARN("admin plane answered 401: token %s of identity %s is %s",
+                         token.id.empty() ? "(unnamed)" : token.id.c_str(), identity.name.c_str(),
+                         expired ? "expired" : "not valid yet");
+        audit::Sink sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sink = audit_sink_;
+        }
+        if (sink) {
+            audit::Record record =
+                audit_record(request, Caller{identity.name, token.id, identity.role},
+                             request_method(request), "admin.auth");
+            record.detail = expired ? "token expired at " + std::to_string(token.expires_at)
+                                    : "token not valid before " + std::to_string(token.not_before);
+            record.outcome = ErrorCode::UNAUTHENTICATED;
+            sink(record);
+        }
+        return unauthorized_response();
     }
 
     // Who the request is, and whether that identity may do what the route needs. Empty optional
@@ -647,7 +865,7 @@ private:
     // The two probes answer a constant and are usually called by a supervisor that has no
     // credentials, so they are checked against nothing unless `protect_health` asks otherwise.
     std::optional<HttpResponse> authorize(const HttpRequest& request, AdminRole required,
-                                          Caller& caller) const {
+                                          Caller& caller) {
         const bool public_probe =
             (request.path == "/health" || request.path == "/ready") && !options_.protect_health;
         // A copy of the pointer, not of the table: a rotation swaps the pointer under the lock
@@ -667,36 +885,209 @@ private:
         }
         const std::string* header = request.header("authorization");
         if (header == nullptr) {
-            return unauthorized_response();
+            return refuse_credential(request);
         }
         constexpr std::string_view scheme = "Bearer ";
         const std::string_view value = *header;
         if (value.size() <= scheme.size() ||
             !HttpRequest::equals_ignore_case(value.substr(0, scheme.size()), scheme)) {
-            return unauthorized_response();
+            return refuse_credential(request);
         }
         const std::string_view presented = value.substr(scheme.size());
         // Every token of every identity is compared, and a match does not end the scan: the
         // time this takes is the number of configured secrets, which is public configuration,
         // rather than the position of the identity that matched.
         const AdminIdentity* matched = nullptr;
+        const AdminToken* matched_token = nullptr;
         for (const AdminIdentity& identity : *table) {
-            for (const std::string& token : identity.tokens) {
-                const bool equal = constant_time_equal(presented, token);
+            for (const AdminToken& token : identity.tokens) {
+                const bool equal = constant_time_equal(presented, token.secret);
                 if (equal && matched == nullptr) {
                     matched = &identity;
+                    matched_token = &token;
                 }
             }
         }
         if (matched == nullptr) {
-            return unauthorized_response();
+            return refuse_credential(request);
+        }
+        // The secret is right, so this is not a guess: a client that missed a rotation, or one
+        // whose key has not started yet. It is answered 401 and recorded by name, but it does not
+        // spend the guess budget -- charging it would let a stale deployment lock out everyone
+        // sharing its address, which is the failure mode the throttle exists to avoid, not to
+        // create.
+        const std::int64_t now = now_seconds();
+        if (!matched_token->usable_at(now)) {
+            return refuse_unusable_token(request, *matched, *matched_token, now);
         }
         caller.name = matched->name;
         caller.role = matched->role;
+        caller.token_id = matched_token->id;
         if (static_cast<int>(matched->role) < static_cast<int>(required)) {
-            return forbidden_response(matched->name, matched->role, required);
+            return forbidden_response(request, caller, required);
+        }
+        // Last, and only for the caller who is otherwise allowed to do this: a stranger who is
+        // refused here for a browser's mistake would be told which of two things was wrong with a
+        // request that was never authenticated. The check is inside `authorize` rather than in
+        // each handler so a mutating route added later inherits it.
+        if (const auto refused = check_csrf(request, caller)) {
+            return refused;
         }
         return std::nullopt;
+    }
+
+    // A mutation that a page could have produced. Answered with the status that names the fix --
+    // 415 for a form encoding, 403 for a page talking to the wrong host or one that cannot set a
+    // header -- and recorded with the identity that made it, because the interesting case is an
+    // operator's own browser, not an anonymous scanner.
+    std::optional<HttpResponse> refuse_csrf(const HttpRequest& request, const Caller& caller,
+                                            internal::CsrfVerdict verdict) {
+        csrf_rejected_.fetch_add(1, std::memory_order_relaxed);
+        const std::string_view reason = internal::CsrfGuard::reason(verdict);
+        TINYRPC_LOG_WARN("admin plane refused a cross-site shaped %s: %s",
+                         std::string(request_method(request)).c_str(), std::string(reason).c_str());
+        audit::Sink sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sink = audit_sink_;
+        }
+        if (sink) {
+            audit::Record record =
+                audit_record(request, caller, request_method(request), "admin.csrf");
+            record.detail = std::string(reason);
+            record.outcome = verdict == internal::CsrfVerdict::simple_form
+                                 ? ErrorCode::INVALID_ARGUMENT
+                                 : ErrorCode::PERMISSION_DENIED;
+            sink(record);
+        }
+        HttpResponse response;
+        response.content_type = "application/json";
+        if (verdict == internal::CsrfVerdict::simple_form) {
+            response.status = codes::UNSUPPORTED_MEDIA_TYPE;
+            response.body = R"({"error":"unsupported_media_type","required":"application/json"})";
+            return response;
+        }
+        response.status = codes::FORBIDDEN;
+        if (verdict == internal::CsrfVerdict::cross_origin) {
+            response.body = R"({"error":"cross_origin"})";
+            return response;
+        }
+        response.body = std::string(R"({"error":"missing_csrf_header","header":")") +
+                        std::string(ADMIN_CSRF_HEADER) + "\"}";
+        return response;
+    }
+
+    std::optional<HttpResponse> check_csrf(const HttpRequest& request, const Caller& caller) {
+        internal::CsrfRequest probe;
+        probe.method = request.method.token;
+        if (const std::string* value = request.header("content-type")) {
+            probe.content_type = *value;
+        }
+        if (const std::string* value = request.header("origin")) {
+            probe.origin = *value;
+        }
+        if (const std::string* value = request.header("host")) {
+            probe.host = *value;
+        }
+        if (const std::string* value = request.header(ADMIN_CSRF_HEADER)) {
+            probe.csrf_header = !value->empty();
+        }
+        const internal::CsrfVerdict verdict = internal::CsrfGuard::inspect(probe);
+        if (verdict == internal::CsrfVerdict::clean) {
+            return std::nullopt;
+        }
+        return refuse_csrf(request, caller, verdict);
+    }
+
+    // The label a token is known by in the log and on the status page. An unnamed token is
+    // `<unnamed>` rather than the empty string, so two of them in one detail line cannot read as a
+    // formatting mistake.
+    static std::string token_key(const AdminIdentity& identity, const AdminToken& token) {
+        return identity.name + "/" + (token.id.empty() ? std::string("<unnamed>") : token.id);
+    }
+
+    static std::set<std::string> identity_names_of(const std::vector<AdminIdentity>& table) {
+        std::set<std::string> names;
+        for (const AdminIdentity& identity : table) {
+            names.insert(identity.name);
+        }
+        return names;
+    }
+
+    static std::set<std::string> token_keys_of(const std::vector<AdminIdentity>& table) {
+        std::set<std::string> keys;
+        for (const AdminIdentity& identity : table) {
+            for (const AdminToken& token : identity.tokens) {
+                keys.insert(token_key(identity, token));
+            }
+        }
+        return keys;
+    }
+
+    static std::string join_or_dash(const std::set<std::string>& values) {
+        if (values.empty()) {
+            return "-";
+        }
+        std::string joined;
+        for (const std::string& value : values) {
+            if (!joined.empty()) {
+                joined.push_back(',');
+            }
+            joined += value;
+        }
+        return joined;
+    }
+
+    static std::set<std::string> difference(const std::set<std::string>& left,
+                                            const std::set<std::string>& right) {
+        std::set<std::string> only_in_left;
+        for (const std::string& value : left) {
+            if (right.find(value) == right.end()) {
+                only_in_left.insert(value);
+            }
+        }
+        return only_in_left;
+    }
+
+    // What changed in a rotation, in the terms an operator uses: which identities appeared or
+    // disappeared, and which keys. Bounded by AUDIT_RECORD_MAX_TEXT when written, and deliberately
+    // a summary rather than a dump -- a line that names every secret's id in full is a line that
+    // stops being readable at the size of a real table.
+    static std::string rotation_detail(const std::vector<AdminIdentity>& before,
+                                       const std::vector<AdminIdentity>& after) {
+        const std::set<std::string> names_before = identity_names_of(before);
+        const std::set<std::string> names_after = identity_names_of(after);
+        const std::set<std::string> keys_before = token_keys_of(before);
+        const std::set<std::string> keys_after = token_keys_of(after);
+        std::string detail =
+            "identities=" + std::to_string(before.size()) + "->" + std::to_string(after.size());
+        detail += " added=" + join_or_dash(difference(names_after, names_before));
+        detail += " removed=" + join_or_dash(difference(names_before, names_after));
+        detail += " tokens.added=" + join_or_dash(difference(keys_after, keys_before));
+        detail += " tokens.removed=" + join_or_dash(difference(keys_before, keys_after));
+        return detail;
+    }
+
+    void record_identity_change(std::string detail, ErrorCode outcome) {
+        audit::Sink sink;
+        std::uint64_t version = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sink = audit_sink_;
+            version = version_;
+        }
+        if (!sink) {
+            return;
+        }
+        audit::Record record;
+        record.service = "admin";
+        record.method = "set_identities";
+        record.scope = "admin.identity";
+        record.caller = "process";
+        record.config_version = std::to_string(version);
+        record.detail = std::move(detail);
+        record.outcome = outcome;
+        sink(record);
     }
 
     // Built once, from the options: the identity table is either the one passed in, or the
@@ -709,7 +1100,7 @@ private:
         if (!options.auth_token.empty()) {
             AdminIdentity identity;
             identity.name = "default";
-            identity.tokens.push_back(options.auth_token);
+            identity.tokens.emplace_back(options.auth_token);
             identity.role = AdminRole::Admin;
             table.push_back(std::move(identity));
         }
@@ -735,11 +1126,31 @@ private:
             if (identity.tokens.empty() || identity.tokens.size() > ADMIN_MAX_TOKENS_PER_IDENTITY) {
                 return ErrorCode::INVALID_ARGUMENT;
             }
-            for (const std::string& token : identity.tokens) {
-                if (token.empty() || token.size() > ADMIN_MAX_TOKEN_LENGTH) {
+            // Ids are unique within an identity and may be empty: an unnamed token authenticates,
+            // it just cannot be told apart from its neighbours in the log. Making them mandatory
+            // would break every existing table for a field that only improves the audit trail.
+            std::set<std::string> ids;
+            for (const AdminToken& token : identity.tokens) {
+                if (token.secret.empty() || token.secret.size() > ADMIN_MAX_TOKEN_LENGTH) {
                     return ErrorCode::INVALID_ARGUMENT;
                 }
-                if (!tokens.insert(token).second) {
+                if (token.id.size() > ADMIN_MAX_TOKEN_ID_LENGTH) {
+                    return ErrorCode::INVALID_ARGUMENT;
+                }
+                if (!token.id.empty() && !ids.insert(token.id).second) {
+                    return ErrorCode::INVALID_ARGUMENT;
+                }
+                if (token.not_before < 0 || token.expires_at < 0) {
+                    return ErrorCode::INVALID_ARGUMENT;
+                }
+                // A window that ends before it starts is a typo that would otherwise be read as
+                // "always expired" at runtime, which is the hardest kind of misconfiguration to
+                // diagnose from a 401.
+                if (token.not_before != 0 && token.expires_at != 0 &&
+                    token.not_before >= token.expires_at) {
+                    return ErrorCode::INVALID_ARGUMENT;
+                }
+                if (!tokens.insert(token.secret).second) {
                     return ErrorCode::INVALID_ARGUMENT;
                 }
             }
@@ -940,14 +1351,28 @@ private:
         return caller.name.empty() ? std::string("admin-plane") : caller.name;
     }
 
-    // The role an audit line records, as a suffix ready to append to `detail`. Empty on a plane
-    // with no identities: nobody was authorized there, so naming a role would invent a verdict
-    // that was never reached.
-    static std::string audit_role(const Caller& caller) {
-        if (caller.name.empty()) {
-            return {};
+    // The fields every admin audit line carries, filled in one place so no handler has to
+    // remember them and no two handlers disagree about what a field means. `role` is left empty
+    // on a plane with no identities: nobody was authorized there, so naming a role would invent
+    // a verdict that was never reached. The config version is read under the lock because a
+    // concurrent POST /admin/config may be bumping it while this record is built.
+    audit::Record audit_record(const HttpRequest& request, const Caller& caller, std::string method,
+                               std::string scope) const {
+        audit::Record record;
+        record.service = "admin";
+        record.method = std::move(method);
+        record.scope = std::move(scope);
+        record.caller = audit_caller(caller);
+        if (!caller.name.empty()) {
+            record.role = admin_role_name(caller.role);
         }
-        return " role=" + std::string(admin_role_name(caller.role));
+        record.token_id = caller.token_id;
+        record.peer = request.peer;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            record.config_version = std::to_string(version_);
+        }
+        return record;
     }
 
     // A JSON object from already normalized values, used for the before/after halves of
@@ -1110,7 +1535,22 @@ private:
                 body += ',';
             }
             body += "{\"name\":\"" + json_escape(table[index].name) + "\",\"role\":\"" +
-                    admin_role_name(table[index].role) + "\"}";
+                    admin_role_name(table[index].role) + "\"";
+            // Which keys this identity has, by label and window. A status page that says "reader
+            // can read" and stops there cannot answer "is the key I am about to drop still in use"
+            // or "does this one expire before the rotation window ends", which are the two
+            // questions an operator actually has. Ids, never secrets.
+            body += ",\"tokens\":[";
+            for (std::size_t token = 0; token < table[index].tokens.size(); ++token) {
+                if (token != 0) {
+                    body += ',';
+                }
+                const AdminToken& entry = table[index].tokens[token];
+                body += "{\"id\":\"" + json_escape(entry.id) + "\"";
+                body += ",\"not_before\":" + std::to_string(entry.not_before);
+                body += ",\"expires_at\":" + std::to_string(entry.expires_at) + "}";
+            }
+            body += "]}";
         }
         body += "]";
         body += ",\"extra\":{";
@@ -1132,7 +1572,7 @@ private:
     // can do is fail, and failing means one thing: the files on disk are not loadable right now.
     // The engine that is serving stays where it is, so the answer is a diagnosis rather than an
     // outage -- which is exactly why the route is worth having.
-    HttpResponse request_tls_reload(const Caller& caller) {
+    HttpResponse request_tls_reload(const HttpRequest& request, const Caller& caller) {
         HttpResponse response;
         response.content_type = "application/json";
         const bool enabled = options_.tls_reload.enabled;
@@ -1155,13 +1595,9 @@ private:
             sink = audit_sink_;
         }
         if (sink) {
-            audit::Record record;
-            record.service = "admin";
-            record.method = "POST /admin/tls/reload";
-            record.caller = audit_caller(caller);
-            record.scope = "admin.tls";
-            record.detail =
-                "provider=" + provider + (enabled ? "" : " tls=off") + audit_role(caller);
+            audit::Record record =
+                audit_record(request, caller, "POST /admin/tls/reload", "admin.tls");
+            record.detail = "provider=" + provider + (enabled ? "" : " tls=off");
             record.outcome = outcome;
             sink(record);
         }
@@ -1238,12 +1674,9 @@ private:
             handler(grace);
         }
         if (!already && sink) {
-            audit::Record record;
-            record.service = "admin";
-            record.method = "POST /admin/drain";
-            record.caller = audit_caller(caller);
-            record.scope = "admin.drain";
-            record.detail = "grace_ms=" + std::to_string(grace.count()) + audit_role(caller);
+            audit::Record record =
+                audit_record(request, caller, "POST /admin/drain", "admin.drain");
+            record.detail = "grace_ms=" + std::to_string(grace.count());
             record.outcome = ErrorCode::OK;
             sink(record);
         }
@@ -1298,7 +1731,8 @@ private:
     // reason the binder's refusal is: the operator who typed it needs to find the attempt,
     // and "nothing happened" is exactly the case where an empty audit log looks like the
     // request never arrived.
-    HttpResponse refuse_config(const Caller& caller, std::string message) {
+    HttpResponse refuse_config(const HttpRequest& request, const Caller& caller,
+                               std::string message) {
         note_config_attempt(CONFIG_OUTCOME_INVALID);
         audit::Sink sink;
         {
@@ -1306,12 +1740,9 @@ private:
             sink = audit_sink_;
         }
         if (sink) {
-            audit::Record record;
-            record.service = "admin";
-            record.method = "POST /admin/config";
-            record.caller = audit_caller(caller);
-            record.scope = "admin.config";
-            record.detail = "invalid=" + message + audit_role(caller);
+            audit::Record record =
+                audit_record(request, caller, "POST /admin/config", "admin.config");
+            record.detail = "invalid=" + message;
             record.outcome = ErrorCode::INVALID_ARGUMENT;
             sink(record);
         }
@@ -1327,20 +1758,21 @@ private:
         response.content_type = "application/json";
         const Expected<config::JsonValue> parsed = config::JsonParser::parse(request.body);
         if (!parsed.has_value() || !parsed.value().is_object()) {
-            return refuse_config(caller, "invalid json object");
+            return refuse_config(request, caller, "invalid json object");
         }
 
         std::map<std::string, std::string> staged;
         for (const auto& [fst, snd] : *parsed.value().object_items()) {
             if (is_read_only_key(fst)) {
-                return refuse_config(caller, "read only key: " + fst);
+                return refuse_config(request, caller, "read only key: " + fst);
             }
             if (!is_allowed_key(fst)) {
-                return refuse_config(caller, "unknown key: " + fst);
+                return refuse_config(request, caller, "unknown key: " + fst);
             }
             if (const Expected<void> valid = validate_value(fst, snd); !valid.has_value()) {
-                return refuse_config(caller, "invalid value for " + fst + ": " +
-                                                 std::string(tinyrpc::to_string(valid.error())));
+                return refuse_config(request, caller,
+                                     "invalid value for " + fst + ": " +
+                                         std::string(tinyrpc::to_string(valid.error())));
             }
             staged[fst] = normalize_value(snd);
         }
@@ -1366,13 +1798,9 @@ private:
                 const governance::RuntimeConfigBinder::Rejection& rejection =
                     bound.rejections.front();
                 if (refusal_sink) {
-                    audit::Record record;
-                    record.service = "admin";
-                    record.method = "POST /admin/config";
-                    record.caller = audit_caller(caller);
-                    record.scope = "admin.config";
-                    record.detail =
-                        "refused=" + rejection.key + ": " + rejection.reason + audit_role(caller);
+                    audit::Record record =
+                        audit_record(request, caller, "POST /admin/config", "admin.config");
+                    record.detail = "refused=" + rejection.key + ": " + rejection.reason;
                     record.outcome = ErrorCode::INVALID_ARGUMENT;
                     refusal_sink(record);
                 }
@@ -1432,13 +1860,14 @@ private:
             callback(version, snapshot);
         }
         if (sink) {
-            audit::Record record;
-            record.service = "admin";
-            record.method = "POST /admin/config";
-            record.caller = audit_caller(caller);
-            record.scope = "admin.config";
-            record.detail = "before=" + render_object(before_values) +
-                            " after=" + render_object(staged) + audit_role(caller);
+            audit::Record record =
+                audit_record(request, caller, "POST /admin/config", "admin.config");
+            record.detail =
+                "before=" + render_object(before_values) + " after=" + render_object(staged);
+            // The version this record describes is the one the request produced, not whatever is
+            // in force by the time the line is written: two config posts racing would otherwise
+            // both be filed under the later version.
+            record.config_version = std::to_string(version);
             record.outcome = ErrorCode::OK;
             sink(record);
         }
@@ -1464,6 +1893,19 @@ private:
     // replace it at any time.
     std::function<bool()> readiness_;
     std::function<void(metrics::Registry&)> refresher_;
+    // Failed credential attempts and the throttle they are charged against. Mutable state read
+    // and written on whichever connection thread answered the request, which is why it carries
+    // its own lock rather than reading options_ or the identity table.
+    internal::AuthThrottle auth_throttle_;
+    std::atomic<std::uint64_t> auth_failures_{0};
+    std::atomic<std::uint64_t> auth_throttled_{0};
+    // Credentials that matched but were outside their window. Kept apart from the two above
+    // because a wrong secret and a right secret presented at the wrong time are different
+    // incidents: the first is an attack or a stale client, the second is always a rotation.
+    std::atomic<std::uint64_t> auth_expired_{0};
+    // Mutations that looked like a page rather than a client. Not folded into the counters above:
+    // those count credentials and their timing, this counts the shape of the request.
+    std::atomic<std::uint64_t> csrf_rejected_{0};
 
     mutable std::mutex mutex_;
     std::map<std::string, std::string> config_;

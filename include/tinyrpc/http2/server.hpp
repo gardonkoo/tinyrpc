@@ -489,10 +489,20 @@ private:
         std::vector<std::uint64_t> dead;
         std::vector<std::uint64_t> to_probe;
         std::vector<std::uint64_t> expired;
+        std::vector<std::uint64_t> unflushed;
         std::vector<std::pair<std::uint64_t, std::uint32_t>> overdue;
         for (const auto& entry : connections_) {
             const H2Connection& connection = *entry.second;
             if (connection.closed()) {
+                continue;
+            }
+            // A failed connection is waiting for its GOAWAY to be taken, and nothing else it can
+            // be asked applies: it has no streams to answer, and probing or sweeping it by idleness
+            // would be a slower way of saying the same thing. The grace is the whole question.
+            if (connection.closing_after_flush()) {
+                if (now >= connection.closing_deadline_ms()) {
+                    unflushed.push_back(entry.first);
+                }
                 continue;
             }
             if (connection.has_deadlines()) {
@@ -532,6 +542,14 @@ private:
         }
         for (const std::uint64_t id : expired) {
             on_idle_timeout(id);
+        }
+        // Last, because these are already over: a peer that would not read its ending has been
+        // given the grace, and the descriptor is worth more to the process than the frame is to
+        // that peer.
+        for (const std::uint64_t id : unflushed) {
+            TINYRPC_LOG_WARN("http2 connection id=%llu closed: the ending was never accepted",
+                             static_cast<unsigned long long>(id));
+            drop_connection(id);
         }
     }
 
@@ -837,6 +855,13 @@ private:
             if (transport_ == nullptr) {
                 return false;
             }
+            // A connection that has failed is finishing its ending, not serving: its frames are
+            // refused by the GOAWAY it owes the peer and its streams are gone, so reading on would
+            // only delay the close and refresh a clock the sweep uses to reclaim it. The read
+            // interest goes with the frames: nobody is going to look at what the peer still sends.
+            if (closing_after_flush_) {
+                return reactor_modify_write_only();
+            }
             // A peer that owes this endpoint nothing is where one transfer ends and the next
             // begins, so the read budget starts a fresh window there and nowhere else. The idle
             // sweep cannot cover the rest -- every frame a peer dribbles refreshes
@@ -904,6 +929,13 @@ private:
             }
             if (out_offset_ < outgoing_.size()) {
                 return true;
+            }
+            // The ending has been handed to the kernel, which is all a failed connection was
+            // waiting for. `send` returning the bytes is not the peer reading them, but the
+            // descriptor going now cannot lose them: what is left is TCP's job.
+            if (closing_after_flush_) {
+                close();
+                return false;
             }
             reactor_modify_read();
             return true;
@@ -1018,14 +1050,53 @@ private:
             }
         }
 
+        // Write interest alone, for a connection whose reading is over. Keeping the read side
+        // armed is right while the peer still owes frames (a TLS handshake, a window update that
+        // unblocks the write), but a failed connection expects nothing more from it: a readable
+        // socket that nobody reads wakes the reactor on every turn, which would turn the grace
+        // below into a spin. Returns false when the registration could not be changed; the caller
+        // then drops the connection, because a connection no reactor watches cannot finish.
+        bool reactor_modify_write_only() {
+            if (!server_.driver_holder_.get().modify(fd(), EventMask::WRITABLE).has_value()) {
+                close();
+                return false;
+            }
+            return true;
+        }
+
         // GOAWAY then close: the peer learns why instead of seeing a bare EOF.
+        //
+        // The close waits for the frame to leave. A connection that has failed writes its ending
+        // into a socket whose buffer may already be full -- during a frame-budget burst the
+        // acknowledgements queued ahead of the GOAWAY are what filled it -- so `flush` can come
+        // back with bytes still queued, and closing then is how the peer gets a bare EOF and no
+        // reason. Staying registered on the write side costs one descriptor until the backlog
+        // drains or the grace below expires, and it is the difference between a peer that reads
+        // "enhance your calm" and one that cannot tell a refusal from a network fault.
         bool fail_connection(::tinyrpc::http2::internal::FrameError error, std::string_view debug) {
             server_.errors_.fetch_add(1, std::memory_order_relaxed);
             outgoing_ += ::tinyrpc::http2::internal::make_goaway(last_peer_stream_, error, debug);
-            (void)flush();
+            if (!flush()) {
+                close();
+                return false;
+            }
+            if (out_offset_ < outgoing_.size()) {
+                closing_after_flush_ = true;
+                closing_deadline_ms_ = steady_now_ms() + HTTP2_GOAWAY_FLUSH_GRACE_MS;
+                TINYRPC_LOG_DEBUG("http2 connection id=%llu closing after the GOAWAY is written",
+                                  static_cast<unsigned long long>(id_));
+                return reactor_modify_write_only();
+            }
             close();
             return false;
         }
+
+        // True from a failed connection's last frame until its socket goes: the connection is
+        // still registered, but it serves nothing and reads nothing more.
+        bool closing_after_flush() const noexcept { return closing_after_flush_; }
+
+        // When the grace for that drain runs out, so the sweep can reclaim a peer that never reads.
+        std::uint64_t closing_deadline_ms() const noexcept { return closing_deadline_ms_; }
 
         // The one place a stream leaves the map, so the server's open-stream count -- what
         // drain() waits on -- cannot drift from it however the stream ended.
@@ -2022,6 +2093,10 @@ private:
         std::size_t continuations_ = 0;
         std::uint32_t last_peer_stream_ = 0;
         std::uint64_t last_activity_ms_ = 0;
+        // Set once the connection has failed and its ending is still queued, so the write side owns
+        // the close from then on and `closing_deadline_ms_` bounds how long it may own it.
+        bool closing_after_flush_ = false;
+        std::uint64_t closing_deadline_ms_ = 0;
         std::int64_t connection_window_ = ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;
         std::int64_t connection_recv_window_ =
             ::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE;

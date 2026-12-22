@@ -99,6 +99,10 @@ add_executable(tinyrpc_tests
     server_limits_wiring_test.cpp
     admin_server_lifecycle_test.cpp
     admin_identity_test.cpp
+    admin_auth_throttle_test.cpp
+    admin_audit_record_test.cpp
+    admin_token_lifecycle_test.cpp
+    admin_csrf_test.cpp
     http2_frame_test.cpp
     http2_grpc_test.cpp
     http2_hpack_test.cpp
@@ -117,6 +121,7 @@ add_executable(tinyrpc_tests
     reflection_test.cpp
     authorization_test.cpp
     audit_log_test.cpp
+    audit_file_sink_test.cpp
     audit_admin_test.cpp
     edge_policy_test.cpp
     peer_limiter_test.cpp
