@@ -723,6 +723,7 @@ private:
                     return false;
                 }
 
+                stamp_peer(pending_request_);
                 if (!serve(pending_request_)) {
                     return false;
                 }
@@ -734,6 +735,19 @@ private:
             pipelined_answered_ = 0;
             server_.arm_idle_timer(id_);
             return true;
+        }
+
+        // Hands the handler the peer it cannot ask the socket for. Asked of the kernel once per
+        // connection and remembered: a connection has one peer for its whole life, and asking
+        // per request would put a getpeername on the keep-alive path for every request a busy
+        // client sends. An answer the kernel refuses is left empty rather than guessed at, which
+        // is the same "not known" an empty request field already means.
+        void stamp_peer(HttpRequest& request) {
+            if (!peer_known_) {
+                peer_ = tinyrpc::peer_text(fd());
+                peer_known_ = true;
+            }
+            request.peer = peer_;
         }
 
         // Answers one parsed request and reports whether the connection stays open. The
@@ -1068,6 +1082,10 @@ private:
         bool wants_keep_alive_ = false;
         bool closed_ = false;
         bool pending_response_ = false;
+        // The peer as text, and whether the kernel has already been asked. Both live here so
+        // every request on this connection carries the same answer.
+        std::string peer_;
+        bool peer_known_ = false;
         // Whether this connection holds an answer counted in the server's in-flight total.
         bool response_counted_ = false;
     };

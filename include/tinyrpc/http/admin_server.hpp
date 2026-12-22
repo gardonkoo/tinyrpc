@@ -27,6 +27,7 @@
 #include "tinyrpc/governance/runtime_config_binder.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_server.hpp"
+#include "tinyrpc/http/internal/auth_throttle.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
@@ -513,6 +514,19 @@ public:
         return identities_ == nullptr ? std::vector<AdminIdentity>() : *identities_;
     }
 
+    // Credential attempts that failed, and of those, the ones answered `429` instead of `401`.
+    // Two numbers because they answer different questions: a steady failure count is a client
+    // holding the wrong secret, a refusal count that climbs is somebody working through a list.
+    // Neither is reset by a rotation -- a plane that forgets an attempt when the table changes
+    // would forget exactly the attempts that matter.
+    std::uint64_t auth_failure_count() const noexcept {
+        return auth_failures_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t auth_throttled_count() const noexcept {
+        return auth_throttled_.load(std::memory_order_relaxed);
+    }
+
     // Replaces the whole table, which is the supported way to rotate a token: call this with the
     // new secret added to the identity, move the clients over, then call it again without the
     // old one. No restart, and no window in which a client that is mid-deploy cannot authenticate.
@@ -617,6 +631,42 @@ private:
         return difference == 0;
     }
 
+    // The clock the buckets are charged against. Monotonic, because a wall clock that steps
+    // backwards would hand a caller a full bucket every time the host resynchronised.
+    static std::uint64_t steady_now_ms() noexcept {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+    }
+
+    // Answered instead of 401 once the attempt budget is spent. A distinct status because the
+    // client's next move differs: a 401 means the secret is wrong, this means stop and wait.
+    static HttpResponse too_many_requests_response() {
+        HttpResponse response;
+        response.status = codes::TOO_MANY_REQUESTS;
+        response.content_type = "application/json";
+        response.headers.emplace_back("Retry-After",
+                                      std::to_string(ADMIN_AUTH_RETRY_AFTER_SECONDS));
+        response.body = "{\"error\":\"too_many_requests\"}";
+        return response;
+    }
+
+    // One failed attempt: counted, charged, and answered 401 or 429. Charging happens after the
+    // comparison and not before, which is what keeps a correct credential untouched no matter
+    // how much guessing the plane has seen -- and what makes it safe to charge a whole source
+    // address, since a caller sharing that address with a guesser is never refused for saying
+    // the right thing.
+    HttpResponse refuse_credential(const HttpRequest& request) {
+        auth_failures_.fetch_add(1, std::memory_order_relaxed);
+        if (!auth_throttle_.charge(request.peer, steady_now_ms())) {
+            auth_throttled_.fetch_add(1, std::memory_order_relaxed);
+            TINYRPC_LOG_WARN("admin plane answered 429: too many failed attempts from %s",
+                             request.peer.empty() ? "an unnamed source" : request.peer.c_str());
+            return too_many_requests_response();
+        }
+        return unauthorized_response();
+    }
+
     static HttpResponse unauthorized_response() {
         HttpResponse response;
         response.status = codes::UNAUTHORIZED;
@@ -647,7 +697,7 @@ private:
     // The two probes answer a constant and are usually called by a supervisor that has no
     // credentials, so they are checked against nothing unless `protect_health` asks otherwise.
     std::optional<HttpResponse> authorize(const HttpRequest& request, AdminRole required,
-                                          Caller& caller) const {
+                                          Caller& caller) {
         const bool public_probe =
             (request.path == "/health" || request.path == "/ready") && !options_.protect_health;
         // A copy of the pointer, not of the table: a rotation swaps the pointer under the lock
@@ -667,13 +717,13 @@ private:
         }
         const std::string* header = request.header("authorization");
         if (header == nullptr) {
-            return unauthorized_response();
+            return refuse_credential(request);
         }
         constexpr std::string_view scheme = "Bearer ";
         const std::string_view value = *header;
         if (value.size() <= scheme.size() ||
             !HttpRequest::equals_ignore_case(value.substr(0, scheme.size()), scheme)) {
-            return unauthorized_response();
+            return refuse_credential(request);
         }
         const std::string_view presented = value.substr(scheme.size());
         // Every token of every identity is compared, and a match does not end the scan: the
@@ -689,7 +739,7 @@ private:
             }
         }
         if (matched == nullptr) {
-            return unauthorized_response();
+            return refuse_credential(request);
         }
         caller.name = matched->name;
         caller.role = matched->role;
@@ -1464,6 +1514,12 @@ private:
     // replace it at any time.
     std::function<bool()> readiness_;
     std::function<void(metrics::Registry&)> refresher_;
+    // Failed credential attempts and the throttle they are charged against. Mutable state read
+    // and written on whichever connection thread answered the request, which is why it carries
+    // its own lock rather than reading options_ or the identity table.
+    internal::AuthThrottle auth_throttle_;
+    std::atomic<std::uint64_t> auth_failures_{0};
+    std::atomic<std::uint64_t> auth_throttled_{0};
 
     mutable std::mutex mutex_;
     std::map<std::string, std::string> config_;

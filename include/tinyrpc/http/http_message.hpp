@@ -114,6 +114,12 @@ struct HttpRequest {
     HttpTrailerList trailers;
     // Bytes consumed by this request, including the blank line and body.
     std::size_t encoded_size = 0;
+    // The address of the peer that sent this request, as the kernel reports it and without a
+    // port. The server fills it in before the handler runs; empty means "not known" -- a
+    // request a caller built itself, or a socket the kernel would not name -- and never "no
+    // peer", so a handler that needs to tell callers apart must treat empty as one shared
+    // bucket rather than as its own.
+    std::string peer;
 
     const std::string* header(std::string_view name) const {
         for (const auto& [fst, snd] : headers) {

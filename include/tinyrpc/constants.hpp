@@ -614,6 +614,24 @@ inline constexpr std::size_t ADMIN_MAX_IDENTITY_NAME_LENGTH = 64;
 // pasted blob cannot become the identity table's memory budget.
 inline constexpr std::size_t ADMIN_MAX_TOKEN_LENGTH = 512;
 
+// What a wrong credential costs the caller. Two dimensions, because the two attacks differ:
+// one caller working through a word list is bounded per source address (half a token per second,
+// five in hand), while a spray that moves between sources is bounded only by the plane-wide
+// bucket. There is no per-secret dimension on purpose: a bucket per presented secret would mint a
+// fresh one for every new guess, so guessing more would buy more budget. Both are small on
+// purpose: this sheds a caller working through a word list, it is not a quota for an operator who
+// mistyped.
+inline constexpr double ADMIN_AUTH_SOURCE_FAILURE_RATE_PER_SECOND = 0.5;
+inline constexpr double ADMIN_AUTH_SOURCE_FAILURE_BURST = 5.0;
+inline constexpr double ADMIN_AUTH_GLOBAL_FAILURE_RATE_PER_SECOND = 5.0;
+inline constexpr double ADMIN_AUTH_GLOBAL_FAILURE_BURST = 20.0;
+// Source buckets kept at once. Oldest goes first, so a sprayer cycling addresses still cannot make
+// the map grow: the plane-wide bucket is what stops the spray, this is only the memory ceiling.
+inline constexpr std::size_t ADMIN_AUTH_MAX_SOURCES = 1024;
+// What a refused caller is told to wait. One second: the buckets refill in the same order, so a
+// longer hint would keep an honest client away for no reason.
+inline constexpr std::uint32_t ADMIN_AUTH_RETRY_AFTER_SECONDS = 1;
+
 // One bucket per aggregated address block. The map is bounded because its key is chosen
 // by the peer, and the rate is generous because this sheds a peer that has stopped
 // behaving rather than enforcing a per-call quota.
