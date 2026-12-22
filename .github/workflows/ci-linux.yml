@@ -77,6 +77,22 @@ jobs:
           mode: ${{ matrix.mode }}
           arch: ${{ matrix.arch }}
 
+      # The shipped examples are the only programs that read examples/server.ini, so its `[tls]`
+      # section is proven only by running them: every unit test can pass while the section goes
+      # stale. One leg carries the run rather than all twelve -- the samples are the same code on
+      # every leg, and the packaging job already pins both providers' handshakes -- and the
+      # configure only adds the samples, so the tree this leg just built is reused instead of a
+      # second one being fetched and compiled.
+      - name: Run the shipped [tls] examples
+        if: matrix.toolchain == 'gcc' && matrix.mode == 'release' && matrix.arch == 'x86-64'
+        shell: bash
+        run: |
+          cmake -S . -B "${BUILD_DIR}" -DTINYRPC_BUILD_EXAMPLES=ON
+          cmake --build "${BUILD_DIR}" --target tinyrpc_example_tls_server tinyrpc_example_tls_client -j "$(nproc)"
+          bash scripts/tls_example_smoke.sh --build-dir "${BUILD_DIR}"
+        env:
+          BUILD_DIR: build/${{ matrix.toolchain }}/${{ matrix.mode }}
+
   macos:
     name: macos / clang
     if: inputs.code
