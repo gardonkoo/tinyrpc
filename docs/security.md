@@ -268,7 +268,10 @@ tree and what it does not cover — so neither half is mistaken for the other:
    no TLS context speaks plaintext; nothing ties the certificate subject to the
    credential a call carries, so an authenticated transport and an authenticated
    call are two independent facts; and there is no rotation or reload of trust
-   material while the process runs.
+   material while the process runs. The refusals above are executed rather than described:
+   `examples/tls_server.cpp` and `examples/tls_client.cpp` start from the shipped ini files,
+   and `scripts/tls_example_smoke.sh` asserts that each refusal names the file it read and
+   leaves the port unbound.
 2. **The admin endpoint authenticates a named identity; it never expires one.** A
    credential is an identity table: each entry carries a name, a role and a list of
    tokens, and the plain `auth_token` shortcut becomes one identity named `default`

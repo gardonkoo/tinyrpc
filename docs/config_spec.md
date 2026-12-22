@@ -159,6 +159,13 @@ Sample file: `examples/server.ini`. Parsed by `tinyrpc::tls::parse_tls_settings`
 programmatic interface takes. The section is optional — a document without it
 is a plain TCP listener with the defaults below.
 
+The programs that read this section are `examples/tls_server.cpp` and
+`examples/tls_client.cpp` (built with `-DTINYRPC_BUILD_EXAMPLES=ON`): one serves a request from
+`examples/server.ini`, the other dials from `examples/client.ini`, and a section this build
+cannot honour stops the process before a listener exists, naming the file and the key it read.
+`scripts/tls_example_smoke.sh` runs that pair on both providers and asserts the refusals, which
+is what keeps this section from drifting away from the only readers it has.
+
 | Key | Type | Default | Range / notes | Component |
 | --- | --- | --- | --- | --- |
 | `enabled` | bool | `false` | The switch. Off means the listener is plain TCP: nothing is advertised on the port and no material is read | `TlsSettings::enabled` |

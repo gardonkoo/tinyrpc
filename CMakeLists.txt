@@ -80,6 +80,7 @@ set(TINYRPC_TOOLCHAIN "${_tinyrpc_toolchain}" CACHE STRING
 option(TINYRPC_BUILD_TESTS "Build unit tests" OFF)
 option(TINYRPC_BUILD_BENCHMARK "Build performance benchmarks" OFF)
 option(TINYRPC_BUILD_FUZZ "Build the honggfuzz targets (either compiler)" OFF)
+option(TINYRPC_BUILD_EXAMPLES "Build the sample programs under examples/" OFF)
 option(TINYRPC_BUILD_IDLC "Build the IDL compiler" ON)
 option(TINYRPC_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(TINYRPC_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
@@ -600,10 +601,18 @@ if(TINYRPC_BUILD_FUZZ)
     add_subdirectory(fuzz)
 endif()
 
-#examples / holds sample configuration files, not programs : they are read by
-#examples_config_test and quoted in README.There is deliberately no
-#TINYRPC_BUILD_EXAMPLES switch until there is something to build, because a
-#switch whose guard can never be satisfied is a promise the build does not keep.
+if(TINYRPC_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+endif()
+
+#examples / holds the sample configuration files and the two programs that read them.
+#The switch is OFF by default: the samples are documentation that compiles, a consumer of
+#the installed package has no use for them, and building them by default would make every
+#`cmake -S .` pay for a demonstration .They need TLS: the samples assemble a `[tls]` section,
+#and `examples/CMakeLists.txt` refuses the combination `TINYRPC_BUILD_EXAMPLES=ON` with
+#`TINYRPC_ENABLE_TLS=OFF` at configure time .examples_config_test still pins the shipped
+#files against docs/config_spec.md, so the samples stay loadable even when nothing builds
+#them.
 
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -
 #Install

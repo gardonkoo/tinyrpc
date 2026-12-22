@@ -19,6 +19,14 @@ numbers themselves are written down once, in
   decision instead of in whatever environment the launcher happened to set.
 
 ### Added
+- `examples/` became executable: `TINYRPC_BUILD_EXAMPLES` (off by default) builds
+  `tinyrpc_example_tls_server` and `tinyrpc_example_tls_client`, which read `examples/server.ini`
+  and `examples/client.ini` and serve one request or ask for one. The `[tls]` section those
+  files have carried since #146 now has a reader; a section the build cannot honour stops the
+  start before a listener exists, naming the file and the key; and
+  `scripts/tls_example_smoke.sh` runs the pair on both providers plus the three refusals and
+  the unbound port, on one CI leg that reuses the tree it just built. The switch refuses to be
+  on with `TINYRPC_ENABLE_TLS=OFF`, because `make_assembly` needs the `tinyrpc_tls` archive.
 - A verifying TLS client now refuses to be built with no name to check (#150):
   `verify_peer = true` with an empty `server_name` is `CONFIG_KEY_NOT_FOUND` at startup (and
   `INVALID_ARGUMENT` for a context built directly), because checking the chain without
