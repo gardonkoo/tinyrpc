@@ -11,6 +11,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/http/body.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
 namespace tinyrpc::http {
@@ -69,45 +70,7 @@ inline constexpr HttpMethod HttpMethod::CONNECT{"CONNECT"};
 // The bounds a peer is allowed to push against. The defaults are the compile time
 // constants, so an existing caller keeps today's behaviour; a deployment that wants a
 // different trade-off between memory and message size passes its own set.
-// A field name is a token: letters, digits and the handful of punctuation marks the
-// grammar reserves. Anything else -- a space, a separator, an obs-text byte -- is how a
-// header line tries to be two headers to one parser and one to another.
-inline bool is_http_token_char(char character) {
-    const auto byte = static_cast<unsigned char>(character);
-    if (byte >= 0x80) {
-        return false;
-    }
-    constexpr std::string_view TOKEN_SPECIALS = "!#$%&'*+-.^_`|~";
-    return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') ||
-           (byte >= 'A' && byte <= 'Z') || TOKEN_SPECIALS.find(character) != std::string_view::npos;
-}
 
-inline bool is_http_token(std::string_view text) {
-    if (text.empty()) {
-        return false;
-    }
-    for (const char character : text) {
-        if (!is_http_token_char(character)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// A field value carries visible bytes, space, horizontal tab and obs-text. A control
-// byte other than tab is not a value: it is either a truncation or an injection.
-inline bool is_http_field_value(std::string_view text) {
-    for (const char character : text) {
-        const auto byte = static_cast<unsigned char>(character);
-        if (byte == '\t') {
-            continue;
-        }
-        if (byte < 0x20 || byte == 0x7f) {
-            return false;
-        }
-    }
-    return true;
-}
 
 // The four shapes a request target takes, as RFC 9112 section 3.2 names them. The
 // `_FORM` suffix keeps these enumerators away from the `ABSOLUTE` macro that

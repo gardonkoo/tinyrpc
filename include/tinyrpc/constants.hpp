@@ -422,6 +422,16 @@ inline constexpr std::size_t HTTP_MAX_PIPELINED_REQUESTS = 32;
 // How many redirects one client request follows before giving up. The bound is a
 // budget, not a clock: a peer that keeps pointing elsewhere gets an error, not a loop.
 inline constexpr std::size_t HTTP_MAX_REDIRECTS = 5;
+// The largest slice one body chunk carries. It bounds both the write a chunk adds and the
+// tail a peer keeps parsed-but-undelivered, so a streaming response reaches the peer in
+// pieces instead of one buffer the size of the whole payload.
+inline constexpr std::size_t HTTP_MAX_BODY_CHUNK_SIZE = 16U * 1024U;
+// Room for the chunk extensions (`;name=value`) a sender may attach to a size line.
+inline constexpr std::size_t HTTP_MAX_CHUNK_EXTENSION_BYTES = 256;
+// The trailer section a chunked body may carry, counted both in bytes and in fields so a
+// peer cannot buy unbounded work with one long line or with a million short ones.
+inline constexpr std::size_t HTTP_MAX_TRAILER_BYTES = 4U * 1024U;
+inline constexpr std::size_t HTTP_MAX_TRAILER_COUNT = 32;
 
 // ---------------------------------------------------------------------------
 // HTTP/2 and gRPC interop limits
