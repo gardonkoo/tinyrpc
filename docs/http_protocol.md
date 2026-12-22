@@ -350,10 +350,13 @@ rewrite; a server must not automatically turn non-redirect statuses into redirec
   not attempt HTTP/1 parsing of an HTTP/2 frame stream or vice versa. The ALPN half is
   decided by each endpoint before it writes a frame of its own: `http2::Client` finishes the
   handshake, then refuses a negotiated protocol other than `h2` with `TLS_ALPN_MISMATCH`
-  instead of sending the preface, and `Http2Server::adopt` refuses the same before it creates
-  a connection, so not even our SETTINGS goes out to a peer that would never parse it. An
-  empty ALPN is admitted -- h2c negotiates nothing, and a TLS peer that names nothing is
-  still read as HTTP/2 on prior knowledge -- and each refusal is counted once as
+  instead of sending the preface, and `Http2Server` refuses the same before it creates a
+  connection -- in `adopt` for a transport another listener handed over, and in its own
+  accept loop once the record layer's handshake settles -- so not even our SETTINGS goes out
+  to a peer that would never parse it. Empty ALPN is answered by where the handshake
+  happened: on a plaintext listener it is h2c prior knowledge and stays admitted, while an
+  `https` handshake that settled on nothing is a peer that declined (`h2` is the ALPN of
+  `https` per RFC 9113 section 3.2) and is refused. Each refusal is counted once as
   `tinyrpc_tls_alpn_rejections_total{side,protocol}` and logged with the protocol it saw.
 
 ### 3.2 Pseudo-headers, methods and headers

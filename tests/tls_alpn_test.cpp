@@ -117,4 +117,26 @@ TEST(TlsAlpnTest, TheHttp2ClientRefusesAnAlpnThatIsNotH2) {
     }
 }
 
+TEST(TlsAlpnTest, TheHttp2ClientRefusesAHttpsServerThatSettledOnNoProtocol) {
+    // The shape an `http/1.1`-only server produces for a client that offers `h2`: the handshake
+    // completes and the negotiation is empty. Treating that as "h2c, prior knowledge" would send
+    // our preface to a peer that will read it as a request line.
+    SilentListener listener;
+    ASSERT_NE(listener.port(), 0);
+
+    auto context = std::make_shared<FakeContext>();
+    tinyrpc::http2::ClientOptions options;
+    options.connect_timeout_ms = 1000;
+    options.request_timeout_ms = 1000;
+    tinyrpc::http2::Client client(options);
+    client.use_tls(context);
+
+    const Expected<void> connected = client.connect("127.0.0.1", listener.port());
+    ASSERT_FALSE(connected.has_value());
+    EXPECT_EQ(connected.error(), ErrorCode::TLS_ALPN_MISMATCH);
+    for (const std::string& written : context->counters().writes) {
+        EXPECT_TRUE(written.empty()) << "not one application byte leaves a refused handshake";
+    }
+}
+
 }  // namespace

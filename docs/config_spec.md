@@ -205,9 +205,11 @@ Notes:
   `TLS_ALPN_MISMATCH`, it happens before the first frame, and a server-side one
   means the connection is never created. Each refusal is counted in
   `tinyrpc_tls_alpn_rejections_total{side,protocol}`. A handshake that
-  negotiated nothing is still admitted, which is what keeps h2c and a peer that
-  names no ALPN working; requiring `h2` on a TLS listener is a stricter policy
-  this release does not make.
+  negotiated nothing is a refusal on a listener that terminates TLS -- RFC 9113
+  section 3.2 makes `h2` the ALPN of `https`, so an `https` peer that settled on
+  nothing declined -- and it stays admitted on a plaintext listener, where the
+  empty string means h2c prior knowledge. That is the whole rule; requiring the
+  peer to offer `h2` when this process offers something else is not made here.
 - The section is the only source of these settings. There is no environment
   variable and no `POST /admin/config` key for them: what a process trusts is a
   deployment decision, and it belongs in the same file as the rest of them.

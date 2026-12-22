@@ -288,6 +288,10 @@ public:
         if (!wired) {
             return wired.error();
         }
+        // Whether this listener terminates TLS, asked once: `adopt` needs it to tell "the peer
+        // negotiated nothing because there was nothing to negotiate" (h2c) from "the peer is an
+        // https client that settled on no protocol at all", and those two must not share a verdict.
+        tls_listener_ = options_.tls.enabled() || options_.transport_factory != nullptr;
         // A compression pair that cannot be honoured is refused here, before the socket opens,
         // for the same reason the TLS wiring is: discovered at start, it is a configuration
         // error with a message; discovered on the first call, it is a protocol failure that
@@ -335,18 +339,26 @@ public:
     //
     // A transport whose ALPN settled on something other than `h2` is refused before a connection
     // exists, so not even our SETTINGS goes out to a peer that would never parse it.
+    //
+    // A TLS listener settles on *nothing* when the peer offers no protocol this endpoint speaks --
+    // an `http/1.1`-only client lands exactly here, with an empty negotiation rather than a
+    // mismatch -- and RFC 9113 section 3.2 puts `h2` in ALPN for `https`, so an empty negotiation
+    // from a TLS peer is a refusal too. On a plaintext listener the same empty string means "h2c,
+    // prior knowledge", which is why this verdict belongs to the listener and not to the value.
     bool adopt(std::unique_ptr<Transport>& transport, std::string_view preloaded,
                governance::EdgeConnection edge = {}) {
         if (transport == nullptr) {
             return false;
         }
-        if (!::tinyrpc::tls::alpn_permits_h2(transport->negotiated_protocol())) {
-            ::tinyrpc::tls::note_alpn_rejection(metrics_.load(std::memory_order_acquire),
-                                                ::tinyrpc::tls::AlpnRole::Server,
-                                                transport->negotiated_protocol());
+        const std::string_view negotiated = transport->negotiated_protocol();
+        // `prepare` first: the verdict below needs to know whether this listener terminates TLS,
+        // and that is what `prepare` resolves.
+        if (!prepare().has_value()) {
             return false;
         }
-        if (!prepare().has_value()) {
+        if (!alpn_admits(negotiated)) {
+            ::tinyrpc::tls::note_alpn_rejection(metrics_.load(std::memory_order_acquire),
+                                                ::tinyrpc::tls::AlpnRole::Server, negotiated);
             return false;
         }
         if (connections_.size() >= SERVER_MAX_CONNECTION_COUNT) {
@@ -919,7 +931,7 @@ private:
                 close();
                 return;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
         }
@@ -943,7 +955,7 @@ private:
             if (!flush()) {
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
             return true;
@@ -1020,6 +1032,24 @@ private:
                 close();
                 return false;
             }
+            // The record layer settles ALPN as it finishes its handshake, which happens inside the
+            // read above -- so this is the first moment the question can be answered, and the last
+            // one before a frame is parsed. A peer that negotiated something this endpoint does not
+            // speak, or over TLS nothing at all, is dropped here with our SETTINGS still queued:
+            // nothing this endpoint sends could be read by it, and a listener that answered anyway
+            // would be speaking h2 to a peer that never agreed to it. `plaintext_ready` is the
+            // gate: until the handshake is done the answer is not yet "nothing", it is "not yet".
+            if (!alpn_checked_ && transport_->plaintext_ready()) {
+                alpn_checked_ = true;
+                const std::string_view negotiated = transport_->negotiated_protocol();
+                if (!server_.alpn_admits(negotiated)) {
+                    ::tinyrpc::tls::note_alpn_rejection(
+                        server_.metrics_.load(std::memory_order_acquire),
+                        ::tinyrpc::tls::AlpnRole::Server, negotiated);
+                    close();
+                    return false;
+                }
+            }
             if (received_total != 0) {
                 const std::uint64_t now = governance::edge_now_ms();
                 if (fresh_transfer) {
@@ -1043,7 +1073,7 @@ private:
                 close();
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
             return true;
@@ -1054,7 +1084,7 @@ private:
                 close();
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 return true;
             }
             // The ending has been handed to the kernel, which is all a failed connection was
@@ -1088,7 +1118,7 @@ private:
                 close();
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
             return true;
@@ -1101,7 +1131,7 @@ private:
                 close();
                 return false;
             }
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
             return true;
@@ -1118,7 +1148,7 @@ private:
                 last_stream_id, ::tinyrpc::http2::internal::FrameError::NoError,
                 "server shutting down");
             (void)flush();
-            if (out_offset_ < outgoing_.size()) {
+            if (wants_writable()) {
                 reactor_modify_write();
             }
         }
@@ -1127,6 +1157,15 @@ private:
         bool flush() {
             if (transport_ == nullptr) {
                 return false;
+            }
+            // Nothing this endpoint says may precede the record layer knowing what was negotiated.
+            // A TLS handshake finishes on the peer's bytes -- those arrive as reads, and the read
+            // batch flushes what they unblock -- so a queued SETTINGS waits for that batch. Writing
+            // earlier would let the first write *drive* the handshake to completion and then hand
+            // our SETTINGS to a peer whose ALPN was never looked at, which is the one ordering the
+            // check in `handle_read` exists to prevent.
+            if (!transport_->plaintext_ready()) {
+                return true;
             }
             while (out_offset_ < outgoing_.size()) {
                 const IoResult sent = server_.driver_holder_.get().write(
@@ -1154,6 +1193,14 @@ private:
                 out_offset_ = 0;
             }
             return true;
+        }
+
+        // Whether a leftover backlog is worth asking the reactor to watch for writability: a
+        // record layer still shaking hands can take nothing, and watching the socket for it would
+        // put the handshake behind an event only the peer's bytes can bring.
+        bool wants_writable() const noexcept {
+            return transport_ != nullptr && transport_->plaintext_ready() &&
+                   out_offset_ < outgoing_.size();
         }
 
         // Waiting on writability alone stops the read side, and a record layer's handshake needs
@@ -2365,6 +2412,9 @@ private:
         bool header_block_self_dependency_ = false;
         bool header_block_open_ = false;
         bool preface_done_ = false;
+        // The ALPN verdict has been asked and answered, so a second read does not ask again: the
+        // negotiation cannot change, and a peer that passed keeps passing.
+        bool alpn_checked_ = false;
         bool closed_ = false;
         // The keepalive probe this endpoint is waiting on, if any: set when the PING goes out,
         // cleared when the matching acknowledgement arrives. A connection has at most one in
@@ -2386,6 +2436,16 @@ private:
         std::uint32_t continuations_in_window_ = 0;
         std::uint32_t priority_in_window_ = 0;
     };
+
+    // The one ALPN verdict this listener applies, wherever a transport reaches it: its own accept
+    // loop, or `adopt` from a mux. A protocol this endpoint does not speak is a refusal, and so is
+    // an empty negotiation *over TLS* -- RFC 9113 section 3.2 makes `h2` the ALPN of `https`, so a
+    // handshake that settled on nothing is a peer that declined. Plaintext negotiates nothing by
+    // definition; there the same empty string means "h2c, prior knowledge" and must stay usable.
+    bool alpn_admits(std::string_view negotiated) const noexcept {
+        return ::tinyrpc::tls::alpn_permits_h2(negotiated) &&
+               !(negotiated.empty() && tls_listener_);
+    }
 
     bool accept_pending() {
         for (;;) {
@@ -2485,6 +2545,9 @@ private:
     // Built once in prepare() from `options_.transport_factory`, so the accept path copies a
     // reference instead of allocating a `std::function` per handshake.
     tls::Custom custom_layer_;
+    // Whether `prepare()` resolved a record layer for this listener: a peer that negotiated no
+    // ALPN is refused on one of these and admitted on a plaintext one (h2c).
+    bool tls_listener_ = false;
     std::atomic<metrics::Registry*> metrics_{nullptr};
     std::atomic<std::size_t> live_connections_{0};
     std::atomic<std::size_t> open_streams_{0};

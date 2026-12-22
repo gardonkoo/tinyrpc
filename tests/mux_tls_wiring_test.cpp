@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "reactor_loop.hpp"
+#include "scripted_transport.hpp"
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -168,6 +169,35 @@ TEST(MuxTlsWiringTest, RefusesTwoArmsThatBothCarryTls) {
 
     h1.stop();
     h2.stop();
+}
+
+TEST(MuxTlsWiringTest, AHttp2ArmOverTlsRefusesAPeerThatSettledOnNoProtocol) {
+    // What an `http/1.1`-only client produces at this arm: the handshake completes, ALPN settles on
+    // nothing, and the value handed to `adopt` is empty. On a plaintext arm the same empty string
+    // means h2c; here it means the peer declined, and SETTINGS must not go out.
+    const std::string_view provider = first_provider();
+    if (provider.empty()) {
+        GTEST_SKIP() << "this build carries no TLS provider";
+    }
+    tinyrpc::test::CertificateFiles files;
+    ASSERT_TRUE(files.ok());
+
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+
+    Http2Server::Options options;
+    options.tls = server_assembly(files, provider);
+    ASSERT_TRUE(options.tls.enabled()) << "the [tls] section did not resolve";
+    Http2Server server(reactor, options);
+    ASSERT_TRUE(server.prepare().has_value());
+
+    auto scripted = std::make_unique<tinyrpc::test::ScriptedTransport>();
+    std::unique_ptr<tinyrpc::Transport> transport = std::move(scripted);
+    EXPECT_FALSE(server.adopt(transport, {}));
+    EXPECT_EQ(server.connection_count(), 0U)
+        << "a peer that negotiated nothing is not a connection";
+    EXPECT_NE(transport, nullptr)
+        << "a refused transport stays with the caller, as the contract says";
 }
 
 TEST(MuxTlsWiringTest, RefusesTlsOnTheMuxAndOnAnArm) {

@@ -174,9 +174,12 @@ public:
         }
         // The handshake is the only point where both facts hold at once: the peer agreed on a
         // protocol, and not one application byte has left. A protocol this client does not
-        // speak is answered here, instead of by the peer's frame parser.
+        // speak is answered here, instead of by the peer's frame parser -- and over TLS, so is
+        // *no* protocol: RFC 9113 section 3.2 makes ALPN part of speaking h2 over `https`, so a
+        // handshake that settled on nothing is a server that declined, not an h2c endpoint.
+        // (A plaintext dial negotiates nothing by definition and must keep working.)
         protocol_ = std::string(transport_->negotiated_protocol());
-        if (!::tinyrpc::tls::alpn_permits_h2(protocol_)) {
+        if (!::tinyrpc::tls::alpn_permits_h2(protocol_) || (protocol_.empty() && tls_active())) {
             ::tinyrpc::tls::note_alpn_rejection(options_.metrics, ::tinyrpc::tls::AlpnRole::Client,
                                                 protocol_);
             close();
