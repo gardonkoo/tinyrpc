@@ -225,7 +225,7 @@ trailer-section = *( field-line CRLF )
 | Body/chunk/trailer exceeds limit | 413 / 431, close | `HTTP_BODY_TOO_LARGE`/`LIMIT_EXCEEDED` |
 | EOF/timeout before terminating chunk | close (400 only if no response started) | `HTTP_PARTIAL_RESPONSE`/`CONNECTION_TIMEOUT` |
 | Forbidden trailer field | 400, close | `HTTP_MALFORMED_RESPONSE` |
-| Response has neither `Content-Length` nor `Transfer-Encoding`, and is not bodyless | n/a (the server always frames) | `HTTP_MALFORMED_RESPONSE` until the close-delimited reader of #116 lands |
+| Response has neither `Content-Length` nor `Transfer-Encoding`, and is not bodyless | n/a (the server always frames) | Body read to the peer's close; the connection is not reused afterwards |
 
 ### 2.5 Interim responses and 100-continue
 
@@ -606,18 +606,18 @@ document; it is not a compatibility promise for future behavior.
 | Capability | Current state | Target contract |
 | --- | --- | --- |
 | HTTP method token vocabulary | Token struct: nine standard methods plus any valid extension token, spelling preserved; the server routes on the exact token | Done (parser and client #112, server #113) |
-| HTTP/1.x request chunked decoding | Rejected as malformed | Incremental chunked parser + limits/trailers (2.4) |
-| HTTP/1.x response chunked encoding | Not emitted; the serializer chooses the version and applies bodyless rules with `Content-Length` | Chunked streaming responses (2.4/2.9) |
-| Chunk extensions / trailers | Not parsed/preserved (client drops trailers) | Validated extensions ignored; trailers exposed separately (2.4.4) |
-| HTTP/1.x `100-continue` and other 1xx | Interim `1xx` refused with `HTTP_PROTOCOL_UNSUPPORTED` | Expect handling and interim-response skipping (#116, 2.5) |
-| HTTP/1.x `Upgrade`/`101` | Not implemented; client rejects 101 | Opt-in upgrade handoff with no byte loss (2.6) |
+| HTTP/1.x request chunked decoding | Decoded incrementally through `BodyReader` with extension, trailer and size limits | Done |
+| HTTP/1.x response chunked encoding | `route_stream()` answers with chunked framing, early head flush and trailers; the whole-response path still uses `Content-Length` | Done |
+| Chunk extensions / trailers | Extensions tolerated; the trailer section is validated and exposed on `HttpResponseMessage::trailers` | Done |
+| HTTP/1.x `100-continue` and other 1xx | Server answers `100` before reading the body and `417` for an unknown expectation; the client skips interim answers up to `HTTP_MAX_INTERIM_RESPONSES` | Done |
+| HTTP/1.x `Upgrade`/`101` | `Options::upgrade` receives the transport and the bytes read past the head, and `ProtocolMux` wires `h2c` to its HTTP/2 arm. The client still refuses `101` | Server side done; the client handshake stays with the streaming client |
 | Redirects | Followed: 301/302 POST->GET, 303->GET, 307/308 replayed, `HTTP_MAX_REDIRECTS` cap, cross-authority refused | Credential/downgrade policy once cross-authority following exists (2.8) |
 | HEAD/OPTIONS/TRACE/CONNECT | Client surface complete; the server answers `HEAD` from the `GET` route, sends `Allow` on 405 and `OPTIONS`, answers `OPTIONS *` from the whole table, and leaves `TRACE`/`CONNECT` unregistered | Disabled-by-default policy for `TRACE`/`CONNECT` (2.2) |
-| HTTP/1.x server input bounds | `max_pending_input_size` and `max_pipelined_requests` enforced, mapped to 431/503 (413 for a declared body, 400 for a malformed message) | Request-body streaming with pause-read backpressure (#116) |
+| HTTP/1.x server input bounds | `max_pending_input_size` and `max_pipelined_requests` enforced, mapped to 431/503 (413 for a declared body, 400 for a malformed message); a chunked body is decoded as it arrives, so the pending input never holds a whole upload | Done |
 | Handler failure on the server | Caught at the dispatch boundary: one 500, that connection closed, in-flight count balanced | -- |
 | Connection teardown | One path cancels the timer, unregisters the descriptor and retires the connection from the live set | -- |
 | Generic HTTP/2 application semantics | gRPC unary endpoint only | Full method/header/DATA/trailers/streams contract (3) |
-| HTTP/2 streaming/upgrade h2c | HTTP/2 framing/flow control present; HTTP/1.1 h2c Upgrade absent | ALPN/preface plus opt-in Upgrade rules (2.6/3.1) |
+| HTTP/2 streaming/upgrade h2c | HTTP/2 framing/flow control present; `Upgrade: h2c` on an HTTP/1 connection hands it to the HTTP/2 arm with the buffered bytes | Done |
 | gRPC streaming / HTTP/1 gRPC | Streaming rejected (`UNIMPLEMENTED`); HTTP/2 only | Streaming profile over HTTP/2, no HTTP/1 gRPC (3.5) |
 | Thrift adapter (TCP/HTTP/THeader) | Not implemented | Reserved profile contract (5 and wire_protocol.md §7) |
 | HTTP/session unified adapter + limits | Separate HTTP/1 and gRPC paths | Normalized model and common pipeline reuse (4) |

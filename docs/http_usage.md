@@ -368,16 +368,16 @@ client.set_header("Authorization", "Bearer token");  // overrides defaults
   `HttpResponseMessage` (`status`, `reason_phrase`, `headers`, `body`), with a
   case-insensitive `header(name)` accessor.
 - Framing: `Content-Length` and `Transfer-Encoding: chunked` are both decoded, chunk
-  extensions are tolerated and the trailer section is discarded. A `HEAD` answer, and a
-  `204`/`304` answer, carries no body by definition even when it advertises a
-  `Content-Length`.
-- A response with neither `Content-Length` nor `Transfer-Encoding` cannot be bounded, so
-  it is refused with `HTTP_MALFORMED_RESPONSE` rather than returned as an empty body;
-  reading it until the peer closes is the close-delimited policy kept for #116.
+  extensions are tolerated and the trailer section is handed back on
+  `HttpResponseMessage::trailers`. A `HEAD` answer, and a `204`/`304` answer, carries no
+  body by definition even when it advertises a `Content-Length`.
+- A response with neither `Content-Length` nor `Transfer-Encoding` is read until the peer
+  closes, which is what RFC 9112 says. The socket is gone by the end of that body, so the
+  answer is the last one that connection carries.
 - A transfer coding other than `chunked`/`identity` (for example `gzip, chunked`) is
   refused with `HTTP_PROTOCOL_UNSUPPORTED`: decoding it is the caller's job, not the
-  framing layer's. Interim `1xx` answers (100/102/103) are refused the same way until
-  the streaming seam of #116 can skip to the final response.
+  framing layer's. Interim `1xx` answers (100/102/103) are read and skipped up to
+  `HTTP_MAX_INTERIM_RESPONSES`, because the final answer is the only answer.
 
 ### Redirects
 
@@ -517,14 +517,14 @@ restart, and a reload that would produce them is rejected instead of half applie
 ### Not supported
 
 - HTTP/1.1 upgrades: a `101 Switching Protocols` answer is refused with
-  `HTTP_PROTOCOL_UNSUPPORTED`; the client has no handshake to continue with.
-- Interim responses: `100`, `102` and `103` are refused rather than skipped, because
-  skipping to the final answer needs the streaming seam of #116 (`Expect: 100-continue`
-  lands with it).
-- Close-delimited responses: a body with no `Content-Length` and no `Transfer-Encoding`
-  is refused, as above; reading until the peer closes is #116.
-- Chunked uploads and streamed bodies: the request body is complete before it is sent,
-  so a `Transfer-Encoding: chunked` request and an unknown-length upload are #116.
+  `HTTP_PROTOCOL_UNSUPPORTED`; the client has no handshake to continue with. The server
+  side of that handover exists (`HttpServer::Options::upgrade`); the client side stays with
+  the streaming client.
+- Streamed bodies: `HttpClientOptions::chunked_upload` sends a body chunked, but the body
+  is still complete before the call returns. A body produced as it is sent, and the
+  replayability rule a streamed `307`/`308` follow would need, are the streaming client's
+  business.
+- Proxy `CONNECT`: a tunnel through an intermediary is not dialled by this client.
 
 ## HTTP/2 and gRPC interop
 
