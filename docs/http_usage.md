@@ -922,6 +922,40 @@ asks no question at all -- only a `host` -- fails the call with `INVALID_ARGUMEN
 asks two questions at once does the same: the message has one `oneof`, and a reply that tried to
 answer both would be attributable to neither.
 
+The service list is enough for `grpcurl list`. Calling a method by name needs the file that
+declares it, and that is registered, not inferred: `add_file()` takes the serialized
+`FileDescriptorProto` a deployment already generates, and the bytes go back out exactly as they
+came in.
+
+```cpp
+reflection.add_file("echo.proto", descriptor_bytes);   // protoc --descriptor_set_out wrote these
+```
+
+Registering a file also indexes the names inside it -- the package-qualified messages, enums,
+services and service methods -- so `file_containing_symbol` is a map lookup rather than a scan of
+every file, and `grpcurl describe tinyrpc.Echo.Once` resolves to the file that declared it. Only
+the file's own top-level names are indexed: a nested type is reachable through the name its
+enclosing message carries, and a client that wants one starts from a symbol it saw in a
+descriptor. Reading the file also picks up its `dependency` list, and `file_by_filename` and
+`file_containing_symbol` answer with the dependencies first, so a client that indexes in order has
+the types before the file that imports them. A dependency the deployment never registered is left
+out rather than invented; the alternative would be refusing the whole answer for a file the client
+may not need.
+
+`NotFound` for a file or a symbol this endpoint does not describe, `Unimplemented` for the two
+extension queries: protobuf extensions are not modeled in this tree, and answering `NotFound`
+there would read as a symbol the deployment forgot. The table is bounded -- by file count, by file
+size, by indexed symbols -- and past a bound `add_file()` returns false rather than storing
+something it has only half indexed. Registering a name twice replaces it and drops the names the
+old bytes declared, which is what a rebuild expects and what keeps a renamed method from resolving
+to bytes that no longer declare it.
+
+The bytes are trusted only as far as the framing goes: a descriptor whose lengths overrun its own
+body is refused at `add_file()`, since a file that cannot be read is one whose symbols would be
+indexed wrong. Nothing else in it is interpreted -- no options, no field types, no nested
+messages -- so a descriptor set this layer accepts is one a protobuf runtime in the client will
+parse the same way.
+
 ### Reaching the services `RpcServer` already has
 
 The endpoint above takes explicit routes. `include/tinyrpc/rpc/grpc_bridge.hpp`

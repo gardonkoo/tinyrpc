@@ -59,6 +59,166 @@ std::string symbol_request(std::string_view symbol) {
     return out;
 }
 
+// A field of wire type 2 with its length prefix written out in full. The test messages here are
+// longer than 127 bytes once a descriptor is built, so a one-byte length would silently truncate.
+std::string field_string(std::uint32_t field, std::string_view value) {
+    std::string out;
+    tinyrpc::http2::reflection_detail::append_string_field(out, field, value);
+    return out;
+}
+
+// A `FileDescriptorProto` laid out the way `protoc` lays it out: name (1), package (2),
+// dependency (3), which is what the table reads, then message_type (4) and service (6) with a
+// name (1) and, inside a service, method (2), which is what it indexes.
+std::string descriptor_proto(
+    std::string_view filename, std::string_view package,
+    const std::vector<std::string>& dependencies, const std::vector<std::string>& messages,
+    const std::vector<std::pair<std::string, std::vector<std::string>>>& services) {
+    std::string out = field_string(1, filename);
+    if (!package.empty()) {
+        out += field_string(2, package);
+    }
+    for (const std::string& dependency : dependencies) {
+        out += field_string(3, dependency);
+    }
+    for (const std::string& message : messages) {
+        out += field_string(4, field_string(1, message));
+    }
+    for (const auto& service : services) {
+        std::string declared = field_string(1, service.first);
+        for (const std::string& method : service.second) {
+            declared += field_string(2, field_string(1, method));
+        }
+        out += field_string(6, declared);
+    }
+    return out;
+}
+
+std::string echo_descriptor() {
+    return descriptor_proto("echo.proto", "tinyrpc", {"common.proto"}, {"Request", "Reply"},
+                            {{"Echo", {"Once", "Twice"}}});
+}
+
+std::string common_descriptor() {
+    return descriptor_proto("common.proto", "tinyrpc.common", {}, {"Stamp"}, {});
+}
+
+// field 3, `file_by_filename`.
+std::string filename_request(std::string_view name) {
+    return field_string(3, name);
+}
+
+// field 5, `file_containing_extension{containing_type, extension_number}`.
+std::string extension_request(std::string_view type) {
+    std::string inner = field_string(1, type);
+    tinyrpc::http2::reflection_detail::append_varint_field(inner, 2, 7);
+    return field_string(5, inner);
+}
+
+// field 6, `all_extension_numbers_of_type`.
+std::string extensions_of_request(std::string_view type) {
+    return field_string(6, type);
+}
+
+// A `FileDescriptorProto` is an input this layer only reads names out of, so the reader is tested
+// on its own: what it finds, what it does not walk, and what it refuses.
+TEST(ReflectionFileTest, ReadsTheNamesAndDependenciesOutOfAFile) {
+    const auto summary = tinyrpc::http2::read_file_descriptor_summary(echo_descriptor());
+    ASSERT_TRUE(summary.has_value());
+    EXPECT_EQ(summary.value().package, "tinyrpc");
+    ASSERT_EQ(summary.value().dependencies.size(), 1U);
+    EXPECT_EQ(summary.value().dependencies[0], "common.proto");
+    // The file's own declarations and each method's, qualified by the package, in declaration
+    // order -- a client asks for `tinyrpc.Echo.Once` when it wants to call one by name.
+    const std::vector<std::string> expected = {"tinyrpc.Request", "tinyrpc.Reply", "tinyrpc.Echo",
+                                               "tinyrpc.Echo.Once", "tinyrpc.Echo.Twice"};
+    EXPECT_EQ(summary.value().symbols, expected);
+}
+
+TEST(ReflectionFileTest, LeavesAnUnpackagedFileUnqualified) {
+    const auto summary = tinyrpc::http2::read_file_descriptor_summary(
+        descriptor_proto("bare.proto", "", {}, {"A"}, {}));
+    ASSERT_TRUE(summary.has_value());
+    EXPECT_TRUE(summary.value().package.empty());
+    ASSERT_EQ(summary.value().symbols.size(), 1U);
+    EXPECT_EQ(summary.value().symbols[0], "A");
+}
+
+TEST(ReflectionFileTest, RefusesAFileItCannotRead) {
+    // A declared length past the bytes: the read that overruns is the one that fails, so a
+    // truncated descriptor is refused instead of indexed as far as it got.
+    std::string truncated = field_string(1, "half.proto");
+    truncated.append("\x12\x40", 2);  // field 2, 64 bytes to follow and none of them present
+    EXPECT_FALSE(tinyrpc::http2::read_file_descriptor_summary(truncated).has_value());
+
+    // A file declaring more names than the index will hold, in one file rather than over many.
+    std::vector<std::string> too_many;
+    for (std::size_t index = 0;
+         index <= tinyrpc::http2::reflection_detail::GRPC_REFLECTION_MAX_SYMBOLS_PER_FILE;
+         ++index) {
+        too_many.push_back("M" + std::to_string(index));
+    }
+    EXPECT_EQ(tinyrpc::http2::read_file_descriptor_summary(
+                  descriptor_proto("big.proto", "p", {}, too_many, {}))
+                  .error(),
+              ErrorCode::RESOURCE_EXHAUSTED);
+}
+
+TEST(ReflectionFileTest, IndexesAFileByItsNameAndItsSymbols) {
+    GrpcReflection reflection;
+    EXPECT_TRUE(reflection.add_file("echo.proto", echo_descriptor()));
+    EXPECT_TRUE(reflection.add_file("common.proto", common_descriptor()));
+    EXPECT_EQ(reflection.file_count(), 2U);
+
+    const auto* file = reflection.file("echo.proto");
+    ASSERT_NE(file, nullptr);
+    EXPECT_EQ(file->bytes, echo_descriptor());
+    ASSERT_EQ(file->dependencies.size(), 1U);
+    EXPECT_EQ(file->dependencies[0], "common.proto");
+    EXPECT_EQ(reflection.file("nothing.proto"), nullptr);
+
+    // A message, a service and a method each resolve to the file that declares them.
+    for (const std::string symbol : {"tinyrpc.Request", "tinyrpc.Echo", "tinyrpc.Echo.Once"}) {
+        const auto* owner = reflection.file_for_symbol(symbol);
+        ASSERT_NE(owner, nullptr) << symbol;
+        EXPECT_EQ(owner->name, "echo.proto") << symbol;
+    }
+    const auto* common = reflection.file_for_symbol("tinyrpc.common.Stamp");
+    ASSERT_NE(common, nullptr);
+    EXPECT_EQ(common->name, "common.proto");
+    EXPECT_EQ(reflection.file_for_symbol("tinyrpc.Nothing"), nullptr);
+}
+
+TEST(ReflectionFileTest, RefusesAFileItCannotIndexOrHasNoRoomFor) {
+    GrpcReflection reflection;
+    EXPECT_FALSE(reflection.add_file("", echo_descriptor()));
+    EXPECT_FALSE(reflection.add_file(
+        std::string(tinyrpc::http2::GRPC_REFLECTION_MAX_FILENAME + 1, 'x'), echo_descriptor()));
+    EXPECT_FALSE(reflection.add_file("echo.proto", std::string_view{}));
+    // One byte past the per-file budget, refused before the bytes are read.
+    EXPECT_FALSE(reflection.add_file(
+        "echo.proto", std::string(tinyrpc::http2::GRPC_REFLECTION_MAX_FILE_BYTES + 1, '\0')));
+    EXPECT_EQ(reflection.file_count(), 0U);
+    EXPECT_EQ(reflection.symbol_count(), 0U);
+}
+
+TEST(ReflectionFileTest, ReplacingAFileForgetsTheNamesTheOldBytesDeclared) {
+    GrpcReflection reflection;
+    ASSERT_TRUE(reflection.add_file("echo.proto", echo_descriptor()));
+    EXPECT_EQ(reflection.symbol_count(), 5U);
+
+    // A rebuild that renamed the methods: the old symbol must not resolve to the new bytes, or a
+    // client would be told to call a method that no longer exists.
+    ASSERT_TRUE(reflection.add_file(
+        "echo.proto",
+        descriptor_proto("echo.proto", "tinyrpc", {}, {"Request"}, {{"Echo", {"Once"}}})));
+    EXPECT_EQ(reflection.file_count(), 1U);
+    EXPECT_EQ(reflection.symbol_count(), 3U);
+    EXPECT_EQ(reflection.file_for_symbol("tinyrpc.Echo.Twice"), nullptr);
+    EXPECT_EQ(reflection.file_for_symbol("tinyrpc.Reply"), nullptr);
+    EXPECT_NE(reflection.file_for_symbol("tinyrpc.Echo.Once"), nullptr);
+}
+
 TEST(ReflectionCodecTest, ReadsTheThreeQueriesItAnswers) {
     const auto listed = tinyrpc::http2::parse_reflection_request(view_of(list_services_request()));
     ASSERT_TRUE(listed.has_value());
@@ -243,6 +403,11 @@ protected:
         // at the same time would be a race, and the routes hold this object rather than a copy.
         reflection_->set_valid_host("rpc.internal");
         reflection_->add_service("tinyrpc.Behind.A.Gateway");
+        // The descriptors a deployment would generate once: `echo.proto` is what the routes serve,
+        // `common.proto` is the file it imports, and the table is written before the endpoint
+        // starts for the same reason the service list is.
+        ASSERT_TRUE(reflection_->add_file("common.proto", common_descriptor()));
+        ASSERT_TRUE(reflection_->add_file("echo.proto", echo_descriptor()));
         reflection_->attach(*server_);
         ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
         loop_ = std::thread([this] { (void)reactor_.run(); });
@@ -313,21 +478,78 @@ TEST_F(ReflectionServerTest, AnswersBothVersionsTheSameWay) {
     EXPECT_EQ(v1alpha.value().message, v1.value().message);
 }
 
-TEST_F(ReflectionServerTest, SaysWhichQueriesItCannotAnswerYet) {
+TEST_F(ReflectionServerTest, AnswersFileByFilenameWithItsDependenciesFirst) {
     Client client;
     ASSERT_TRUE(client.connect("127.0.0.1", port()).has_value());
-    // A descriptor lookup: this commit answers the service list only, and says so in the answer
-    // rather than in the status, which is where the protocol puts an error.
     const auto result =
         client.unary("/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
-                     view_of(symbol_request("tinyrpc.Echo")));
+                     view_of(filename_request("echo.proto")));
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result.value().status, GrpcStatus::Ok);
     const auto read = tinyrpc::http2::parse_reflection_response(view_of(result.value().message));
     ASSERT_TRUE(read.has_value());
-    EXPECT_EQ(read.value().kind, ReflectionResponse::Kind::Error);
-    EXPECT_EQ(read.value().error_code, static_cast<int>(GrpcStatus::Unimplemented));
-    EXPECT_FALSE(read.value().error_message.empty());
+    EXPECT_EQ(read.value().kind, ReflectionResponse::Kind::FileDescriptors);
+    // The file asked for and its dependency, dependency first and the bytes exactly as they were
+    // registered: a client that indexes in order then has `Stamp` before the file that uses it.
+    ASSERT_EQ(read.value().file_descriptor_proto.size(), 2U);
+    EXPECT_EQ(read.value().file_descriptor_proto[0], common_descriptor());
+    EXPECT_EQ(read.value().file_descriptor_proto[1], echo_descriptor());
+}
+
+TEST_F(ReflectionServerTest, AnswersFileContainingSymbolWithTheSameFile) {
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", port()).has_value());
+    // A method, which is what grpcurl asks for when it is told `describe tinyrpc.Echo.Once`.
+    const auto result = client.unary("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+                                     view_of(symbol_request("tinyrpc.Echo.Once")));
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value().status, GrpcStatus::Ok);
+    const auto read = tinyrpc::http2::parse_reflection_response(view_of(result.value().message));
+    ASSERT_TRUE(read.has_value());
+    EXPECT_EQ(read.value().kind, ReflectionResponse::Kind::FileDescriptors);
+    ASSERT_EQ(read.value().file_descriptor_proto.size(), 2U);
+    EXPECT_EQ(read.value().file_descriptor_proto[1], echo_descriptor());
+}
+
+TEST_F(ReflectionServerTest, SaysNotFoundForAFileOrSymbolItDoesNotDescribe) {
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", port()).has_value());
+    for (const std::string& request :
+         {filename_request("nowhere.proto"), symbol_request("tinyrpc.Nowhere")}) {
+        const auto result = client.unary(
+            "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo", view_of(request));
+        ASSERT_TRUE(result.has_value());
+        // The call succeeds and the answer carries the error, which is where the protocol puts
+        // it: a client reading `NotFound` knows its question was understood.
+        EXPECT_EQ(result.value().status, GrpcStatus::Ok);
+        const auto read =
+            tinyrpc::http2::parse_reflection_response(view_of(result.value().message));
+        ASSERT_TRUE(read.has_value());
+        EXPECT_EQ(read.value().kind, ReflectionResponse::Kind::Error);
+        EXPECT_EQ(read.value().error_code, static_cast<int>(GrpcStatus::NotFound));
+        EXPECT_FALSE(read.value().error_message.empty());
+    }
+}
+
+TEST_F(ReflectionServerTest, SaysWhichQueriesItCannotAnswerYet) {
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", port()).has_value());
+    // Extensions are not modeled in this tree, so the two queries about them answer
+    // `Unimplemented` -- a different sentence from `NotFound`, which would read as a symbol the
+    // deployment forgot to register.
+    for (const std::string& request :
+         {extension_request("tinyrpc.Request"), extensions_of_request("tinyrpc.Request")}) {
+        const auto result = client.unary(
+            "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo", view_of(request));
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(result.value().status, GrpcStatus::Ok);
+        const auto read =
+            tinyrpc::http2::parse_reflection_response(view_of(result.value().message));
+        ASSERT_TRUE(read.has_value());
+        EXPECT_EQ(read.value().kind, ReflectionResponse::Kind::Error);
+        EXPECT_EQ(read.value().error_code, static_cast<int>(GrpcStatus::Unimplemented));
+        EXPECT_FALSE(read.value().error_message.empty());
+    }
 }
 
 TEST_F(ReflectionServerTest, RefusesARequestThatAsksNothing) {

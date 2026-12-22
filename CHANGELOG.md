@@ -557,6 +557,18 @@ numbers themselves are written down once, in
   no question or two questions at once is `INVALID_ARGUMENT`, because the message has one `oneof`
   and an answer to both would be attributable to neither. `refuse_reflection()` and its two path
   constants are gone.
+- The file half of reflection: `GrpcReflection::add_file()` takes the serialized
+  `FileDescriptorProto` a deployment already generates and serves it to `file_by_filename` and
+  `file_containing_symbol` byte for byte, along with the files it declares in `dependency`, first,
+  so a client that indexes in order has the types before the importer. Registering a file indexes
+  the package-qualified names inside it once, which is what makes a symbol query a lookup; a
+  re-registration replaces the entry and drops the names the old bytes declared. `NotFound` for a
+  file or symbol this endpoint does not describe, `Unimplemented` for the two extension queries --
+  this tree models no extensions, and `NotFound` there would read as a symbol left unregistered.
+  The table is bounded by file count (`GRPC_REFLECTION_MAX_FILES`), file size
+  (`GRPC_REFLECTION_MAX_FILE_BYTES`), indexed symbols (`GRPC_REFLECTION_MAX_SYMBOLS`) and names
+  per file, and a descriptor whose own lengths overrun it is refused instead of indexed as far as
+  it parsed.
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and

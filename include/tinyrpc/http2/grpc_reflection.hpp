@@ -294,6 +294,185 @@ inline Expected<std::pair<int, std::string>> read_error_response(std::string_vie
 
 }  // namespace reflection_detail
 
+// What a registered `FileDescriptorProto` says about itself, read out of its own bytes: the names
+// it defines, qualified by its package, and the files it depends on.
+//
+// This is the whole reason reflection can work here without a protobuf runtime. A deployment
+// already has the bytes -- `protoc --descriptor_set_out` wrote them -- and the fields this layer
+// needs are three integers deep: `package` (2), `dependency` (3), `message_type` (4), `enum_type`
+// (5), `service` (6), and inside each of those a `name` (1), with a service's methods under
+// `method` (2). Nested types are not walked: a symbol a client asks for is one it saw in a
+// descriptor, and the outer name is what every reflection client starts from.
+struct FileDescriptorSummary {
+    std::string package;
+    std::vector<std::string> dependencies;
+    // Fully qualified type, service and service-method names, in the order the file declares them.
+    std::vector<std::string> symbols;
+};
+
+namespace reflection_detail {
+
+// A file may declare this many names before it is refused: a descriptor that large is a generated
+// registry rather than one service's schema, and indexing it would cost more than it answers.
+inline constexpr std::size_t GRPC_REFLECTION_MAX_SYMBOLS_PER_FILE = 1024;
+
+inline std::string qualify(std::string_view package, std::string_view name) {
+    if (package.empty()) {
+        return std::string(name);
+    }
+    std::string qualified(package);
+    qualified.push_back('.');
+    qualified.append(name);
+    return qualified;
+}
+
+// The `name` (field 1) of a `DescriptorProto`/`EnumDescriptorProto`/`ServiceDescriptorProto`.
+inline Expected<std::string> read_declared_name(std::string_view body) {
+    Cursor cursor{body, 0};
+    std::string name;
+    while (!cursor.done()) {
+        const auto tag = next_tag(cursor);
+        if (!tag) {
+            return tag.error();
+        }
+        if (tag.value().first == 1 && tag.value().second == 2) {
+            const auto text = next_length_delimited(cursor);
+            if (!text) {
+                return text.error();
+            }
+            name.assign(text.value());
+            continue;
+        }
+        const auto skipped = skip_field(cursor, tag.value().second);
+        if (!skipped) {
+            return skipped.error();
+        }
+    }
+    return name;
+}
+
+// A `ServiceDescriptorProto`: the service's own name, then one qualified name per `method` (2),
+// each of which is a `MethodDescriptorProto` whose name is field 1. A method is what a client asks
+// `file_containing_symbol` for when it wants to call one by name, so it is indexed.
+inline Expected<void> append_service_symbols(std::string_view body, std::string_view package,
+                                             std::vector<std::string>& symbols) {
+    Cursor cursor{body, 0};
+    std::string service;
+    std::vector<std::string> methods;
+    while (!cursor.done()) {
+        const auto tag = next_tag(cursor);
+        if (!tag) {
+            return tag.error();
+        }
+        if (tag.value().first == 1 && tag.value().second == 2) {
+            const auto text = next_length_delimited(cursor);
+            if (!text) {
+                return text.error();
+            }
+            service.assign(text.value());
+            continue;
+        }
+        if (tag.value().first == 2 && tag.value().second == 2) {
+            const auto method = next_length_delimited(cursor);
+            if (!method) {
+                return method.error();
+            }
+            const auto name = read_declared_name(method.value());
+            if (!name) {
+                return name.error();
+            }
+            methods.push_back(name.value());
+            continue;
+        }
+        const auto skipped = skip_field(cursor, tag.value().second);
+        if (!skipped) {
+            return skipped.error();
+        }
+    }
+    const std::string qualified = qualify(package, service);
+    symbols.push_back(qualified);
+    for (const std::string& method : methods) {
+        symbols.push_back(qualified + "." + method);
+    }
+    return make_ok();
+}
+
+}  // namespace reflection_detail
+
+// Reads one `FileDescriptorProto` far enough to index it. The bytes are kept exactly as they
+// arrived -- this only looks at them -- so the answer a client gets is the file the deployment
+// generated, not a re-encoding of it.
+inline Expected<FileDescriptorSummary> read_file_descriptor_summary(std::string_view body) {
+    reflection_detail::Cursor cursor{body, 0};
+    FileDescriptorSummary summary;
+    std::vector<std::string_view> messages;
+    std::vector<std::string_view> enums;
+    std::vector<std::string_view> services;
+    while (!cursor.done()) {
+        const auto tag = reflection_detail::next_tag(cursor);
+        if (!tag) {
+            return tag.error();
+        }
+        const std::uint32_t field = tag.value().first;
+        if (tag.value().second != 2) {
+            const auto skipped = reflection_detail::skip_field(cursor, tag.value().second);
+            if (!skipped) {
+                return skipped.error();
+            }
+            continue;
+        }
+        const auto value = reflection_detail::next_length_delimited(cursor);
+        if (!value) {
+            return value.error();
+        }
+        switch (field) {
+            case 2:
+                summary.package.assign(value.value());
+                break;
+            case 3:
+                summary.dependencies.emplace_back(value.value());
+                break;
+            case 4:
+                messages.push_back(value.value());
+                break;
+            case 5:
+                enums.push_back(value.value());
+                break;
+            case 6:
+                services.push_back(value.value());
+                break;
+            default:
+                break;
+        }
+    }
+    summary.symbols.reserve(messages.size() + enums.size() + services.size() * 2U);
+    for (const std::string_view message : messages) {
+        const auto name = reflection_detail::read_declared_name(message);
+        if (!name) {
+            return name.error();
+        }
+        summary.symbols.push_back(reflection_detail::qualify(summary.package, name.value()));
+    }
+    for (const std::string_view enumeration : enums) {
+        const auto name = reflection_detail::read_declared_name(enumeration);
+        if (!name) {
+            return name.error();
+        }
+        summary.symbols.push_back(reflection_detail::qualify(summary.package, name.value()));
+    }
+    for (const std::string_view service : services) {
+        const auto appended =
+            reflection_detail::append_service_symbols(service, summary.package, summary.symbols);
+        if (!appended) {
+            return appended.error();
+        }
+    }
+    if (summary.symbols.size() > reflection_detail::GRPC_REFLECTION_MAX_SYMBOLS_PER_FILE) {
+        return ErrorCode::RESOURCE_EXHAUSTED;
+    }
+    return summary;
+}
+
 // Reads one `ServerReflectionRequest`. A query set twice -- two members of the oneof -- is
 // refused, because the protocol says at most one and a request that names two questions has no
 // answer that addresses both. `host` is bounded, and a field this build does not know is skipped
@@ -346,10 +525,12 @@ inline Expected<ReflectionRequest> parse_reflection_request(BufferView bytes) {
                 if (value.value().size() > GRPC_REFLECTION_MAX_ARGUMENT) {
                     return ErrorCode::LIMIT_EXCEEDED;
                 }
-                const ReflectionQuery query = field == 3 ? ReflectionQuery::FileByFilename
-                                              : field == 4
-                                                  ? ReflectionQuery::FileContainingSymbol
-                                                  : ReflectionQuery::AllExtensionNumbersOfType;
+                ReflectionQuery query = ReflectionQuery::AllExtensionNumbersOfType;
+                if (field == 3) {
+                    query = ReflectionQuery::FileByFilename;
+                } else if (field == 4) {
+                    query = ReflectionQuery::FileContainingSymbol;
+                }
                 const auto set = set_query(query);
                 if (!set) {
                     return set.error();
