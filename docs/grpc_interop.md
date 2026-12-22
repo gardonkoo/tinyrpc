@@ -16,8 +16,10 @@ Four files, one fixture, no generated code:
 | `scripts/grpc_interop.sh` | the harness: starts the fixture, drives every leg, checks the answer |
 
 The fixture is built by `TINYRPC_BUILD_INTEROP=ON`, which is off by default and which refuses a
-configure with `TINYRPC_ENABLE_COMPRESSION=OFF` -- one of the legs asks for gzip, and a build that
-cannot compress would pass the leg by refusing it.
+configure with `TINYRPC_ENABLE_COMPRESSION=OFF` or `TINYRPC_ENABLE_TLS=OFF`: the harness asks for
+gzip and hands the fixture a certificate, and a build missing either component could only refuse
+those legs — a support matrix that says "not built here" is one nobody can read as a compatibility
+claim.
 
 There is no `protoc` in the picture, on purpose. The descriptor the fixture registers with
 reflection is assembled field by field in `server.cpp` (`interop_descriptor()`), so what a client
@@ -56,9 +58,39 @@ turn into a failed call is a status the client did not read.
 7. `EchoMeta` -- the header the client sent is echoed in the reply headers.
 8. The `grpc-go` client -- `Echo`, `Fail`, `Big`, `EchoMeta`, `Health/Check` and a 300 ms deadline
    against `Sleep`, all from a second implementation.
+9. `grpcurl` over TLS -- the same endpoint restarted behind `--tls-cert/--tls-key`, reached with
+   `-cacert` and `-authority localhost`: the handshake, ALPN `h2` and reflection in one call.
+10. The same call with no trust anchor -- it must fail, because a leg that only tests the accepted
+   handshake cannot tell whether the chain was checked at all.
+11. `openssl s_client -alpn http/1.1` -- the handshake completes and then the endpoint says nothing.
+    grpcurl can only make the "h2 is accepted" half of that claim; a client that offers nothing else
+    is the other half, and the refusal has to arrive before an HTTP/2 frame is read. It arrives after
+    the handshake -- RFC 9113 section 3.2 leaves a server that agreed on no protocol free to answer,
+    and this endpoint declines by closing, not by an alert -- so the leg asserts two things together:
+    the peer's certificate arrived (`CN = localhost`, no `ALPN protocol` line) and not one byte came
+    back. The bytes are what matter: a server that sent its SETTINGS first would have spoken HTTP/2
+    to a peer that never agreed to it.
 
 The script exits non-zero on the first failure and prints what it expected. A leg never touches
 the network: grpcurl is located (the CI job installs it), and the Go client is built by the caller.
+
+## The TLS legs, and the material they use
+
+The certificate is not the harness's own: it is the one every TLS test in this tree already uses,
+`tests/tls_fixture.hpp` (CN `localhost`, SAN `DNS:localhost`, self-signed, ten years). The script
+extracts the PEM into a temporary directory with the same `python3` step
+`scripts/tls_example_smoke.sh` uses, so a private key never enters the tree twice and the material a
+foreign client is asked to trust is the material the unit tests hand their own clients.
+
+Two details are what make the legs mean something rather than merely pass:
+
+- `-authority localhost`. The address the fixture prints is `127.0.0.1:PORT`, and a Go client
+  ignores CN: it matches the SAN, which here is `DNS:localhost` only. `-authority` is the flag that
+  sets the name both checked and sent, so the leg verifies a name instead of disabling
+  verification.
+- The untrusted leg is its own assertion. `grpcurl` with no `-cacert` must fail, and it must fail on
+  the certificate rather than on a refused connection. Otherwise the suite would pass on an endpoint
+  that wraps the socket in TLS but checks nothing.
 
 ## The bug it found
 
@@ -69,6 +101,22 @@ had half-closed, so every unit test passed. `Http2Server::route_after_first_mess
 -- the route is answered as soon as one whole message is in -- and
 [tests/http2_server_test.cpp](../tests/http2_server_test.cpp) now pins both halves: a route that
 asked to answer early answers without END_STREAM, and a route that did not still waits for it.
+
+## The second bug it found
+
+The TLS legs found a second one, in this tree rather than in the fixture. A `grpcurl` call over TLS
+worked, and the ALPN leg then showed why that was the only thing that worked: with a peer that
+offered `http/1.1` alone, the endpoint's handshake settled on *nothing* -- and the endpoint still
+answered with 39 bytes of HTTP/2. `Http2Server` asserted ALPN only on the transports another
+listener handed it (`adopt`); its own accept loop built the connection and queued SETTINGS without
+looking. Its SETTINGS then left on the first write, which is also the call that could drive the
+handshake to completion, so "not even SETTINGS" was never true for a TLS peer.
+
+Both halves are now pinned: `Http2Server::alpn_admits()` is the one verdict, applied by the accept
+loop after the handshake and by `adopt` at the door, and an h2 connection sends nothing until its
+record layer knows what was negotiated. `tests/mux_tls_wiring_test.cpp` and
+[tests/tls_alpn_test.cpp](../tests/tls_alpn_test.cpp) cover the two ends of the empty-handshake
+case.
 
 ## Running it locally
 
@@ -85,9 +133,10 @@ the fixture's first line, which is what lets several runs share a machine.
 
 ## What this leg does not cover
 
-TLS with ALPN is not here yet: every leg is cleartext, so `grpcurl` over `h2` remains unproven by a
-foreign client. Streaming is the other gap, and it is #121's: the fixture's methods are unary
-because the handler signature is, and a streaming leg would test a shape this tree cannot serve.
+Client certificates are not among the legs: the fixture serves TLS with `require_client_certificate`
+off, so a mutual-TLS handshake is still #150's matrix rather than a foreign client's. Streaming is
+the other gap, and it is #121's: the fixture's methods are unary because the handler signature is,
+and a streaming leg would test a shape this tree cannot serve.
 
 ## In CI
 
@@ -95,4 +144,5 @@ because the handler signature is, and a streaming leg would test a shape this tr
 fixture with the interop switch on, installs a pinned `grpcurl` (version and archive digest are in
 the job, so a release that changes shape fails there), builds the Go client with the toolchain
 `go.mod` asks for, and runs the script. The job is inside `ci-linux.yml`, so `ci-required` already
-depends on it.
+depends on it. `openssl` is on the runner image, which is what the ALPN leg needs; the script says
+so out loud and skips the TLS legs when it is missing, rather than claiming them.

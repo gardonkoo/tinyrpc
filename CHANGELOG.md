@@ -579,7 +579,18 @@ numbers themselves are written down once, in
   field in C++, so nothing here depends on a `protoc` on the box or on a generator's version. The
   new `grpc-interop` job in `ci-linux.yml` runs the same script with a pinned `grpcurl` archive and
   the Go toolchain `go.mod` asks for; `docs/grpc_interop.md` records what each leg is the only
-  place to catch, and what the harness does not cover yet (TLS with ALPN, streaming).
+  place to catch, and what the harness does not cover yet (streaming, client certificates).
+- The same harness over TLS (#119): the fixture takes `--tls-cert` / `--tls-key` and serves the same
+  methods as an https listener that offers ALPN `h2` and nothing else, and `scripts/grpc_interop.sh`
+  now runs three legs against it -- `grpcurl -cacert` with `-authority localhost` (the handshake,
+  ALPN and reflection in one call), the same call with no trust anchor, which must fail, and
+  `openssl s_client -alpn http/1.1`, which must be answered with nothing at all rather than with
+  HTTP/2. The
+  certificate is the one `tests/tls_fixture.hpp` already carries, extracted at run time exactly as
+  `scripts/tls_example_smoke.sh` does, so no second private key enters the tree. A TLS-enabled build
+  is now a configure-time requirement of `TINYRPC_BUILD_INTEROP=ON`, alongside compression: the
+  fixture links `tinyrpc::tls` to assemble its record layer, and a plaintext build has no provider
+  symbol to do it with.
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and
@@ -589,6 +600,20 @@ numbers themselves are written down once, in
   decision instead of in whatever environment the launcher happened to set.
 
 ### Changed
+- An HTTP/2 endpoint refuses a transport whose ALPN it did not agree with, including the empty
+  negotiation a TLS peer produces when it offers no protocol this endpoint speaks (#119). The
+  verdict used to exist only on `Http2Server::adopt`, so a transport that arrived through the
+  server's own accept loop was served without one: an `http/1.1`-only client over TLS got 39 bytes
+  of HTTP/2 -- SETTINGS, sent before anything was parsed -- and the connection was then closed for
+  the reason it should have been refused at the door. `Http2Server::alpn_admits()` now holds the
+  one rule (a protocol it does not speak, and *over TLS* an empty negotiation, since RFC 9113
+  section 3.2 makes `h2` the ALPN of `https`; plaintext keeps reading empty as h2c, prior
+  knowledge), and it is applied both in the accept loop, once the record layer's handshake settles,
+  and by `adopt`. An h2 connection also stays silent until that handshake settles, so nothing it
+  queued can leave before the question is answered -- previously the first write was itself what
+  could finish the handshake, which made "not even SETTINGS" impossible to keep. `http2::Client`
+  applies the same rule to a dial whose handshake settled on nothing, where it used to send its
+  preface to an `https` server that had declined.
 - A gRPC route can answer before its caller half-closes (#119): `Http2Server::route_after_first_message()`
   registers a handler that runs as soon as one complete message is on the wire, and
   `answers_on_first_message()` reports which paths are registered that way. `route()` keeps the

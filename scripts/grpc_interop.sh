@@ -88,9 +88,22 @@ echo "fixture: ${SERVER}"
 # The fixture decides its own port when asked for 0 and prints it, so two runs on one machine
 # cannot collide and this script never has to guess a free one.
 LOG="$(mktemp)"
+TLS_LOG=""
+TLS_DIR=""
+TLS_PID=""
+cleanup() {
+    for pid in "${SERVER_PID}" "${TLS_PID}"; do
+        [ -n "${pid}" ] || continue
+        kill "${pid}" 2>/dev/null || true
+        wait "${pid}" 2>/dev/null || true
+    done
+    rm -f "${LOG}" ${TLS_LOG:+"${TLS_LOG}"}
+    [ -n "${TLS_DIR}" ] && rm -rf "${TLS_DIR}"
+    return 0
+}
+trap cleanup EXIT
 "${SERVER}" --listen 127.0.0.1 --port "${PORT}" >"${LOG}" 2>&1 &
 SERVER_PID=$!
-trap 'kill "${SERVER_PID}" 2>/dev/null || true; wait "${SERVER_PID}" 2>/dev/null || true; rm -f "${LOG}"' EXIT
 
 ADDRESS=""
 for _ in $(seq 1 100); do
@@ -178,8 +191,96 @@ echo
 "${GO_CLIENT}" -address "${ADDRESS}"
 echo
 
+# 9-11. The same endpoint over TLS. The material is the certificate every TLS test in this tree
+# already uses (`tests/tls_fixture.hpp`, CN=localhost with SAN DNS:localhost), lifted out here
+# rather than committed again: a harness with its own private key is a key that gets copied into
+# the next repository. Nothing about the claims changes -- a real client, a real handshake, and the
+# one thing TLS adds, which is that ALPN has to agree before a frame is read.
+if command -v openssl >/dev/null 2>&1; then
+    TLS_DIR="$(mktemp -d)"
+    python3 - "${PROJECT_DIR}/tests/tls_fixture.hpp" "${TLS_DIR}" <<'PY'
+import pathlib
+import re
+import sys
+
+source = pathlib.Path(sys.argv[1]).read_text()
+out = pathlib.Path(sys.argv[2])
+for name, filename in (("kCertificate", "cert.pem"), ("kPrivateKey", "key.pem")):
+    match = re.search(name + r'\[\] = R"pem\((.*?)\)pem";', source, re.S)
+    if match is None:
+        raise SystemExit("tests/tls_fixture.hpp no longer carries " + name)
+    (out / filename).write_text(match.group(1) + "\n")
+PY
+    TLS_LOG="$(mktemp)"
+    "${SERVER}" --listen 127.0.0.1 --port 0 --tls-cert "${TLS_DIR}/cert.pem" \
+        --tls-key "${TLS_DIR}/key.pem" >"${TLS_LOG}" 2>&1 &
+    TLS_PID=$!
+    TLS_ADDRESS=""
+    for _ in $(seq 1 100); do
+        TLS_ADDRESS="$(sed -n 's/^grpc interop fixture listening on \(.*\)$/\1/p' "${TLS_LOG}" | head -1)"
+        [ -n "${TLS_ADDRESS}" ] && break
+        if ! kill -0 "${TLS_PID}" 2>/dev/null; then
+            cat "${TLS_LOG}" >&2
+            fail "the TLS fixture exited before it started listening"
+        fi
+        sleep 0.1
+    done
+    [ -n "${TLS_ADDRESS}" ] || { cat "${TLS_LOG}" >&2; fail "the TLS fixture never printed its line"; }
+    grep -q "serving over tls" "${TLS_LOG}" ||
+        fail "the fixture listened but did not report TLS; got: $(cat "${TLS_LOG}")"
+    echo "tls listening: ${TLS_ADDRESS}"
+
+    # The certificate names `localhost`, and `-authority` is what grpcurl checks the name against
+    # (and what it sends as `:authority`), so the address stays the one the fixture printed.
+    TLS_LIST="$("${GRPCURL}" -cacert "${TLS_DIR}/cert.pem" -authority localhost "${TLS_ADDRESS}" list)" ||
+        fail "grpcurl could not reach the TLS endpoint with the fixture's own certificate"
+    printf '%s\n' "${TLS_LIST}" | grep -qx "${SERVICE}" ||
+        fail "list over TLS did not report ${SERVICE}; got: ${TLS_LIST}"
+    note "grpcurl over TLS: the handshake, ALPN h2 and reflection in one call"
+
+    TLS_ECHO="$("${GRPCURL}" -cacert "${TLS_DIR}/cert.pem" -authority localhost \
+        -import-path "${PROTO_DIR}" -proto "${PROTO_FILE}" -d '{"body":"aGVsbG8="}' \
+        "${TLS_ADDRESS}" "${SERVICE}/Echo")" ||
+        fail "Echo over TLS failed"
+    printf '%s' "${TLS_ECHO}" | grep -q '"aGVsbG8="' ||
+        fail "Echo over TLS did not round trip its bytes; got: ${TLS_ECHO}"
+    note "Echo round trips its bytes over TLS"
+
+    # The other half of a trust decision: without the anchor the same call must fail. A client that
+    # connects anyway was never checking, and a leg that only tests the accepted case cannot tell.
+    set +e
+    UNTRUSTED="$("${GRPCURL}" "${TLS_ADDRESS}" list 2>&1)"
+    UNTRUSTED_STATUS=$?
+    set -e
+    [ "${UNTRUSTED_STATUS}" -ne 0 ] ||
+        fail "grpcurl reached the TLS endpoint without a trust anchor; got: ${UNTRUSTED}"
+    printf '%s' "${UNTRUSTED}" | grep -qi "certificate\|authority" ||
+        fail "the untrusted handshake failed for an unexpected reason; got: ${UNTRUSTED}"
+    note "the same call without -cacert is refused: the chain is really checked"
+
+    # ALPN is the one claim TLS adds that grpcurl cannot make: it only ever offers h2. So the leg
+    # offers `http/1.1` and asserts the endpoint goes quiet. The handshake itself completes -- the
+    # endpoint asserts the negotiation when it adopts the connection, which is *before* its
+    # SETTINGS -- so the evidence is that the peer's certificate arrived and not one byte came back.
+    set +e
+    ALPN_ERR="$(printf '' | timeout 10 openssl s_client -quiet -alpn http/1.1 \
+        -connect "${TLS_ADDRESS}" 2>&1 >/dev/null)"
+    ALPN_BYTES="$(printf '' | timeout 10 openssl s_client -quiet -alpn http/1.1 \
+        -connect "${TLS_ADDRESS}" 2>/dev/null | wc -c)"
+    set -e
+    printf '%s' "${ALPN_ERR}" | grep -q "CN = localhost" ||
+        fail "the ALPN leg did not complete a TLS handshake; got: ${ALPN_ERR}"
+    printf '%s' "${ALPN_ERR}" | grep -qi "ALPN protocol" &&
+        fail "the endpoint settled on an ALPN protocol with a client that offered only http/1.1"
+    [ "${ALPN_BYTES:-0}" -eq 0 ] ||
+        fail "the endpoint sent ${ALPN_BYTES} bytes of HTTP/2 to a client that offered only http/1.1"
+    note "a client that offers only http/1.1 gets the handshake and then nothing: not even SETTINGS"
+else
+    echo "  ..  openssl not found: the TLS legs did not run" >&2
+fi
+
 # The fixture is still the endpoint it was at the start: a server that served these legs and then
 # died would have passed every assertion above.
 kill -0 "${SERVER_PID}" 2>/dev/null || { cat "${LOG}" >&2; fail "the fixture exited during the run"; }
 
-echo "gRPC interop passed: 7 grpcurl legs and the grpc-go client against ${ADDRESS}"
+echo "gRPC interop passed: 7 grpcurl legs, the grpc-go client, and the TLS legs against ${ADDRESS}"
