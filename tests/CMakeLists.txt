@@ -141,6 +141,7 @@ if(TARGET tinyrpc_tls)
                                       tls_resolve_test.cpp http_tls_wiring_test.cpp
                                       mux_tls_wiring_test.cpp
                                       tls_rpc_wiring_test.cpp
+                                      admin_tls_reload_test.cpp
                                      
                                       http_client_tls_wiring_test.cpp)
 endif()

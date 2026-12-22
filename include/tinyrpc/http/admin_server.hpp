@@ -120,6 +120,32 @@ struct AdminServerOptions {
     // surface, and "is this encrypted" is one question with one answer (`tls.enabled()`).
     tls::Assembly tls{};
 
+    // What POST /admin/tls/reload re-reads, and how the plane describes it. Default: nothing,
+    // and the route answers "there is no material here" instead of claiming a reload.
+    //
+    // A hook rather than the `Assembly` itself, and the reason is a build rather than a taste.
+    // `Assembly::reload_from_files()` is defined in `tls/assembly.hpp` and its body needs a
+    // provider symbol that a `TINYRPC_ENABLE_TLS=OFF` build does not carry, so calling it from
+    // this header would make a plaintext admin plane fail to link in exactly the build that has
+    // no TLS. The application owns the material, so the application supplies the verb:
+    //
+    //     options.tls_reload.enabled  = assembly.enabled();
+    //     options.tls_reload.provider = assembly.settings().provider;
+    //     options.tls_reload.reload   = [assembly]() mutable {
+    //         return assembly.reload_from_files();
+    //     };
+    //
+    // The captured copy is what makes it work: an `Assembly` is a handle onto state a reload
+    // swaps, so the servers holding other copies see the new engine on their next handshake. The
+    // usual target is the workload's assembly rather than the plane's own -- admin normally runs
+    // plaintext over the loopback, and the certificate that matters belongs to the RPC listeners.
+    struct TlsReloadTarget {
+        bool enabled = false;
+        std::string provider;
+        std::function<Expected<void>()> reload;
+    };
+    TlsReloadTarget tls_reload{};
+
     // Allow a remote bind without TLS. Off by default, because a bearer token sent in
     // clear text over an untrusted network is a token someone else now has; an operator
     // that really wants it can say so and gets a warning in the log.
@@ -158,6 +184,7 @@ struct AdminServerOptions {
 //   POST /admin/config    applies an allowlisted JSON object, bumps the version
 //   GET  /admin/status    what this process is: build, uptime, counters, drain state
 //   POST /admin/drain     leaves the rotation on purpose; idempotent and audited
+//   POST /admin/tls/reload re-reads the [tls] material; the timer's manual counterpart
 //
 // Only safety relevant parameters are hot updatable. High risk settings (the
 // listen port, frame size limits) are rejected with CONFIG_READ_ONLY, and every
@@ -288,6 +315,17 @@ public:
                 return *denied;
             }
             return render_status();
+        });
+        // The manual half of the rotation story. The timer exists so a rotation happens without
+        // anyone watching; this exists for the deployment that would rather push the moment its
+        // secret manager finished writing, and for the operator who needs to prove to themselves
+        // that the new chain is loadable before the interval comes round.
+        register_route(HttpMethod::POST, "/admin/tls/reload", [this](const HttpRequest& request) {
+            Caller caller;
+            if (const auto denied = authorize(request, AdminRole::Operator, caller)) {
+                return *denied;
+            }
+            return request_tls_reload(caller);
         });
         // Leaving the rotation on purpose, without a signal and without closing the socket. A
         // rolling restart needs those two steps apart: stop being sent work, then die.
@@ -1084,6 +1122,64 @@ private:
             body += "\"" + json_escape(key) + "\":\"" + json_escape(value) + "\"";
         }
         body += "}}";
+        return response;
+    }
+
+    // POST /admin/tls/reload. Re-reads the material the process is already configured with; it
+    // cannot change what that configuration says, because `enabled`, `provider` and `role` are the
+    // properties of a running listener and the library refuses to change them under one. What it
+    // can do is fail, and failing means one thing: the files on disk are not loadable right now.
+    // The engine that is serving stays where it is, so the answer is a diagnosis rather than an
+    // outage -- which is exactly why the route is worth having.
+    HttpResponse request_tls_reload(const Caller& caller) {
+        HttpResponse response;
+        response.content_type = "application/json";
+        const bool enabled = options_.tls_reload.enabled;
+        const std::string& provider = options_.tls_reload.provider;
+        // `enabled` without a hook is an application that forgot the verb, and it is answered the
+        // same way as no target at all: nothing was read, and saying otherwise would be a lie the
+        // next rotation would have to live with.
+        const bool has_material = enabled && options_.tls_reload.reload;
+        ErrorCode outcome = ErrorCode::OK;
+        if (has_material) {
+            const Expected<void> reloaded = options_.tls_reload.reload();
+            if (!reloaded.has_value()) {
+                outcome = reloaded.error();
+            }
+        }
+
+        audit::Sink sink;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sink = audit_sink_;
+        }
+        if (sink) {
+            audit::Record record;
+            record.service = "admin";
+            record.method = "POST /admin/tls/reload";
+            record.caller = audit_caller(caller);
+            record.scope = "admin.tls";
+            record.detail =
+                "provider=" + provider + (enabled ? "" : " tls=off") + audit_role(caller);
+            record.outcome = outcome;
+            sink(record);
+        }
+
+        if (!has_material) {
+            // Nothing was re-read, and saying otherwise would claim a file was opened that this
+            // process has no reason to open. A plaintext plane answers plainly.
+            response.body =
+                "{\"reloaded\":false,\"tls\":false,\"provider\":\"" + json_escape(provider) + "\"}";
+            return response;
+        }
+        if (outcome != ErrorCode::OK) {
+            response.status = codes::INTERNAL_SERVER_ERROR;
+            response.body = "{\"reloaded\":false,\"tls\":true,\"error\":\"" +
+                            json_escape(tinyrpc::to_string(outcome)) + "\"}";
+            return response;
+        }
+        response.body =
+            "{\"reloaded\":true,\"tls\":true,\"provider\":\"" + json_escape(provider) + "\"}";
         return response;
     }
 
