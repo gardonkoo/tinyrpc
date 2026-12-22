@@ -296,7 +296,14 @@ TEST(HttpMessageTest, ReportsWhyItCannotParseARequest) {
         {many_headers, ErrorCode::HTTP_TOO_MANY_HEADERS},
         {"GET / HTTP/1.1\r\nNoColon\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET / HTTP/1.1\r\n: empty-name\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
-        {"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},
+        // A transfer coding this server does not implement is a version of the protocol it
+        // does not speak (501), not a malformed request; a chunked body with no chunk bytes
+        // yet is a prefix, not an error; and both framings at once is the shape request
+        // smuggling is built on, so it stays a 400.
+        {"GET / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", ErrorCode::HTTP_PROTOCOL_UNSUPPORTED},
+        {"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", ErrorCode::TRUNCATED},
+        {"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+         ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nabcd",
          ErrorCode::HTTP_MALFORMED_REQUEST},
         {"GET / HTTP/1.1\r\nContent-Length: \r\n\r\n", ErrorCode::HTTP_MALFORMED_REQUEST},

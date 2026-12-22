@@ -21,6 +21,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/edge_policy.hpp"
+#include "tinyrpc/http/body.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
@@ -415,6 +416,17 @@ private:
                     if (incoming_.size() > input_cap) {
                         return reject_overfull_input();
                     }
+                    // Decode before asking the socket for more: a body streamed at line rate
+                    // is consumed as it arrives instead of being buffered until the socket
+                    // runs dry, which is what keeps a large upload from costing the cap.
+                    if (!process_incoming()) {
+                        return false;
+                    }
+                    if (out_offset_ < outgoing_.size()) {
+                        // An answer is half out; the rest is the write event's business, and
+                        // reading on would answer a peer that has not been answered yet.
+                        break;
+                    }
                     continue;
                 }
                 if (received.peer_closed()) {
@@ -497,6 +509,12 @@ private:
             if (error == ErrorCode::HTTP_BODY_TOO_LARGE) {
                 return codes::PAYLOAD_TOO_LARGE;
             }
+            // A transfer coding this endpoint does not implement is not a malformed request:
+            // the client spoke a legal shape of the protocol that this server cannot decode,
+            // which is exactly what 501 says.
+            if (error == ErrorCode::HTTP_PROTOCOL_UNSUPPORTED) {
+                return codes::NOT_IMPLEMENTED;
+            }
             const bool header_overflow = error == ErrorCode::HTTP_HEADER_TOO_LARGE ||
                                          error == ErrorCode::HTTP_TOO_MANY_HEADERS;
             if (header_overflow) {
@@ -505,23 +523,139 @@ private:
             return codes::BAD_REQUEST;
         }
 
-        bool process_incoming() {
-            while (!closed_ && !incoming_.empty()) {
-                const Expected<HttpRequest> parsed =
-                    parse_http_request(incoming_.view(), server_.options_.limits);
-                if (!parsed.has_value()) {
-                    if (parsed.error() == ErrorCode::TRUNCATED) {
-                        // Partial request: keep the bytes, wait for the remainder.
+        // How a body pump step left the connection: the body is whole and the request can be
+        // answered, the buffer ran out and the rest is still on the wire, or the connection
+        // answered an error and is finished.
+        enum class BodyPump { COMPLETE, NEED_MORE, CLOSED };
+
+        // Moves whatever the buffer holds through the seam into the request body. Decoding
+        // happens per `next()` call, so a body never has to fit in the read buffer and the
+        // bytes of one chunk are copied exactly once.
+        BodyPump pump_body() {
+            for (;;) {
+                const Expected<BodyChunk> chunk = reader_.next(incoming_);
+                if (!chunk.has_value()) {
+                    if (chunk.error() == ErrorCode::TRUNCATED) {
+                        // The cap is reached only by a peer whose framing overhead outruns
+                        // what it promises, or by one pushing a body this server will not
+                        // hold; either way the answer is about the payload.
+                        if (incoming_.size() > server_.options_.limits.max_pending_input_size) {
+                            server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                            respond_status(codes::PAYLOAD_TOO_LARGE);
+                            finish();
+                            return BodyPump::CLOSED;
+                        }
                         server_.arm_idle_timer(id_);
-                        return true;
+                        return BodyPump::NEED_MORE;
                     }
                     server_.errors_.fetch_add(1, std::memory_order_relaxed);
-                    respond_error(parsed.error());
+                    respond_error(chunk.error());
                     finish();
+                    return BodyPump::CLOSED;
+                }
+                const BodyChunk& piece = chunk.value();
+                pending_request_.body.append(piece.data.data(), piece.data.size());
+                if (piece.end) {
+                    pending_request_.trailers = reader_.trailers();
+                    reading_body_ = false;
+                    return BodyPump::COMPLETE;
+                }
+            }
+        }
+
+        // A 1xx answer goes out on its own, before the body is read: it tells the client to
+        // go ahead. It is not the answer this connection owes, so it touches neither the
+        // in-flight count nor the keep-alive decision.
+        void write_interim(HttpStatus status) {
+            HttpResponse interim;
+            interim.status = status;
+            outgoing_ = interim.serialize(1, true, false);
+            out_offset_ = 0;
+            if (!flush()) {
+                finish();
+                return;
+            }
+            if (out_offset_ < outgoing_.size()) {
+                // A 25-byte interim that the socket would not take is a connection this
+                // server cannot answer on; keeping it would mean holding half an interim in
+                // front of the real answer.
+                finish();
+                return;
+            }
+            outgoing_.clear();
+            out_offset_ = 0;
+        }
+
+        BodyLimits body_limits() const {
+            BodyLimits limits;
+            limits.max_body_size = server_.options_.limits.max_body_size;
+            return limits;
+        }
+
+        bool process_incoming() {
+            for (;;) {
+                if (closed_) {
                     return false;
                 }
-                const HttpRequest& request = parsed.value();
-                incoming_.consume(request.encoded_size);
+                if (!reading_body_) {
+                    if (incoming_.empty()) {
+                        break;
+                    }
+                    Expected<HttpHeadOutcome> parsed =
+                        parse_http_request_head(incoming_.view(), server_.options_.limits);
+                    if (!parsed.has_value()) {
+                        if (parsed.error() == ErrorCode::TRUNCATED) {
+                            // Partial head: keep the bytes, wait for the remainder.
+                            server_.arm_idle_timer(id_);
+                            return true;
+                        }
+                        server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                        respond_error(parsed.error());
+                        finish();
+                        return false;
+                    }
+                    // Taken by value and moved from, so the head's request is handed to the
+                    // connection instead of copied; the scalar members read below survive the
+                    // partial move of the request.
+                    HttpHeadOutcome head = std::move(parsed.value());
+                    incoming_.consume(head.head_bytes);
+                    pending_request_ = std::move(head.request);
+                    reader_ = BodyReader(head.policy, head.content_length, body_limits());
+                    reading_body_ = true;
+
+                    if (head.unsupported_expectation) {
+                        // Answered before a body is read, which is the whole point of Expect:
+                        // the client does not upload what this server was never going to take.
+                        server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                        respond_status(codes::EXPECTATION_FAILED);
+                        finish();
+                        return false;
+                    }
+                    if (head.policy == FramingPolicy::UPGRADE) {
+                        // A protocol switch hands the connection over, and that handover is
+                        // not wired yet: refusing is the honest answer while the bytes after
+                        // the head still belong to whatever the peer asked for.
+                        server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                        respond_status(codes::NOT_IMPLEMENTED);
+                        finish();
+                        return false;
+                    }
+                    if (head.expects_continue && head.policy != FramingPolicy::BODYLESS) {
+                        write_interim(codes::CONTINUE);
+                        if (closed_) {
+                            return false;
+                        }
+                    }
+                }
+
+                const BodyPump pump = pump_body();
+                if (pump == BodyPump::CLOSED) {
+                    return false;
+                }
+                if (pump == BodyPump::NEED_MORE) {
+                    return true;
+                }
+
                 server_.requests_.fetch_add(1, std::memory_order_relaxed);
                 ++requests_on_connection_;
                 ++pipelined_answered_;
@@ -549,10 +683,11 @@ private:
                     return false;
                 }
 
-                if (!serve(request)) {
+                if (!serve(pending_request_)) {
                     return false;
                 }
-                // Reused connection: loop to parse any pipelined leftover bytes.
+                pending_request_ = HttpRequest{};
+                // Reused connection: loop for any pipelined leftover bytes.
             }
             // The burst is answered: the next request starts the depth over, so a long-lived
             // connection is not retired just for having been busy earlier.
@@ -630,11 +765,17 @@ private:
         // Refuses what the connection buffered past its cap, then disconnects. A header block
         // that never ended is 431, the code for "your headers are too much"; a peer whose
         // headers are complete is pipelining faster than it is answered, which is 503 -- the
-        // size is not the request's fault, the pace is.
+        // size is not the request's fault, the pace is. A body that is still being read is the
+        // payload's own answer: 413.
         bool reject_overfull_input() {
             const std::string_view buffered = incoming_.as_string_view();
             const bool headers_complete = buffered.find("\r\n\r\n") != std::string_view::npos;
             server_.errors_.fetch_add(1, std::memory_order_relaxed);
+            if (reading_body_) {
+                respond_status(codes::PAYLOAD_TOO_LARGE);
+                finish();
+                return false;
+            }
             respond_status(headers_complete ? codes::SERVICE_UNAVAILABLE
                                             : codes::REQUEST_HEADER_FIELDS_TOO_LARGE);
             finish();
@@ -718,6 +859,12 @@ private:
         // release of a connection it never admitted. Empty when nothing was charged for it.
         governance::EdgeConnection edge_;
         Buffer incoming_;
+        // The request being assembled: head fields once the head is parsed, then the body as
+        // the seam hands it over, then the trailers. Kept per connection rather than per call
+        // because a body arrives across read events.
+        HttpRequest pending_request_;
+        BodyReader reader_{FramingPolicy::BODYLESS};
+        bool reading_body_ = false;
         std::string outgoing_;
         std::size_t out_offset_ = 0;
         std::size_t requests_on_connection_ = 0;

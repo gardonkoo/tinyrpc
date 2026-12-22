@@ -21,10 +21,14 @@ namespace tinyrpc::http {
 // standard methods are constants; `known()` only answers whether the token is
 // one of them, which is what separates a 405 from a 501.
 struct HttpMethod {
-    std::string_view token;
+    // Owned rather than a view: a parsed request outlives the buffer it came from -- a
+    // connection appends to that buffer before the handler runs, and a view would then name
+    // bytes that moved. Every method token fits the small-string buffer, so the copy costs no
+    // allocation, and an extension token no longer depends on who is holding the read buffer.
+    std::string token;
 
-    constexpr HttpMethod() noexcept = default;
-    constexpr HttpMethod(std::string_view value) noexcept : token(value) {}
+    HttpMethod() noexcept = default;
+    HttpMethod(std::string_view value) : token(value) {}
 
     // Declared here, defined below the class: a static data member cannot be
     // defined with its own yet-incomplete type.
@@ -40,37 +44,36 @@ struct HttpMethod {
     static const HttpMethod TRACE;
     static const HttpMethod CONNECT;
 
-    constexpr bool empty() const noexcept { return token.empty(); }
+    bool empty() const noexcept { return token.empty(); }
 
-    constexpr bool known() const noexcept {
+    bool known() const noexcept {
         return token == "GET" || token == "HEAD" || token == "POST" || token == "PUT" ||
                token == "PATCH" || token == "DELETE" || token == "OPTIONS" || token == "TRACE" ||
                token == "CONNECT";
     }
 };
 
-constexpr bool operator==(HttpMethod left, HttpMethod right) noexcept {
+inline bool operator==(HttpMethod left, HttpMethod right) noexcept {
     return left.token == right.token;
 }
 
-constexpr bool operator!=(HttpMethod left, HttpMethod right) noexcept {
+inline bool operator!=(HttpMethod left, HttpMethod right) noexcept {
     return !(left == right);
 }
 
-inline constexpr HttpMethod HttpMethod::GET{"GET"};
-inline constexpr HttpMethod HttpMethod::HEAD{"HEAD"};
-inline constexpr HttpMethod HttpMethod::POST{"POST"};
-inline constexpr HttpMethod HttpMethod::PUT{"PUT"};
-inline constexpr HttpMethod HttpMethod::PATCH{"PATCH"};
-inline constexpr HttpMethod HttpMethod::DEL{"DELETE"};
-inline constexpr HttpMethod HttpMethod::OPTIONS{"OPTIONS"};
-inline constexpr HttpMethod HttpMethod::TRACE{"TRACE"};
-inline constexpr HttpMethod HttpMethod::CONNECT{"CONNECT"};
+inline const HttpMethod HttpMethod::GET{"GET"};
+inline const HttpMethod HttpMethod::HEAD{"HEAD"};
+inline const HttpMethod HttpMethod::POST{"POST"};
+inline const HttpMethod HttpMethod::PUT{"PUT"};
+inline const HttpMethod HttpMethod::PATCH{"PATCH"};
+inline const HttpMethod HttpMethod::DEL{"DELETE"};
+inline const HttpMethod HttpMethod::OPTIONS{"OPTIONS"};
+inline const HttpMethod HttpMethod::TRACE{"TRACE"};
+inline const HttpMethod HttpMethod::CONNECT{"CONNECT"};
 
 // The bounds a peer is allowed to push against. The defaults are the compile time
 // constants, so an existing caller keeps today's behaviour; a deployment that wants a
 // different trade-off between memory and message size passes its own set.
-
 
 // The four shapes a request target takes, as RFC 9112 section 3.2 names them. The
 // `_FORM` suffix keeps these enumerators away from the `ABSOLUTE` macro that
@@ -105,6 +108,10 @@ struct HttpRequest {
     int minor_version = 0;
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
+    // The trailer section of a chunked body, in wire order. Empty for every other framing:
+    // a trailer is not a header, so it cannot be answered from `header()` and cannot be
+    // mistaken for one.
+    HttpTrailerList trailers;
     // Bytes consumed by this request, including the blank line and body.
     std::size_t encoded_size = 0;
 
@@ -196,6 +203,7 @@ inline constexpr HttpStatus LENGTH_REQUIRED{411, "Length Required"};
 inline constexpr HttpStatus PAYLOAD_TOO_LARGE{413, "Payload Too Large"};
 inline constexpr HttpStatus URI_TOO_LONG{414, "URI Too Long"};
 inline constexpr HttpStatus UNSUPPORTED_MEDIA_TYPE{415, "Unsupported Media Type"};
+inline constexpr HttpStatus EXPECTATION_FAILED{417, "Expectation Failed"};
 inline constexpr HttpStatus UPGRADE_REQUIRED{426, "Upgrade Required"};
 inline constexpr HttpStatus PRECONDITION_REQUIRED{428, "Precondition Required"};
 inline constexpr HttpStatus TOO_MANY_REQUESTS{429, "Too Many Requests"};
@@ -238,6 +246,7 @@ inline constexpr HttpStatus ALL[] = {
     PAYLOAD_TOO_LARGE,
     URI_TOO_LONG,
     UNSUPPORTED_MEDIA_TYPE,
+    EXPECTATION_FAILED,
     UPGRADE_REQUIRED,
     PRECONDITION_REQUIRED,
     TOO_MANY_REQUESTS,
@@ -421,11 +430,30 @@ inline std::string_view trim(std::string_view text) {
     return text.substr(begin, end - begin);
 }
 
-// Parses one complete HTTP/1.x request. Returns TRUNCATED when the buffer holds
-// only a prefix (caller should read more), and a specific HTTP_* error for a
-// malformed or oversized request, which the server turns into a 4xx response.
-inline Expected<HttpRequest> parse_http_request(BufferView input,
-                                                const HttpLimits& limits = HttpLimits{}) {
+// What the head alone decides: every field that needs no body byte, plus the framing
+// decision the body seam needs and the two things a server must answer before it reads
+// anything else. Split from `parse_http_request` because a server that has to buffer a
+// whole message before it can answer one cannot say `100 Continue` in time, and cannot
+// take a body larger than its read buffer.
+struct HttpHeadOutcome {
+    HttpRequest request;
+    FramingPolicy policy = FramingPolicy::BODYLESS;
+    // The length a `Content-Length` promised; zero for every other framing.
+    std::size_t content_length = 0;
+    // Bytes of head, the blank line included: where the body would start.
+    std::size_t head_bytes = 0;
+    // `Expect: 100-continue`, validated: the only expectation this server honours.
+    bool expects_continue = false;
+    // An `Expect` this server cannot honour, which is a 417 rather than a bad request.
+    bool unsupported_expectation = false;
+};
+
+// Parses one request head. Returns TRUNCATED while the blank line is missing, and a specific
+// HTTP_* error for a head that cannot be honoured -- including the two framings this server
+// refuses to guess at: a body that is both chunked and declared, and a transfer coding it
+// does not implement.
+inline Expected<HttpHeadOutcome> parse_http_request_head(BufferView input,
+                                                         const HttpLimits& limits = HttpLimits{}) {
     const std::string_view text = input.as_string_view();
 
     const std::size_t header_end = text.find("\r\n\r\n");
@@ -455,7 +483,8 @@ inline Expected<HttpRequest> parse_http_request(BufferView input,
         return ErrorCode::HTTP_MALFORMED_REQUEST;
     }
 
-    HttpRequest request;
+    HttpHeadOutcome outcome;
+    HttpRequest& request = outcome.request;
     const std::string_view method = request_line.substr(0, first_space);
     if (method.empty()) {
         return ErrorCode::HTTP_MALFORMED_REQUEST;
@@ -480,6 +509,11 @@ inline Expected<HttpRequest> parse_http_request(BufferView input,
 
     std::size_t content_length = 0;
     bool has_content_length = false;
+    bool has_transfer_encoding = false;
+    bool chunked = false;
+    bool wants_continue = false;
+    bool unsupported_expectation = false;
+    bool has_upgrade = false;
     std::size_t offset = line_end == std::string_view::npos ? head.size() : line_end + 2;
     while (offset < head.size()) {
         const std::size_t next = head.find("\r\n", offset);
@@ -505,8 +539,37 @@ inline Expected<HttpRequest> parse_http_request(BufferView input,
             return ErrorCode::HTTP_MALFORMED_REQUEST;
         }
         if (HttpRequest::equals_ignore_case(name, "transfer-encoding")) {
-            // v1 only understands Content-Length bodies.
-            return ErrorCode::HTTP_MALFORMED_REQUEST;
+            if (has_transfer_encoding) {
+                // The same coding announced by two headers: parsers that disagree about
+                // which one wins are the shape smuggling is built on, so the message is
+                // refused instead of merged.
+                return ErrorCode::HTTP_MALFORMED_REQUEST;
+            }
+            has_transfer_encoding = true;
+            // A list is legal; this server implements exactly one coding, and only as the
+            // last one. A coding it does not know is not a malformed request -- it is a
+            // version of the protocol this endpoint does not speak, which is what a 501
+            // says, and the server maps this error to it.
+            std::size_t cursor = 0;
+            for (;;) {
+                const std::size_t comma = value.find(',', cursor);
+                const std::string_view coding = trim(
+                    value.substr(cursor, comma == std::string_view::npos ? value.size() - cursor
+                                                                         : comma - cursor));
+                if (!HttpRequest::equals_ignore_case(coding, "chunked")) {
+                    return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
+                }
+                if (chunked) {
+                    // `chunked, chunked`: a second coding that means nothing and proves
+                    // nothing about the first.
+                    return ErrorCode::HTTP_MALFORMED_REQUEST;
+                }
+                chunked = true;
+                if (comma == std::string_view::npos) {
+                    break;
+                }
+                cursor = comma + 1;
+            }
         }
         if (HttpRequest::equals_ignore_case(name, "content-length")) {
             if (has_content_length || value.empty()) {
@@ -525,15 +588,105 @@ inline Expected<HttpRequest> parse_http_request(BufferView input,
             content_length = parsed;
             has_content_length = true;
         }
+        if (HttpRequest::equals_ignore_case(name, "expect")) {
+            // The handshake is worth honouring because it saves the client a body it would
+            // otherwise upload to be refused. Anything else is answered, not guessed at.
+            if (HttpRequest::equals_ignore_case(value, "100-continue")) {
+                wants_continue = true;
+            } else {
+                unsupported_expectation = true;
+            }
+        }
+        if (HttpRequest::equals_ignore_case(name, "upgrade")) {
+            has_upgrade = true;
+        }
         request.headers.emplace_back(std::string(name), std::string(value));
     }
 
-    const std::size_t body_start = header_end + 4;
-    if (body_start + content_length > text.size()) {
-        return ErrorCode::TRUNCATED;
+    if (chunked && has_content_length) {
+        // Both framings on one message: whichever this server believes, the next hop may
+        // believe the other one. There is no safe reading, so there is no reading.
+        return ErrorCode::HTTP_MALFORMED_REQUEST;
     }
-    request.body.assign(text.substr(body_start, content_length));
-    request.encoded_size = body_start + content_length;
+
+    outcome.head_bytes = header_end + 4;
+    outcome.content_length = content_length;
+    outcome.expects_continue = wants_continue;
+    outcome.unsupported_expectation = unsupported_expectation;
+    if (chunked) {
+        outcome.policy = FramingPolicy::CHUNKED;
+    } else if (has_content_length && content_length > 0) {
+        outcome.policy = FramingPolicy::CONTENT_LENGTH;
+    } else {
+        outcome.policy = FramingPolicy::BODYLESS;
+    }
+    // A CONNECT tunnel or an `Upgrade` request: from the blank line on the bytes are not
+    // bodies any more, and only the layer that takes the connection over can read them.
+    if (has_upgrade || request.method == HttpMethod::CONNECT) {
+        outcome.policy = FramingPolicy::UPGRADE;
+    }
+    return outcome;
+}
+
+// Parses one complete HTTP/1.x request out of bytes that are already in hand. Returns
+// TRUNCATED when the buffer holds only a prefix (caller should read more), and a specific
+// HTTP_* error for a malformed or oversized request, which the server turns into a 4xx
+// response. A server reads a body through the seam instead; this wrapper stays because a
+// caller holding the whole message -- a test, or an in-process hop -- is a legitimate one.
+inline Expected<HttpRequest> parse_http_request(BufferView input,
+                                                const HttpLimits& limits = HttpLimits{}) {
+    Expected<HttpHeadOutcome> head = parse_http_request_head(input, limits);
+    if (!head.has_value()) {
+        return head.error();
+    }
+    HttpRequest request = std::move(head.value().request);
+    const std::string_view text = input.as_string_view();
+    const std::size_t body_start = head.value().head_bytes;
+    BodyLimits body_limits;
+    body_limits.max_body_size = limits.max_body_size;
+    switch (head.value().policy) {
+        case FramingPolicy::BODYLESS:
+            request.encoded_size = body_start;
+            return request;
+        case FramingPolicy::CONTENT_LENGTH:
+            if (body_start + head.value().content_length > text.size()) {
+                return ErrorCode::TRUNCATED;
+            }
+            request.body.assign(text.substr(body_start, head.value().content_length));
+            request.encoded_size = body_start + head.value().content_length;
+            return request;
+        case FramingPolicy::CHUNKED: {
+            Buffer source;
+            source.append(text.substr(body_start));
+            BodyReader reader{FramingPolicy::CHUNKED, 0, body_limits};
+            for (;;) {
+                const Expected<BodyChunk> chunk = reader.next(source);
+                if (!chunk.has_value()) {
+                    return chunk.error();
+                }
+                request.body.append(chunk.value().data.data(), chunk.value().data.size());
+                if (chunk.value().end) {
+                    break;
+                }
+            }
+            request.trailers = reader.trailers();
+            // Whatever the seam left behind belongs to the next message, so it is not this
+            // request's bytes.
+            request.encoded_size = text.size() - source.size();
+            return request;
+        }
+        case FramingPolicy::UPGRADE:
+            // Nothing past the head is a body: it is the first bytes of the next protocol.
+            request.encoded_size = body_start;
+            return request;
+        case FramingPolicy::CLOSE_DELIMITED:
+            break;
+    }
+    // A request never is close-delimited (that framing belongs to responses), but the seam
+    // names it, so the buffered reader takes what it was given rather than inventing a
+    // length.
+    request.body.assign(text.substr(body_start));
+    request.encoded_size = text.size();
     return request;
 }
 

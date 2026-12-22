@@ -76,8 +76,15 @@ TEST(HttpMessageTest, RejectsUnsupportedShapes) {
     EXPECT_EQ(parse_http_request(BufferView{std::string_view(empty_method)}).error(),
               ErrorCode::HTTP_MALFORMED_REQUEST);
 
-    const std::string chunked = "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
-    EXPECT_EQ(parse_http_request(BufferView{std::string_view(chunked)}).error(),
+    const std::string unsupported_coding = "POST /x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n";
+    EXPECT_EQ(parse_http_request(BufferView{std::string_view(unsupported_coding)}).error(),
+              ErrorCode::HTTP_PROTOCOL_UNSUPPORTED);
+
+    // Both framings on one message: whichever reading this parser picks, the next hop may
+    // pick the other one, so the message is refused instead of guessed at.
+    const std::string both_framings =
+        "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n";
+    EXPECT_EQ(parse_http_request(BufferView{std::string_view(both_framings)}).error(),
               ErrorCode::HTTP_MALFORMED_REQUEST);
 
     const std::string bad_header = "GET / HTTP/1.1\r\nNoColon\r\n\r\n";
