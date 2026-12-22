@@ -10,6 +10,20 @@ The plan is ordered by dependency, not by size: multiplexing first, because a re
 an idempotency key and a per-call token all need a connection that can carry more than
 one call at a time.
 
+> **Status (2026-12-22): this is the plan, not a description of the tree.** Both
+> capabilities landed (#40). What was built as written: the frame format and
+> `request_id` as the correlation id, the per-connection in-flight window with read
+> backpressure, the server's independent dispatch of every decoded frame, and a
+> `Pending` table inside `RpcChannel` that keys replies on the id rather than on
+> arrival order. What changed shape: **there is no serial mode and no version gate** —
+> `negotiated_version() < 3` never existed, the tree speaks one protocol version, and
+> one client path (`call_multiplexed()`) serves every call, bounded by
+> `CLIENT_MAX_INFLIGHT_PER_CONNECTION`; and `ConnectionPool` still hands out an
+> exclusive `ConnectionLease` per call, so the `acquire_shared()` of section 2.4 was
+> not built. Multiplexing therefore shows up when several threads share one
+> `RpcChannel`; through the facade, the pool's per-node cap remains the concurrency
+> ceiling.
+
 ## 1. What the wire already gives us
 
 The work is smaller than issue 40 implies, and the reason is that the frame format was
@@ -31,10 +45,12 @@ Two facts follow, and they are the whole design:
    a read burst, dispatches each one independently, echoes `request_id`, and stops
    reading when the in-flight window is full. Nothing in `handle_frame` assumes one
    request per connection.
-2. **The client is not.** `RpcChannel` sends a frame and then reads until *its* id
-   arrives (`rpc_channel.hpp:33-36`, `:184-195`), holds no pending table, and has no
-   lock, so it cannot be shared. This is a client-side rewrite plus a small server-side
-   addition, not a protocol redesign.
+2. **The client was not.** `RpcChannel` used to send a frame and then read until *its*
+   id arrived (`rpc_channel.hpp:33-36`, `:184-195`), holding no pending table and no
+   lock, so it could not be shared. What this plan proposed for that is section 2, and
+   what shipped is the pending table plus one read role that hands ownership on: the
+   channel is now shareable, and the "one in flight" assumption is bounded by the
+   window rather than by a serial mode.
 
 **So: no frame header change.** `request_id` becomes the stream identifier the spec
 already calls a correlation id, and `RPC_FRAME_VERSION` (the header layout revision)
@@ -189,20 +205,21 @@ avoidance, one step earlier.
 
 ### 2.4 Client and pool integration
 
-`ConnectionPool` currently hands out an exclusive `ConnectionLease`
-(`connection_pool.hpp:155`), which is why concurrency costs one socket each. Two
-additions, both small:
+Not built as written; the status note at the top says what happened instead. Kept
+because the reasoning is still the reasoning, and because a future `acquire_shared()`
+would start here:
 
-- `Expected<std::shared_ptr<RpcChannel>> acquire_shared(std::uint64_t now_ms)`: parks and
-  reuses one channel per node for any number of concurrent callers. It refuses to hand
-  out a channel whose `negotiated_version() < 3` unless the caller allows serialization,
-  so the "one in flight" assumption is never silently violated.
-- `ConnectionLease` keeps working for the single-call path; `RpcClient::call_once`
-  (`rpc_client.hpp:282-305`) prefers the shared path, and falls back to the lease path
-  when the peer cannot multiplex.
+- `ConnectionPool` still hands out an exclusive `ConnectionLease`
+  (`connection_pool.hpp:105`), which is why concurrency through the facade costs one
+  socket each. The `acquire_shared()` below was never written, and neither was the
+  `negotiated_version() < 3` gate it depended on: the tree has one protocol version, and
+  `RpcChannel` multiplexes unconditionally.
+- `ConnectionLease` is the single-call path, and `RpcClient::call_once` still takes a
+  lease per call: the shared path lives one level down, in a channel several callers
+  hold at once.
 
-This is also where the connection-count win shows up: `CLIENT_MAX_CONNECTION_PER_NODE`
-(64) stops being the concurrency ceiling and becomes a floor for failure isolation.
+This is also where the connection-count win would show up: `CLIENT_MAX_CONNECTION_PER_NODE`
+(64) would stop being the concurrency ceiling and become a floor for failure isolation.
 
 ### 2.5 Verification
 

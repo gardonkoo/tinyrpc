@@ -463,6 +463,35 @@ numbers themselves are written down once, in
   `tinyrpc_rpc_accept_divergence_total` publish the decision. Documented in
   [`docs/rpc_usage.md`](docs/rpc_usage.md) and
   [`docs/http_admin_api.md`](docs/http_admin_api.md).
+- The admin plane slows down a credential guess (#118). A failed attempt is charged against a
+  per-source-address bucket (`ADMIN_AUTH_SOURCE_FAILURE_RATE_PER_SECOND` 0.5/s, burst 5) and
+  one plane-wide bucket (5/s, burst 20), both bounded by `ADMIN_AUTH_MAX_SOURCES`, and a spent
+  budget answers `429` with `Retry-After` instead of `401`. The charge happens after the
+  comparison, so a correct token is never refused by a bucket that guessing armed.
+  `auth_failure_count()`, `auth_throttled_count()` and `auth_expired_count()` separate the
+  three cases, and `HttpRequest::peer` carries the address captured at accept.
+- A token can be given an identity and a validity window (#118).
+  `AdminToken{id, secret, not_before, expires_at}` keeps the old implicit constructors, so an
+  existing table compiles unchanged. A token presented outside its window is `401` like any
+  other bad secret -- never a distinct status -- counted in `auth_expired_count()`, audited
+  with its token id, and deliberately not charged to the throttle. `set_identities()` audits
+  both outcomes as a diff, and `GET /admin/status` lists each identity's token ids and windows
+  while never rendering a secret.
+- Mutations are refused when their shape is one a page could have produced (#118).
+  `internal::CsrfGuard` runs as the last step of authorisation, so every mutating route
+  inherits it: a form content type is `415` with `required: application/json`, an `Origin`
+  that disagrees with `Host` is `403 cross_origin`, and a request carrying an `Origin` without
+  `x-tinyrpc-admin` is `403 missing_csrf_header`. A client with no `Origin` is unaffected, and
+  there is no switch to turn the guard off.
+- `audit::AsyncFileSink` writes the durable audit copy off the caller's thread (#118): a
+  bounded queue (`AUDIT_ASYNC_QUEUE_CAPACITY`), one writer, one `fwrite` per batch, size
+  rotation, `flush(timeout)` and a `close()` that drains before it syncs. `Durability`
+  (`EveryRecord`, `SyncCritical` -- the default, `OnRotation`, `OnShutdown`) makes the crash
+  trade explicit, `submitted()`/`written()`/`dropped()` account for every record, and a
+  dropped record still consumes its sequence number so the gap in the file is visible.
+- [`docs/admin_hardening.md`](docs/admin_hardening.md) is the deployment side of the admin
+  plane (#118): exposure and the proxy arrangements, rotation with windows, the `429`
+  contract and what to alert on, the three browser rules, and which `Durability` to pick.
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and
@@ -636,6 +665,22 @@ numbers themselves are written down once, in
   says so. The window keeps counting the plain bytes, so a compressed stream is flow
   controlled exactly like a plain one; a message that does not shrink is sent as it is, and
   a compressed frame of any other type on a stream is refused.
+- An audit record now says who acted and from where (#118). `audit::Record` carries `role`,
+  `token_id`, `peer` and `config_version` beside the existing fields, `method` holds the verb
+  and path together, and the `role=` text that used to be appended to `detail` is gone because
+  a field does the job. A refused credential is recorded with caller `anonymous` and scope
+  `admin.auth`; a refusal of the CSRF guard is `admin.csrf`. One refusal episode writes one
+  line, not one per attempt, so a guesser cannot flush a bounded ring.
+- `GET /admin/status` reports the credential table as data (#118): each identity's name, role
+  and the id and validity window of every token it holds, so "which key is in use" and "which
+  key expires before the rotation ends" are answerable from the plane. Secrets stay unrendered.
+- The Linux matrix runs x86-64 only, and include-what-you-use gained the narrowed pass
+  clang-tidy already had (#118). `scripts/changed_tus.py` answers "which translation units does
+  this change reach" for both gates -- fixing the one hop the previous bash walk could not
+  follow, a nested header included by bare name -- and `scripts/iwyu.sh --changed` replays the
+  recorded compile command of each selected unit, so flags, mappings and the version gate stay
+  the build's own. A change the walk cannot judge falls back to the full pass, and every push
+  to main takes it.
 
 ### Fixed
 - A transport that moved no bytes now says why in its own words (#149). `Transport` gained
@@ -792,6 +837,22 @@ numbers themselves are written down once, in
   connection kept its write interest and handed the next frame to the same dead peer. The
   failure and its `errno` are now kept, and every later `read()`, `write()` and
   `write_scatter()` reports it as an error rather than as back pressure.
+- A failed HTTP/2 connection now finishes its ending instead of dropping it (#118).
+  `fail_connection()` queued the GOAWAY, flushed once and closed whatever the flush returned,
+  so a peer that was not reading -- the state a frame-budget burst leaves behind, its own
+  acknowledgements filling the socket -- saw a bare EOF with no reason. The connection stays
+  registered for its write side until the queue drains or `HTTP2_GOAWAY_FLUSH_GRACE_MS` runs
+  out, and the idle sweep reclaims a peer that will not read with a warning naming it. The
+  re-arm is write-only on purpose: a level-triggered readable socket nobody reads wakes the
+  reactor on every turn, which would turn the grace into a spin.
+- A stream server's `stop()` can no longer wait forever (#118). A `STREAM_START` admitted
+  between the sweep of open streams and the pool join was registered into the emptied table,
+  dispatched, and parked in `recv()` with nothing left to fail it, holding the join until the
+  stream's own deadline. Registration is now closed inside the same critical section that
+  sweeps, a refused start is answered `OVERLOADED` without dispatching a handler (`start()`
+  reopens registration), and the join itself is bounded by
+  `ThreadPool::stop_for(THREAD_POOL_STOP_GRACE_MS)`: a pool that does not come back is
+  reported and kept alive rather than joined, because its detached threads still point at it.
 
 ## [0.9.0] - 2026-12-14
 

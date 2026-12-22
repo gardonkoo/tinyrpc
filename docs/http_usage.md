@@ -196,6 +196,16 @@ instance out of rotation. A credential that is recognised but too weak answers
 `403` with `{"error":"forbidden","identity":…,"role":…,"required":…}` -- a `401`
 would suggest rotating a token that is in fact fine.
 
+Two guesses per second against a bearer token is a search, not an accident, so a
+source that keeps failing is answered `429` with `Retry-After` until its budget
+refills. The bucket is charged only after the comparison fails: a correct secret is
+answered even from a source that has been guessing, so a shared egress address can
+never lock the operator out. And a mutation has to look like one -- a JSON content
+type, an `Origin` that matches `Host`, and `x-tinyrpc-admin` present whenever an
+`Origin` is -- because a form-shaped request is a form post from a page, and this
+plane has no per-call confirmation to fall back on. There is no switch to turn either
+one off; `docs/admin_hardening.md` says why, and what to do behind a proxy.
+
 `AdminServerOptions::auth_token` still works and becomes one identity named
 `default` with the `admin` role, so a single-secret deployment reads exactly as it
 did. Setting both it and `identities` makes `start()` refuse: one of them would
@@ -206,18 +216,29 @@ A rotation is two calls, and never a restart:
 
 ```cpp
 std::vector<tinyrpc::http::AdminIdentity> table = admin.identities();
-table[0].tokens.push_back(new_read_token);   // 1. add, old and new both answer
+tinyrpc::http::AdminToken fresh;             // no aggregate init: AdminToken has constructors
+fresh.id = "2026q4";                         // the name this key is known by in the audit trail
+fresh.secret = new_read_token;
+fresh.expires_at = expires;                  // epoch seconds, 0 = no bound
+table[0].tokens.push_back(fresh);            // 1. add, old and new both answer
 admin.set_identities(table);
 // ... move the clients over ...
-table[0].tokens = {new_read_token};          // 2. drop the retired secret
+table[0].tokens = {fresh};                   // 2. drop the retired secret
 admin.set_identities(table);
 ```
 
 `set_identities` validates before it publishes: a table with a nameless identity,
 an identity with no token, a duplicate name or -- the one that matters -- a token
 shared by two identities is rejected with `INVALID_ARGUMENT` and the previous
-table keeps serving. `GET /admin/status` lists the names and roles in force and
-never the secrets, and an audit record names the identity that acted instead of
+table keeps serving. A token is `AdminToken{id, secret, not_before, expires_at}`,
+and the three constructors still take a plain secret, so a table written against
+the older shape compiles; the window is what makes a rotation finite, because a
+retired key with an `expires_at` stops working on its own instead of on somebody's
+memory. A token outside its window fails as `401` -- counted in
+`auth_expired_count()`, not charged to the throttle, because an expired key is a
+rotation that went wrong -- and `GET /admin/status` lists the token ids and windows
+in force while never the secrets, so "which key is still in use" is answerable from
+the plane. An audit record names the identity, the token id and the peer instead of
 the plane.
 
 ### Pushing metrics to a collector

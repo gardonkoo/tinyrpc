@@ -360,11 +360,13 @@ inline constexpr std::size_t REGISTRY_MAX_DELTAS_PER_APPLY = 8;
 inline constexpr std::size_t REFLECTION_MAX_SERVICES = 256;
 inline constexpr std::size_t REFLECTION_MAX_METHODS = 1'024;
 inline constexpr std::size_t REFLECTION_MAX_RESPONSE_BYTES = 64U * 1024U;
-// Calls one connection may keep in flight once its peer speaks version 3. One number
-// for both ends of the pipe: the client stops registering new calls at this size, and a
-// server that reaches the same size stops reading, so neither side is the only one
-// under pressure. Sized for a few hundred microseconds of pipelining, not for bulk
-// transfer, which is what streams are for.
+// Calls one connection may keep in flight. One number for both ends of the pipe: the
+// client stops registering new calls at this size, and a server that reaches the same
+// size stops reading, so neither side is the only one under pressure. Every call is
+// multiplexed on the connection -- there is one protocol version in the tree and no
+// serial mode to fall back to -- so this cap is the only thing that keeps a caller from
+// running arbitrarily far ahead of a peer. Sized for a few hundred microseconds of
+// pipelining, not for bulk transfer, which is what streams are for.
 inline constexpr std::size_t CLIENT_MAX_INFLIGHT_PER_CONNECTION = 64;
 inline constexpr std::uint32_t CLIENT_CONNECTION_IDLE_TIMEOUT_MS = 30000;
 // Default process wide ceiling on pooled client channels. A per node cap alone
