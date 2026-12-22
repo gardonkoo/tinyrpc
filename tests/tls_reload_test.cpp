@@ -11,6 +11,7 @@
 
 #include "tls_fixture.hpp"
 
+#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -25,6 +26,17 @@
 #include "tinyrpc/net/tls/tls_options.hpp"
 
 namespace {
+
+// Rewrites one of the material files in place. The rotation cases below need the bytes on disk to
+// change without changing the path, which is the whole difference between a reload and a restart.
+bool overwrite(const std::string& path, std::string_view text) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) {
+        return false;
+    }
+    file << text;
+    return file.good();
+}
 
 using tinyrpc::ErrorCode;
 using tinyrpc::Expected;
@@ -180,6 +192,57 @@ TEST(TlsReloadTest, ReloadsADisabledConfigurationWithoutTouchingAProvider) {
     EXPECT_EQ(assembly->context(), nullptr);
     EXPECT_EQ(assembly->factory(), nullptr);
     EXPECT_EQ(assembly->describe(), "tls=off");
+}
+
+// A reload driven by the files, not by a settings value. The configuration is unchanged; what
+// changed is the byte content behind the path. An implementation that reused the engine, or cached
+// the parsed material, would report success while continuing to serve the old certificate -- which
+// is the failure mode that makes a 90-day rotation a 90-day outage.
+TEST(TlsReloadTest, RereadsTheMaterialInsteadOfReusingTheEngineItHas) {
+    const std::string_view provider = first_provider();
+    if (provider.empty()) {
+        GTEST_SKIP() << "this build carries no TLS provider";
+    }
+    CertificateFiles files;
+    ASSERT_TRUE(files.ok());
+
+    const TlsSettings settings = tinyrpc::test::server_settings(provider, files);
+    auto assembly = make_assembly(settings);
+    ASSERT_TRUE(assembly.has_value()) << tinyrpc::to_string(assembly.error());
+    const std::shared_ptr<tinyrpc::tls::Context> before = assembly->context();
+    ASSERT_NE(before, nullptr);
+
+    // Valid PEM armour around something that is not a certificate: the provider has to actually
+    // read and parse it, so a cached engine cannot pass this.
+    ASSERT_TRUE(overwrite(files.certificate(),
+                          "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n"
+                          "-----END CERTIFICATE-----\n"));
+    const auto refused = assembly->reload_from_files();
+    ASSERT_FALSE(refused.has_value()) << "a chain that does not parse must not be published";
+    EXPECT_EQ(assembly->context().get(), before.get())
+        << "the refused reload left the serving engine in place";
+    EXPECT_TRUE(assembly->enabled()) << "a failed rotation must not leave the listener plaintext";
+
+    ASSERT_TRUE(overwrite(files.certificate(), tinyrpc::test::kCertificate));
+    ASSERT_TRUE(assembly->reload_from_files().has_value()) << "the restored chain has to reload";
+    EXPECT_NE(assembly->context().get(), before.get())
+        << "a reload builds a new engine, never reuses";
+    EXPECT_TRUE(assembly->enabled());
+}
+
+// Nothing configured is still nothing: re-reading the files of a disabled configuration must not
+// resolve a context out of nowhere, and must not turn into an error either. An interval trigger
+// that reports a failure here would page an operator about a process that is behaving as
+// configured.
+TEST(TlsReloadTest, RereadsTheFilesOfADisabledConfigurationAsAPlaintextNoOp) {
+    TlsSettings disabled;
+    auto assembly = make_assembly(disabled);
+    ASSERT_TRUE(assembly.has_value()) << tinyrpc::to_string(assembly.error());
+    ASSERT_FALSE(assembly->enabled());
+
+    EXPECT_TRUE(assembly->reload_from_files().has_value());
+    EXPECT_FALSE(assembly->enabled());
+    EXPECT_EQ(assembly->context(), nullptr);
 }
 
 }  // namespace

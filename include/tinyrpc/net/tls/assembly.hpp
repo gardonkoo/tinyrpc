@@ -131,6 +131,17 @@ inline Expected<void> Assembly::reload(const TlsSettings& next) {
     return {};
 }
 
+// What an interval tick, an operator's admin call and a rotation script all end up in: resolve what
+// is live again, which re-reads the three files the configuration names. Written as a separate
+// entry point rather than left to the caller because `reload(settings())` reads like a no-op, and a
+// rotation path that looks like a no-op is one a reviewer will assume does nothing.
+inline Expected<void> Assembly::reload_from_files() {
+    if (state_ == nullptr) {
+        return ErrorCode::INVALID_ARGUMENT;  // moved from; there is no state to publish into
+    }
+    return reload(snapshot()->settings);
+}
+
 }  // namespace tinyrpc::tls
 
 #endif  // TINYRPC_NET_TLS_ASSEMBLY_HPP

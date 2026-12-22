@@ -147,6 +147,16 @@ public:
     // three are a restart, and saying so is better than performing half of one.
     Expected<void> reload(const TlsSettings& next);
 
+    // The same swap, driven by the files rather than by a settings object: the live configuration
+    // is resolved again, which re-reads the certificate chain, the private key and the trust
+    // anchors from disk. Rotation is therefore "call this", and the three identity changes
+    // `reload()` refuses are refused here for the same reason -- the settings being re-read are the
+    // ones already live, so a reload cannot smuggle in a new provider or side either.
+    //
+    // Declared beside `reload()` and defined in `assembly.hpp` because reading the files is the
+    // provider's job and the provider registry lives there.
+    Expected<void> reload_from_files();
+
 private:
     std::shared_ptr<State> state_;
 };
