@@ -1,6 +1,8 @@
 #ifndef TINYRPC_HTTP2_GRPC_WELLKNOWN_HPP
 #define TINYRPC_HTTP2_GRPC_WELLKNOWN_HPP
 
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -20,9 +22,13 @@ namespace tinyrpc::http2 {
 // `grpc.health.v1.Health`, the one well-known service this endpoint serves in full.
 //
 // `Check` is a unary call, so it is a route like any other and this file is a small state holder
-// in front of it. `Watch` is server streaming, so it answers `UNIMPLEMENTED` until #121 lands the
-// stream-shaped handler: a health stream that silently never updates is worse than an honest
-// refusal, and the sentence names the issue rather than leaving a caller to guess.
+// in front of it. `Watch` is server streaming: one request, then the answer for that service and
+// again every time the table changes, so a load balancer learns about a drain from the connection
+// it is already using instead of polling for it.
+//
+// Both routes read the same table under the same lock, which is what makes a watch agree with the
+// check that came before it: a watcher that sends one answer per revision cannot report a status
+// the table no longer holds.
 //
 // The other well-known service, `grpc.reflection.v1(alpha).ServerReflection`, is served by
 // `http2/grpc_reflection_service.hpp`. It is not here because it is not a state holder: it answers
@@ -45,6 +51,11 @@ inline constexpr std::string_view GRPC_HEALTH_WATCH_PATH = "/grpc.health.v1.Heal
 // an attack surface -- but an unbounded map reached from a string a caller chose is the kind of
 // thing that becomes one.
 inline constexpr std::size_t GRPC_HEALTH_MAX_SERVICES = 64;
+
+// How long a watcher waits for the next change before it asks whether its caller is still there. A
+// cancelled stream is only visible by asking -- a stream handle has no "wake me when cancelled"
+// hook -- so this is what "a watcher notices within a tenth of a second" costs.
+inline constexpr std::uint32_t GRPC_HEALTH_WATCH_POLL_MS = 100;
 inline constexpr std::size_t GRPC_HEALTH_MAX_SERVICE_NAME = 128;
 
 // `grpc.health.v1.HealthCheckRequest`: one optional `service` (field 1). The protobuf wire form
@@ -170,28 +181,40 @@ public:
             return false;
         }
         const std::lock_guard<std::mutex> guard(mutex_);
-        if (statuses_.find(service) == statuses_.end() &&
-            statuses_.size() >= GRPC_HEALTH_MAX_SERVICES) {
-            return false;
+        const auto found = statuses_.find(service);
+        if (found != statuses_.end()) {
+            if (found->second == status) {
+                // A write that changes nothing wakes no watcher: a deployment that re-asserts the
+                // status it already reports must not become a stream of duplicate answers.
+                return true;
+            }
+            found->second = status;
+        } else {
+            if (statuses_.size() >= GRPC_HEALTH_MAX_SERVICES) {
+                return false;
+            }
+            statuses_.emplace(std::move(service), status);
         }
-        statuses_.insert_or_assign(std::move(service), status);
+        revision_ += 1;
+        changed_.notify_all();
         return true;
     }
 
     bool erase(std::string_view service) {
         const std::lock_guard<std::mutex> guard(mutex_);
-        return statuses_.erase(std::string(service)) != 0;
+        if (statuses_.erase(std::string(service)) == 0) {
+            return false;
+        }
+        revision_ += 1;
+        changed_.notify_all();
+        return true;
     }
 
     // The stored answer, or what an absent entry means: `Serving` for the server itself,
     // `ServiceUnknown` for a service nobody registered.
     HealthStatus status(std::string_view service) const {
         const std::lock_guard<std::mutex> guard(mutex_);
-        const auto found = statuses_.find(service);
-        if (found != statuses_.end()) {
-            return found->second;
-        }
-        return service.empty() ? HealthStatus::Serving : HealthStatus::ServiceUnknown;
+        return status_locked(service);
     }
 
     std::size_t size() const {
@@ -199,17 +222,19 @@ public:
         return statuses_.size();
     }
 
-    // Both routes of the service: `Check` answers from the table, `Watch` says what it is
-    // waiting for. The health object has to outlive the endpoint, since the routes hold it.
+    // Both routes of the service: `Check` answers from the table, `Watch` streams it. The health
+    // object has to outlive the endpoint, since the routes hold it.
     void attach(Http2Server& server) {
         server.route(std::string(GRPC_HEALTH_CHECK_PATH),
                      [this](const GrpcRequest& request) { return check(request); });
-        server.route(std::string(GRPC_HEALTH_WATCH_PATH), [](const GrpcRequest&) {
-            GrpcReply reply;
-            reply.status = GrpcStatus::Unimplemented;
-            reply.status_message = "Health/Watch needs server streaming (#121)";
-            return reply;
-        });
+        // One request, then an answer per change: a server-streaming method, declared as one, so
+        // the endpoint refuses it a second request message instead of leaving that to the handler.
+        // Like every streaming route it needs the endpoint's handler pool -- without one the
+        // endpoint answers INTERNAL and says why.
+        server.route_stream(
+            std::string(GRPC_HEALTH_WATCH_PATH),
+            [this](GrpcStream stream) { watch(std::move(stream)); },
+            GrpcMethodKind::ServerStreaming);
         // A drain is the one fact this table learns without being told: the endpoint is still
         // answering calls in flight and will take no new ones. Flipping the whole-service answer
         // on the reactor thread, before the listener goes, gives a load balancer somewhere else
@@ -219,6 +244,8 @@ public:
         server.add_drain_observer([this] {
             const std::lock_guard<std::mutex> guard(mutex_);
             statuses_.insert_or_assign(std::string(), HealthStatus::NotServing);
+            revision_ += 1;
+            changed_.notify_all();
         });
     }
 
@@ -240,8 +267,76 @@ public:
         return reply;
     }
 
+    // `Watch`, on a worker: the caller's one request says which service it cares about, and the
+    // stream then carries the answer now and again on every change until the caller goes away --
+    // which, per the protocol, is the only way a watch ends. A name nobody registered is
+    // NOT_FOUND, the same answer `Check` gives it, because a watch on a service that does not
+    // exist could never change.
+    void watch(GrpcStream stream) const {
+        Buffer request;
+        const Expected<bool> received = stream.recv(request);
+        if (!received.has_value()) {
+            (void)stream.fail(received.error());
+            return;
+        }
+        if (!received.value()) {
+            (void)stream.fail(ErrorCode::INVALID_ARGUMENT);
+            return;
+        }
+        const auto service = parse_health_check_request(BufferView(request.as_string_view()));
+        if (!service) {
+            (void)stream.fail(service.error());
+            return;
+        }
+        for (;;) {
+            std::size_t revision = 0;
+            const HealthStatus answer = snapshot(service.value(), revision);
+            if (answer == HealthStatus::ServiceUnknown) {
+                (void)stream.fail(ErrorCode::NOT_FOUND);
+                return;
+            }
+            const std::string encoded = encode_health_check_response(answer);
+            if (!stream.send(BufferView(encoded)).has_value()) {
+                return;
+            }
+            wait_for_change(revision);
+            if (stream.cancelled()) {
+                return;
+            }
+        }
+    }
+
 private:
+    // The stored answer and the revision it was read at. The pair is what lets a watcher tell
+    // "nothing changed" from "changed and changed back", and it is read in one lock so the answer
+    // and the revision cannot disagree.
+    HealthStatus snapshot(std::string_view service, std::size_t& revision) const {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        revision = revision_;
+        return status_locked(service);
+    }
+
+    // Blocks until the table moves past `seen`, or until the poll interval passes and the caller
+    // can be asked whether it is still there.
+    void wait_for_change(std::size_t seen) const {
+        std::unique_lock<std::mutex> lock(mutex_);
+        (void)changed_.wait_for(lock, std::chrono::milliseconds(GRPC_HEALTH_WATCH_POLL_MS),
+                                [this, seen] { return revision_ != seen; });
+    }
+
+    HealthStatus status_locked(std::string_view service) const {
+        const auto found = statuses_.find(service);
+        if (found != statuses_.end()) {
+            return found->second;
+        }
+        return service.empty() ? HealthStatus::Serving : HealthStatus::ServiceUnknown;
+    }
+
     mutable std::mutex mutex_;
+    mutable std::condition_variable changed_;
+    // Bumped by every change a watcher has to see. A counter rather than the table itself, so a
+    // watch that wakes up re-reads both the answer and the revision under one lock.
+    std::size_t revision_ = 0;
     std::map<std::string, HealthStatus, std::less<>> statuses_;
 };
 

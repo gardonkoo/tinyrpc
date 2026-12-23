@@ -16,15 +16,19 @@
 #
 # The legs, and what each one is the only place to catch:
 #   1. list             reflection answers a real client with no `-proto` (issue #119, c5).
-#   2. describe         the file table answers `file_containing_symbol`; a `list`-only
-#                       implementation passes 1 and fails here.
+#   2. describe         the file table answers `file_containing_symbol`, and says which methods
+#                       are streams; a `list`-only implementation passes 1 and fails here.
 #   3. Echo             a unary call round trips bytes through HPACK and the message framing.
 #   4. Fail             a non-OK status crosses as one: code, message, and the call ends.
 #   5. Big (300 KB)     the answer crosses the 64 KiB default window several times.
 #   6. Big under gzip   the same answer compressed, which grpcurl asks for by default.
 #   7. EchoMeta         request metadata reaches the handler, reply metadata reaches the client.
-#   8. grpc-go client   the same claims again from a second implementation, plus health and a
-#                       deadline that ends the call at the client.
+#   8. ServerStream     grpcurl opens a server stream from the descriptor it read and collects
+#                       three answers, in order, on one call.
+#   9. grpc-go client   the same claims again from a second implementation, plus health, a
+#                       deadline, and the streaming shapes grpcurl cannot drive: client streaming,
+#                       bidirectional echo, a reader slower than the writer, and a cancel and a
+#                       deadline on a live stream (issue #121).
 
 set -euo pipefail
 
@@ -133,7 +137,13 @@ printf '%s\n' "${DESCRIBE}" | grep -q "rpc Echo" ||
     fail "grpcurl describe did not return the service's methods; got: ${DESCRIBE}"
 printf '%s\n' "${DESCRIBE}" | grep -q "rpc Sleep" ||
     fail "grpcurl describe lost a method; got: ${DESCRIBE}"
-note "grpcurl describe ${SERVICE} (file_containing_symbol)"
+# The shapes travel in the descriptor, and that is the only place they can: a client given no
+# proto file decides a call is a stream from these two flags, before it sends a byte.
+printf '%s\n' "${DESCRIBE}" | grep -qF '( stream .tinyrpc.interop.Request )' ||
+    fail "describe did not mark ClientStream's request as a stream; got: ${DESCRIBE}"
+printf '%s\n' "${DESCRIBE}" | grep -qF 'returns ( stream .tinyrpc.interop.Reply )' ||
+    fail "describe did not mark ServerStream's answer as a stream; got: ${DESCRIBE}"
+note "grpcurl describe ${SERVICE} (file_containing_symbol, and the streaming flags)"
 
 # 3. One unary call, with the proto the fixture was written from.
 ECHO="$("${GRPCURL}" -plaintext -import-path "${PROTO_DIR}" -proto "${PROTO_FILE}" -d '{"body":"aGVsbG8="}' "${ADDRESS}" "${SERVICE}/Echo")"
@@ -186,12 +196,45 @@ printf '%s' "${META}" | grep -qi "x-interop-echo: grpcurl" ||
     fail "EchoMeta did not echo the request metadata back as a reply header; got: ${META}"
 note "request metadata reaches the handler and comes back as reply metadata"
 
-# 8. A second implementation, with the claims grpcurl cannot make: health, and a deadline.
+# 8. A server stream. grpcurl prints each answer as a pretty-printed JSON object, so the check
+# reads the output as a stream of JSON values rather than as lines. The order of the answers is
+# part of the assertion, and the call ending at all is the other part: a stream
+# whose END_STREAM never came would hang here rather than fail, which is why it is under timeout.
+STREAM_CHECK='
+import base64, json, sys
+want = ["tick#0", "tick#1", "tick#2"]
+text = sys.stdin.read()
+decoder = json.JSONDecoder()
+bodies = []
+cursor = 0
+while cursor < len(text):
+    while cursor < len(text) and text[cursor].isspace():
+        cursor += 1
+    if cursor >= len(text):
+        break
+    answer, cursor = decoder.raw_decode(text, cursor)
+    bodies.append(base64.b64decode(answer["body"]).decode())
+if len(bodies) != len(want):
+    raise SystemExit("ServerStream printed %d messages, expected %d: %r" % (len(bodies), len(want), bodies))
+for position, body in enumerate(bodies):
+    if body != want[position]:
+        raise SystemExit("message %d is %r, expected %r" % (position, body, want[position]))
+'
+STREAM="$(timeout 20 "${GRPCURL}" -plaintext -import-path "${PROTO_DIR}" -proto "${PROTO_FILE}" \
+    -d '{"body":"dGljaw==","size":3}' "${ADDRESS}" "${SERVICE}/ServerStream")" ||
+    fail "ServerStream did not finish; a stream that hangs is one whose END_STREAM never came"
+printf '%s' "${STREAM}" | python3 -c "${STREAM_CHECK}" || fail "ServerStream did not answer three messages in order"
+note "ServerStream answers three messages in order on one call"
+
+# 9. A second implementation, with the claims grpcurl cannot make: health, a deadline, and every
+# streaming shape but the server stream. grpcurl has no way to send several messages on one call,
+# so client streaming, the echo, and the legs where the peer is the one that is slow -- reading,
+# cancelling, or past its deadline -- are this program's (issue #121).
 echo
 "${GO_CLIENT}" -address "${ADDRESS}"
 echo
 
-# 9-11. The same endpoint over TLS. The material is the certificate every TLS test in this tree
+# 10-12. The same endpoint over TLS. The material is the certificate every TLS test in this tree
 # already uses (`tests/tls_fixture.hpp`, CN=localhost with SAN DNS:localhost), lifted out here
 # rather than committed again: a harness with its own private key is a key that gets copied into
 # the next repository. Nothing about the claims changes -- a real client, a real handshake, and the
@@ -283,4 +326,4 @@ fi
 # died would have passed every assertion above.
 kill -0 "${SERVER_PID}" 2>/dev/null || { cat "${LOG}" >&2; fail "the fixture exited during the run"; }
 
-echo "gRPC interop passed: 7 grpcurl legs, the grpc-go client, and the TLS legs against ${ADDRESS}"
+echo "gRPC interop passed: 8 grpcurl legs, the grpc-go client (12 checks: unary, health, and all three streaming shapes with backpressure, cancel and deadline), and the TLS legs against ${ADDRESS}"

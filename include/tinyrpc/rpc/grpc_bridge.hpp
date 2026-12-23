@@ -32,10 +32,11 @@ namespace tinyrpc::rpc {
 // handed to the call as PeerMetadata, and whatever the call writes into its ReplyMetadata
 // travels back in the reply's header block.
 //
-// What it deliberately does not do: asynchronous services and streaming methods. Both answer
-// through state a synchronous handler call cannot wait for (see
-// RpcServer::invoke_unary), so a gRPC caller that reaches one is told UNIMPLEMENTED instead
-// of being left on a stream that will never produce a message.
+// What it deliberately does not do: asynchronous services. They answer through state a synchronous
+// handler call cannot wait for (see RpcServer::invoke_unary), so a gRPC caller that reaches one is
+// told UNIMPLEMENTED instead of being left on a call that will never produce an answer. Streaming
+// methods are served -- `serve()` below -- and the shape of each one is declared when the route is
+// registered on the endpoint, because the wire does not carry it.
 class GrpcBridge {
 public:
     explicit GrpcBridge(RpcServer& server) : server_(server) {}
@@ -105,6 +106,48 @@ public:
             reply.metadata.emplace_back(entry);
         }
         return reply;
+    }
+
+    // One streaming call, as the endpoint sees it. Which paths stream is not a fact the wire
+    // carries -- gRPC states the method kind in the proto, not in the request -- so the
+    // application registers the streaming paths on the endpoint, together with the shape each one
+    // declares, and hands them here; what the stream means is then the service table's business,
+    // exactly as it is for a unary path, and the shape has already been held to by the transport.
+    //
+    // The verdict is admission: when it fails the transport is still this function's, so the
+    // failure is written back instead of being left for a handler that will never run.
+    void serve(http2::GrpcStream stream) const {
+        auto transport = std::make_shared<http2::GrpcStream>(std::move(stream));
+        // From here the stream belongs to the service table: the handler runs on a worker and
+        // ends it, so this endpoint's pool must not end it when this call returns.
+        transport->adopt();
+        std::string_view service;
+        std::string_view method;
+        if (!split_path(transport->path(), service, method)) {
+            (void)transport->fail(ErrorCode::INVALID_ARGUMENT);
+            return;
+        }
+        codec::FrameMetadata metadata;
+        // The same credential mapping the unary path performs, for the same reason: a streaming
+        // caller meets the same auth link. Other headers are the transport's own and are not
+        // part of the RPC metadata block.
+        for (const auto& field : transport->metadata()) {
+            if (field.first != "authorization" && field.first != "x-tinyrpc-token") {
+                continue;
+            }
+            std::string_view value = field.second;
+            constexpr std::string_view BEARER_PREFIX = "Bearer ";
+            if (value.size() > BEARER_PREFIX.size() &&
+                equals_ignore_case(value.substr(0, BEARER_PREFIX.size()), BEARER_PREFIX)) {
+                value.remove_prefix(BEARER_PREFIX.size());
+            }
+            metadata.auth_token = std::string(value.substr(0, codec::RPC_METADATA_MAX_TOKEN_SIZE));
+        }
+        const Expected<void> admitted =
+            server_.invoke_stream(service, method, transport, std::move(metadata));
+        if (!admitted) {
+            (void)transport->fail(admitted.error());
+        }
     }
 
 private:

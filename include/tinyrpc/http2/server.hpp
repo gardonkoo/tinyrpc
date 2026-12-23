@@ -6,9 +6,11 @@
 #include <atomic>
 #include <cerrno>  // IWYU pragma: keep
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -33,6 +35,7 @@
 #include "tinyrpc/http2/internal/grpc_timeout.hpp"
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
+#include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
@@ -69,9 +72,345 @@ namespace tinyrpc::http2 {
 // arrives, so a compliant client sees a well behaved sender rather than a burst it has to
 // reset. Handlers run on the reactor thread and must not block: this is a bridge onto an
 // in-process service, not a queue with a thread pool behind it.
+
+// One gRPC stream, as the route that answers it sees it.
+//
+// The four operations are `idl::MessageStream`'s, because a stream in this library is those four
+// and nothing else, and because the same handle then plugs into `RpcServer` the way a native
+// stream does. What this class adds is the transport's own two facts: whether the peer is done
+// sending, and whether the call was cancelled.
+//
+// recv() blocks until a message, a clean half-close or a failure arrives. That is the reason a
+// streaming route must run on the handler pool: the reactor hands each message over and the
+// handler consumes it on a worker, exactly as an asynchronous handler runs there.
+//
+// One settlement, and it is the first caller's: send() after finish(), a second finish(), or a
+// write after the peer reset the stream all answer with an error instead of a second END.
+class GrpcStream final : public idl::MessageStream {
+public:
+    // Shared with the connection, not owned by it: a handler parked in recv() outlives a stream
+    // the peer reset, and must be woken rather than left holding a pointer into a erased map.
+    struct State;
+
+    explicit GrpcStream(std::shared_ptr<State> state);
+
+    Expected<bool> recv(Buffer& out) override;
+
+    // Queues one message. The bytes are framed here, so a handler never spells a prefix.
+    Expected<void> send(BufferView payload) override;
+
+    Expected<void> finish() override;
+
+    Expected<void> fail(ErrorCode error) override;
+
+    // The peer said it is done sending. A handler that reads in a loop sees it from recv();
+    // one that is about to write asks here.
+    bool peer_finished() const;
+
+    // The call ended without its handler finishing it: the peer reset the stream, the deadline
+    // passed, or the connection closed. The first reason is the one reported: a stream the peer
+    // reset is then erased, and that erasure must not relabel the reset.
+    bool cancelled() const;
+
+    // The steady clock instant this call must be over by, 0 when it has none. A streaming call
+    // obeys its caller's `grpc-timeout` exactly as a unary one does, and a handler that wants to
+    // stop before the endpoint stops it for it reads the same instant here.
+    std::uint64_t deadline_ms() const noexcept;
+
+    // The shape the route declared for this method. A handler cannot make it wrong by reading it,
+    // and the endpoint has already refused the shapes this handle could not honor.
+    GrpcMethodKind kind() const noexcept;
+
+    const std::string& path() const noexcept;
+
+    std::uint32_t stream_id() const noexcept;
+
+    const std::vector<std::pair<std::string, std::string>>& metadata() const noexcept;
+
+    // The handler is handing this stream to code that will end it later -- an RPC worker, say --
+    // so returning from the handler must not end it. Whoever adopts it owns that verdict, and
+    // the endpoint keeps its hands off: one stream, one end.
+    void adopt();
+
+    bool adopted() const noexcept;
+
+private:
+    Expected<void> end_with(ErrorCode error);
+
+    std::shared_ptr<State> state_;
+};
+
+// The shared half: the queue the reactor fills, the callbacks it installs for the two writes a
+// handler can make, and the one lock both sides take.
+//
+// The queue is bounded by `GRPC_STREAM_QUEUE_BYTES` and refusing a message there is not a bug: a
+// handler that never reads must not let one peer's stream grow the process without limit, and the
+// refusal is answered as RESOURCE_EXHAUSTED rather than swallowed.
+struct GrpcStream::State {
+    // One complete message and the bytes it cost on the wire. The wire size travels with the
+    // message because the peer is owed exactly that much window back when the handler reads it,
+    // and the five byte prefix is part of what it spent.
+    struct Queued {
+        Buffer message;
+        std::size_t wire_bytes = 0;
+    };
+
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::deque<Queued> incoming;
+    std::size_t queued_bytes = 0;
+    std::string path;
+    std::uint32_t stream_id = 0;
+    // The shape the route declared, and the two limits it becomes: one request message for a
+    // server-streaming method, one answer for a client-streaming one, and zero -- no limit -- for
+    // the directions the shape leaves open.
+    GrpcMethodKind kind = GrpcMethodKind::Bidi;
+    std::size_t request_limit = 0;
+    std::size_t answer_limit = 0;
+    // Counted under the same lock as the queues they gate, so a caller cannot get past a limit by
+    // arriving while the handler is between two reads.
+    std::size_t requests_pushed = 0;
+    std::size_t answers_sent = 0;
+    // Armed before the handler starts, from the caller's `grpc-timeout` or the endpoint's
+    // fallback; the sweep reads it off the stream, and the handler reads it off this.
+    std::uint64_t deadline_ms = 0;
+    // The request headers, captured when the call was admitted: a streaming method is a method
+    // like any other, and the layer that dispatches it reads the same credentials its unary
+    // sibling does. Kept in the connection's own pair form rather than converted, so a header
+    // arrives at that layer exactly as it arrived here.
+    std::vector<std::pair<std::string, std::string>> metadata;
+    // Queues one framed message on the wire. False when the connection or the stream is gone, so
+    // the handler learns its write was refused instead of believing it was sent.
+    std::function<bool(std::string payload)> emit;
+    // Ends the stream with this error's status. Installed by the connection; the call is already
+    // settled by the time an end arrives twice.
+    std::function<bool(ErrorCode error)> end;
+    // Bytes the handler queued that the peer's window has not let out yet. A bidirectional
+    // method writes while it reads, so this is where "the peer is not keeping up" becomes
+    // visible to the writer; the connection lowers it as it flushes.
+    std::size_t reserved_bytes = 0;
+    // Returns window credit to the peer for one consumed message. Installed by the connection;
+    // the read side calls it, never the reactor, because consumption is what it accounts for.
+    std::function<void(std::size_t bytes)> credit;
+    // Set by a handler that handed the stream on: the endpoint no longer ends it on return.
+    bool adopted = false;
+    bool peer_finished = false;
+    bool settled = false;
+    ErrorCode failure = ErrorCode::OK;
+
+    // Reactor side: whether the method's shape has room for one more request message. A
+    // server-streaming method takes exactly one, and a second is a caller that did not read the
+    // proto rather than a handler that is slow.
+    bool accepts_another_request() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return request_limit == 0 || requests_pushed < request_limit;
+    }
+
+    // Reactor side: one complete message, in arrival order, with what it cost on the wire.
+    bool push(Buffer message, std::size_t wire_bytes = 0) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (settled || failure != ErrorCode::OK) {
+                return false;
+            }
+            if (queued_bytes + message.size() > GRPC_STREAM_QUEUE_BYTES) {
+                return false;
+            }
+            queued_bytes += message.size();
+            requests_pushed += 1;
+            incoming.push_back(Queued{std::move(message), wire_bytes});
+        }
+        ready.notify_one();
+        return true;
+    }
+
+    // Reactor side: the peer sent END_STREAM. The messages already queued stay readable, which is
+    // what makes a server-streaming call able to answer after its caller hung up.
+    void close_input() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            peer_finished = true;
+        }
+        ready.notify_all();
+    }
+
+    // Reactor side: the stream is over for a reason other than its handler. A parked recv() wakes
+    // up with this error instead of waiting for a message that will never come.
+    //
+    // The first reason is the one the handler sees. Cancelling a call and then erasing its stream
+    // are two reasons arriving together, and the erasure is the consequence, not a second verdict:
+    // a reset call must report RPC_CANCELLED, not the closed connection the erasure brings with it.
+    void abandon(ErrorCode error) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (settled || failure != ErrorCode::OK) {
+                return;
+            }
+            failure = error;
+            peer_finished = true;
+        }
+        ready.notify_all();
+    }
+};
+
+inline GrpcStream::GrpcStream(std::shared_ptr<State> state) : state_(std::move(state)) {}
+
+inline const std::string& GrpcStream::path() const noexcept {
+    return state_->path;
+}
+
+inline std::uint32_t GrpcStream::stream_id() const noexcept {
+    return state_->stream_id;
+}
+
+inline const std::vector<std::pair<std::string, std::string>>& GrpcStream::metadata()
+    const noexcept {
+    return state_->metadata;
+}
+
+inline void GrpcStream::adopt() {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->adopted = true;
+}
+
+inline bool GrpcStream::adopted() const noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->adopted;
+}
+
+inline Expected<bool> GrpcStream::recv(Buffer& out) {
+    std::size_t wire_bytes = 0;
+    std::function<void(std::size_t)> credit;
+    {
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        state_->ready.wait(lock, [this] {
+            return !state_->incoming.empty() || state_->peer_finished ||
+                   state_->failure != ErrorCode::OK;
+        });
+        if (state_->incoming.empty()) {
+            if (state_->failure != ErrorCode::OK) {
+                return state_->failure;
+            }
+            return false;
+        }
+        out = std::move(state_->incoming.front().message);
+        wire_bytes = state_->incoming.front().wire_bytes;
+        state_->incoming.pop_front();
+        state_->queued_bytes -= out.size();
+        credit = state_->credit;
+    }
+    // The peer is owed the credit for what the handler read, not for what merely arrived: that
+    // is what makes the peer's own window the backpressure a slow handler needs, instead of the
+    // queue bound being the normal path that fails the call.
+    if (credit != nullptr && wire_bytes > 0) {
+        credit(wire_bytes);
+    }
+    return true;
+}
+
+inline Expected<void> GrpcStream::send(BufferView payload) {
+    if (payload.size() > GRPC_MESSAGE_LIMIT) {
+        return ErrorCode::LIMIT_EXCEEDED;
+    }
+    const std::string framed = encode_grpc_message(payload);
+    std::function<bool(std::string)> emit;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->failure != ErrorCode::OK) {
+            return state_->failure;
+        }
+        if (state_->settled) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        // The shape says how many answers the method has: a client-streaming method answers
+        // once, and a second write is a handler that disagrees with its own declaration.
+        if (state_->answer_limit != 0 && state_->answers_sent >= state_->answer_limit) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        // A message the peer's window cannot take yet is held until it opens, so a handler that
+        // writes faster than the peer reads is refused here rather than allowed to grow.
+        if (state_->reserved_bytes + framed.size() > GRPC_STREAM_PENDING_BYTES) {
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        state_->answers_sent += 1;
+        state_->reserved_bytes += framed.size();
+        emit = state_->emit;
+    }
+    if (emit == nullptr || !emit(framed)) {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->answers_sent -= 1;
+        state_->reserved_bytes -= framed.size();
+        return ErrorCode::CONNECTION_CLOSED;
+    }
+    return make_ok();
+}
+
+inline Expected<void> GrpcStream::finish() {
+    return end_with(ErrorCode::OK);
+}
+
+inline Expected<void> GrpcStream::fail(ErrorCode error) {
+    return end_with(error);
+}
+
+inline Expected<void> GrpcStream::end_with(ErrorCode error) {
+    std::function<bool(ErrorCode)> end;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->settled) {
+            return make_ok();
+        }
+        state_->settled = true;
+        if (error != ErrorCode::OK) {
+            state_->failure = error;
+        }
+        end = state_->end;
+    }
+    state_->ready.notify_all();
+    if (end != nullptr) {
+        (void)end(error);
+    }
+    return make_ok();
+}
+
+inline bool GrpcStream::peer_finished() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->peer_finished;
+}
+
+inline bool GrpcStream::cancelled() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->failure != ErrorCode::OK;
+}
+
+inline std::uint64_t GrpcStream::deadline_ms() const noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->deadline_ms;
+}
+
+inline GrpcMethodKind GrpcStream::kind() const noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->kind;
+}
+
 class Http2Server {
 public:
     using Handler = std::function<GrpcReply(const GrpcRequest&)>;
+
+    // Answers a path message by message, for the three streaming shapes gRPC defines.
+    //
+    // The handler runs on `Options::handler_pool` -- a streaming route without one is answered
+    // INTERNAL rather than dropped, because recv() waits and the reactor must not. It is called
+    // once per stream, before the first message, and owns the stream for as long as it runs;
+    // returning without a verdict ends the stream with OK, exactly as `RpcServer`'s stream
+    // handler does.
+    using StreamHandler = std::function<void(GrpcStream)>;
+
+    // A streaming route: what answers it, and the shape of the method behind it.
+    struct StreamRoute {
+        StreamHandler handler;
+        GrpcMethodKind kind = GrpcMethodKind::Bidi;
+    };
 
     // The one payload encoding this endpoint speaks, and the name it answers to on the wire.
     //
@@ -202,6 +541,24 @@ public:
             }
         }
         prefix_routes_.emplace_back(std::move(prefix), std::move(handler));
+    }
+
+    // A route that speaks streams, and the shape of the method behind it. Exact paths only: a
+    // streaming method is one name with one shape, and a prefix that answered every method of a
+    // service would have to know a shape per method.
+    //
+    // The shape is declared here because the wire does not carry it -- a caller's frames look the
+    // same whatever the method is -- and the endpoint holds each caller to what was declared: a
+    // server-streaming method is refused a second request message, a client-streaming one a second
+    // answer, a `Unary` path a stream at all. `Bidi`, the default, is the shape that constrains
+    // nothing, which is what a route with no declaration has always been served as.
+    //
+    // Neither this nor `route` is "the unary one": a path registered here is answered by the
+    // stream handler even if a unary handler exists for it, and a path with no streaming route
+    // takes the unary path unchanged.
+    void route_stream(std::string path, StreamHandler handler,
+                      GrpcMethodKind kind = GrpcMethodKind::Bidi) {
+        stream_routes_.insert_or_assign(std::move(path), StreamRoute{std::move(handler), kind});
     }
 
     // The services the route table implies: a gRPC path is `/package.Service/Method`, so what
@@ -597,6 +954,11 @@ private:
         }
         return best;
     }
+    const StreamRoute* resolve_stream(std::string_view path) const {
+        const auto exact = stream_routes_.find(std::string(path));
+        return exact == stream_routes_.end() ? nullptr : &exact->second;
+    }
+
     static std::uint64_t steady_now_ms() noexcept {
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                               std::chrono::steady_clock::now().time_since_epoch())
@@ -791,6 +1153,74 @@ private:
                           static_cast<unsigned>(stream_id));
     }
 
+    // Reactor thread. A streaming handler read a message, so its peer may send that much more.
+    // Nothing is counted when the stream is gone: a reset races consumption the same way it races
+    // a write, and a frame about a call that no longer exists is not an answer.
+    void on_offloaded_stream_credit(std::uint64_t connection_id, std::uint32_t stream_id,
+                                    std::size_t bytes) {
+        const auto iterator = connections_.find(connection_id);
+        if (iterator == connections_.end() || iterator->second->closed()) {
+            return;
+        }
+        H2Connection& connection = *iterator->second;
+        if (!connection.release_stream_credit(stream_id, bytes)) {
+            return;
+        }
+        if (!connection.flush()) {
+            connection.close();
+            return;
+        }
+        if (connection.wants_writable()) {
+            connection.reactor_modify_write();
+        }
+    }
+
+    // Reactor thread. One message a streaming handler queued comes back here to be written, and
+    // by then the stream may be gone: the peer reset it, or the connection closed while the
+    // handler was still reading. The message then has nobody to go to, which is counted rather
+    // than written as a frame about a call that no longer exists.
+    void on_offloaded_stream_message(std::uint64_t connection_id, std::uint32_t stream_id,
+                                     const std::string& payload) {
+        const auto iterator = connections_.find(connection_id);
+        if (iterator == connections_.end() || iterator->second->closed()) {
+            dropped_replies_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        H2Connection& connection = *iterator->second;
+        if (!connection.write_stream_message(stream_id, payload)) {
+            return;
+        }
+        if (!connection.flush()) {
+            connection.close();
+            return;
+        }
+        if (connection.wants_writable()) {
+            connection.reactor_modify_write();
+        }
+    }
+
+    // Reactor thread. The handler's verdict: the trailers, then whatever flow control still holds
+    // back goes out with the next window update like any other answer.
+    void on_offloaded_stream_end(std::uint64_t connection_id, std::uint32_t stream_id,
+                                 ErrorCode error) {
+        const auto iterator = connections_.find(connection_id);
+        if (iterator == connections_.end() || iterator->second->closed()) {
+            dropped_replies_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        H2Connection& connection = *iterator->second;
+        if (!connection.end_stream_call(stream_id, error)) {
+            return;
+        }
+        if (!connection.flush()) {
+            connection.close();
+            return;
+        }
+        if (connection.wants_writable()) {
+            connection.reactor_modify_write();
+        }
+    }
+
     // Reactor thread. A call that ran on the pool comes back here to be written, and by then the
     // stream may be gone: the peer reset it, or the connection closed while the handler was still
     // running. The answer then has nobody to go to, and saying so out loud is better than writing
@@ -853,6 +1283,13 @@ private:
         // stream: a pooled handler still holds it after the reactor has erased the stream it came
         // from, and a raw pointer into this struct would dangle the moment that happened.
         std::shared_ptr<CallContext> context;
+        // Set when a streaming route owns this stream. The state is shared with the handler, so a
+        // handler still parked in recv() when the stream is erased is woken by `abandon` rather
+        // than left holding a pointer into this map.
+        std::shared_ptr<GrpcStream::State> call;
+        // Whether the response HEADERS have gone out. A streaming answer sends them with its first
+        // message or with its trailers, whichever comes first.
+        bool headers_sent = false;
     };
 
     class H2Connection : public EventHandler {
@@ -899,6 +1336,9 @@ private:
                 for (auto& entry : streams_) {
                     if (entry.second.context != nullptr) {
                         entry.second.context->cancel();
+                    }
+                    if (entry.second.call != nullptr) {
+                        entry.second.call->abandon(ErrorCode::CONNECTION_CLOSED);
                     }
                 }
                 server_.open_streams_.fetch_sub(streams_.size(), std::memory_order_acq_rel);
@@ -1279,6 +1719,12 @@ private:
             if (found == streams_.end()) {
                 return;
             }
+            if (found->second.call != nullptr) {
+                // Idempotent: a call that already ended through its handler is settled and this
+                // changes nothing, while one whose handler is still parked is woken instead of
+                // waiting for a stream that is about to be gone.
+                found->second.call->abandon(ErrorCode::CONNECTION_CLOSED);
+            }
             if (found->second.deadline_ms != 0) {
                 --armed_deadlines_;
             }
@@ -1315,6 +1761,11 @@ private:
             }
             if (found->second.context != nullptr) {
                 found->second.context->cancel();
+            }
+            // A streaming handler is parked in recv(), not watching a context: DEADLINE_EXCEEDED
+            // is what wakes it, and it has to be the reason it reports before the stream is erased.
+            if (found->second.call != nullptr) {
+                found->second.call->abandon(ErrorCode::DEADLINE_EXCEEDED);
             }
             write_trailers_only(stream_id, GrpcStatus::DeadlineExceeded,
                                 "the call deadline expired");
@@ -1640,10 +2091,15 @@ private:
             server_.errors_.fetch_add(1, std::memory_order_relaxed);
             // The peer gave up on this call. A handler already running for it can see that through
             // its context and stop early, and the answer it would have produced is dropped when it
-            // arrives, because the stream is no longer there to receive it.
+            // arrives, because the stream is no longer there to receive it. A streaming handler is
+            // parked in recv(), so the cancellation is what wakes it -- and it stays the reason it
+            // reports, whatever the erasure below adds.
             const auto cancelled = streams_.find(frame.stream_id);
             if (cancelled != streams_.end() && cancelled->second.context != nullptr) {
                 cancelled->second.context->cancel();
+            }
+            if (cancelled != streams_.end() && cancelled->second.call != nullptr) {
+                cancelled->second.call->abandon(ErrorCode::RPC_CANCELLED);
             }
             erase_stream(frame.stream_id);
             return true;
@@ -1790,6 +2246,19 @@ private:
                 write_http_error(stream_id, 415);
                 return true;
             }
+            // A streaming route owns the call from its HEADERS on, before the first message,
+            // exactly as a native stream starts from its START frame. Whatever the unary path
+            // decided above -- method, content type, concurrency, GOAWAY -- has been decided for
+            // this call too, and a route registered here is never dispatched as unary.
+            if (const StreamRoute* stream_route = server_.resolve_stream(stream.path)) {
+                if (!start_stream_call(stream_id, stream, *stream_route)) {
+                    return true;
+                }
+                if (stream.remote_closed && stream.call != nullptr) {
+                    stream.call->close_input();
+                }
+                return true;
+            }
             if (stream.remote_closed) {
                 dispatch(stream_id);
             }
@@ -1849,8 +2318,20 @@ private:
             stream.recv_window -= data_size;
             connection_recv_window_ -= data_size;
             const auto credit = static_cast<std::uint32_t>(payload.size());
-            stream.pending_recv_credit += credit;
+            // The connection window is returned on arrival so one slow stream cannot stall the
+            // others sharing the connection; a streaming call's own window is returned when its
+            // handler consumes the message (see `GrpcStream::recv`), which is the backpressure.
+            if (stream.call == nullptr) {
+                stream.pending_recv_credit += credit;
+            }
             pending_connection_credit_ += credit;
+            // A streaming call parses its own message boundaries out of the same buffer, so the
+            // unary cap on the whole body does not apply: each message is bounded in feed_stream
+            // and the buffer only ever holds the message that is still arriving.
+            if (stream.call != nullptr) {
+                stream.body.append(data.as_string_view());
+                return feed_stream(frame.stream_id, stream, frame);
+            }
             if (stream.body.size() + data.size() > HTTP2_MAX_STREAM_BODY_SIZE) {
                 server_.errors_.fetch_add(1, std::memory_order_relaxed);
                 outgoing_ += ::tinyrpc::http2::internal::make_rst_stream(
@@ -2008,37 +2489,35 @@ private:
             begin_call(stream_id, handler, std::move(request));
         }
 
-        // Works out how long this call may take and, when the answer is not "as long as it likes",
-        // arms the deadline the sweep answers on and hands the handler a context to watch.
+        // The budget this call itself asks for: its own `grpc-timeout`, which is part of the
+        // protocol and therefore always obeyed, and the endpoint's default, which is off unless
+        // configured. Zero means no deadline, and that stays the cheap path: nothing armed, no
+        // sweep work, nothing for the handler to watch.
         //
-        // Two sources, in that order: the peer's own `grpc-timeout`, which is part of the protocol
-        // and therefore always obeyed, and the endpoint's default, which is off unless configured.
-        // Neither means no deadline, and that stays the cheap path: no context, no armed stream, no
-        // sweep work for this call.
-        //
-        // False means the call was answered here and dispatch must stop: a malformed header, or a
-        // clock that would not start, both of which are better said now than discovered by a peer
-        // that waits forever.
+        // INVALID_ARGUMENT is a malformed header. The caller answers it, because a budget that
+        // cannot be read is better refused now than discovered by a peer that waits forever.
+        Expected<std::uint32_t> call_budget_ms(
+            const std::vector<std::pair<std::string, std::string>>& metadata) const {
+            for (const auto& entry : metadata) {
+                if (entry.first == "grpc-timeout") {
+                    return ::tinyrpc::http2::internal::parse_grpc_timeout(entry.second);
+                }
+            }
+            return server_.options_.default_call_deadline_ms;
+        }
+
+        // Arms the deadline a unary call is answered against, if it has one. False means the call
+        // was answered here and dispatch must stop: a malformed header, or a clock that would not
+        // start, both of which are better said now than discovered by a peer that waits forever.
         bool arm_deadline(std::uint32_t stream_id, GrpcRequest& request, Stream& stream) {
-            std::uint32_t budget_ms = 0;
-            for (const auto& entry : stream.metadata) {
-                if (entry.first != "grpc-timeout") {
-                    continue;
-                }
-                const auto parsed = ::tinyrpc::http2::internal::parse_grpc_timeout(entry.second);
-                if (!parsed.has_value()) {
-                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
-                    write_trailers_only(stream_id, GrpcStatus::InvalidArgument,
-                                        "malformed grpc-timeout");
-                    return false;
-                }
-                budget_ms = parsed.value();
-                break;
+            const auto budget_ms = call_budget_ms(stream.metadata);
+            if (!budget_ms.has_value()) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, GrpcStatus::InvalidArgument,
+                                    "malformed grpc-timeout");
+                return false;
             }
-            if (budget_ms == 0) {
-                budget_ms = server_.options_.default_call_deadline_ms;
-            }
-            if (budget_ms == 0) {
+            if (budget_ms.value() == 0) {
                 return true;
             }
             if (!server_.ensure_clock().has_value()) {
@@ -2047,12 +2526,40 @@ private:
                                     "the endpoint could not arm the call deadline");
                 return false;
             }
-            stream.deadline_ms = steady_now_ms() + budget_ms;
+            stream.deadline_ms = steady_now_ms() + budget_ms.value();
             ++armed_deadlines_;
             // A shared owner, not a pointer into the stream: the answer can outlive the stream it
             // belongs to, and the handler must not be reading freed memory when it does.
             stream.context = std::shared_ptr<CallContext>(new CallContext(stream.deadline_ms));
             request.context = stream.context;
+            return true;
+        }
+
+        // The same budget for a streaming call, which has no unary reply to hand a context to: the
+        // instant reaches the handler through `GrpcStream::deadline_ms()`, and the sweep ends the
+        // call if it runs past. Armed before the handler starts, so no work happens under a
+        // deadline nobody is watching.
+        bool arm_stream_deadline(std::uint32_t stream_id, Stream& stream,
+                                 const std::shared_ptr<GrpcStream::State>& call) {
+            const auto budget_ms = call_budget_ms(stream.metadata);
+            if (!budget_ms.has_value()) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, GrpcStatus::InvalidArgument,
+                                    "malformed grpc-timeout");
+                return false;
+            }
+            if (budget_ms.value() == 0) {
+                return true;
+            }
+            if (!server_.ensure_clock().has_value()) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, GrpcStatus::Internal,
+                                    "the endpoint could not arm the call deadline");
+                return false;
+            }
+            stream.deadline_ms = steady_now_ms() + budget_ms.value();
+            ++armed_deadlines_;
+            call->deadline_ms = stream.deadline_ms;
             return true;
         }
 
@@ -2184,6 +2691,244 @@ private:
                 TINYRPC_LOG_WARN("http2 reply metadata entry %s is not a valid header; dropped",
                                  entry.first.c_str());
             }
+        }
+
+        // Starts the handler a streaming route registered for this call. False when the call was
+        // answered here instead, which happens when there is nowhere to run a handler that may
+        // block: recv() waits, and the reactor has one job.
+        bool start_stream_call(std::uint32_t stream_id, Stream& stream, const StreamRoute& route) {
+            const auto pool = server_.options_.handler_pool;
+            if (pool == nullptr) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, GrpcStatus::Internal,
+                                    "streaming routes need a handler pool");
+                return false;
+            }
+            // A unary method declared on the streaming table: the caller opened a stream on a
+            // path whose shape is one message in and one message out, and it learns that now
+            // instead of from a conversation that cannot end well.
+            if (route.kind == GrpcMethodKind::Unary) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, GrpcStatus::Unimplemented,
+                                    "a unary method has no stream shape");
+                return false;
+            }
+            auto call = std::make_shared<GrpcStream::State>();
+            call->path = stream.path;
+            call->stream_id = stream_id;
+            call->metadata = stream.metadata;
+            call->kind = route.kind;
+            // The shape, as the two limits the directions are held to. The steering is here, on
+            // the transport, because it is the only layer that sees the frames a handler cannot.
+            if (route.kind == GrpcMethodKind::ServerStreaming) {
+                call->request_limit = 1;
+            } else if (route.kind == GrpcMethodKind::ClientStreaming) {
+                call->answer_limit = 1;
+            }
+            if (!arm_stream_deadline(stream_id, stream, call)) {
+                return false;
+            }
+            // Two ways back to the socket, both of them a post: the write belongs to the reactor
+            // that owns the connection, and a worker must not touch its buffers.
+            const std::uint64_t connection_id = id_;
+            Http2Server* server = &server_;
+            const std::shared_ptr<OffloadGate> gate = server_.offload_gate_;
+            call->emit = [server, gate, connection_id, stream_id](std::string payload) {
+                std::lock_guard<std::mutex> lock(gate->mutex);
+                if (!gate->alive) {
+                    return false;
+                }
+                server->driver_holder_.get().post(
+                    [server, gate, connection_id, stream_id, payload = std::move(payload)] {
+                        std::lock_guard<std::mutex> held(gate->mutex);
+                        if (!gate->alive) {
+                            return;
+                        }
+                        server->on_offloaded_stream_message(connection_id, stream_id, payload);
+                    });
+                return true;
+            };
+            call->end = [server, gate, connection_id, stream_id](ErrorCode error) {
+                std::lock_guard<std::mutex> lock(gate->mutex);
+                if (!gate->alive) {
+                    return false;
+                }
+                server->driver_holder_.get().post([server, gate, connection_id, stream_id, error] {
+                    std::lock_guard<std::mutex> held(gate->mutex);
+                    if (!gate->alive) {
+                        return;
+                    }
+                    server->on_offloaded_stream_end(connection_id, stream_id, error);
+                });
+                return true;
+            };
+            // Credit for a consumed message: posted like the two writes, because the window and
+            // the frames it produces belong to the reactor that owns the connection.
+            call->credit = [server, gate, connection_id, stream_id](std::size_t bytes) {
+                std::lock_guard<std::mutex> lock(gate->mutex);
+                if (!gate->alive) {
+                    return;
+                }
+                server->driver_holder_.get().post([server, gate, connection_id, stream_id, bytes] {
+                    std::lock_guard<std::mutex> held(gate->mutex);
+                    if (!gate->alive) {
+                        return;
+                    }
+                    server->on_offloaded_stream_credit(connection_id, stream_id, bytes);
+                });
+            };
+            stream.call = call;
+            const auto submitted = pool->submit([handler = route.handler, call] {
+                try {
+                    handler(GrpcStream(call));
+                } catch (const std::exception& error) {
+                    TINYRPC_LOG_ERROR("stream handler for %s threw: %s", call->path.c_str(),
+                                      error.what());
+                    (void)GrpcStream(call).fail(ErrorCode::INTERNAL_ERROR);
+                    return;
+                } catch (...) {
+                    TINYRPC_LOG_ERROR("stream handler for %s threw an unknown exception",
+                                      call->path.c_str());
+                    (void)GrpcStream(call).fail(ErrorCode::INTERNAL_ERROR);
+                    return;
+                }
+                // Returning without a verdict ends the stream with OK, the contract a native
+                // stream handler already has. A handler that adopted the stream ended it
+                // elsewhere, on another thread and possibly after this one returned.
+                if (!GrpcStream(call).adopted()) {
+                    (void)GrpcStream(call).finish();
+                }
+            });
+            if (!submitted.has_value()) {
+                server_.shed_calls_.fetch_add(1, std::memory_order_relaxed);
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                stream.call.reset();
+                write_trailers_only(stream_id, GrpcStatus::ResourceExhausted,
+                                    "the endpoint is shedding calls");
+                return false;
+            }
+            server_.offloaded_calls_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+
+        // One DATA frame for a streaming call. Every message the prefix completes is handed to the
+        // handler, and the peer's END_STREAM closes the input without ending the call: a
+        // server-streaming handler answers after its caller has finished sending.
+        bool feed_stream(std::uint32_t stream_id, Stream& stream,
+                         const ::tinyrpc::http2::internal::FrameHeader& frame) {
+            while (stream.body.size() >= GRPC_PREFIX_SIZE) {
+                const auto prefix = parse_grpc_prefix(BufferView(stream.body));
+                if (!prefix.has_value()) {
+                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                    return refuse_stream(stream_id, stream, ErrorCode::INVALID_ARGUMENT,
+                                         "malformed message prefix");
+                }
+                if (prefix.value().compressed) {
+                    // Compressed streaming messages are refused rather than decoded: the stream
+                    // path has no bounded decoder behind it, and a half-supported flag would let a
+                    // peer believe the call worked. The status asks it to retry without the bit,
+                    // which the unary path answers normally.
+                    return refuse_stream(stream_id, stream, ErrorCode::NOT_SUPPORTED,
+                                         "compressed streaming messages are not supported yet");
+                }
+                if (prefix.value().length > GRPC_MESSAGE_LIMIT) {
+                    return refuse_stream(stream_id, stream, ErrorCode::LIMIT_EXCEEDED,
+                                         "message larger than the endpoint accepts");
+                }
+                if (stream.body.size() < GRPC_PREFIX_SIZE + prefix.value().length) {
+                    break;
+                }
+                const std::size_t framed = GRPC_PREFIX_SIZE + prefix.value().length;
+                Buffer message{
+                    BufferView(stream.body).subview(GRPC_PREFIX_SIZE, prefix.value().length)};
+                stream.body.erase(0, framed);
+                if (!stream.call->accepts_another_request()) {
+                    return refuse_stream(stream_id, stream, ErrorCode::INVALID_ARGUMENT,
+                                         "this method takes one request message");
+                }
+                if (!stream.call->push(std::move(message), framed)) {
+                    return refuse_stream(stream_id, stream, ErrorCode::RESOURCE_EXHAUSTED,
+                                         "the handler is not reading its stream");
+                }
+            }
+            if (::tinyrpc::http2::internal::has_flag(frame,
+                                                     ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
+                stream.remote_closed = true;
+                if (stream.call != nullptr) {
+                    stream.call->close_input();
+                }
+            }
+            return true;
+        }
+
+        // Ends a streaming call that this endpoint refuses: the handler is told why, the peer gets
+        // the status, and the stream is gone from the table in both directions.
+        bool refuse_stream(std::uint32_t stream_id, Stream& stream, ErrorCode error,
+                           std::string_view message) {
+            if (stream.call != nullptr) {
+                stream.call->abandon(error);
+            }
+            write_trailers_only(stream_id, grpc_status_from_error(error), message);
+            return true;
+        }
+
+        // Reactor thread: one message the handler queued. False when the stream is no longer here,
+        // which is the ordinary race with a reset and not an error worth a frame. How much a
+        // handler may hold ahead of the peer's window is decided in `GrpcStream::send`, before the
+        // post, because that is the only place a refusal can still reach the handler.
+        bool write_stream_message(std::uint32_t stream_id, const std::string& payload) {
+            const auto found = streams_.find(stream_id);
+            if (found == streams_.end()) {
+                server_.dropped_replies_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            Stream& stream = found->second;
+            if (stream.trailers_sent) {
+                server_.dropped_replies_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            stream.pending.append(payload);
+            flush_stream(stream_id, stream);
+            return true;
+        }
+
+        // Reactor thread: the handler consumed a message, so the peer may spend that much of its
+        // window again. Answered for a stream that is still here and still owes a reason to read:
+        // after the peer's END there is nothing left for it to send, and credit for a stream that
+        // has gone is a frame about a call that no longer exists.
+        bool release_stream_credit(std::uint32_t stream_id, std::size_t bytes) {
+            if (bytes == 0) {
+                return false;
+            }
+            const auto found = streams_.find(stream_id);
+            if (found == streams_.end()) {
+                return false;
+            }
+            Stream& stream = found->second;
+            if (stream.remote_closed) {
+                return false;
+            }
+            const auto granted = static_cast<std::uint32_t>(bytes);
+            stream.recv_window += static_cast<std::int64_t>(granted);
+            outgoing_ += ::tinyrpc::http2::internal::make_window_update(stream_id, granted);
+            return true;
+        }
+
+        // Reactor thread: the handler ended the call. The trailers are what a peer waits for, so
+        // they go out even when nothing was written before them.
+        bool end_stream_call(std::uint32_t stream_id, ErrorCode error) {
+            const auto found = streams_.find(stream_id);
+            if (found == streams_.end()) {
+                return false;
+            }
+            Stream& stream = found->second;
+            if (stream.trailers_sent) {
+                return false;
+            }
+            stream.trailers = reply_trailers(grpc_status_from_error(error),
+                                             error == ErrorCode::OK ? "" : to_string(error), {});
+            flush_stream(stream_id, stream);
+            return true;
         }
 
         void write_reply(std::uint32_t stream_id, const GrpcReply& reply) {
@@ -2348,6 +3093,21 @@ private:
         // once it is all out. Called when a reply is produced and again on every
         // WINDOW_UPDATE that could unblock it.
         void flush_stream(std::uint32_t stream_id, Stream& stream) {
+            // A streaming answer has not written its HEADERS yet: the handler's first message or
+            // its trailers trigger them here, so it never has to know that a gRPC reply is three
+            // frames and not one.
+            if (stream.call != nullptr && !stream.headers_sent) {
+                stream.headers_sent = true;
+                const std::vector<std::pair<std::string, std::string>> headers{
+                    {":status", "200"},
+                    {"content-type", std::string(GRPC_CONTENT_TYPE)},
+                    {"grpc-encoding", "identity"},
+                };
+                const std::string block = encoder_.encode(headers);
+                ::tinyrpc::http2::internal::append_frame(
+                    outgoing_, ::tinyrpc::http2::internal::FrameType::Headers,
+                    ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, block);
+            }
             while (!stream.pending.empty()) {
                 const auto frame_limit = static_cast<std::int64_t>(peer_.max_frame_size);
                 const auto pending = static_cast<std::int64_t>(stream.pending.size());
@@ -2363,6 +3123,10 @@ private:
                 stream.pending.erase(0, length);
                 stream.send_window -= allowed;
                 connection_window_ -= allowed;
+                if (stream.call != nullptr) {
+                    std::lock_guard<std::mutex> lock(stream.call->mutex);
+                    stream.call->reserved_bytes -= length;
+                }
             }
             if (stream.trailers_sent || stream.trailers.empty()) {
                 return;
@@ -2533,6 +3297,9 @@ private:
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, std::unique_ptr<H2Connection>> connections_;
     std::unordered_map<std::string, Handler> routes_;
+    // Streaming routes, kept apart from the unary table: a path in here is answered by its stream
+    // handler, and `resolve` is never asked about it.
+    std::unordered_map<std::string, StreamRoute> stream_routes_;
     // The subset of `routes_` answered on the first complete message instead of on half-close:
     // a key rather than a second handler table, so the two cannot disagree about which paths
     // exist.

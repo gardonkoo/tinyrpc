@@ -111,6 +111,57 @@ public:
         return send(out);
     }
 
+    // HEADERS for a call that keeps its half of the stream open. A streaming caller sends its
+    // messages one frame at a time, so its request headers cannot carry END_STREAM; this is that
+    // call minus the body, which `data()` supplies frame by frame.
+    // HEADERS only: the body follows in `data()`. `end_stream` closes the peer's half on the
+    // HEADERS, which is what a client-streaming call that carries no message sends.
+    bool open_call(std::string_view path,
+                   std::vector<std::pair<std::string, std::string>> extra = {},
+                   std::uint32_t stream_id = 1, bool end_stream = false) {
+        std::vector<std::pair<std::string, std::string>> headers{
+            {":method", "POST"},
+            {":scheme", "http"},
+            {":path", std::string(path)},
+            {":authority", "127.0.0.1"},
+            {"content-type", std::string(::tinyrpc::http2::GRPC_CONTENT_TYPE)},
+            {"te", "trailers"},
+        };
+        for (auto& field : extra) {
+            headers.push_back(std::move(field));
+        }
+        const std::string block = encoder_.encode(headers);
+        std::string out;
+        raw_h2::append_frame(out, raw_h2::FrameType::Headers,
+                             end_stream ? raw_h2::FLAG_END_HEADERS | raw_h2::FLAG_END_STREAM
+                                        : raw_h2::FLAG_END_HEADERS,
+                             stream_id, block);
+        return send(out);
+    }
+
+    // Hands window back to the endpoint: what a reader that is keeping up does, and what a case
+    // has to do by hand when it wants an answer that queues behind the window to finish.
+    bool window_update(std::uint32_t stream_id, std::uint32_t increment) {
+        return send(raw_h2::make_window_update(stream_id, increment));
+    }
+
+    // What a client that gave up sends: the call is over for the peer whether or not it was
+    // answered, and the endpoint has to tell its handler that rather than wait for a message that
+    // will never come.
+    bool reset(std::uint32_t stream_id, tinyrpc::http2::internal::FrameError error) {
+        return send(raw_h2::make_rst_stream(stream_id, error));
+    }
+
+    // One DATA frame, with END_STREAM only when the case says the peer is done. Splitting a
+    // message across frames and ending the peer's half on a frame boundary of its own choosing
+    // are both behaviours a foreign client has and this peer has to be able to reproduce.
+    bool data(std::uint32_t stream_id, std::string_view bytes, bool end_stream) {
+        std::string out;
+        raw_h2::append_frame(out, raw_h2::FrameType::Data, end_stream ? raw_h2::FLAG_END_STREAM : 0,
+                             stream_id, bytes);
+        return send(out);
+    }
+
     // Consumes whatever the endpoint sends for `timeout_ms`, acknowledging each PING when
     // `answer` is set. Returns how many probes were answered; `closed` reports EOF.
     std::size_t pump(int timeout_ms, bool answer, bool* closed = nullptr) {
@@ -187,6 +238,22 @@ public:
 
     // Whether a stream was answered with END_STREAM, which is what "the call is over" looks like
     // on the wire from the peer's side.
+    // The `grpc-message` of the trailers that closed a stream, empty when none arrived: the only
+    // place the reason for a status travels, and the one a refused call is told apart by.
+    std::string grpc_message(std::uint32_t stream_id) const {
+        for (const Frame& frame : frames_) {
+            if (frame.type != raw_h2::FrameType::Headers || frame.stream_id != stream_id) {
+                continue;
+            }
+            for (const auto& field : frame.headers) {
+                if (field.name == "grpc-message") {
+                    return field.value;
+                }
+            }
+        }
+        return {};
+    }
+
     bool stream_closed(std::uint32_t stream_id) const {
         for (const Frame& frame : frames_) {
             if (frame.stream_id != stream_id) {

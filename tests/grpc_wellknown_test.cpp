@@ -16,14 +16,19 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
+#include "raw_h2_peer.hpp"
+#include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/http2/client.hpp"
 #include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
@@ -37,6 +42,8 @@ using tinyrpc::http2::GrpcStatus;
 using tinyrpc::http2::HealthStatus;
 using tinyrpc::http2::Http2Server;
 
+namespace raw_h2 = ::tinyrpc::http2::internal;
+
 BufferView view_of(const std::string& text) {
     return BufferView(std::string_view(text));
 }
@@ -49,6 +56,42 @@ std::string health_request(std::string_view service) {
     out.push_back(static_cast<char>(service.size()));
     out.append(service);
     return out;
+}
+
+// One framed gRPC message, which is what a watch sends and what a status comes back in.
+std::string framed(std::string_view payload) {
+    return tinyrpc::http2::encode_grpc_message(BufferView(payload));
+}
+
+// Every status a watch has sent so far, in the order it sent them: one `HealthCheckResponse` per
+// message, read back out of the DATA frames rather than assumed from the count.
+std::vector<HealthStatus> statuses_on(const tinyrpc::test::RawH2Peer& peer,
+                                      std::uint32_t stream_id) {
+    std::string joined;
+    for (const auto& frame : peer.frames()) {
+        if (frame.type == raw_h2::FrameType::Data && frame.stream_id == stream_id) {
+            joined.append(frame.payload);
+        }
+    }
+    std::vector<HealthStatus> answers;
+    std::size_t offset = 0;
+    while (joined.size() - offset >= tinyrpc::http2::GRPC_PREFIX_SIZE) {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(joined.data() + offset);
+        const std::size_t length = (static_cast<std::size_t>(bytes[1]) << 24U) |
+                                   (static_cast<std::size_t>(bytes[2]) << 16U) |
+                                   (static_cast<std::size_t>(bytes[3]) << 8U) |
+                                   static_cast<std::size_t>(bytes[4]);
+        if (joined.size() - offset - tinyrpc::http2::GRPC_PREFIX_SIZE < length) {
+            break;
+        }
+        const auto read = tinyrpc::http2::parse_health_check_response(BufferView(
+            std::string_view(joined).substr(offset + tinyrpc::http2::GRPC_PREFIX_SIZE, length)));
+        if (read.has_value()) {
+            answers.push_back(read.value());
+        }
+        offset += tinyrpc::http2::GRPC_PREFIX_SIZE + length;
+    }
+    return answers;
 }
 
 TEST(HealthMessageTest, ReadsTheServiceNameARequestCarries) {
@@ -173,7 +216,13 @@ class HealthServerTest : public ::testing::Test {
 protected:
     void SetUp() override {
         ASSERT_TRUE(reactor_.open().has_value());
-        server_ = std::make_unique<Http2Server>(reactor_);
+        Http2Server::Options options;
+        // `Watch` is server streaming, so the endpoint needs a pool to run a handler that blocks
+        // between answers; `Check` would work either way.
+        pool_ = std::make_shared<tinyrpc::ThreadPool>();
+        ASSERT_TRUE(pool_->start().has_value());
+        options.handler_pool = pool_;
+        server_ = std::make_unique<Http2Server>(reactor_, options);
         health_ = std::make_unique<GrpcHealth>();
         health_->set_status("db", HealthStatus::NotServing);
         health_->attach(*server_);
@@ -187,13 +236,28 @@ protected:
             loop_.join();
         }
         server_->stop();
+        pool_->stop();
     }
 
     std::uint16_t port() const { return server_->port(); }
 
+    std::unique_ptr<tinyrpc::test::RawH2Peer> connect_peer() {
+        auto socket = tinyrpc::connect_tcp("127.0.0.1", server_->port(), 1000);
+        EXPECT_TRUE(socket.has_value());
+        if (!socket.has_value()) {
+            return nullptr;
+        }
+        auto peer = std::make_unique<tinyrpc::test::RawH2Peer>(socket->get());
+        EXPECT_TRUE(peer->handshake());
+        socket_.push_back(std::move(socket.value()));
+        return peer;
+    }
+
     DefaultReactor reactor_;
+    std::shared_ptr<tinyrpc::ThreadPool> pool_;
     std::unique_ptr<Http2Server> server_;
     std::unique_ptr<GrpcHealth> health_;
+    std::vector<tinyrpc::FdGuard> socket_;
     std::thread loop_;
 };
 
@@ -245,16 +309,40 @@ TEST_F(HealthServerTest, SaysTheServerIsNotServingOnceItStartsDraining) {
     EXPECT_EQ(health_->status("db"), HealthStatus::Serving) << "still what it was set to";
 }
 
-TEST_F(HealthServerTest, SaysWatchIsNotServedYet) {
-    Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", port()).has_value());
+TEST_F(HealthServerTest, StreamsTheStatusAWatchAsksFor) {
+    auto peer = connect_peer();
+    ASSERT_TRUE(peer != nullptr);
+    ASSERT_TRUE(peer->open_call("/grpc.health.v1.Health/Watch"));
+    ASSERT_TRUE(peer->data(1, framed(health_request("db")), false));
+    ASSERT_TRUE(peer->pump_until([&] { return statuses_on(*peer, 1).size() == 1U; }));
+    EXPECT_EQ(statuses_on(*peer, 1).front(), HealthStatus::NotServing);
 
-    const std::string request = health_request("");
-    const auto watch = client.unary("/grpc.health.v1.Health/Watch", view_of(request));
-    ASSERT_TRUE(watch.has_value());
-    EXPECT_EQ(watch.value().status, GrpcStatus::Unimplemented);
-    // The reason, not a bare status: a caller reading this learns which gap it hit.
-    EXPECT_NE(watch.value().status_message.find("#121"), std::string::npos);
+    // The change reaches the watcher on the stream it already has, which is the point of a health
+    // watch: the load balancer learns about it without polling or reconnecting.
+    ASSERT_TRUE(health_->set_status("db", HealthStatus::Serving));
+    ASSERT_TRUE(peer->pump_until([&] { return statuses_on(*peer, 1).size() == 2U; }));
+    ASSERT_EQ(statuses_on(*peer, 1).size(), 2U);
+    EXPECT_EQ(statuses_on(*peer, 1).back(), HealthStatus::Serving);
+
+    // A status the table already holds is not a change: re-asserting it sends nothing.
+    ASSERT_TRUE(health_->set_status("db", HealthStatus::Serving));
+    EXPECT_FALSE(peer->stream_closed(1));
+
+    // And the watch ends when the caller goes, not before: the handler is let go within one poll
+    // interval, which is what keeps a streamed probe from holding a worker for ever.
+    ASSERT_TRUE(peer->reset(1, raw_h2::FrameError::Cancel));
+}
+
+TEST_F(HealthServerTest, SaysNotFoundToAWatchOnAServiceNobodyRegistered) {
+    auto peer = connect_peer();
+    ASSERT_TRUE(peer != nullptr);
+    ASSERT_TRUE(peer->open_call("/grpc.health.v1.Health/Watch"));
+    ASSERT_TRUE(peer->data(1, framed(health_request("cache")), false));
+    // The same answer `Check` gives it: a watch on a service that does not exist could never
+    // change, so the stream is ended with the reason instead of held open for ever.
+    ASSERT_TRUE(peer->pump_until([&] { return peer->stream_closed(1); }));
+    EXPECT_EQ(peer->grpc_status(1), static_cast<int>(GrpcStatus::NotFound));
+    EXPECT_TRUE(statuses_on(*peer, 1).empty());
 }
 
 }  // namespace

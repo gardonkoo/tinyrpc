@@ -156,6 +156,22 @@ inline GrpcStatus grpc_status_from_error(ErrorCode error) noexcept {
     }
 }
 
+// The four shapes a gRPC method can have. The wire does not carry this: a caller's frames look the
+// same whether it sends one message or a hundred, so the shape lives in the proto and the endpoint
+// has to be told it. Declared here, once per streaming route, it becomes something the transport
+// can hold a caller to instead of a fact only the handler knows.
+enum class GrpcMethodKind {
+    // One request, one answer, and no stream at all. A path declared this way is not a streaming
+    // route, and a caller that opens a stream on it is told so rather than served half a method.
+    Unary = 0,
+    // One request, any number of answers.
+    ServerStreaming = 1,
+    // Any number of requests, exactly one answer.
+    ClientStreaming = 2,
+    // Neither direction is bounded. The default, because it is the shape that constrains nothing.
+    Bidi = 3,
+};
+
 inline constexpr std::size_t GRPC_PREFIX_SIZE = 5;
 
 // The five byte prefix: one compressed flag, then the message length in four bytes.
@@ -329,6 +345,18 @@ struct GrpcReply {
 // How large a `google.rpc.Status` may be before it is dropped, and how many `Any` entries it may
 // carry. Both are the receiver's budget as much as the sender's: a details trailer is a header
 // value, every proxy in the path holds it, and 4 KiB is already eleven times a `grpc-message`.
+// How many unread message bytes one streaming call may have queued for its handler. The normal
+// backpressure is the peer's own window, which this endpoint only opens as the handler reads
+// (see `GrpcStream::recv`); this bound is the backstop for a handler that never reads at all, and
+// past it the message is refused and the call answered RESOURCE_EXHAUSTED.
+inline constexpr std::size_t GRPC_STREAM_QUEUE_BYTES = 1024 * 1024;
+
+// What one streaming answer may hold ahead of the peer's window. A bidirectional method writes
+// while it reads, so the peer's window bounds what is on the wire and says nothing about what the
+// endpoint remembers; this is the bound on the rest, and a write past it is refused rather than
+// grown.
+inline constexpr std::size_t GRPC_STREAM_PENDING_BYTES = 1024 * 1024;
+
 inline constexpr std::size_t GRPC_STATUS_DETAILS_MAX_BYTES = 4096;
 inline constexpr std::size_t GRPC_STATUS_DETAILS_MAX_ENTRIES = 16;
 

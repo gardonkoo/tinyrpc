@@ -16,6 +16,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -320,6 +321,223 @@ func main() {
 			fail("the deadline took %v to fail, expected about 300ms", elapsed)
 		}
 		passed.ok("a deadline the server does not honour ends the call at the client")
+	}
+
+	// 7. Server streaming: one request, three answers, in order, on one call. The shape cannot be
+	// read off the wire, so this is also the leg that says the registration and the descriptor
+	// agree about it.
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		stream, err := connection.NewStream(ctx,
+			&grpc.StreamDesc{ServerStreams: true}, "/tinyrpc.interop.Interop/ServerStream")
+		if err != nil {
+			fail("ServerStream could not be opened: %v", err)
+		}
+		if err := stream.SendMsg(&payload{body: []byte("tick"), size: 3}); err != nil {
+			fail("ServerStream could not send its request: %v", err)
+		}
+		if err := stream.CloseSend(); err != nil {
+			fail("ServerStream could not half-close: %v", err)
+		}
+		for index := 0; index < 3; index++ {
+			var reply payload
+			if err := stream.RecvMsg(&reply); err != nil {
+				fail("ServerStream message %d: %v", index, err)
+			}
+			if want := fmt.Sprintf("tick#%d", index); string(reply.body) != want {
+				fail("ServerStream message %d is %q, expected %q", index, reply.body, want)
+			}
+		}
+		if err := stream.RecvMsg(&payload{}); err != io.EOF {
+			fail("ServerStream ended with %v after three messages, expected io.EOF", err)
+		}
+		passed.ok("ServerStream answers three messages in order on one call")
+	}
+
+	// 8. Client streaming: many requests, one answer, and the answer names what arrived. A client
+	// that sends five messages and is answered "abc" is the only way to see the queue kept them
+	// all rather than the last one.
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		stream, err := connection.NewStream(ctx,
+			&grpc.StreamDesc{ClientStreams: true}, "/tinyrpc.interop.Interop/ClientStream")
+		if err != nil {
+			fail("ClientStream could not be opened: %v", err)
+		}
+		parts := []string{"one", "-", "two", "-", "three"}
+		for _, part := range parts {
+			if err := stream.SendMsg(&payload{body: []byte(part)}); err != nil {
+				fail("ClientStream could not send %q: %v", part, err)
+			}
+		}
+		if err := stream.CloseSend(); err != nil {
+			fail("ClientStream could not half-close: %v", err)
+		}
+		var reply payload
+		if err := stream.RecvMsg(&reply); err != nil {
+			fail("ClientStream was not answered: %v", err)
+		}
+		if want := strings.Join(parts, ""); string(reply.body) != want {
+			fail("ClientStream answered %q, expected %q", reply.body, want)
+		}
+		passed.ok("ClientStream answers once, with every message it was sent, in order")
+	}
+
+	// 9. Bidirectional: a reply for each request, read before the next one is sent. An echo that
+	// answered after the half-close would still pass a count check and would not be bidirectional.
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		stream, err := connection.NewStream(ctx,
+			&grpc.StreamDesc{ServerStreams: true, ClientStreams: true},
+			"/tinyrpc.interop.Interop/BidiStream")
+		if err != nil {
+			fail("BidiStream could not be opened: %v", err)
+		}
+		for index := 0; index < 3; index++ {
+			body := []byte(fmt.Sprintf("turn-%d", index))
+			if err := stream.SendMsg(&payload{body: body}); err != nil {
+				fail("BidiStream could not send turn %d: %v", index, err)
+			}
+			var reply payload
+			if err := stream.RecvMsg(&reply); err != nil {
+				fail("BidiStream was not answered for turn %d: %v", index, err)
+			}
+			if !bytes.Equal(reply.body, body) {
+				fail("BidiStream answered %q to turn %d, expected %q", reply.body, index, body)
+			}
+		}
+		if err := stream.CloseSend(); err != nil {
+			fail("BidiStream could not half-close: %v", err)
+		}
+		if err := stream.RecvMsg(&payload{}); err != io.EOF {
+			fail("BidiStream ended with %v after three turns, expected io.EOF", err)
+		}
+		passed.ok("BidiStream answers each request before the next one is sent")
+	}
+
+	// 10. Backpressure: the server writes sixteen 8 KiB messages without reading again, which is
+	// more than the 64 KiB default window, and this client reads slower than that. Nothing may be
+	// lost and the call must not stall: a window update the endpoint forgot to send would hang
+	// here until the deadline rather than fail loudly, which is why the count is checked.
+	{
+		const messages = 16
+		const chunk = 8192
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		stream, err := connection.NewStream(ctx,
+			&grpc.StreamDesc{ServerStreams: true}, "/tinyrpc.interop.Interop/Window")
+		if err != nil {
+			fail("Window could not be opened: %v", err)
+		}
+		request := &payload{body: bytes.Repeat([]byte{'w'}, chunk), size: messages}
+		if err := stream.SendMsg(request); err != nil {
+			fail("Window could not send its request: %v", err)
+		}
+		if err := stream.CloseSend(); err != nil {
+			fail("Window could not half-close: %v", err)
+		}
+		received := 0
+		for {
+			var reply payload
+			err := stream.RecvMsg(&reply)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				fail("Window message %d: %v", received, err)
+			}
+			if len(reply.body) != chunk {
+				fail("Window message %d is %d bytes, expected %d", received, len(reply.body), chunk)
+			}
+			received++
+			time.Sleep(10 * time.Millisecond)
+		}
+		if received != messages {
+			fail("Window delivered %d messages, expected %d", received, messages)
+		}
+		passed.ok(fmt.Sprintf("Window delivers %d x %d bytes to a reader slower than the writer",
+			messages, chunk))
+	}
+
+	// 11. Cancel: the peer stops a call that is still streaming, sees Canceled, and the connection
+	// it was on still works. A cancel that took the connection with it would be invisible to a leg
+	// that stopped at the status code.
+	{
+		ctx, cancel := context.WithCancel(context.Background())
+		stream, err := connection.NewStream(ctx,
+			&grpc.StreamDesc{ServerStreams: true}, "/tinyrpc.interop.Interop/ServerStream")
+		if err != nil {
+			fail("ServerStream could not be opened to cancel it: %v", err)
+		}
+		// One message every 200 ms, so the call is certainly still streaming when it is cancelled.
+		if err := stream.SendMsg(&payload{body: []byte("slow"), size: 50, sleepMs: 200}); err != nil {
+			fail("ServerStream could not send its request: %v", err)
+		}
+		if err := stream.CloseSend(); err != nil {
+			fail("ServerStream could not half-close: %v", err)
+		}
+		var first payload
+		if err := stream.RecvMsg(&first); err != nil {
+			fail("ServerStream's first message: %v", err)
+		}
+		cancel()
+		var extra payload
+		err = stream.RecvMsg(&extra)
+		state, isStatus := status.FromError(err)
+		if !isStatus || state.Code() != codes.Canceled {
+			fail("a cancelled stream returned %v, expected Canceled", err)
+		}
+		afterCtx, afterCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer afterCancel()
+		var reply payload
+		if err := connection.Invoke(afterCtx, "/tinyrpc.interop.Interop/Echo",
+			&payload{body: []byte("after")}, &reply); err != nil {
+			fail("the connection did not survive a cancelled stream: %v", err)
+		}
+		passed.ok("a cancel ends the stream as Canceled and the connection still answers")
+	}
+
+	// 12. A deadline on a stream, not on a unary call: twenty messages at 200 ms each against a
+	// 300 ms budget, so the call cannot finish in time. The endpoint has to end it rather than let
+	// the handler keep writing into a call nobody is waiting for.
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		stream, err := connection.NewStream(ctx,
+			&grpc.StreamDesc{ServerStreams: true}, "/tinyrpc.interop.Interop/ServerStream")
+		if err != nil {
+			fail("ServerStream could not be opened under a deadline: %v", err)
+		}
+		if err := stream.SendMsg(&payload{body: []byte("late"), size: 20, sleepMs: 200}); err != nil {
+			fail("ServerStream could not send its request: %v", err)
+		}
+		if err := stream.CloseSend(); err != nil {
+			fail("ServerStream could not half-close: %v", err)
+		}
+		started := time.Now()
+		received := 0
+		for {
+			var reply payload
+			if err = stream.RecvMsg(&reply); err != nil {
+				break
+			}
+			received++
+		}
+		state, isStatus := status.FromError(err)
+		if !isStatus || state.Code() != codes.DeadlineExceeded {
+			fail("a stream past its deadline returned %v, expected DeadlineExceeded", err)
+		}
+		if received == 0 {
+			fail("the stream ended before its first message; the deadline was not the reason")
+		}
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			fail("the stream's deadline took %v, expected about 300ms", elapsed)
+		}
+		passed.ok(fmt.Sprintf("a stream obeys its deadline: %d message(s) then DeadlineExceeded",
+			received))
 	}
 
 	fmt.Printf("grpc-go client passed %d checks\n", passed.passed)
