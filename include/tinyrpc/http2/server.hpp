@@ -862,7 +862,7 @@ public:
     // the peer made with a deadline that it then answered normally does not count: only the one
     // the endpoint took away from its handler does.
     std::uint64_t deadline_exceeded_count() const noexcept {
-        return deadline_exceeded_.load(std::memory_order_relaxed);
+        return deadline_exceeded_.load(std::memory_order_acquire);
     }
 
     // The fallback deadline for calls that carry no `grpc-timeout`. Takes effect for calls
@@ -1142,10 +1142,15 @@ private:
         if (iterator == connections_.end() || iterator->second->closed()) {
             return;
         }
-        if (!iterator->second->expire_call(stream_id)) {
+        // Booked inside the connection, before the frame is even buffered, so the count cannot be
+        // behind an answer the peer has already read. `release` keeps the increment from being
+        // reordered past the `flush()` that hands the frame to the socket; the getter pairs with
+        // `acquire`.
+        const bool expired = iterator->second->expire_call(
+            stream_id, [this] { deadline_exceeded_.fetch_add(1, std::memory_order_release); });
+        if (!expired) {
             return;
         }
-        deadline_exceeded_.fetch_add(1, std::memory_order_relaxed);
         TINYRPC_LOG_DEBUG("http2 connection id=%llu stream id=%u answered DEADLINE_EXCEEDED",
                           static_cast<unsigned long long>(connection_id),
                           static_cast<unsigned>(stream_id));
@@ -1734,10 +1739,17 @@ private:
         // Answers DEADLINE_EXCEEDED for one stream and forgets it, slot included. False when the
         // stream is already gone, which is the ordinary race with a reply that arrived first.
         //
+        // `on_expired` runs before the frame is buffered, let alone flushed. The count it books has
+        // to be visible to anyone who can already see this answer on the wire, and the answer
+        // reaches the peer the moment `flush()` returns: booking it afterwards left a window,
+        // narrow on a fast host and wide on a sanitizer build, in which the peer had read
+        // DEADLINE_EXCEEDED while the counter still read zero.
+        //
         // The answer is flushed here rather than left in the buffer: this runs from the tick, which
         // is not inside a read batch, so nothing else would push the frame out until the peer
         // happened to send something.
-        bool expire_call(std::uint32_t stream_id) {
+        template <typename OnExpired>
+        bool expire_call(std::uint32_t stream_id, OnExpired&& on_expired) {
             const auto found = streams_.find(stream_id);
             if (found == streams_.end()) {
                 return false;
@@ -1750,6 +1762,7 @@ private:
             if (found->second.call != nullptr) {
                 found->second.call->abandon(ErrorCode::DEADLINE_EXCEEDED);
             }
+            on_expired();
             write_trailers_only(stream_id, GrpcStatus::DeadlineExceeded,
                                 "the call deadline expired");
             if (!outgoing_.empty() && !flush()) {
