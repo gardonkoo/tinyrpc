@@ -12,12 +12,15 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -29,6 +32,7 @@
 #include "tinyrpc/net/internal/socket_error.hpp"
 #include "tinyrpc/net/internal/winsock.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc {
@@ -111,16 +115,89 @@ inline Expected<FdGuard> create_tcp_socket() {
     return guard;
 }
 
-// Builds a sockaddr_in from a dotted IPv4 literal; the port is host byte order.
-inline Expected<sockaddr_in> make_ipv4_address(std::string_view ip, std::uint16_t port) {
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    const std::string text(ip);
-    if (::inet_pton(AF_INET, text.c_str(), &address.sin_addr) != 1) {
+// One address in either family, carrying the length bind() and connect() ask for. The
+// family and the length travel with the bytes on purpose: parsing decides the family, and
+// nothing above this seam has to hold a sockaddr_in or branch on AF_INET.
+struct SocketAddress {
+    sockaddr_storage storage{};
+    socklen_t length = 0;
+
+    // The address as the syscall layer spells it.
+    const sockaddr* sockaddr_ptr() const noexcept {
+        return reinterpret_cast<const sockaddr*>(&storage);
+    }
+
+    int family() const noexcept { return static_cast<int>(storage.ss_family); }
+};
+
+// Strips the brackets a host with a port is written in: "[::1]" is the literal "::1". A
+// bare host passes through untouched, so a caller that already split host and port needs
+// no brackets, while an operator who writes "[::1]:8080" is not a parse error. A half
+// bracketed or empty form stays INVALID_ARGUMENT rather than being guessed at.
+inline Expected<std::string_view> unbracket_host(std::string_view host) {
+    const bool opens = !host.empty() && host.front() == '[';
+    const bool closes = !host.empty() && host.back() == ']';
+    if (opens != closes) {
         return ErrorCode::INVALID_ARGUMENT;
     }
-    return address;
+    if (!opens) {
+        if (host.empty()) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        return host;
+    }
+    if (host.size() < 3) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    return host.substr(1, host.size() - 2);
+}
+
+// Parses a literal of either family; the port is host byte order. Zone ids ("fe80::1%eth0")
+// stay INVALID_ARGUMENT: a scope id is a property of a link, so accepting the text without
+// applying sin6_scope_id would silently dial the wrong interface.
+inline Expected<SocketAddress> make_socket_address(std::string_view ip, std::uint16_t port) {
+    const Expected<std::string_view> host = unbracket_host(ip);
+    if (!host.has_value()) {
+        return host.error();
+    }
+    if (host->find('%') != std::string_view::npos) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    const std::string text(*host);
+
+    SocketAddress address{};
+    sockaddr_in ipv4{};
+    ipv4.sin_family = AF_INET;
+    ipv4.sin_port = htons(port);
+    if (::inet_pton(AF_INET, text.c_str(), &ipv4.sin_addr) == 1) {
+        std::memcpy(&address.storage, &ipv4, sizeof(ipv4));
+        address.length = static_cast<socklen_t>(sizeof(ipv4));
+        return address;
+    }
+    sockaddr_in6 ipv6{};
+    ipv6.sin6_family = AF_INET6;
+    ipv6.sin6_port = htons(port);
+    if (::inet_pton(AF_INET6, text.c_str(), &ipv6.sin6_addr) == 1) {
+        std::memcpy(&address.storage, &ipv6, sizeof(ipv6));
+        address.length = static_cast<socklen_t>(sizeof(ipv6));
+        return address;
+    }
+    return ErrorCode::INVALID_ARGUMENT;
+}
+
+// The IPv4-only entry existing callers keep using. It answers with the same error code it
+// always did and now runs the one parser in the tree, so v4 and v6 cannot drift apart.
+inline Expected<sockaddr_in> make_ipv4_address(std::string_view ip, std::uint16_t port) {
+    const Expected<SocketAddress> address = make_socket_address(ip, port);
+    if (!address.has_value()) {
+        return address.error();
+    }
+    if (address->family() != AF_INET) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    sockaddr_in parsed{};
+    std::memcpy(&parsed, &address->storage, sizeof(parsed));
+    return parsed;
 }
 
 // Whether a connect() would even be attempted for this literal.
@@ -202,17 +279,12 @@ inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t 
 
 // Accepts one pending connection as a non-blocking socket.
 inline Expected<FdGuard> accept_socket(NativeSocket listener_fd) {
-#if defined(TINYRPC_IO_WINSOCK)
-    const SOCKET fd = ::accept(listener_fd, nullptr, nullptr);
-    if (fd == INVALID_SOCKET) {
+    // One test covers both ABIs: accept() reports -1 on POSIX and INVALID_SOCKET on Winsock,
+    // and INVALID_NATIVE_SOCKET is exactly that value per platform.
+    const NativeSocket fd = ::accept(listener_fd, nullptr, nullptr);
+    if (fd == INVALID_NATIVE_SOCKET) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
-#else
-    const int fd = ::accept(listener_fd, nullptr, nullptr);
-    if (fd < 0) {
-        return ErrorCode::SOCKET_IO_ERROR;
-    }
-#endif
     FdGuard guard(fd);
     const Expected<void> prepared = prepare_socket(fd);
     if (!prepared.has_value()) {
@@ -409,6 +481,108 @@ inline std::ptrdiff_t send_socket(NativeSocket fd, const std::uint8_t* source, s
     return static_cast<std::ptrdiff_t>(sent);
 #else
     return ::send(fd, source, size, SEND_NO_SIGNAL_FLAGS);
+#endif
+}
+
+// A frame is a couple of parts; the batch limit exists only so a queue a caller built from
+// many parts still goes out in order. 64 sits far below IOV_MAX (1024 on Linux), and an
+// order-preserving split costs a batch boundary rather than a copy.
+inline constexpr std::size_t MAX_SCATTER_PARTS = 64;
+
+// Hands several buffers to the socket in the order given, one gather call per batch, and
+// reports the total it accepted. Same contract as send_socket(): a short write stops the
+// batch and what the socket did not take stays with the caller.
+//
+// This is the seam's business rather than the transport's because the two ABIs gather with
+// different types (iovec versus WSABUF) and different calls (sendmsg versus WSASend). One
+// caller above this line asks for a scatter write without knowing which it gets.
+inline std::ptrdiff_t send_scatter_socket(NativeSocket fd, const BufferView* parts,
+                                          std::size_t count) {
+#if defined(TINYRPC_IO_WINSOCK)
+    // WSASend takes the whole batch with the same short-write contract as sendmsg: a
+    // reply's prefix and body leave in one overlapped-capable call.
+    std::ptrdiff_t total = 0;
+    std::size_t next = 0;
+    while (next < count) {
+        std::array<WSABUF, MAX_SCATTER_PARTS> buffers{};
+        std::size_t used = 0;
+        std::size_t batched = 0;
+        while (next < count && used < buffers.size()) {
+            const BufferView part = parts[next++];
+            if (part.empty()) {
+                continue;
+            }
+            buffers[used].buf = const_cast<char*>(reinterpret_cast<const char*>(part.data()));
+            buffers[used].len = static_cast<ULONG>(part.size());
+            batched += part.size();
+            ++used;
+        }
+        if (used == 0) {
+            break;
+        }
+        DWORD sent = 0;
+        if (::WSASend(fd, buffers.data(), static_cast<DWORD>(used), &sent, 0, nullptr, nullptr) ==
+            SOCKET_ERROR) {
+            return total == 0 ? -1 : total;
+        }
+        total += static_cast<std::ptrdiff_t>(sent);
+        if (static_cast<std::size_t>(sent) < batched) {
+            break;
+        }
+    }
+    return total;
+#else
+    // One sendmsg for the whole frame: the prefix and the body leave in a single syscall,
+    // and MSG_NOSIGNAL keeps a peer that went away from raising SIGPIPE, exactly as the
+    // single buffer path does.
+    std::ptrdiff_t total = 0;
+    std::size_t next = 0;
+    while (next < count) {
+        std::array<iovec, MAX_SCATTER_PARTS> iovecs{};
+        std::size_t used = 0;
+        std::size_t batched = 0;
+        while (next < count && used < iovecs.size()) {
+            const BufferView part = parts[next++];
+            if (part.empty()) {
+                continue;
+            }
+            // sendmsg only reads through iov_base, but POSIX declares the field mutable.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+            iovecs[used].iov_base = const_cast<std::uint8_t*>(part.data());
+            iovecs[used].iov_len = part.size();
+            batched += part.size();
+            ++used;
+        }
+        if (used == 0) {
+            break;
+        }
+        msghdr message{};
+        message.msg_iov = iovecs.data();
+        message.msg_iovlen = used;
+        const std::ptrdiff_t sent = ::sendmsg(fd, &message, SEND_NO_SIGNAL_FLAGS);
+        if (sent < 0) {
+            return total == 0 ? sent : total;
+        }
+        total += sent;
+        if (static_cast<std::size_t>(sent) < batched) {
+            // The socket filled on this batch: what it did not take stays with the caller.
+            break;
+        }
+    }
+    return total;
+#endif
+}
+
+// Sends the FIN while the handle is still ours. Closing a Winsock socket with an outstanding
+// overlapped receive can turn the peer's EOF into a reset; POSIX close() already sends it, so
+// the call is a no-op there. The transport asks for a graceful close, not for the mechanism.
+inline void send_fin_before_close(NativeSocket fd) noexcept {
+#if defined(TINYRPC_IO_WINSOCK)
+    if (fd != INVALID_NATIVE_SOCKET) {
+        (void)::shutdown(fd, SD_SEND);
+    }
+#else
+    (void)fd;
 #endif
 }
 

@@ -4,6 +4,7 @@
 #include "tinyrpc/net/socket.hpp"
 
 #include <cstdint>
+#include <cstring>
 
 #include <gtest/gtest.h>
 
@@ -12,6 +13,50 @@
 namespace {
 
 using tinyrpc::ErrorCode;
+
+TEST(SocketHelperTest, ParsesLiteralsOfBothFamiliesIntoOneAddress) {
+    const auto ipv4 = tinyrpc::make_socket_address("127.0.0.1", 8080);
+    ASSERT_TRUE(ipv4.has_value()) << tinyrpc::to_string(ipv4.error());
+    EXPECT_EQ(ipv4->family(), AF_INET);
+    EXPECT_EQ(ipv4->length, static_cast<socklen_t>(sizeof(sockaddr_in)));
+
+    const auto bracketed = tinyrpc::make_socket_address("[::1]", 8080);
+    ASSERT_TRUE(bracketed.has_value()) << tinyrpc::to_string(bracketed.error());
+    EXPECT_EQ(bracketed->family(), AF_INET6);
+    EXPECT_EQ(bracketed->length, static_cast<socklen_t>(sizeof(sockaddr_in6)));
+
+    // A bare literal is the same address as the bracketed one: the brackets are syntax for
+    // a host that carries a port, not part of the address.
+    const auto bare = tinyrpc::make_socket_address("::1", 8080);
+    ASSERT_TRUE(bare.has_value()) << tinyrpc::to_string(bare.error());
+    EXPECT_EQ(std::memcmp(&bare->storage, &bracketed->storage, sizeof(bracketed->storage)), 0);
+
+    // The same literal on another port is another address, so the port really travelled.
+    const auto other_port = tinyrpc::make_socket_address("[::1]", 8081);
+    ASSERT_TRUE(other_port.has_value());
+    EXPECT_NE(std::memcmp(&other_port->storage, &bracketed->storage, sizeof(bracketed->storage)),
+              0);
+
+    const auto any = tinyrpc::make_socket_address("[::]", 0);
+    ASSERT_TRUE(any.has_value()) << tinyrpc::to_string(any.error());
+    EXPECT_EQ(any->family(), AF_INET6);
+}
+
+TEST(SocketHelperTest, RefusesTheAddressFormsThisTransportDoesNotCarry) {
+    // A zone id is link scoped: accepting the text without applying a scope id would dial
+    // the wrong interface, so the whole form stays refused.
+    EXPECT_EQ(tinyrpc::make_socket_address("fe80::1%eth0", 80).error(),
+              ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(tinyrpc::make_socket_address("[fe80::1%eth0]", 80).error(),
+              ErrorCode::INVALID_ARGUMENT);
+    // A half bracketed or empty form is a typo, not a host.
+    EXPECT_EQ(tinyrpc::make_socket_address("[::1", 80).error(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(tinyrpc::make_socket_address("::1]", 80).error(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(tinyrpc::make_socket_address("[]", 80).error(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(tinyrpc::make_socket_address("", 80).error(), ErrorCode::INVALID_ARGUMENT);
+    // The v4-only helper still refuses a v6 literal, so its callers see no new success.
+    EXPECT_EQ(tinyrpc::make_ipv4_address("::1", 80).error(), ErrorCode::INVALID_ARGUMENT);
+}
 
 TEST(SocketHelperTest, RejectsAnAddressThatIsNotAnIPv4Literal) {
     EXPECT_EQ(tinyrpc::make_ipv4_address("localhost", 80).error(), ErrorCode::INVALID_ARGUMENT);
