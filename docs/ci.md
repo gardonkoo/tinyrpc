@@ -33,7 +33,9 @@ them unconditionally. CI and build-system changes force the full tier.
 ## Workflows
 
 - `.github/workflows/ci-linux.yml` — Linux test matrices, macOS, FreeBSD, Solaris,
-  Ubuntu 22.04 and CentOS Stream 9 containers, header-only build.
+  Ubuntu 22.04 and CentOS Stream 9 containers, header-only build. Its caller job in `ci.yml` is
+  named `unix`, so the checks it reports read `unix / <job>`: the workflow covers six systems and
+  naming the caller `linux` is what made the macOS leg arrive as `linux / macos / clang`.
 - `.github/workflows/ci-windows.yml` — MSVC and MinGW UCRT64.
 - `.github/workflows/ci-cygwin.yml` — the three Cygwin backends (`poll`, `winpoll`, `iocp`).
   `windows-cygwin-env` installs Cygwin once into a fixed root (`C:\cygwin64`) and publishes it
@@ -63,8 +65,8 @@ MSVC and MinGW cache `_deps`; MSVC and Cygwin run `ctest --parallel`.
 The `grpc-interop` job is the one leg whose client is not built from this tree: a fixture server
 with `TINYRPC_BUILD_INTEROP=ON`, a pinned `grpcurl` and the `grpc-go` program under
 `tools/grpc_interop/`. It is what turns "our client accepts what we send" into a claim about a real
-client. The job lives in `ci-linux.yml`, so `ci-required` depends on it; the harness it runs is
-described in [docs/grpc_interop.md](grpc_interop.md).
+client. The job lives in `ci-linux.yml`, so `ci-required` depends on the `unix` caller; the harness
+it runs is described in [docs/grpc_interop.md](grpc_interop.md).
 
 Two gates keep the address-family work of #165 from eroding. `scripts/check_socket_family.sh`
 runs in the quality tier and asks two questions. The first fails when `AF_INET`, `AF_INET6`,
