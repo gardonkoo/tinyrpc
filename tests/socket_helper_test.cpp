@@ -64,20 +64,31 @@ TEST(SocketHelperTest, RejectsAnAddressThatIsNotAnIPv4Literal) {
     EXPECT_EQ(tinyrpc::make_ipv4_address("", 80).error(), ErrorCode::INVALID_ARGUMENT);
     EXPECT_FALSE(tinyrpc::create_tcp_listener("localhost", 0).has_value());
     EXPECT_FALSE(tinyrpc::connect_tcp("localhost", 1, 50).has_value());
-    // A listener now serves either family, but dialling the other one is a later commit:
-    // the refusal is the parser's, not a lost socket call.
-    EXPECT_EQ(tinyrpc::connect_tcp("::1", 1, 50).error(), ErrorCode::INVALID_ARGUMENT);
+    // A name is refused by the parser before any socket call, and a v6 literal no longer is: the
+    // failure below is a dial nobody answered instead of one that was never attempted.
+    EXPECT_EQ(tinyrpc::connect_tcp("::1", 1, 50).error(), ErrorCode::SOCKET_IO_ERROR);
 }
 
-// The client asks this before it registers a node, so the important answer is the
-// negative one: an IPv6 literal is something getaddrinfo() produces and connect() here
-// cannot use.
+// The client asks this before it registers a node, so the negative answer is the one that
+// matters: a name is something getaddrinfo() produces and this layer cannot use, while a literal
+// of either family is something its dial can reach.
 TEST(SocketHelperTest, KnowsWhichLiteralsTheTransportCanDial) {
     EXPECT_TRUE(tinyrpc::can_dial("127.0.0.1", 80));
     EXPECT_TRUE(tinyrpc::can_dial("0.0.0.0", 1));
-    EXPECT_FALSE(tinyrpc::can_dial("::1", 80));
-    EXPECT_FALSE(tinyrpc::can_dial("fe80::1", 80));
+    EXPECT_TRUE(tinyrpc::can_dial("::1", 80));
+    EXPECT_TRUE(tinyrpc::can_dial("fe80::1", 80));
     EXPECT_FALSE(tinyrpc::can_dial("localhost", 80));
+}
+
+// A host goes into a request header bracketed only when it is a v6 literal, and the bracket the
+// writer adds is the one the parser strips: the two have to agree or a dial reaches a host whose
+// own name it cannot state.
+TEST(SocketHelperTest, BracketsAHostOnlyWhenItNeedsIt) {
+    EXPECT_EQ(tinyrpc::bracketed_host("::1"), "[::1]");
+    EXPECT_EQ(tinyrpc::bracketed_host("[::1]"), "[::1]");
+    EXPECT_EQ(tinyrpc::bracketed_host("127.0.0.1"), "127.0.0.1");
+    EXPECT_EQ(tinyrpc::bracketed_host("example.com"), "example.com");
+    EXPECT_EQ(*tinyrpc::unbracket_host(tinyrpc::bracketed_host("fe80::1")), "fe80::1");
 }
 
 TEST(SocketHelperTest, RejectsClosedAndInvalidDescriptors) {
@@ -249,6 +260,41 @@ TEST(SocketHelperTest, ServesAV6ListenerWithOneFamilyOnly) {
     EXPECT_EQ(any->family(), AF_INET6);
     EXPECT_NE(any->port(), 0U);
     EXPECT_FALSE(tinyrpc::connect_tcp("127.0.0.1", any->port(), 200).has_value());
+}
+
+// The dial side of the same story: a v6 listener is reached by a v6 literal, and the peer the
+// accepted socket reports is the v6 loopback rather than a mapped v4 address.
+TEST(SocketHelperTest, DialsAV6ListenerAndReportsItsPeer) {
+    if (!tinyrpc::test::has_ipv6_loopback()) {
+        GTEST_SKIP() << "this host cannot serve on the IPv6 loopback";
+    }
+    auto listener = tinyrpc::listen_tcp("::1", 0, 4);
+    ASSERT_TRUE(listener.has_value()) << tinyrpc::to_string(listener.error());
+
+    auto client = tinyrpc::connect_tcp("::1", listener->port(), 2000);
+    ASSERT_TRUE(client.has_value()) << tinyrpc::to_string(client.error());
+    // "connect returned" is the client's half of the handshake, not the moment the server side
+    // became readable: the listener is non-blocking, and FreeBSD queues the accepted connection
+    // a beat after the dialer sees success, so one accept() there reports EWOULDBLOCK as an I/O
+    // error. Wait for the readiness the accept contract asks for, as the read below already does.
+    ASSERT_GT(tinyrpc::wait_socket_ready(listener->fd(), true, false, 2000), 0);
+    auto peer = listener->accept();
+    ASSERT_TRUE(peer.has_value()) << tinyrpc::to_string(peer.error());
+
+    EXPECT_EQ(tinyrpc::peer_text(peer->get()), "::1");
+    const tinyrpc::Expected<int> family = tinyrpc::socket_family(peer->get());
+    ASSERT_TRUE(family.has_value()) << tinyrpc::to_string(family.error());
+    EXPECT_EQ(family.value(), AF_INET6);
+
+    ASSERT_EQ(tinyrpc::test::send_bytes(client->get(), "hi", 2), 2);
+    ASSERT_GT(tinyrpc::wait_socket_ready(peer->get(), true, false, 2000), 0);
+    std::uint8_t buffer[8] = {0};
+    bool closed = false;
+    const tinyrpc::Expected<std::size_t> read =
+        tinyrpc::read_available(peer->get(), buffer, sizeof(buffer), closed);
+    ASSERT_TRUE(read.has_value()) << tinyrpc::to_string(read.error());
+    EXPECT_EQ(read.value(), 2U);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(buffer), 2), "hi");
 }
 
 // The v4 wildcard still serves, and it stays v4: the two families do not quietly merge

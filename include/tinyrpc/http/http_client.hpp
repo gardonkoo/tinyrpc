@@ -463,43 +463,27 @@ private:
     }
 
     Expected<void> connect_one(std::string_view ip, std::uint16_t port) {
-        const auto address = make_ipv4_address(ip, port);
+        const auto address = make_socket_address(ip, port);
         if (!address.has_value()) {
             return ErrorCode::ADDRESS_INVALID;
         }
 
-        auto socket = create_tcp_socket(address->sin_family);
+        auto socket = create_tcp_socket(address->family());
         if (!socket.has_value()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
         FdGuard guard = std::move(*socket);
         const NativeSocket fd = guard.get();
 
-        if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) == 0) {
-            return adopt(std::move(guard));
-        }
-        const int connect_error = ::tinyrpc::net::internal::last_socket_error();
-        if (!socket_error_would_block(connect_error)) {
-            return detail::classify_connect_errno(connect_error);
-        }
-
-        const int ready =
-            wait_socket_ready(fd, false, true, static_cast<int>(options_.connect_timeout_ms));
-        if (ready == 0) {
+        // The dial is the transport's, the vocabulary is this client's: a refused port and an
+        // unreachable host are different answers to a caller asking why its request failed.
+        const DialResult dial = dial_socket(fd, *address, options_.connect_timeout_ms);
+        if (dial.status == DialResult::Status::TIMED_OUT) {
             return ErrorCode::CONNECTION_TIMEOUT;
         }
-        if (ready < 0) {
-            return ErrorCode::IO_ERROR;
+        if (dial.status == DialResult::Status::FAILED) {
+            return detail::classify_connect_errno(dial.error);
         }
-
-        const Expected<int> pending_error = socket_option(fd, SOL_SOCKET, SO_ERROR);
-        if (!pending_error.has_value()) {
-            return ErrorCode::SOCKET_IO_ERROR;
-        }
-        if (pending_error.value() != 0) {
-            return detail::classify_connect_errno(pending_error.value());
-        }
-
         (void)set_socket_option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
         return adopt(std::move(guard));
     }
@@ -639,7 +623,7 @@ private:
             if (absolute) {
                 output += probe.authority;
             } else {
-                output += host_;
+                output += bracketed_host(host_);
                 output += ':';
                 output += std::to_string(port_);
             }

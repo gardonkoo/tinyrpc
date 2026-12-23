@@ -272,9 +272,29 @@ inline Expected<sockaddr_in> make_ipv4_address(std::string_view ip, std::uint16_
     return parsed;
 }
 
-// Whether a connect() would even be attempted for this literal.
+// Whether a connect() would even be attempted for this literal. Both families parse, so a
+// v6 literal is dialable; a name still is not, because resolving one belongs to the resolver
+// above this layer.
 inline bool can_dial(std::string_view ip, std::uint16_t port) {
-    return make_ipv4_address(ip, port).has_value();
+    return make_socket_address(ip, port).has_value();
+}
+
+// The text form a request header needs for a host: an IPv6 literal goes in brackets, because a
+// bare colon in Host or :authority reads as the port separator. Anything else, brackets included,
+// is returned as it came.
+inline std::string bracketed_host(std::string_view host) {
+    if (host.find(':') == std::string_view::npos) {
+        return std::string(host);
+    }
+    if (!host.empty() && host.front() == '[') {
+        return std::string(host);
+    }
+    std::string bracketed;
+    bracketed.reserve(host.size() + 2);
+    bracketed += '[';
+    bracketed.append(host.data(), host.size());
+    bracketed += ']';
+    return bracketed;
 }
 
 // The peer address of an accepted socket, as the kernel reports it: dotted for IPv4 and
@@ -403,48 +423,81 @@ inline Expected<FdGuard> accept_connection(NativeSocket listener_fd) {
     return guard;
 }
 
+// How a dial ended, and the socket error that ended it. The reason travels out of the transport
+// because the callers above it map a failed dial into their own vocabularies: an HTTP client
+// separates refused from unreachable from timed out, while an RPC channel only needs to know the
+// peer could not be reached at all.
+struct DialResult {
+    enum class Status { CONNECTED, TIMED_OUT, FAILED };
+    Status status = Status::FAILED;
+    // The socket error behind a FAILED dial; 0 when no socket call reported one.
+    int error = 0;
+};
+
+// The one connect sequence in the tree: start the handshake, wait for it to settle, and read back
+// what the kernel decided. The socket stays non-blocking either way, so a connected dial means
+// established, not that later calls will block. `address` comes from make_socket_address().
+inline DialResult dial_socket(NativeSocket fd, const SocketAddress& address,
+                              std::uint32_t timeout_ms) {
+    DialResult result;
+    if (::connect(fd, address.sockaddr_ptr(), address.length) == 0) {
+        result.status = DialResult::Status::CONNECTED;
+        return result;
+    }
+    result.error = ::tinyrpc::net::internal::last_socket_error();
+    if (!socket_error_would_block(result.error)) {
+        return result;
+    }
+    // WSAPoll does not report a failed non-blocking connect, which is why
+    // wait_socket_ready() waits through select() there; the SO_ERROR read below is what
+    // turns "writable" into "connected".
+    const int ready = wait_socket_ready(fd, false, true, static_cast<int>(timeout_ms));
+    if (ready == 0) {
+        result.status = DialResult::Status::TIMED_OUT;
+        return result;
+    }
+    if (ready < 0) {
+        // The wait itself failed; the error it left is the one worth reporting, not the
+        // EINPROGRESS that sent us here.
+        result.error = ::tinyrpc::net::internal::last_socket_error();
+        return result;
+    }
+    const Expected<int> pending_error = socket_option(fd, SOL_SOCKET, SO_ERROR);
+    if (!pending_error.has_value()) {
+        return result;
+    }
+    if (pending_error.value() != 0) {
+        result.error = pending_error.value();
+        return result;
+    }
+    result.status = DialResult::Status::CONNECTED;
+    result.error = 0;
+    return result;
+}
+
 // Starts a connection to an address from the seam and waits up to timeout_ms for the
-// handshake to finish. The socket stays non-blocking either way: success means the
-// connection is established, not that later calls will block.
+// handshake to finish, reporting success or failure in this layer's own vocabulary. A caller
+// that can tell refused from unreachable from timed out apart calls dial_socket() instead.
 inline Expected<void> connect_socket(NativeSocket fd, const SocketAddress& address,
                                      std::uint32_t timeout_ms = CLIENT_DEFAULT_CONNECT_TIMEOUT_MS) {
     if (address.length == 0) {
         return ErrorCode::INVALID_ARGUMENT;
     }
-    if (::connect(fd, address.sockaddr_ptr(), address.length) == 0) {
-        return make_ok();
-    }
-    const int connect_error = ::tinyrpc::net::internal::last_socket_error();
-    if (!socket_error_would_block(connect_error)) {
-        return ErrorCode::SOCKET_IO_ERROR;
-    }
-    // WSAPoll does not report a failed non-blocking connect, which is why
-    // wait_socket_ready() waits through select() there; the SO_ERROR read below is what
-    // turns "writable" into "connected".
-    if (wait_socket_ready(fd, false, true, static_cast<int>(timeout_ms)) <= 0) {
-        return ErrorCode::SOCKET_IO_ERROR;
-    }
-    const Expected<int> pending_error = socket_option(fd, SOL_SOCKET, SO_ERROR);
-    if (!pending_error.has_value() || pending_error.value() != 0) {
+    if (dial_socket(fd, address, timeout_ms).status != DialResult::Status::CONNECTED) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
     return make_ok();
 }
 
-// Connects to ip:port with a bounded wait, then leaves the socket non-blocking and tuned
-// for request/response traffic.
+// Connects to ip:port with a bounded wait, then leaves the socket non-blocking and tuned for
+// request/response traffic. The literal names the family, so the socket is created for the one it
+// asks for and nothing here prefers either family over the other.
 inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
                                      std::uint32_t timeout_ms = CLIENT_DEFAULT_CONNECT_TIMEOUT_MS) {
     const auto address = make_socket_address(ip, port);
     if (!address.has_value()) {
         return address.error();
     }
-    // Dialling the other family arrives with the dialer; until then a v6 literal is refused
-    // here for the same reason make_ipv4_address() refused it.
-    if (address->family() != AF_INET) {
-        return ErrorCode::INVALID_ARGUMENT;
-    }
-
     auto socket = create_tcp_socket(address->family());
     if (!socket.has_value()) {
         return socket.error();
