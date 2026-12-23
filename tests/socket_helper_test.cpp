@@ -64,9 +64,8 @@ TEST(SocketHelperTest, RejectsAnAddressThatIsNotAnIPv4Literal) {
     EXPECT_EQ(tinyrpc::make_ipv4_address("", 80).error(), ErrorCode::INVALID_ARGUMENT);
     EXPECT_FALSE(tinyrpc::create_tcp_listener("localhost", 0).has_value());
     EXPECT_FALSE(tinyrpc::connect_tcp("localhost", 1, 50).has_value());
-    // Speaking the other family is a later commit: the composition still refuses the
-    // literal, and the refusal is the parser's, not a lost socket call.
-    EXPECT_EQ(tinyrpc::create_tcp_listener("::1", 0).error(), ErrorCode::INVALID_ARGUMENT);
+    // A listener now serves either family, but dialling the other one is a later commit:
+    // the refusal is the parser's, not a lost socket call.
     EXPECT_EQ(tinyrpc::connect_tcp("::1", 1, 50).error(), ErrorCode::INVALID_ARGUMENT);
 }
 
@@ -221,6 +220,45 @@ TEST(SocketHelperTest, AListenerReportsThePortTheKernelChose) {
     const tinyrpc::FdGuard fd = std::move(*listener).release();
     EXPECT_TRUE(fd.valid());
     EXPECT_NE(listener->port(), 0U);
+}
+
+// The first thing in this transport that serves the other family, and the policy is stated
+// rather than inherited: a v6 listener is v6-only, so a v4 dial to the same port is refused
+// instead of arriving as a mapped peer.
+TEST(SocketHelperTest, ServesAV6ListenerWithOneFamilyOnly) {
+    if (!tinyrpc::test::has_ipv6_loopback()) {
+        GTEST_SKIP() << "this host cannot serve on the IPv6 loopback";
+    }
+    auto listener = tinyrpc::listen_tcp("::1", 0, 4);
+    ASSERT_TRUE(listener.has_value()) << tinyrpc::to_string(listener.error());
+    EXPECT_EQ(listener->family(), AF_INET6);
+    EXPECT_EQ(listener->address().family(), AF_INET6);
+    EXPECT_NE(listener->port(), 0U);
+
+    // Read back through the same seam the listener set it through: what the kernel kept is
+    // the policy, not what the code asked for.
+    const tinyrpc::Expected<int> policy =
+        tinyrpc::socket_option(listener->fd(), IPPROTO_IPV6, IPV6_V6ONLY);
+    ASSERT_TRUE(policy.has_value()) << tinyrpc::to_string(policy.error());
+    EXPECT_EQ(policy.value(), tinyrpc::SERVE_ONE_FAMILY);
+
+    // The wildcard form is a listener too, and still one family: a dial to 127.0.0.1 on
+    // that port has nothing to reach.
+    auto any = tinyrpc::listen_tcp("::", 0, 4);
+    ASSERT_TRUE(any.has_value()) << tinyrpc::to_string(any.error());
+    EXPECT_EQ(any->family(), AF_INET6);
+    EXPECT_NE(any->port(), 0U);
+    EXPECT_FALSE(tinyrpc::connect_tcp("127.0.0.1", any->port(), 200).has_value());
+}
+
+// The v4 wildcard still serves, and it stays v4: the two families do not quietly merge
+// just because one of them can now be served.
+TEST(SocketHelperTest, ServesTheV4WildcardAsBefore) {
+    auto any = tinyrpc::listen_tcp("0.0.0.0", 0, 4);
+    ASSERT_TRUE(any.has_value()) << tinyrpc::to_string(any.error());
+    EXPECT_EQ(any->family(), AF_INET);
+    EXPECT_NE(any->port(), 0U);
+    EXPECT_TRUE(tinyrpc::connect_tcp("127.0.0.1", any->port(), 2000).has_value());
 }
 
 TEST(SocketHelperTest, BindsAndAcceptsThroughTheHelpers) {

@@ -492,25 +492,15 @@ private:
             return ErrorCode::IO_ERROR;
         }
 
-        int error = 0;
-#if defined(TINYRPC_IO_WINSOCK)
-        int length = static_cast<int>(sizeof(error));
-        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) != 0) {
+        const Expected<int> pending_error = socket_option(fd, SOL_SOCKET, SO_ERROR);
+        if (!pending_error.has_value()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
-#else
-        socklen_t length = sizeof(error);
-        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0) {
-            return ErrorCode::SOCKET_IO_ERROR;
-        }
-#endif
-        if (error != 0) {
-            return detail::classify_connect_errno(error);
+        if (pending_error.value() != 0) {
+            return detail::classify_connect_errno(pending_error.value());
         }
 
-        int nodelay = 1;
-        (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
-                           sizeof(nodelay));
+        (void)set_socket_option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
         return adopt(std::move(guard));
     }
 

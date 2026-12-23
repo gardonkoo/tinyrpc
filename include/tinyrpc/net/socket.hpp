@@ -47,6 +47,36 @@ inline constexpr int SEND_NO_SIGNAL_FLAGS = MSG_NOSIGNAL;
 inline constexpr int SEND_NO_SIGNAL_FLAGS = 0;
 #endif
 
+// The length argument the socket calls take: an int under Winsock, socklen_t under
+// POSIX. Spelling it once keeps the two ABIs from needing separate branches just to
+// agree on an integer type, and keeps the choice out of every call site.
+#if defined(TINYRPC_IO_WINSOCK)
+using SocketLength = int;
+#else
+using SocketLength = socklen_t;
+#endif
+
+// Integer socket options, spelled once. Below this line the two ABIs differ in two ways that
+// mean nothing to a caller: one takes const char* and the other const void*, and one reports the
+// length back as an int while the other wants a socklen_t. An option whose value is not an int
+// (a SOCKET, a timeval, a struct) is not squeezed through here on purpose: it keeps its own call,
+// where the width it needs stays visible.
+inline Expected<void> set_socket_option(NativeSocket fd, int level, int name, int value) {
+    if (::setsockopt(fd, level, name, reinterpret_cast<const char*>(&value), sizeof(value)) != 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+    return make_ok();
+}
+
+inline Expected<int> socket_option(NativeSocket fd, int level, int name) {
+    int value = 0;
+    SocketLength length = static_cast<SocketLength>(sizeof(value));
+    if (::getsockopt(fd, level, name, reinterpret_cast<char*>(&value), &length) != 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+    return value;
+}
+
 // Switches a socket to non-blocking mode; every reactor managed socket needs it.
 inline Expected<void> set_nonblocking(NativeSocket fd) {
 #if defined(TINYRPC_IO_WINSOCK)
@@ -83,23 +113,19 @@ inline Expected<void> prepare_socket(NativeSocket fd) {
         return non_blocking.error();
     }
 #if defined(SO_NOSIGPIPE)
-    int no_sigpipe = 1;
-    if (::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) < 0) {
-        return ErrorCode::SOCKET_IO_ERROR;
+    const Expected<void> no_sigpipe = set_socket_option(fd, SOL_SOCKET, SO_NOSIGPIPE, 1);
+    if (!no_sigpipe.has_value()) {
+        return no_sigpipe.error();
     }
 #endif
     return make_ok();
 #endif
 }
 
-// The length argument the socket calls take: an int under Winsock, socklen_t under
-// POSIX. Spelling it once keeps the two ABIs from needing separate branches just to
-// agree on an integer type, and keeps the choice out of every call site.
-#if defined(TINYRPC_IO_WINSOCK)
-using SocketLength = int;
-#else
-using SocketLength = socklen_t;
-#endif
+// The value of IPV6_V6ONLY that means "this socket serves one family". The option's
+// number is never written down here: it comes from the active header, which is the same
+// one the platform's setsockopt() was built against (26 on Linux, 27 in w32api).
+inline constexpr int SERVE_ONE_FAMILY = 1;
 
 // Creates an unconnected TCP socket of `family` with the project's default flags. The
 // family is a parameter instead of a constant so a caller that has already parsed an
@@ -285,18 +311,26 @@ inline Expected<void> bind_socket(NativeSocket fd, const SocketAddress& address)
     if (address.length == 0) {
         return ErrorCode::INVALID_ARGUMENT;
     }
-    int reuse = 1;
+    if (address.family() == AF_INET6) {
+        // One family per listener, stated instead of inherited: Linux would otherwise answer
+        // on 0.0.0.0 as well, and everything above this seam — the reported family, the peer
+        // text, the port a server logs — is written for a socket that carries one family.
+        // A dual-stack service opens one listener per family instead.
+        const Expected<void> one_family =
+            set_socket_option(fd, IPPROTO_IPV6, IPV6_V6ONLY, SERVE_ONE_FAMILY);
+        if (!one_family.has_value()) {
+            return ErrorCode::SOCKET_IO_ERROR;
+        }
+    }
+    const Expected<void> reusable =
 #if defined(TINYRPC_IO_WINSOCK)
-    if (::setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&reuse),
-                     sizeof(reuse)) != 0) {
-        return ErrorCode::SOCKET_IO_ERROR;
-    }
+        set_socket_option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
 #else
-    if (::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
-                     sizeof(reuse)) != 0) {
+        set_socket_option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+    if (!reusable.has_value()) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
-#endif
     if (::bind(fd, address.sockaddr_ptr(), address.length) != 0) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
@@ -315,17 +349,12 @@ inline Expected<void> listen_socket(NativeSocket fd,
 // Creates a listening socket bound to ip:port. Port 0 asks the kernel for a free port;
 // read it back with bound_port(). The address decides the family, and one listener carries
 // one family: a dual-stack service opens one listener per family instead of relying on a
-// wildcard socket.
+// wildcard socket, which is why bind_socket() makes a v6 listener v6-only.
 inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t port,
                                              std::uint32_t backlog = SERVER_LISTEN_BACKLOG) {
     const auto address = make_socket_address(ip, port);
     if (!address.has_value()) {
         return address.error();
-    }
-    // Serving the other family arrives with the v6 listener; until then a v6 literal is
-    // refused here for the same reason make_ipv4_address() refused it.
-    if (address->family() != AF_INET) {
-        return ErrorCode::INVALID_ARGUMENT;
     }
 
     auto socket = create_tcp_socket(address->family());
@@ -369,9 +398,8 @@ inline Expected<FdGuard> accept_connection(NativeSocket listener_fd) {
     if (!guard.has_value()) {
         return guard.error();
     }
-    int nodelay = 1;
-    (void)::setsockopt(guard->get(), IPPROTO_TCP, TCP_NODELAY,
-                       reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    // RPC traffic is small and latency bound, so Nagle has nothing to batch.
+    (void)set_socket_option(guard->get(), IPPROTO_TCP, TCP_NODELAY, 1);
     return guard;
 }
 
@@ -396,10 +424,8 @@ inline Expected<void> connect_socket(NativeSocket fd, const SocketAddress& addre
     if (wait_socket_ready(fd, false, true, static_cast<int>(timeout_ms)) <= 0) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
-    int error = 0;
-    SocketLength length = static_cast<SocketLength>(sizeof(error));
-    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) != 0 ||
-        error != 0) {
+    const Expected<int> pending_error = socket_option(fd, SOL_SOCKET, SO_ERROR);
+    if (!pending_error.has_value() || pending_error.value() != 0) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
     return make_ok();
@@ -432,9 +458,7 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
     }
     // Request/response traffic is small and latency bound; Nagle would hold a
     // request back until the previous one is acknowledged.
-    int nodelay = 1;
-    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
-                       sizeof(nodelay));
+    (void)set_socket_option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
     return guard;
 }
 
