@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/grpc.hpp"
@@ -33,14 +34,20 @@
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/tls/assembly.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
 
+using tinyrpc::Buffer;
+using tinyrpc::BufferView;
 using tinyrpc::http2::GrpcHealth;
+using tinyrpc::http2::GrpcMethodKind;
 using tinyrpc::http2::GrpcReflection;
 using tinyrpc::http2::GrpcReply;
 using tinyrpc::http2::GrpcRequest;
 using tinyrpc::http2::GrpcStatus;
+using tinyrpc::http2::GrpcStream;
 using tinyrpc::http2::HealthStatus;
 using tinyrpc::http2::Http2Server;
 
@@ -141,7 +148,12 @@ std::string pattern(std::int64_t size) {
 // `FileDescriptorProto`: name (1), package (2), message_type (4), service (6), syntax (12).
 // `DescriptorProto`: name (1), field (2). `FieldDescriptorProto`: name (1), number (3), label
 // (4), type (5). `ServiceDescriptorProto`: name (1), method (2). `MethodDescriptorProto`: name
-// (1), input_type (2), output_type (3).
+// (1), input_type (2), output_type (3), client_streaming (5), server_streaming (6).
+
+// The two flags a streaming method needs and a unary one leaves out. They are booleans encoded as
+// varints, and they are the only place a client that reads the descriptor instead of a proto file
+// learns that a method is a stream: grpcurl decides that from `server_streaming` here, before it
+// sends a byte.
 //
 // Field numbers and types are the protobuf constants: label optional is 1, type int32 is 5 and
 // type bytes is 12. Type names are fully qualified with a leading dot, which is how a descriptor
@@ -168,10 +180,17 @@ std::string message_descriptor(std::string_view name, const std::vector<std::str
 }
 
 std::string method_descriptor(std::string_view name, std::string_view input,
-                              std::string_view output) {
+                              std::string_view output, bool client_streaming = false,
+                              bool server_streaming = false) {
     std::string out = encoded_bytes_field(1, name);
     out += encoded_bytes_field(2, input);
     out += encoded_bytes_field(3, output);
+    if (client_streaming) {
+        out += encoded_varint_field(5, 1);
+    }
+    if (server_streaming) {
+        out += encoded_varint_field(6, 1);
+    }
     return out;
 }
 
@@ -189,6 +208,12 @@ std::string interop_descriptor() {
     for (const std::string_view method : {"Echo", "Fail", "Big", "EchoMeta", "Sleep"}) {
         service += encoded_bytes_field(2, method_descriptor(method, request, reply));
     }
+    service +=
+        encoded_bytes_field(2, method_descriptor("ServerStream", request, reply, false, true));
+    service +=
+        encoded_bytes_field(2, method_descriptor("ClientStream", request, reply, true, false));
+    service += encoded_bytes_field(2, method_descriptor("BidiStream", request, reply, true, true));
+    service += encoded_bytes_field(2, method_descriptor("Window", request, reply, false, true));
     messages += encoded_bytes_field(6, service);
 
     std::string file = encoded_bytes_field(1, "interop.proto");
@@ -253,6 +278,173 @@ GrpcReply dispatch(const GrpcRequest& request) {
     reply.status = GrpcStatus::Unimplemented;
     reply.status_message = "the fixture serves Echo, Fail, Big, EchoMeta and Sleep";
     return reply;
+}
+
+// ---- the streaming handlers ----------------------------------------------
+//
+// Four methods, one transport fact each, the same way the unary five work:
+//   ServerStream - one request, three answers, in order, on one call.
+//   ClientStream - three requests then a half-close, and one answer saying what arrived.
+//   BidiStream   - a reply for each request, while the peer is still sending.
+//   Window       - eight to a hundred and more messages the server writes without reading, so a
+//                  client slower than the server is the case that is actually exercised.
+
+// The fixture's own bounds, for the same reason `MAX_BIG_BYTES` is one: a corpus asked to behave
+// like a load generator stops being a corpus.
+constexpr std::int64_t MAX_STREAM_MESSAGES = 64;
+constexpr std::int64_t MAX_WINDOW_MESSAGES = 4096;
+constexpr std::size_t DEFAULT_WINDOW_CHUNK = 8 * 1024;
+
+// A request field read leniently: absent means the fixture's default, absurd means the bound.
+std::int64_t bounded(std::int64_t value, std::int64_t fallback, std::int64_t limit) {
+    if (value <= 0) {
+        return fallback;
+    }
+    return value > limit ? limit : value;
+}
+
+// `body#N`: the index rides in the body, so a client can prove the order and not just the count.
+std::string indexed_body(std::string_view base, std::int64_t index) {
+    std::string out(base);
+    out.push_back('#');
+    out.append(std::to_string(index));
+    return out;
+}
+
+// Sleeps in slices while asking whether the call is still running. A handler that slept through a
+// deadline would hold its worker for the whole nap with nothing left to answer, which is the one
+// thing a streaming fixture must not do quietly.
+bool pause_unless_cancelled(const GrpcStream& stream, std::int64_t milliseconds) {
+    constexpr std::int64_t SLICE_MS = 20;
+    for (std::int64_t left = milliseconds; left > 0; left -= SLICE_MS) {
+        if (stream.cancelled()) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(left < SLICE_MS ? left : SLICE_MS));
+    }
+    return !stream.cancelled();
+}
+
+// The last path segment, which is the method: the streaming counterpart of `dispatch()`.
+std::string_view stream_method(const GrpcStream& stream) {
+    const std::string& path = stream.path();
+    const std::size_t slash = path.rfind('/');
+    return slash == std::string::npos ? std::string_view(path)
+                                      : std::string_view(path).substr(slash + 1);
+}
+
+void stream_dispatch(GrpcStream stream) {
+    const std::string_view method = stream_method(stream);
+
+    if (method == "ServerStream") {
+        Buffer request;
+        const auto first = stream.recv(request);
+        if (!first || !first.value()) {
+            (void)stream.finish();
+            return;
+        }
+        const FixtureRequest decoded = decode_request(request.view().as_string_view());
+        const std::int64_t count = bounded(decoded.size, 3, MAX_STREAM_MESSAGES);
+        const std::int64_t pause = bounded(decoded.sleep_ms, 0, MAX_SLEEP_MS);
+        for (std::int64_t index = 0; index < count; ++index) {
+            // Between messages rather than before the first: the client's first answer must not
+            // depend on a nap, or every leg using this method would pay for the deadline one.
+            if (index > 0 && pause > 0 && !pause_unless_cancelled(stream, pause)) {
+                return;
+            }
+            const std::string body = encode_reply(indexed_body(decoded.body, index));
+            if (!stream.send(BufferView(body))) {
+                return;
+            }
+        }
+        (void)stream.finish();
+        return;
+    }
+
+    if (method == "ClientStream") {
+        // The reply names what arrived, in order: a client that sent five messages and was
+        // answered "abc" is the only way to see that the queue kept them rather than one of them.
+        std::string joined;
+        while (true) {
+            Buffer message;
+            const auto more = stream.recv(message);
+            if (!more) {
+                return;
+            }
+            if (!more.value()) {
+                break;
+            }
+            joined.append(decode_request(message.view().as_string_view()).body);
+        }
+        const std::string body = encode_reply(joined);
+        if (!stream.send(BufferView(body))) {
+            return;
+        }
+        (void)stream.finish();
+        return;
+    }
+
+    if (method == "BidiStream") {
+        // One answer per request, written before the next read: an echo that answered after the
+        // half-close would still pass a count check and would not be a bidirectional call.
+        while (true) {
+            Buffer message;
+            const auto more = stream.recv(message);
+            if (!more) {
+                return;
+            }
+            if (!more.value()) {
+                break;
+            }
+            const std::string body =
+                encode_reply(decode_request(message.view().as_string_view()).body);
+            if (!stream.send(BufferView(body))) {
+                return;
+            }
+        }
+        (void)stream.finish();
+        return;
+    }
+
+    if (method == "Window") {
+        Buffer request;
+        const auto first = stream.recv(request);
+        if (!first || !first.value()) {
+            (void)stream.finish();
+            return;
+        }
+        const FixtureRequest decoded = decode_request(request.view().as_string_view());
+        const std::int64_t count = bounded(decoded.size, 16, MAX_WINDOW_MESSAGES);
+        // The same payload every time: a reader that lost a message and read another twice would
+        // see a plausible stream, so the client counts instead, and checks the length.
+        const std::string chunk = decoded.body.empty()
+                                      ? pattern(static_cast<std::int64_t>(DEFAULT_WINDOW_CHUNK))
+                                      : decoded.body;
+        const std::string body = encode_reply(chunk);
+        for (std::int64_t index = 0; index < count; ++index) {
+            // No read in this loop: the server writes `count` messages as fast as the peer's
+            // window allows, which is what a slow reader has to survive.
+            if (!stream.send(BufferView(body))) {
+                return;
+            }
+        }
+        (void)stream.finish();
+        return;
+    }
+
+    (void)stream.fail(tinyrpc::ErrorCode::NOT_SUPPORTED);
+}
+
+// `/tinyrpc.interop.Interop/Method`, built once: the two registration loops below and the
+// descriptor above are three views of one fixture and must not disagree about the shape.
+std::string grpc_path(std::string_view method) {
+    std::string path;
+    path.reserve(SERVICE.size() + method.size() + 2);
+    path.push_back('/');
+    path.append(SERVICE);
+    path.push_back('/');
+    path.append(method);
+    return path;
 }
 
 std::uint16_t parse_port(std::string_view text, bool& ok) {
@@ -355,7 +547,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // A streaming route parks its handler in `recv()`, and a reactor thread that parked would
+    // stop serving every other connection on it. So the fixture gives the endpoint a pool, exactly
+    // as a deployment that answers streaming methods has to; a streaming route without one is
+    // answered INTERNAL rather than run on the reactor.
+    auto handler_pool = std::make_shared<tinyrpc::ThreadPool>();
+    const tinyrpc::Expected<void> pool_started = handler_pool->start();
+    if (!pool_started) {
+        std::fprintf(stderr, "cannot start the handler pool\n");
+        return 1;
+    }
+
     Http2Server::Options options;
+    options.handler_pool = handler_pool;
     bool tls_on = !certificate.empty();
     if (tls_on) {
         const auto assembly = make_tls(certificate, key, provider);
@@ -373,14 +577,25 @@ int main(int argc, char** argv) {
     // One route per method, so `/grpc.reflection`-style discovery derives the same service the
     // descriptor names: the table and the file are two views of one fixture.
     for (const std::string_view method : {"Echo", "Fail", "Big", "EchoMeta", "Sleep"}) {
-        std::string path;
-        path.reserve(SERVICE.size() + method.size() + 2);
-        path.push_back('/');
-        path.append(SERVICE);
-        path.push_back('/');
-        path.append(method);
-        (void)server.route(std::move(path),
+        (void)server.route(grpc_path(method),
                            [](const GrpcRequest& request) { return dispatch(request); });
+    }
+
+    // The same service, answered message by message. The shape is declared here because the wire
+    // does not carry it: the endpoint refuses a second request on `ServerStream` and a second
+    // answer on `ClientStream`, and it is this table that says which method is which.
+    struct StreamMethod {
+        std::string_view name;
+        GrpcMethodKind kind;
+    };
+    for (const StreamMethod& method :
+         {StreamMethod{"ServerStream", GrpcMethodKind::ServerStreaming},
+          StreamMethod{"ClientStream", GrpcMethodKind::ClientStreaming},
+          StreamMethod{"BidiStream", GrpcMethodKind::Bidi},
+          StreamMethod{"Window", GrpcMethodKind::ServerStreaming}}) {
+        (void)server.route_stream(
+            grpc_path(method.name), [](GrpcStream stream) { stream_dispatch(std::move(stream)); },
+            method.kind);
     }
 
     // Health reports the one service this program serves. The empty name is the server itself,
@@ -424,5 +639,8 @@ int main(int argc, char** argv) {
     // when its legs are done, which is what stops the endpoint: a fixture that decided its own
     // lifetime would need an idle timer to guess at what the script already knows.
     (void)reactor.run();
+    // Unreachable in practice -- the harness kills this process when its legs are done -- and kept
+    // so the pool is stopped the way a program that owned its own lifetime would stop it.
+    handler_pool->stop();
     return 0;
 }

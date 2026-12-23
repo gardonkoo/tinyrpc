@@ -1,8 +1,9 @@
 // The bridge on its own: a gRPC stream double handed to the service table. This is the half that
 // decides which service a path names and what happens when it names none.
-#include <chrono>
+#include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -41,11 +42,41 @@ bool eventually(const std::function<bool()>& predicate, int timeout_ms = 3000) {
 }
 
 // What the stream wrote and how it ended, recorded instead of posted: the bridge's decision is
-// what these cases are about, not the socket underneath it.
-struct Wire {
-    std::vector<std::string> written;
-    ErrorCode ended = ErrorCode::OK;
-    bool ended_at_all = false;
+// what these cases are about, not the socket underneath it. The service answers on a worker, so
+// the record is read under a lock rather than assumed to be quiescent.
+class Wire {
+public:
+    void write(std::string payload) {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        written_.push_back(std::move(payload));
+    }
+
+    void end(ErrorCode error) {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        ended_ = error;
+        ended_at_all_ = true;
+    }
+
+    [[nodiscard]] bool ended_at_all() const {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        return ended_at_all_;
+    }
+
+    [[nodiscard]] ErrorCode ended() const {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        return ended_;
+    }
+
+    [[nodiscard]] std::size_t written_count() const {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        return written_.size();
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::string> written_;
+    ErrorCode ended_ = ErrorCode::OK;
+    bool ended_at_all_ = false;
 };
 
 class GrpcBridgeStreamTest : public ::testing::Test {
@@ -54,22 +85,20 @@ protected:
         RpcServer::Options options;
         options.worker_count = 2;
         server_ = std::make_unique<RpcServer>(1, options);
-        ASSERT_TRUE(server_
-                        ->register_stream_service("Streams.Server",
-                                                  [](RpcServer::ServerStream stream) {
-                                                      Buffer request;
-                                                      const Expected<bool> received =
-                                                          stream.recv(request);
-                                                      if (!received.has_value() ||
-                                                          !received.value()) {
-                                                          (void)stream.finish();
-                                                          return;
-                                                      }
-                                                      (void)stream.send(
-                                                          BufferView(std::string("answer")));
-                                                      (void)stream.finish();
-                                                  })
-                        .has_value());
+        ASSERT_TRUE(
+            server_
+                ->register_stream_service("Streams.Server",
+                                          [](RpcServer::ServerStream stream) {
+                                              Buffer request;
+                                              const Expected<bool> received = stream.recv(request);
+                                              if (!received.has_value() || !received.value()) {
+                                                  (void)stream.finish();
+                                                  return;
+                                              }
+                                              (void)stream.send(BufferView(std::string("answer")));
+                                              (void)stream.finish();
+                                          })
+                .has_value());
         ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
         server_->start_background();
         bridge_ = std::make_unique<GrpcBridge>(*server_);
@@ -84,12 +113,11 @@ protected:
         state->path = path;
         state->stream_id = 1;
         state->emit = [&wire](std::string payload) {
-            wire.written.push_back(std::move(payload));
+            wire.write(std::move(payload));
             return true;
         };
         state->end = [&wire](ErrorCode error) {
-            wire.ended = error;
-            wire.ended_at_all = true;
+            wire.end(error);
             return true;
         };
         return state;
@@ -106,25 +134,25 @@ TEST_F(GrpcBridgeStreamTest, SendsWhatTheServiceTableProduced) {
     message.append(std::string_view("payload"));
     ASSERT_TRUE(state->push(message));
     bridge_->serve(GrpcStream(state));
-    ASSERT_TRUE(eventually([&] { return wire.ended_at_all; }));
-    EXPECT_EQ(wire.ended, ErrorCode::OK);
-    EXPECT_FALSE(wire.written.empty());
+    ASSERT_TRUE(eventually([&] { return wire.ended_at_all(); }));
+    EXPECT_EQ(wire.ended(), ErrorCode::OK);
+    EXPECT_GT(wire.written_count(), 0U);
 }
 
 TEST_F(GrpcBridgeStreamTest, EndsAStreamWhoseServiceIsUnknown) {
     Wire wire;
     auto state = open("/Streams.Missing/Watch", wire);
     bridge_->serve(GrpcStream(state));
-    EXPECT_TRUE(wire.ended_at_all);
-    EXPECT_EQ(wire.ended, ErrorCode::SERVICE_NOT_FOUND);
+    EXPECT_TRUE(wire.ended_at_all());
+    EXPECT_EQ(wire.ended(), ErrorCode::SERVICE_NOT_FOUND);
 }
 
 TEST_F(GrpcBridgeStreamTest, EndsAStreamWhosePathIsNotAGrpcPath) {
     Wire wire;
     auto state = open("not-a-path", wire);
     bridge_->serve(GrpcStream(state));
-    EXPECT_TRUE(wire.ended_at_all);
-    EXPECT_EQ(wire.ended, ErrorCode::INVALID_ARGUMENT);
+    EXPECT_TRUE(wire.ended_at_all());
+    EXPECT_EQ(wire.ended(), ErrorCode::INVALID_ARGUMENT);
 }
 
 }  // namespace

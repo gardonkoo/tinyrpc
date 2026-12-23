@@ -3,7 +3,6 @@
 // halves meet in `RpcServer::invoke_stream`, and these cases drive the wire by hand so the
 // answer is observed as frames rather than through a client that would smooth over where they
 // fell.
-#include "test_socket_compat.hpp"
 #include "tinyrpc/rpc/grpc_bridge.hpp"
 
 #include <cerrno>  // IWYU pragma: keep
@@ -20,7 +19,6 @@
 
 #include "raw_h2_peer.hpp"
 #include "tinyrpc/concurrency/thread_pool.hpp"
-#include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
@@ -88,38 +86,35 @@ protected:
         rpc_ = std::make_unique<RpcServer>(1, rpc_options);
         // One message in, three out: the shape of a server-streaming method, and the smallest
         // one that proves an answer may be longer than the request.
-        ASSERT_TRUE(
-            rpc_
-                ->register_stream_service(
-                    "Streams.Server",
-                    [](RpcServer::ServerStream stream) {
-                        Buffer request;
-                        const Expected<bool> received = stream.recv(request);
-                        if (!received.has_value() || !received.value()) {
-                            (void)stream.finish();
-                            return;
-                        }
-                        for (int index = 0; index < 3; ++index) {
-                            const std::string answer =
-                                std::string("frame:") + std::to_string(index) + ":" +
-                                std::string(request.as_string_view());
-                            if (!stream.send(BufferView(answer))) {
-                                return;
-                            }
-                        }
-                        (void)stream.finish();
-                    })
-                .has_value());
-        // An answer that does not wait for a request at all: a watch is opened and answered.
-        ASSERT_TRUE(rpc_
-                        ->register_stream_service(
-                            "Streams.Feed",
+        ASSERT_TRUE(rpc_->register_stream_service(
+                            "Streams.Server",
                             [](RpcServer::ServerStream stream) {
-                                (void)stream.send(BufferView(std::string("first")));
-                                (void)stream.send(BufferView(std::string("second")));
+                                Buffer request;
+                                const Expected<bool> received = stream.recv(request);
+                                if (!received.has_value() || !received.value()) {
+                                    (void)stream.finish();
+                                    return;
+                                }
+                                for (int index = 0; index < 3; ++index) {
+                                    const std::string answer =
+                                        std::string("frame:") + std::to_string(index) + ":" +
+                                        std::string(request.as_string_view());
+                                    if (!stream.send(BufferView(answer))) {
+                                        return;
+                                    }
+                                }
                                 (void)stream.finish();
                             })
                         .has_value());
+        // An answer that does not wait for a request at all: a watch is opened and answered.
+        ASSERT_TRUE(
+            rpc_->register_stream_service("Streams.Feed",
+                                          [](RpcServer::ServerStream stream) {
+                                              (void)stream.send(BufferView(std::string("first")));
+                                              (void)stream.send(BufferView(std::string("second")));
+                                              (void)stream.finish();
+                                          })
+                .has_value());
         ASSERT_TRUE(rpc_->start("127.0.0.1", 0).has_value());
         rpc_->start_background();
 

@@ -2,12 +2,10 @@
 // answers once, and the trailers follow. The direction that c1 and c2 did not exercise is the
 // request one -- every earlier case sent at most one message and relied on the half-close to
 // frame it -- so these cases drive the wire by hand and count what the handler read.
-#include "test_socket_compat.hpp"
 #include "tinyrpc/rpc/grpc_bridge.hpp"
 
 #include <cerrno>  // IWYU pragma: keep
 
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -22,7 +20,6 @@
 
 #include "raw_h2_peer.hpp"
 #include "tinyrpc/concurrency/thread_pool.hpp"
-#include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
@@ -136,50 +133,48 @@ protected:
         rpc_ = std::make_unique<RpcServer>(1, rpc_options);
         // The shape of a client-streaming method: read until the peer is done, answer once. The
         // handler blocks in recv() between messages, which is why it runs on a worker.
-        ASSERT_TRUE(rpc_
-                        ->register_stream_service(
-                            "Streams.Collect",
-                            [](RpcServer::ServerStream stream) {
-                                std::string joined;
-                                Buffer message;
-                                for (;;) {
-                                    const Expected<bool> received = stream.recv(message);
-                                    if (!received.has_value()) {
-                                        (void)stream.fail(received.error());
-                                        return;
-                                    }
-                                    if (!received.value()) {
-                                        break;
-                                    }
-                                    joined.append(message.as_string_view());
-                                }
-                                (void)stream.send(BufferView(joined));
-                                (void)stream.finish();
-                            })
+        ASSERT_TRUE(rpc_->register_stream_service("Streams.Collect",
+                                                  [](RpcServer::ServerStream stream) {
+                                                      std::string joined;
+                                                      Buffer message;
+                                                      for (;;) {
+                                                          const Expected<bool> received =
+                                                              stream.recv(message);
+                                                          if (!received.has_value()) {
+                                                              (void)stream.fail(received.error());
+                                                              return;
+                                                          }
+                                                          if (!received.value()) {
+                                                              break;
+                                                          }
+                                                          joined.append(message.as_string_view());
+                                                      }
+                                                      (void)stream.send(BufferView(joined));
+                                                      (void)stream.finish();
+                                                  })
                         .has_value());
         // The same shape, parked on request before it reads a byte.
         const std::shared_ptr<Gate> gate = gate_;
-        ASSERT_TRUE(rpc_
-                        ->register_stream_service(
-                            "Streams.Gated",
-                            [gate](RpcServer::ServerStream stream) {
-                                gate->enter();
-                                std::string joined;
-                                Buffer message;
-                                for (;;) {
-                                    const Expected<bool> received = stream.recv(message);
-                                    if (!received.has_value()) {
-                                        (void)stream.fail(received.error());
-                                        return;
-                                    }
-                                    if (!received.value()) {
-                                        break;
-                                    }
-                                    joined.append(message.as_string_view());
-                                }
-                                (void)stream.send(BufferView(joined));
-                                (void)stream.finish();
-                            })
+        ASSERT_TRUE(rpc_->register_stream_service("Streams.Gated",
+                                                  [gate](RpcServer::ServerStream stream) {
+                                                      gate->enter();
+                                                      std::string joined;
+                                                      Buffer message;
+                                                      for (;;) {
+                                                          const Expected<bool> received =
+                                                              stream.recv(message);
+                                                          if (!received.has_value()) {
+                                                              (void)stream.fail(received.error());
+                                                              return;
+                                                          }
+                                                          if (!received.value()) {
+                                                              break;
+                                                          }
+                                                          joined.append(message.as_string_view());
+                                                      }
+                                                      (void)stream.send(BufferView(joined));
+                                                      (void)stream.finish();
+                                                  })
                         .has_value());
         ASSERT_TRUE(rpc_->start("127.0.0.1", 0).has_value());
         rpc_->start_background();
@@ -301,8 +296,8 @@ TEST_F(GrpcClientStreamTest, CreditsTheRequestAsTheHandlerReadsIt) {
     EXPECT_FALSE(peer->stream_closed(1));
     gate_->open();
     // What it read comes back as window, counted per message including the prefix the peer spent.
-    const std::size_t two_messages = (tinyrpc::http2::GRPC_PREFIX_SIZE + 5U) +
-                                     (tinyrpc::http2::GRPC_PREFIX_SIZE + 4U);
+    const std::size_t two_messages =
+        (tinyrpc::http2::GRPC_PREFIX_SIZE + 5U) + (tinyrpc::http2::GRPC_PREFIX_SIZE + 4U);
     ASSERT_TRUE(peer->pump_until([&] { return credit_on(*peer, 1) == two_messages; }));
     // Nothing is credited beyond what was read, and the last message is still owed to the handler.
     (void)peer->pump(100, true);

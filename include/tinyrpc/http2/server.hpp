@@ -255,9 +255,13 @@ struct GrpcStream::State {
 
 inline GrpcStream::GrpcStream(std::shared_ptr<State> state) : state_(std::move(state)) {}
 
-inline const std::string& GrpcStream::path() const noexcept { return state_->path; }
+inline const std::string& GrpcStream::path() const noexcept {
+    return state_->path;
+}
 
-inline std::uint32_t GrpcStream::stream_id() const noexcept { return state_->stream_id; }
+inline std::uint32_t GrpcStream::stream_id() const noexcept {
+    return state_->stream_id;
+}
 
 inline const std::vector<std::pair<std::string, std::string>>& GrpcStream::metadata()
     const noexcept {
@@ -341,9 +345,13 @@ inline Expected<void> GrpcStream::send(BufferView payload) {
     return make_ok();
 }
 
-inline Expected<void> GrpcStream::finish() { return end_with(ErrorCode::OK); }
+inline Expected<void> GrpcStream::finish() {
+    return end_with(ErrorCode::OK);
+}
 
-inline Expected<void> GrpcStream::fail(ErrorCode error) { return end_with(error); }
+inline Expected<void> GrpcStream::fail(ErrorCode error) {
+    return end_with(error);
+}
 
 inline Expected<void> GrpcStream::end_with(ErrorCode error) {
     std::function<bool(ErrorCode)> end;
@@ -2688,8 +2696,7 @@ private:
         // Starts the handler a streaming route registered for this call. False when the call was
         // answered here instead, which happens when there is nowhere to run a handler that may
         // block: recv() waits, and the reactor has one job.
-        bool start_stream_call(std::uint32_t stream_id, Stream& stream,
-                               const StreamRoute& route) {
+        bool start_stream_call(std::uint32_t stream_id, Stream& stream, const StreamRoute& route) {
             const auto pool = server_.options_.handler_pool;
             if (pool == nullptr) {
                 server_.errors_.fetch_add(1, std::memory_order_relaxed);
@@ -2762,14 +2769,13 @@ private:
                 if (!gate->alive) {
                     return;
                 }
-                server->driver_holder_.get().post(
-                    [server, gate, connection_id, stream_id, bytes] {
-                        std::lock_guard<std::mutex> held(gate->mutex);
-                        if (!gate->alive) {
-                            return;
-                        }
-                        server->on_offloaded_stream_credit(connection_id, stream_id, bytes);
-                    });
+                server->driver_holder_.get().post([server, gate, connection_id, stream_id, bytes] {
+                    std::lock_guard<std::mutex> held(gate->mutex);
+                    if (!gate->alive) {
+                        return;
+                    }
+                    server->on_offloaded_stream_credit(connection_id, stream_id, bytes);
+                });
             };
             stream.call = call;
             const auto submitted = pool->submit([handler = route.handler, call] {
@@ -2818,9 +2824,10 @@ private:
                                          "malformed message prefix");
                 }
                 if (prefix.value().compressed) {
-                    // Compressed streaming messages are the next commit's work: the unary path
-                    // decodes them, and doing it here without the same bounded second half would
-                    // be a decompression bomb with a different name.
+                    // Compressed streaming messages are refused rather than decoded: the stream
+                    // path has no bounded decoder behind it, and a half-supported flag would let a
+                    // peer believe the call worked. The status asks it to retry without the bit,
+                    // which the unary path answers normally.
                     return refuse_stream(stream_id, stream, ErrorCode::NOT_SUPPORTED,
                                          "compressed streaming messages are not supported yet");
                 }
@@ -2832,8 +2839,8 @@ private:
                     break;
                 }
                 const std::size_t framed = GRPC_PREFIX_SIZE + prefix.value().length;
-                Buffer message{BufferView(stream.body).subview(GRPC_PREFIX_SIZE,
-                                                               prefix.value().length)};
+                Buffer message{
+                    BufferView(stream.body).subview(GRPC_PREFIX_SIZE, prefix.value().length)};
                 stream.body.erase(0, framed);
                 if (!stream.call->accepts_another_request()) {
                     return refuse_stream(stream_id, stream, ErrorCode::INVALID_ARGUMENT,
@@ -2918,8 +2925,8 @@ private:
             if (stream.trailers_sent) {
                 return false;
             }
-            stream.trailers = reply_trailers(
-                grpc_status_from_error(error), error == ErrorCode::OK ? "" : to_string(error), {});
+            stream.trailers = reply_trailers(grpc_status_from_error(error),
+                                             error == ErrorCode::OK ? "" : to_string(error), {});
             flush_stream(stream_id, stream);
             return true;
         }

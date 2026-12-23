@@ -1011,8 +1011,13 @@ interceptor chain as a native call -- `authorization: Bearer <token>` and
 does not need to know which protocol the request came in on. An `ErrorCode` from
 the chain is mapped to its gRPC status. A service whose handler completes on a
 worker thread cannot be waited for by a caller on the reactor, so the bridge
-answers `UNIMPLEMENTED` for async and stream-only services rather than blocking
-the reactor; that is a contract, not a fallback.
+answers `UNIMPLEMENTED` for an asynchronous unary service rather than blocking
+the reactor; that is a contract, not a fallback. A streaming method is a
+different answer: it is handed to the RPC worker pool through
+`GrpcBridge::serve()`, the endpoint stops being the owner of when the stream ends
+(`GrpcStream::adopt()`), and the shape the route declared is what the transport
+holds it to -- see
+[rpc_usage.md](rpc_usage.md#serving-grpc-streaming-methods).
 
 #### The caller's own headers, in and out
 

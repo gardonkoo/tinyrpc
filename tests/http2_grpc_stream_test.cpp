@@ -6,13 +6,12 @@
 // The other half of that contract is the half-close. END_STREAM ends the peer's sending and not
 // the call -- a server-streaming handler answers after its caller has finished -- so these cases
 // drive the wire by hand rather than through a client that always closes what it opened.
-#include "test_socket_compat.hpp"
 #include "tinyrpc/http2/server.hpp"
 
 #include <cerrno>  // IWYU pragma: keep
 
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -24,7 +23,6 @@
 
 #include "raw_h2_peer.hpp"
 #include "tinyrpc/concurrency/thread_pool.hpp"
-#include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
@@ -115,24 +113,23 @@ protected:
         });
         // Answers only after the peer has stopped sending, which is the shape of a server-streaming
         // call and the reason END_STREAM must not end the call.
-        server_->route_stream("/stream/AfterHalfClose",
-                              [](tinyrpc::http2::GrpcStream stream) {
-                                  Buffer message;
-                                  for (;;) {
-                                      auto got = stream.recv(message);
-                                      if (!got.has_value()) {
-                                          (void)stream.fail(got.error());
-                                          return;
-                                      }
-                                      if (!got.value()) {
-                                          break;
-                                      }
-                                      message.clear();
-                                  }
-                                  (void)stream.send(BufferView(std::string("late-one")));
-                                  (void)stream.send(BufferView(std::string("late-two")));
-                                  (void)stream.finish();
-                              });
+        server_->route_stream("/stream/AfterHalfClose", [](tinyrpc::http2::GrpcStream stream) {
+            Buffer message;
+            for (;;) {
+                auto got = stream.recv(message);
+                if (!got.has_value()) {
+                    (void)stream.fail(got.error());
+                    return;
+                }
+                if (!got.value()) {
+                    break;
+                }
+                message.clear();
+            }
+            (void)stream.send(BufferView(std::string("late-one")));
+            (void)stream.send(BufferView(std::string("late-two")));
+            (void)stream.finish();
+        });
         ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }

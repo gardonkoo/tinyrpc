@@ -4,13 +4,11 @@
 // client-streaming one answers once, a path declared unary is not a stream at all, and only a bidi
 // method leaves both directions open. Checking it here is what keeps a shape error from reaching a
 // handler that would have to guess what to do about it.
-#include "test_socket_compat.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 
 #include <cerrno>  // IWYU pragma: keep
 
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -176,9 +174,8 @@ protected:
                 const Expected<void> first = stream.send(BufferView(std::string("only")));
                 client_side->first_ok.store(first.has_value() ? 1 : 0);
                 const Expected<void> second = stream.send(BufferView(std::string("again")));
-                client_side->second_error.store(second.has_value()
-                                                    ? 0
-                                                    : static_cast<int>(second.error()));
+                client_side->second_error.store(
+                    second.has_value() ? 0 : static_cast<int>(second.error()));
                 (void)stream.finish();
             },
             GrpcMethodKind::ClientStreaming);

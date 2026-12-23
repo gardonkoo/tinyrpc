@@ -12,6 +12,24 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- gRPC streaming, all three shapes (#121): `Http2Server::route_stream()` answers a path message by
+  message with a `GrpcStream` (`recv`/`send`/`finish`/`fail`, no five-byte prefix to spell), and
+  the shape is declared where the route is registered -- `GrpcMethodKind` -- because the wire does
+  not carry it: `ServerStreaming` refuses a second request message, `ClientStreaming` a second
+  answer, and a `Unary` path is answered `UNIMPLEMENTED` the moment a stream is opened on it.
+  Inbound credit is released when the handler reads, so an upload past the window is a window and
+  not `RESOURCE_EXHAUSTED`; the answer side is bounded by `GRPC_STREAM_PENDING_BYTES` instead of
+  growing with a peer that does not read. `GrpcBridge::serve()` hands a stream to
+  `RpcServer::invoke_stream`, so a service registered with `register_stream_service` is reachable
+  over gRPC -- worker pool, interceptors, cancel and deadline included -- and
+  `grpc.health.v1.Health/Watch` became a real server stream, answering once per status change
+  rather than `UNIMPLEMENTED`.
+- The interoperability harness drives all three directions (#121): the fixture registered
+  `ServerStream`, `ClientStream`, `BidiStream` and `Window`, `grpcurl` opens a server stream from
+  the service descriptor alone, and the `grpc-go` client covers client streaming, bidirectional
+  echo, a reader slower than the writer, a cancel, and a deadline on a live stream. The descriptor
+  now carries `client_streaming`/`server_streaming`, the only place a client without a proto file
+  can read a shape from.
 - HTTP/1.x reads and writes bodies through one framing seam (#141): `http/body.hpp` carries
   `BodyReader`/`BodyWriter` over the five framings (`Content-Length`, chunked, close-delimited,
   bodyless, upgrade), with the read-ahead, limit and trailer rules in one place instead of three.

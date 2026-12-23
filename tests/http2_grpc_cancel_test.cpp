@@ -3,7 +3,6 @@
 // parked in recv() -- a worker blocked on a message no peer will send is exactly the thing a
 // cancellation is for -- and name one reason, the first one, because a stream erased as a
 // consequence of a reset must not report the erasure instead of the reset.
-#include "test_socket_compat.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 
 #include <cerrno>  // IWYU pragma: keep
@@ -48,7 +47,9 @@ std::string grpc_payload(std::string_view payload) {
     return tinyrpc::http2::encode_grpc_message(BufferView(payload));
 }
 
-int as_int(ErrorCode error) { return static_cast<int>(error); }
+int as_int(ErrorCode error) {
+    return static_cast<int>(error);
+}
 
 // What the handler learned about its own call, for the parts the peer cannot observe: which reason
 // woke it out of recv(), and what the handle answered once it knew.

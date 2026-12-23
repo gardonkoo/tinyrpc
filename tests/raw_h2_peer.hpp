@@ -157,8 +157,8 @@ public:
     // are both behaviours a foreign client has and this peer has to be able to reproduce.
     bool data(std::uint32_t stream_id, std::string_view bytes, bool end_stream) {
         std::string out;
-        raw_h2::append_frame(out, raw_h2::FrameType::Data,
-                             end_stream ? raw_h2::FLAG_END_STREAM : 0, stream_id, bytes);
+        raw_h2::append_frame(out, raw_h2::FrameType::Data, end_stream ? raw_h2::FLAG_END_STREAM : 0,
+                             stream_id, bytes);
         return send(out);
     }
 

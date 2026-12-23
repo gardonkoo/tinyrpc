@@ -8,6 +8,10 @@
 //   Big      - 300 KB back crosses the 64 KiB default flow-control window several times.
 //   EchoMeta - request metadata is visible to the handler and reply metadata to the client.
 //   Sleep    - a deadline the server does not honour ends the call at the client.
+//   ServerStream - one request, three answers, in order, on one call.
+//   ClientStream - three requests and a half-close, answered once with what arrived.
+//   BidiStream   - a reply for each request while the peer is still sending.
+//   Window       - the server outruns the client's window and every message still arrives.
 syntax = "proto3";
 
 package tinyrpc.interop;
@@ -30,4 +34,11 @@ service Interop {
   rpc Big(Request) returns (Reply);
   rpc EchoMeta(Request) returns (Reply);
   rpc Sleep(Request) returns (Reply);
+  // The three shapes a unary method is not, plus the one a slow reader makes interesting. Which
+  // one a method is cannot be read off the wire -- the frames of a one-message call and a
+  // thousand-message call look the same -- so it is declared here and in the registration.
+  rpc ServerStream(Request) returns (stream Reply);
+  rpc ClientStream(stream Request) returns (Reply);
+  rpc BidiStream(stream Request) returns (stream Reply);
+  rpc Window(Request) returns (stream Reply);
 }

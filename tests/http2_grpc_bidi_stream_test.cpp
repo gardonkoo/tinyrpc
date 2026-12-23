@@ -2,13 +2,11 @@
 // half-close ends only the peer's direction, and a write the peer cannot take is refused instead
 // of held without bound. The request and reply directions both stream here, which is the one shape
 // neither c2 nor c3 exercises.
-#include "test_socket_compat.hpp"
 #include "tinyrpc/rpc/grpc_bridge.hpp"
 
 #include <cerrno>  // IWYU pragma: keep
 
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -130,31 +128,30 @@ protected:
         rpc_ = std::make_unique<RpcServer>(1, rpc_options);
         // Echo while the peer is still talking: the point of a bidirectional method is that
         // neither side has to finish before the other answers.
-        ASSERT_TRUE(rpc_
-                        ->register_stream_service(
-                            "Streams.Echo",
-                            [](RpcServer::ServerStream stream) {
-                                Buffer message;
-                                for (;;) {
-                                    const Expected<bool> received = stream.recv(message);
-                                    if (!received.has_value()) {
-                                        (void)stream.fail(received.error());
-                                        return;
-                                    }
-                                    if (!received.value()) {
-                                        break;
-                                    }
-                                    if (!stream.send(BufferView(message.as_string_view())).has_value()) {
-                                        return;
-                                    }
-                                }
-                                (void)stream.finish();
-                            })
-                        .has_value());
+        ASSERT_TRUE(
+            rpc_->register_stream_service(
+                    "Streams.Echo",
+                    [](RpcServer::ServerStream stream) {
+                        Buffer message;
+                        for (;;) {
+                            const Expected<bool> received = stream.recv(message);
+                            if (!received.has_value()) {
+                                (void)stream.fail(received.error());
+                                return;
+                            }
+                            if (!received.value()) {
+                                break;
+                            }
+                            if (!stream.send(BufferView(message.as_string_view())).has_value()) {
+                                return;
+                            }
+                        }
+                        (void)stream.finish();
+                    })
+                .has_value());
         // One message, the end, and then a write that has nowhere to go.
         const std::shared_ptr<Report> sealed_report = report_;
-        ASSERT_TRUE(rpc_
-                        ->register_stream_service(
+        ASSERT_TRUE(rpc_->register_stream_service(
                             "Streams.Sealed",
                             [sealed_report](RpcServer::ServerStream stream) {
                                 (void)stream.send(BufferView(std::string("one")));
@@ -169,39 +166,36 @@ protected:
         // The same echo, held open after its answer: the peer's half is closed and the call is
         // not, which is what the endpoint's own end has to be the only thing that closes it.
         const std::shared_ptr<Gate> gate = gate_;
-        ASSERT_TRUE(rpc_
-                        ->register_stream_service(
-                            "Streams.Slow",
-                            [gate](RpcServer::ServerStream stream) {
-                                Buffer message;
-                                while (stream.recv(message).value_or(false)) {
-                                    (void)stream.send(BufferView(message.as_string_view()));
-                                }
-                                gate->enter();
-                                (void)stream.finish();
-                            })
+        ASSERT_TRUE(rpc_->register_stream_service("Streams.Slow",
+                                                  [gate](RpcServer::ServerStream stream) {
+                                                      Buffer message;
+                                                      while (stream.recv(message).value_or(false)) {
+                                                          (void)stream.send(
+                                                              BufferView(message.as_string_view()));
+                                                      }
+                                                      gate->enter();
+                                                      (void)stream.finish();
+                                                  })
                         .has_value());
         // A writer the peer never reads for: it keeps writing until the endpoint stops taking it.
         const std::shared_ptr<Report> chatty_report = report_;
-        ASSERT_TRUE(
-            rpc_
-                ->register_stream_service(
-                    "Streams.Chatty",
-                    [chatty_report](RpcServer::ServerStream stream) {
-                        const std::string chunk(64U * 1024U, 'x');
-                        for (int index = 0; index < 512; ++index) {
-                            const Expected<void> sent = stream.send(BufferView(chunk));
-                            if (!sent.has_value()) {
-                                chatty_report->refused.store(static_cast<int>(sent.error()),
-                                                             std::memory_order_release);
-                                (void)stream.fail(sent.error());
-                                return;
-                            }
-                            chatty_report->accepted.fetch_add(1, std::memory_order_acq_rel);
-                        }
-                        (void)stream.finish();
-                    })
-                .has_value());
+        ASSERT_TRUE(rpc_->register_stream_service(
+                            "Streams.Chatty",
+                            [chatty_report](RpcServer::ServerStream stream) {
+                                const std::string chunk(64U * 1024U, 'x');
+                                for (int index = 0; index < 512; ++index) {
+                                    const Expected<void> sent = stream.send(BufferView(chunk));
+                                    if (!sent.has_value()) {
+                                        chatty_report->refused.store(static_cast<int>(sent.error()),
+                                                                     std::memory_order_release);
+                                        (void)stream.fail(sent.error());
+                                        return;
+                                    }
+                                    chatty_report->accepted.fetch_add(1, std::memory_order_acq_rel);
+                                }
+                                (void)stream.finish();
+                            })
+                        .has_value());
         ASSERT_TRUE(rpc_->start("127.0.0.1", 0).has_value());
         rpc_->start_background();
 

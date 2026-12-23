@@ -38,6 +38,19 @@ One method per transport fact, so a failing leg names the fact:
 | `Big` | a 300 KB answer crosses the 64 KiB default window several times, byte for byte |
 | `EchoMeta` | request metadata reaches the handler, reply metadata reaches the client |
 | `Sleep` | a deadline the client sets ends the call at the client, with `DEADLINE_EXCEEDED` |
+| `ServerStream` | one request, three answers in order, and the call ending with `END_STREAM` |
+| `ClientStream` | five request messages and a half-close, answered once with all of them in order |
+| `BidiStream` | a reply for each request, written before the next one arrives |
+| `Window` | sixteen 8 KiB answers to a client that reads slower than the server writes |
+
+The four streaming methods are the half of this contract a unary table cannot express. The frames
+of a one-message call and of a thousand-message call are the same, so a shape is declared twice and
+never inferred: `GrpcMethodKind` where the fixture registers the route, which is what the transport
+holds the handler to (`ServerStreaming` refuses a second request message, `ClientStreaming` a second
+answer, `Bidi` neither), and `client_streaming`/`server_streaming` in the `MethodDescriptorProto`
+the fixture builds by hand, which is what a client with no proto file reads the shape from. `Window`
+is the leg with backpressure in it: the server writes past the 64 KiB window without reading again,
+and the client's slow reads are what releases the credit.
 
 `Big` is the leg that also runs compressed: grpcurl asks for gzip by default, so the second
 invocation of it is the same bytes through the negotiated encoding. `Fail` is the leg that checks
@@ -56,13 +69,19 @@ turn into a failed call is a status the client did not read.
 5. `Big` -- 300000 bytes come back, and `python3` compares all of them rather than their length.
 6. `Big` under gzip -- the same answer through the compression grpcurl negotiated.
 7. `EchoMeta` -- the header the client sent is echoed in the reply headers.
-8. The `grpc-go` client -- `Echo`, `Fail`, `Big`, `EchoMeta`, `Health/Check` and a 300 ms deadline
-   against `Sleep`, all from a second implementation.
-9. `grpcurl` over TLS -- the same endpoint restarted behind `--tls-cert/--tls-key`, reached with
+8. `ServerStream` -- `grpcurl` opens the call from the descriptor alone and collects three
+   answers, in order, one JSON object per line, under a timeout: a stream whose `END_STREAM` never
+   came would hang rather than fail, and a hang is not a verdict.
+9. The `grpc-go` client -- `Echo`, `Fail`, `Big`, `EchoMeta`, `Health/Check` and a 300 ms deadline
+   against `Sleep`, then every streaming shape: `ServerStream` in order, `ClientStream` with five
+   messages, `BidiStream` turn by turn, `Window` to a reader slower than the writer, a cancel that
+   ends the call as `Canceled` and leaves the connection answering, and a deadline that ends a live
+   stream as `DeadlineExceeded`.
+10. `grpcurl` over TLS -- the same endpoint restarted behind `--tls-cert/--tls-key`, reached with
    `-cacert` and `-authority localhost`: the handshake, ALPN `h2` and reflection in one call.
-10. The same call with no trust anchor -- it must fail, because a leg that only tests the accepted
+11. The same call with no trust anchor -- it must fail, because a leg that only tests the accepted
    handshake cannot tell whether the chain was checked at all.
-11. `openssl s_client -alpn http/1.1` -- the handshake completes and then the endpoint says nothing.
+12. `openssl s_client -alpn http/1.1` -- the handshake completes and then the endpoint says nothing.
     grpcurl can only make the "h2 is accepted" half of that claim; a client that offers nothing else
     is the other half, and the refusal has to arrive before an HTTP/2 frame is read. It arrives after
     the handshake -- RFC 9113 section 3.2 leaves a server that agreed on no protocol free to answer,
@@ -135,8 +154,10 @@ the fixture's first line, which is what lets several runs share a machine.
 
 Client certificates are not among the legs: the fixture serves TLS with `require_client_certificate`
 off, so a mutual-TLS handshake is still #150's matrix rather than a foreign client's. Streaming is
-the other gap, and it is #121's: the fixture's methods are unary because the handler signature is,
-and a streaming leg would test a shape this tree cannot serve.
+no longer a gap: all four `stream` methods above are driven here. Two of them are `grpc-go`'s alone,
+because `grpcurl`'s CLI has no way to send several messages on one call -- so client streaming and
+the bidirectional echo have one implementation apiece, and the legs that exercise them are
+`grpc-go`'s word rather than a second opinion.
 
 ## In CI
 

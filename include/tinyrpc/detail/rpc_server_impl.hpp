@@ -765,14 +765,12 @@ public:
         CallContext call(service, method, chain_metadata, BufferView{});
         const Expected<Buffer> admitted = except_guard(
             [&]() {
-                return interceptors_.invoke_deferred(call, [&]() -> Expected<Buffer> {
-                    return Buffer{};
-                });
+                return interceptors_.invoke_deferred(
+                    call, [&]() -> Expected<Buffer> { return Buffer{}; });
             },
             [&](const char* what) {
-                TINYRPC_LOG_ERROR("stream %.*s.%.*s threw: %s",
-                                  static_cast<int>(service.size()), service.data(),
-                                  static_cast<int>(method.size()), method.data(),
+                TINYRPC_LOG_ERROR("stream %.*s.%.*s threw: %s", static_cast<int>(service.size()),
+                                  service.data(), static_cast<int>(method.size()), method.data(),
                                   what != nullptr ? what : "unknown exception");
             });
         if (!admitted) {
@@ -784,8 +782,8 @@ public:
         state->method.assign(method);
         state->transport = std::move(transport);
         state->started = Clock::now();
-        state->settle = [this, weak_state = std::weak_ptr<ServerStream::State>(state)](
-                            ErrorCode error) {
+        state->settle = [this,
+                         weak_state = std::weak_ptr<ServerStream::State>(state)](ErrorCode error) {
             const std::shared_ptr<ServerStream::State> active = weak_state.lock();
             if (active == nullptr) {
                 return;
@@ -828,12 +826,10 @@ public:
                     (void)stream.finish();
                 },
                 [&](const char* what) {
-                    TINYRPC_LOG_ERROR("stream %.*s.%.*s threw: %s",
-                                      static_cast<int>(state->service.size()),
-                                      state->service.data(),
-                                      static_cast<int>(state->method.size()),
-                                      state->method.data(),
-                                      what != nullptr ? what : "unknown exception");
+                    TINYRPC_LOG_ERROR(
+                        "stream %.*s.%.*s threw: %s", static_cast<int>(state->service.size()),
+                        state->service.data(), static_cast<int>(state->method.size()),
+                        state->method.data(), what != nullptr ? what : "unknown exception");
                 },
                 [&]() { (void)stream.fail(ErrorCode::INTERNAL_ERROR); });
         });

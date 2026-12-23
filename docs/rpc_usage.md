@@ -728,3 +728,61 @@ dispatcher.register_with(server);   // one call, unary and streaming methods ali
 
 The four shapes map onto the three existing frame types, so the wire format did
 not change for this.
+
+## Serving gRPC streaming methods
+
+`include/tinyrpc/rpc/grpc_bridge.hpp` serves the shapes a unary route cannot. A
+streaming path is registered on the endpoint with the shape it declares, and the
+handler hands the stream to `GrpcBridge::serve()`, which resolves the path to a
+service and enters `RpcServer::invoke_stream` -- the same interceptor chain, the
+same worker pool and the same accounting a native stream call gets:
+
+```cpp
+tinyrpc::rpc::GrpcBridge bridge(rpc_server);
+bridge.attach(grpc_endpoint);                     // the unary prefix route
+grpc_endpoint.route_stream(                       // one route per streaming method
+    "/pkg.Chat/Both",
+    [&bridge](tinyrpc::http2::GrpcStream stream) { bridge.serve(std::move(stream)); },
+    tinyrpc::http2::GrpcMethodKind::Bidi);
+```
+
+The shape is declared at the route because the wire does not carry it: the frames
+of a one-message call and of a thousand-message call are the same. What each
+declaration makes the transport enforce:
+
+| `GrpcMethodKind` | what is refused, and where |
+| --- | --- |
+| `Unary` | the call itself: a stream opened on it is answered `UNIMPLEMENTED`, and no handler runs |
+| `ServerStreaming` | a second request message -- `INVALID_ARGUMENT` as the message arrives |
+| `ClientStreaming` | a second answer -- `INVALID_ARGUMENT` where the handler writes it |
+| `Bidi` | neither direction |
+
+Everything else belongs to the handler. `recv()` reports `false` when the peer
+half-closes instead of ending the call, `send()` frames the message so a handler
+never spells a prefix, and returning without `finish()`/`fail()` ends the stream
+with `OK`, exactly as a native stream handler does.
+
+Three bounds can be hit, and all three are errors rather than stalls:
+`GRPC_MESSAGE_LIMIT` per message, `GRPC_STREAM_QUEUE_BYTES` for messages the
+handler has not read yet, and `GRPC_STREAM_PENDING_BYTES` for answers written
+into a peer that is not reading. Inbound credit goes back to the peer when
+`recv()` *takes* a message, not when it arrives, so an upload faster than the
+handler reads is a window rather than a `RESOURCE_EXHAUSTED`.
+
+A streaming call obeys the same `grpc-timeout` a unary one does. The deadline is
+armed before the handler starts, `GrpcStream::deadline_ms()` exposes that instant
+to a handler that would rather stop itself, and when it passes the call is
+abandoned: `recv()` wakes, `send()` fails, and the trailers carry status 4. A
+cancel is the same path with the peer's reason -- `RPC_CANCELLED` for a reset,
+`CONNECTION_CLOSED` for a socket that went -- and the first reason to arrive is
+the one a handler sees, so a reset is never relabelled by the erasure that
+follows it.
+
+`grpc.health.v1.Health/Watch` is served this way by `GrpcHealth::attach`: one
+request, then one answer per status change, which is what lets a load balancer see
+a service drain on a connection it already has.
+
+Foreign clients drive all of it: `scripts/grpc_interop.sh` uses `grpcurl` for
+unary and server streaming, and a `grpc-go` client for client streaming,
+bidirectional echo, a reader slower than the writer, cancel and deadline. See
+[grpc_interop.md](grpc_interop.md).
