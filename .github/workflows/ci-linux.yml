@@ -93,6 +93,53 @@ jobs:
         env:
           BUILD_DIR: build/${{ matrix.toolchain }}/${{ matrix.mode }}
 
+      # Every v6 case skips when the host cannot bind ::1, which is honest on a machine
+      # without the loopback and indistinguishable from "v6 has never run" on the leg that
+      # is supposed to prove it. scripts/v6_gate.sh probes the loopback around the library,
+      # runs the v6 surface, and fails on a single SKIPPED line, so the tier that claims
+      # this works is the tier where it cannot quietly not work. One leg carries it, for the
+      # same reason the [tls] examples run on one leg: the cases are the same code on every
+      # leg, and the tree this leg already built is reused.
+      - name: Prove IPv6 works rather than skipping
+        if: matrix.toolchain == 'gcc' && matrix.mode == 'release' && matrix.arch == 'x86-64'
+        shell: bash
+        run: bash scripts/v6_gate.sh --build-dir "${BUILD_DIR}"
+        env:
+          BUILD_DIR: build/${{ matrix.toolchain }}/${{ matrix.mode }}
+
+  # The one place the listener and the client are separated by a network interface and an
+  # address family instead of sharing the loopback every other leg runs on. Two containers sit
+  # on one bridge network carrying a v4 and a v6 subnet, so the v6 client reaches an address
+  # only the v6 subnet has and the v4 client an address only the v4 subnet has: an answer on
+  # both is a dual-stack claim with a real hop behind it, not two sockets on 127.0.0.1.
+  # `scripts/v6_dual_stack.sh` builds the network and the image, serves one request per leg,
+  # and fails on anything but 200 with the handler's body. The image is pinned to the runner's
+  # own Ubuntu release because glibc is the one dependency a mount cannot borrow.
+  ipv6-dual-stack:
+    name: ipv6 / dual stack (docker network)
+    if: inputs.code && inputs.tier == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make
+      - name: Build the shipped examples
+        shell: bash
+        run: |
+          cmake -S . -B build/v6-dual-stack \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_BUILD_EXAMPLES=ON \
+            -DTINYRPC_BUILD_TESTS=OFF \
+            -DTINYRPC_BUILD_IDLC=OFF
+          cmake --build build/v6-dual-stack \
+            --target tinyrpc_example_tls_server tinyrpc_example_tls_client -j "$(nproc)"
+      - name: Serve v4 and v6 from separate containers
+        shell: bash
+        run: bash scripts/v6_dual_stack.sh --mode docker --build-dir build/v6-dual-stack
+
   # The one leg that uses this library the way a caller does: a fixture server built from the
   # header-only tree, then grpcurl and a grpc-go client talking to it. Every unit test in the
   # suite asserts what the endpoint meant to say; only a foreign client can disagree, because it
@@ -149,6 +196,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build and test
         run: bash scripts/build.sh --toolchain clang release
+
+  # macOS carries no docker daemon, so the same claim is made the way that host can carry it:
+  # a v4 listener on `0.0.0.0` and a v6 listener on `::`, each dialled by its own client from
+  # its own family. Two listeners is the shape this library ships
+  # (`IPV6_V6ONLY=SERVE_ONE_FAMILY`), so this leg proves the shipped shape instead of a
+  # convenience one a single dual-stack socket could fake. Both families are probed before
+  # either is run: a host without `::1` fails rather than reporting a v4-only pass.
+  ipv6-dual-stack-macos:
+    name: ipv6 / dual stack (macOS loopback)
+    if: inputs.code && inputs.tier == 'full'
+    # A macOS runner is a scarce slot, not a pool: when this job asked for one at the same moment
+    # as `macos / clang`, it queued behind the leg that got it, waited out the platform's queue
+    # window and was cancelled with no runner assigned and no step ever started. Ordering it after
+    # `macos` costs nothing in wall-clock time that the build was not going to spend anyway, and
+    # it means the two legs never compete for the one slot.
+    needs: macos
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the shipped examples
+        shell: bash
+        run: |
+          cmake -S . -B build/v6-dual-stack \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_BUILD_EXAMPLES=ON \
+            -DTINYRPC_BUILD_TESTS=OFF \
+            -DTINYRPC_BUILD_IDLC=OFF
+          cmake --build build/v6-dual-stack \
+            --target tinyrpc_example_tls_server tinyrpc_example_tls_client -j "$(sysctl -n hw.ncpu)"
+      - name: Serve and dial v4 and v6 on the loopback
+        shell: bash
+        run: bash scripts/v6_dual_stack.sh --mode loopback --build-dir build/v6-dual-stack
 
   freebsd:
     name: freebsd / clang

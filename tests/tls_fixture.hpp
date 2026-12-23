@@ -135,6 +135,64 @@ inline tinyrpc::tls::TlsSettings client_settings(std::string_view provider,
     return settings;
 }
 
+// ---- #165: an address is a name too -------------------------------------------------
+//
+// One pair whose subjectAltName carries addresses as well as a name: DNS:localhost,
+// IP:127.0.0.1 and IP:::1. It exists because a client dialling an IP literal has no name to
+// compare, and the rule #150 landed (an IP literal is compared against the iPAddress entries)
+// is only worth what a certificate carrying those entries proves. Same ten-year window as the
+// pair above.
+//
+// kIpSanCertificate
+constexpr char kIpSanCertificate[] = R"pem(-----BEGIN CERTIFICATE-----
+MIIDODCCAiCgAwIBAgIUEKb2CL2tVoAqDZ/4Wluq6MeuhaYwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyMzA1NTIxNVoXDTM2MTIy
+MDA1NTIxNVowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEAsZroiwEpPgcUyq2HUes6gHDIj7rNGG7sEUlloLedTKWi
+69hXFKYDF0S2EepT+vggWu51Xj+B5+IjKdlPVj1Ht4NY3SQPNsSVq5KOqesLbZxE
+tC2qk6BSXBJMc8MO7vBxKfpGGLfRxemBDXS9yNgmpF+OM9OJZZMLnHOVjxlC7l6b
+Zj3Rfn2BGcn203qJ2Myx7u4u9y4gWtO9UlLZCEA4RnY+3cIR4G3U0o2lZKCvSX5L
+lffOSQdn2J0gxUNHMHioSU59DacgVqIwaJxfb005FuLtvmVUrwXE1MN/fyWBnuKB
+V9qSDcxIBgEh4Af+RUsJCWUMh013xOc+XtqeLPgWIwIDAQABo4GBMH8wHQYDVR0O
+BBYEFK6QvJNR7+2oWNTK63q9ecW0ec5RMB8GA1UdIwQYMBaAFK6QvJNR7+2oWNTK
+63q9ecW0ec5RMA8GA1UdEwEB/wQFMAMBAf8wLAYDVR0RBCUwI4IJbG9jYWxob3N0
+hwR/AAABhxAAAAAAAAAAAAAAAAAAAAABMA0GCSqGSIb3DQEBCwUAA4IBAQAMnCkx
+QZws1sxCza974joJetc/ylwO+5N+N8yS8wHCVonFAJz3GOUUPLdQ70uKGaKQ62za
+1rAiWyBoz4lTV8Js1Npmqv2WRItAUvKtU4BYyXCpyasNxJiF/15OoDHY5JXtlmrG
+M5Z5Yf5/tkynP4mRzxq5IA2S65CxwXK6F9XBGI+7Hn8xqG9s9Cjjyqxg7OM+5CuA
+lqEHzz2s0rsLFKaGaoBXChReGIjj9jqxURglOn9HEToSv5gpkUVzLnUWd05sIkLY
+nnDbg1I6vc1bEkN//D74QwQW3efaW3N44O2u5r9G+XhMANNEDEIW3pn9MjaJ66cw
+63PhIWi2jMKvym0o
+-----END CERTIFICATE-----)pem";
+constexpr char kIpSanKey[] = R"pem(-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCxmuiLASk+BxTK
+rYdR6zqAcMiPus0YbuwRSWWgt51MpaLr2FcUpgMXRLYR6lP6+CBa7nVeP4Hn4iMp
+2U9WPUe3g1jdJA82xJWrko6p6wttnES0LaqToFJcEkxzww7u8HEp+kYYt9HF6YEN
+dL3I2CakX44z04llkwucc5WPGULuXptmPdF+fYEZyfbTeonYzLHu7i73LiBa071S
+UtkIQDhGdj7dwhHgbdTSjaVkoK9JfkuV985JB2fYnSDFQ0cweKhJTn0NpyBWojBo
+nF9vTTkW4u2+ZVSvBcTUw39/JYGe4oFX2pINzEgGASHgB/5FSwkJZQyHTXfE5z5e
+2p4s+BYjAgMBAAECggEAS/VhsVmsxt+Gb+xpbIq7OYWC8Z3F68Y85mPKuELvXoGU
+vWOIUsdxmPkFGYJrqnGGfP1xav6kU4Uu3s4XFV4eFwlw7xtl+ll3XarPozJob9ee
+tqS1SHAP6VrWIchx0ZU6AOcOJbIwYIGudQ/Rv11aoYBQtC+rmqqaE66Hb20xZ/qN
+o/wrobSZIBfguym4rUDFOnt/VI8Dzr+HQDXZh9LhFBW+MxZZhv5qTVmQq9sxNvK5
+LMtdFnM9i/pT5ugX5hN1YNXAp6yy6+86YGoCH+VYGTaZ/L9Vm+W9aXj/BdLNFiNN
+WxxphbfLR2Swh/iLzgxy4yWrpX5I4OxfjgtLgB4BqQKBgQDi2ibNuoyivgWFnRg0
+MyaX9zXnmQf1SSyG1yXqL8quR4qLeHeR65rYJf+KyiNENsW/JZ+llM05QtiUCJew
+BVJHNBAaiPvNMNc3vNkUPXOl6neF6JjnM98xW6SOskYtA1/bw8q3AxRwsMhJ4sFt
+MSSYQoXAqW47sFsT+FakKulaPwKBgQDIbN+pIsVXIdfjiz9dPwyekrmo3cRT88QA
+VOWDHr77SWoRXukv3x+tbPqNvo8XOi2AKKkZqbrhdeu3ARRX3Qmv5HOu0JLcMD/N
+jjHNjCXECDeubIrWZO9hT4FgOGIaclCuvpkpTgTtUwxwFPCIO246yKzyISriGvKe
+pYKL+73jHQKBgHjs3xh1o/gwoRLrffZ9ecoyLlrpmXNocULjt0NR/JHQcwsLyXlQ
+hXdJMiJSxF/dbqYJMUP7wTYP6xFmTy22eHiaSSdL9CYaLe95TKJca6R7CwGnzrIY
+VZajCmJCp+Pg0517jjjmfGPh6LJyHLfPJXnApDniV2+b/8DydYUHluLTAoGAZCZj
+LLT/PybeJgmyw/l5aNOQil0meXzZeAD0Hq0CabaplbyDcTRhM9u8549NGSItElk/
+Bl/VzkuKWYvkinMdIBNb6wK2H+jMOP7QzBE33djtWe9LAQ62vz1nPJlwDB8LSgZb
+qlQeCijxkiAkgS6RSjZ0lRkVwJ4Olk/GCATnQdECgYBvkbJqK9DGITazWTiR8/gL
+dgUoKO+fPU/ZrEWtjZ8OYbAu67AgGsriv7laixHdOc+JZ5n3ogCsJ+2bRDucv7iB
+mAfd2HBY3sqtmZ2Ova7Ynf1mW5M33JoR2uUsFNRE/dPovK374H+f2lGPmv+yLivK
+OeaUW/sWtWrddNnvm57vLg==
+-----END PRIVATE KEY-----)pem";
+
 // ---- the #150 matrix ---------------------------------------------------------------
 //
 // Four more pairs, for the cases a peer check exists to catch. Every one of them carries a

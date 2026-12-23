@@ -49,10 +49,18 @@ import sys
 REAIM_PATTERNS = (
     ".clang-tidy",
     "CMakeLists.txt",
-    "cmake/",
     "scripts/",
     "tests/CMakeLists.txt",
 )
+
+# Only the CMake scripts under cmake/ reach a compile command. cmake/headers.txt is the
+# list of public and internal headers the install rules and scripts/check_version.sh
+# read: no compile step opens it, so adding a header to it re-aims nothing. Treating it
+# as a build definition made every new public header run the whole tree through IWYU and
+# clang-tidy, which reported lint debt from files that have nothing to do with the
+# change -- the coverage the header itself needs comes from the include graph, because a
+# public header enters the umbrella and the umbrella's includers are in the changed set.
+CMAKE_SCRIPT_SUFFIXES = (".cmake",)
 
 SOURCE_SUFFIXES = (".hpp", ".h", ".cpp", ".cc", ".cxx", ".ipp", ".inc")
 
@@ -94,6 +102,8 @@ def touched_paths(root, base):
 
 def reaims_everything(path):
     if path.endswith(".idl"):
+        return True
+    if path.startswith("cmake/") and path.endswith(CMAKE_SCRIPT_SUFFIXES):
         return True
     return any(path == pattern or path.startswith(pattern) for pattern in REAIM_PATTERNS)
 

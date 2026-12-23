@@ -20,6 +20,13 @@ that module is now one of the consumers the seam has to cover.
 | `__attribute__((weak))` | `src/tls_registry.cpp` | yes | yes | **MSVC no** |
 | non-Linux rejected | `conanfile.py:89` | fine | **refuses** | **refuses** |
 
+The `Where` column is the tree at `4b0489a` and stays that way, because the point is what
+blocked each target when the plan was written. Three of those rows have moved since: #165 put
+`MSG_NOSIGNAL`, `sendmsg` + `iovec` and the Winsock scatter write into `net/socket.hpp`, so a
+transport above the seam names none of them; and `accept4` is gone, because the seam accepts with
+`accept()` and makes the socket non-blocking afterwards, which is what macOS and Windows need
+anyway.
+
 Four things the issue could not have known, all of which make the seam larger:
 
 * **`http2/` exists.** `http2/server.hpp` (1,209 lines), `http2/client.hpp` (616) and
@@ -135,9 +142,11 @@ The Windows platform layer and the upper network seam are in place and covered b
   (`net/internal/iocp_reactor.hpp`) exposes that completion path through the existing `Reactor`
   facade, so `RpcServer` and `ConnectionManager` run their server data path on IOCP
   completions instead of `WSAPoll` readiness.
-- `socket.hpp`, `PlainTransport` (including `WSASend` scatter writes), the TCP
+- `socket.hpp` (including the `WSASend` scatter write), `PlainTransport`, the TCP
   resolver, the HTTP/1 and HTTP/2 clients, and all accept loops use the shared
-  `NativeSocket` helpers instead of POSIX headers or `errno` directly.
+  `NativeSocket` helpers instead of POSIX headers or `errno` directly. `PlainTransport`
+  itself holds no platform branch: `read`, `write`, `write_scatter` and the graceful close
+  are five calls into that header.
 - `WinsockPollReactor` (`net/internal/winsock_poll_reactor.hpp`) is the `WSAPoll`
   readiness model over Winsock, selectable with `-DTINYRPC_IO_BACKEND=winpoll`. It
   keeps the same level-triggered edge latch as `PollReactor` and wakes a parked loop

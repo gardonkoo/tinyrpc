@@ -790,7 +790,15 @@ private:
         }
         auto buffer = std::make_shared<AcceptBuffer>();
 #if defined(TINYRPC_IO_IOCP)
-        const SOCKET accepted_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        // AcceptEx needs the socket it completes into to carry the listener's family, so the
+        // family is asked of the listener instead of assumed. This socket is not built through
+        // create_tcp_socket() on purpose: it has to stay blocking until the operation completes,
+        // and the accepted handle is switched to non-blocking when the kernel hands it back.
+        const Expected<int> family = socket_family(state->fd);
+        if (!family.has_value()) {
+            return family.error();
+        }
+        const SOCKET accepted_fd = ::socket(family.value(), SOCK_STREAM, IPPROTO_TCP);
 #else
         const NativeSocket accepted_fd = INVALID_NATIVE_SOCKET;
 #endif

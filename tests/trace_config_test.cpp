@@ -224,6 +224,26 @@ TEST(TraceConfigTest, ExactRatiosPickSamplersThatSkipTheHash) {
     EXPECT_FALSE(dropped.value().sampler()->should_sample(trace_id));
 }
 
+// An endpoint is host:port, and a v6 literal is all colons: the split has to survive both the
+// bracketed form an operator writes and the bare one a resolver answers with.
+TEST(TraceConfigTest, SplitsAnEndpointAroundAV6Literal) {
+    const auto bracketed = tinyrpc::trace::detail::split_endpoint("[::1]:4318");
+    ASSERT_TRUE(bracketed.has_value()) << tinyrpc::to_string(bracketed.error());
+    EXPECT_EQ(bracketed.value().first, "[::1]");
+    EXPECT_EQ(bracketed.value().second, 4318);
+
+    const auto bare = tinyrpc::trace::detail::split_endpoint("::1:4318");
+    ASSERT_TRUE(bare.has_value()) << tinyrpc::to_string(bare.error());
+    EXPECT_EQ(bare.value().first, "::1");
+    EXPECT_EQ(bare.value().second, 4318);
+
+    // Still the same two refusals a v4 endpoint gets.
+    EXPECT_EQ(tinyrpc::trace::detail::split_endpoint("[::1]").error(),
+              ErrorCode::CONFIG_PARSE_ERROR);
+    EXPECT_EQ(tinyrpc::trace::detail::split_endpoint("[::1]:0").error(),
+              ErrorCode::CONFIG_VALUE_OUT_OF_RANGE);
+}
+
 TEST(TraceConfigTest, RejectsHandBuiltOptionsThePipelineCannotHonour) {
     TraceOptions options;
     options.enabled = true;

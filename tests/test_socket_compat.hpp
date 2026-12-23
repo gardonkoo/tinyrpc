@@ -168,6 +168,25 @@ inline bool socket_pair(NativeSocket& first, NativeSocket& second) {
     return true;
 }
 
+// Whether this host can open an IPv6 socket at all. A case that needs a real v6
+// loopback guards on the stronger check; this one only tells a build that cannot create
+// the socket from one that can.
+inline bool supports_ipv6() {
+    if (!::tinyrpc::net::internal::ensure_winsock().has_value()) {
+        return false;
+    }
+    return create_tcp_socket(AF_INET6).has_value();
+}
+
+// Whether this host can serve on the IPv6 loopback, not merely create a v6 socket: a
+// container with the module off answers the first question and fails the second.
+inline bool has_ipv6_loopback() {
+    if (!supports_ipv6()) {
+        return false;
+    }
+    return create_tcp_listener("::1", 0).has_value();
+}
+
 inline void close_socket(NativeSocket& fd) {
     if (!is_valid_native_socket(fd)) {
         return;

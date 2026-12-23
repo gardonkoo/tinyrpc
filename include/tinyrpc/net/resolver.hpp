@@ -29,6 +29,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/util/internal/blocking.hpp"
 
 namespace tinyrpc {
@@ -147,24 +148,25 @@ public:
         }
         EndpointSet endpoints;
         for (addrinfo* entry = head; entry != nullptr; entry = entry->ai_next) {
-            if (entry->ai_family != AF_INET && entry->ai_family != AF_INET6) {
+            // Bytes in, text out, through the seam: getaddrinfo answers in sockaddr form for
+            // whichever families it found, and the endpoint this returns is a literal. Coming
+            // through the seam means the family is decided once, in socket.hpp, instead of
+            // here -- and an address of a family this tree does not carry is skipped by the
+            // same rule that rejects one from a config file.
+            const Expected<SocketAddress> resolved = socket_address_from_native(
+                entry->ai_addr, static_cast<SocketLength>(entry->ai_addrlen));
+            if (!resolved.has_value()) {
                 continue;
             }
-            char text[INET6_ADDRSTRLEN] = {};
-            void* address = nullptr;
-            if (entry->ai_family == AF_INET) {
-                address = &reinterpret_cast<sockaddr_in*>(entry->ai_addr)->sin_addr;
-            } else {
-                address = &reinterpret_cast<sockaddr_in6*>(entry->ai_addr)->sin6_addr;
-            }
-            if (::inet_ntop(entry->ai_family, address, text, sizeof(text)) == nullptr) {
+            const Expected<std::string> text = address_text(*resolved);
+            if (!text.has_value()) {
                 continue;
             }
             // The same address can come back twice (a name that is both a literal and an
             // answer), and two nodes for one endpoint would double its weight.
             bool duplicate = false;
             for (const Endpoint& known : endpoints) {
-                if (known.address == text) {
+                if (known.address == text.value()) {
                     duplicate = true;
                     break;
                 }
@@ -177,7 +179,7 @@ public:
                                  name.c_str(), port, DNS_MAX_ENDPOINTS_PER_NAME);
                 break;
             }
-            endpoints.push_back(Endpoint{text, port});
+            endpoints.push_back(Endpoint{text.value(), port});
         }
         ::freeaddrinfo(head);
         if (endpoints.empty()) {

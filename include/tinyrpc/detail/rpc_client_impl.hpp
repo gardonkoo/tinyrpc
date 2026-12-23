@@ -623,6 +623,17 @@ private:
     // address keeps the name the caller gave it; a name with several suffixes each node
     // with its address, because "alpha" naming three endpoints would make the metrics and
     // the logs unable to say which one failed.
+    //
+    // Both families are registered. A name that answers with an A and an AAAA record is two
+    // replicas as far as this client is concerned -- the host publishes both because both are
+    // reachable -- and dropping the v6 half would leave the balancer a replica it never uses
+    // and the caller a name that resolves to two addresses but pays for one.
+    //
+    // The budget is not divided between them. The ceiling is the process-wide
+    // ConnectionBudget every pool acquires against, so a dual-stack name may hold as many
+    // channels as a v4-only one did; it just spends them across two nodes. Halving a per-node
+    // share would leave half the ceiling unspendable the moment a name gained an address.
+    //
     // The zone is defaulted rather than required: add_node() spells it out and a registry
     // row may omit it, and an empty zone is never treated as the client's local one.
     Expected<void> add_node_locked(std::string name, const std::string& host, std::uint16_t port,
@@ -634,33 +645,18 @@ private:
             return resolved.error();
         }
         const EndpointSet& endpoints = resolved.value();
-        // getaddrinfo() answers with every family it found, and this transport speaks
-        // IPv4 only, so ::1 arrives next to 127.0.0.1 for the same name. Registering it
-        // buys nothing and costs a call: the balancer hands it a turn, the connect fails
-        // with INVALID_ARGUMENT, and the retry is the only thing that saves the caller.
-        std::vector<const Endpoint*> dialable;
-        dialable.reserve(endpoints.size());
-        for (const Endpoint& endpoint : endpoints) {
-            if (can_dial(endpoint.address, endpoint.port)) {
-                dialable.push_back(&endpoint);
-                continue;
-            }
-            TINYRPC_LOG_INFO("%s resolved to %s, which this transport cannot dial; skipping it",
-                             name.c_str(), endpoint.address.c_str());
-        }
-        if (dialable.empty()) {
-            TINYRPC_LOG_WARN("%s resolved to %zu address(es) and none of them is dialable",
-                             name.c_str(), endpoints.size());
+        if (endpoints.empty()) {
+            TINYRPC_LOG_WARN("%s resolved to no address at all", name.c_str());
             return ErrorCode::NOT_FOUND;
         }
-        for (const Endpoint* endpoint : dialable) {
+        for (const Endpoint& endpoint : endpoints) {
             std::string node_name = name;
-            if (dialable.size() > 1) {
+            if (endpoints.size() > 1) {
                 node_name.append("/");
-                node_name.append(endpoint->address);
+                node_name.append(endpoint.address);
             }
             const Expected<void> added =
-                add_resolved_locked(std::move(node_name), *endpoint, weight, zone);
+                add_resolved_locked(std::move(node_name), endpoint, weight, zone);
             if (!added) {
                 return added;
             }

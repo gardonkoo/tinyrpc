@@ -94,6 +94,10 @@ Contract:
   past return.
 - A negative read/write result means the stream is broken; the connection closes and
   releases the transport. Destructors must release any resource without throwing.
+- Move bytes through `net/socket.hpp`, not through the platform: `recv_socket()`,
+  `send_socket()` and `send_scatter_socket()` already spell both ABIs, and
+  `send_fin_before_close()` is what a destructor asks for a graceful close. A transport that
+  writes its own `#if` around a socket call is what `scripts/check_socket_family.sh` rejects.
 
 Reference implementations: `PlainTransport` and `tls::TlsTransport` (via
 `tls::make_transport_factory`). Existing coverage: `tests/connection_test.cpp`,

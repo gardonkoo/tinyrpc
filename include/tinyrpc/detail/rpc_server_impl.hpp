@@ -37,10 +37,12 @@
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/exemplar.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/acceptor.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/internal/accept_dispatcher.hpp"
+#include "tinyrpc/net/listener.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/resolve.hpp"
@@ -987,17 +989,13 @@ public:
 
         // One listener owned by the server, dispatched round-robin to the
         // reactors.
-        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG);
+        auto listener = listen_tcp(ip, port, SERVER_LISTEN_BACKLOG);
         if (!listener.has_value()) {
             TINYRPC_LOG_ERROR("failed to create the shared listener on %s:%u",
                               std::string(ip).c_str(), port);
             return listener.error();
         }
-        const Expected<std::uint16_t> bound = bound_port(listener->get());
-        if (!bound.has_value()) {
-            return bound.error();
-        }
-        port_ = bound.value();
+        port_ = listener->port();
         set_endpoint_labels(ip, port_);
         std::size_t started_endpoints = 0;
         for (std::size_t index = 0; index < endpoints_.size(); ++index) {
@@ -1032,10 +1030,9 @@ public:
         published_accept_comparisons_.store(0, std::memory_order_relaxed);
         published_accept_divergences_.store(0, std::memory_order_relaxed);
         accept_dispatcher_ = ::tinyrpc::net::internal::AcceptDispatcher(endpoints_.size());
-        acceptor_ = std::make_unique<tinyrpc::detail::AcceptHandler>(
+        acceptor_ = std::make_unique<tinyrpc::Acceptor>(
             *endpoints_[0].reactor, std::move(*listener), [this] { return accept_round_robin(); });
-        const Expected<void> added = endpoints_[0].reactor->add(
-            acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
+        const Expected<void> added = acceptor_->start();
         if (!added.has_value()) {
             acceptor_.reset();
             rollback_start(started_endpoints);
@@ -3637,7 +3634,7 @@ private:
     ErrorCode wire_error_ = ErrorCode::OK;
     std::uint16_t port_ = 0;
     // Shared listener of the reactor pool, registered on the first reactor.
-    std::unique_ptr<tinyrpc::detail::AcceptHandler> acceptor_;
+    std::unique_ptr<tinyrpc::Acceptor> acceptor_;
     ::tinyrpc::net::internal::AcceptDispatcher accept_dispatcher_{1};
     // Resolved in start() from the two accept options; the accept path reads it instead of
     // deciding per connection which rule applies.

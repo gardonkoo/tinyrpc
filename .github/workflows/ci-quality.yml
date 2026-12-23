@@ -55,6 +55,20 @@ jobs:
           echo "checking ${#files[@]} file(s)"
           clang-format-18 --dry-run -Werror "${files[@]}"
 
+  # The family seam is a property no compiler states: a call site that spells AF_INET again
+  # compiles, passes its tests, and quietly becomes a second opinion about what v4 means.
+  # #165 was that opinion removed, so the one thing worth guarding is that it cannot come
+  # back one file at a time. Cheap and lexical, hence this tier rather than a build leg.
+  socket_family:
+    name: socket seam
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fail when a family or a raw socket call escapes the seam
+        run: bash scripts/check_socket_family.sh
+
   headers:
     name: standalone headers (${{ matrix.toolchain }})
     if: inputs.code

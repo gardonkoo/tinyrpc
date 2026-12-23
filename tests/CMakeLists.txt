@@ -21,6 +21,7 @@ add_custom_target(tinyrpc_fuzz_corpus
 add_executable(tinyrpc_tests
     expected_test.cpp
     socket_helper_test.cpp
+    ipv6_round_trip_test.cpp
     resolver_test.cpp
     registry_test.cpp
     rpc_discovery_test.cpp
@@ -166,7 +167,7 @@ if(TARGET tinyrpc_tls)
                                       tls_rpc_wiring_test.cpp
                                       admin_tls_reload_test.cpp
                                      
-                                      http_client_tls_wiring_test.cpp)
+                                      http_client_tls_wiring_test.cpp tls_ipv6_test.cpp)
 endif()
 
 tinyrpc_apply_build_options(tinyrpc_tests)

@@ -609,6 +609,41 @@ numbers themselves are written down once, in
   is now a configure-time requirement of `TINYRPC_BUILD_INTEROP=ON`, alongside compression: the
   fixture links `tinyrpc::tls` to assemble its record layer, and a plaintext build has no provider
   symbol to do it with.
+- IPv6 transport, end to end (#165): the server and both clients speak both families. A listener,
+  a dial, an accepted peer and a peer identity are now one `SocketAddress` -- family and length
+  travel with the bytes -- so `bind`/`listen`/`connect`/`accept` are family-neutral primitives
+  (`listen_tcp`, `Listener`, `Acceptor`, `dial_socket`) instead of four IPv4-shaped call sites. An
+  IPv6 literal parses and dials; an endpoint, a `Host` header and an `:authority` carry it
+  bracketed (`[::1]`); a zone id stays `INVALID_ARGUMENT` rather than silently dialling the wrong
+  link. `IPV6_V6ONLY` is set to `SERVE_ONE_FAMILY` on every v6 listener, so a socket serves one
+  family and dual stack is two listeners -- there is no `listen_dual()`, because opening a second
+  listener is a deployment decision. A v4-mapped peer over a v6 socket is reported and aggregated
+  as the v4 address it carries.
+- A name that answers with both families registers both answers (#165): `can_dial()` became "this
+  literal parses" rather than "this is v4", and the node-name suffix `host/address` keeps the two
+  nodes apart. The socket budget is the process-wide `ConnectionBudget` applied per node, not
+  halved -- a dual-stack name really does hold two nodes' worth. A name whose AAAA answer reaches a
+  v4-only listener leaves one node that fails once and stays out (`SOCKET_IO_ERROR` is not
+  retryable); Happy Eyeballs is out of scope and the two ways out are to publish the families as
+  two entries or to listen on both.
+- `peer_key()` derives its block from the address bytes (#165): v4 to `/24`, native v6 to `/64`,
+  v4-mapped to the v4 peer it is. A compressed literal (`::1`) or another spelling of the same
+  address now hashes to the same bucket, which closes a hole where a peer could shift spelling to
+  escape its bucket. The new keys cover a superset of the old ones, so a limiter only got stricter.
+- TLS identity for an IP literal is executed, not just documented (#165): OpenSSL compares the
+  literal against `iPAddress` SANs byte for byte, so `::1` and `0:0:0:0:0:0:0:1` both match an
+  `IP:::1` entry while `::2` does not, and a certificate naming only `localhost` cannot vouch for
+  an address. mbedTLS 3.5 compares dNSName/CN only and refuses every IP literal -- fail-closed, with
+  `verify_hostname = false` as the documented escape -- so reaching a v6 endpoint by address needs
+  the OpenSSL provider today; teaching mbedTLS to compare `iPAddress` means a new
+  `TINYRPC_TLS_ABI_VERSION` and is not part of this change.
+- Two gates keep the property from eroding (#165): `scripts/check_socket_family.sh` fails a build
+  when `AF_INET`/`AF_INET6`/`sockaddr_in`/`in6_addr` appears outside `net/socket.hpp`,
+  `net/internal/` and `tests/`, or when a raw `recv`/`send`/`accept`/`sendmsg`/`WSASend` call does
+  -- a transport that spells the io itself is the same bug from the other side -- and
+  `scripts/v6_gate.sh` runs the v6 cases and fails on a single
+  `SKIPPED` line, so the one leg that claims to prove v6 cannot pass by skipping. The quality tier
+  runs the first and the gcc/release Linux leg runs the second, on the tree it just built.
 
 ### Removed
 - The environment variables that used to carry the TLS configuration (`TINYRPC_TLS*`) and

@@ -49,6 +49,50 @@ non-standard numbers, and reports accessor type errors as
 `CONFIG_TYPE_MISMATCH`. Numbers that do not fit `int64` are kept as doubles so
 `as_int()` reports `CONFIG_VALUE_OUT_OF_RANGE` instead of failing the document.
 
+## Address families
+
+Every place that takes a host takes both families, and a literal is spelled the same way
+on the server and the client side: `::1` is the address, `[::1]` is the same address when
+it has to sit next to a port (`[::1]:9000` in an endpoint, `[::1]` in a `Host` header or a
+`:authority`). The parse, the port, the family, and the sockaddr the syscall wants are all
+derived in `net/socket.hpp`; nothing above it asks which family it is holding.
+
+**A listener serves one family.** `IPV6_V6ONLY` is set to `SERVE_ONE_FAMILY` (1) on every
+v6 listener rather than inherited from the host's sysctl, so the family a server reports,
+the peer text it logs and the port it prints all describe one socket. Dual stack is
+therefore two listeners:
+
+```cpp
+server.start("0.0.0.0", 9000);   // v4 callers
+server.start("::", 9000);        // v6 callers
+```
+
+There is no `listen_dual()` convenience, on purpose: whether a process wants a second
+listener on a second family is a deployment decision, and a helper that always opened one
+would also open one where the host has no v6 route. A v4-mapped peer that arrives on the
+v6 listener (`::ffff:a.b.c.d`) is still reported and aggregated as the v4 address it is.
+
+**What is refused.** A zone id (`fe80::1%eth0`) is `INVALID_ARGUMENT`: a scope is a
+property of a link, and accepting the text without applying `sin6_scope_id` would dial the
+wrong interface. A malformed literal is refused the same way, which is what `can_dial()`
+asks.
+
+**What it costs.** A client whose name answers with both families registers one node per
+answer, so that name holds two sockets where a single-stack one holds one. The socket
+budget is the process-wide `ConnectionBudget`, applied per node, not halved: see
+[discovery_and_reflection.md](discovery_and_reflection.md) §10.
+
+**Where the io lives.** A transport, or anything else that carries bytes, asks
+`tinyrpc/net/socket.hpp` instead of naming a platform call: `recv_socket()`, `send_socket()`,
+`send_scatter_socket()`, `accept_socket()` and `send_fin_before_close()` are the five verbs, and
+each one spells its own ABI. `scripts/check_socket_family.sh` fails the build when `recv`, `send`,
+`accept`, `sendmsg` or `WSASend` appears outside that header, the backends under `net/internal/`
+and the tests, because a second copy of one of them is a second place where "how does this ABI
+move a byte" has to be right on its own.
+
+The exhaustive list of knobs stays in [config_spec.md](config_spec.md); nothing here adds
+a key, because "which family" is an address rather than a setting.
+
 ## Load balancing
 
 ```cpp

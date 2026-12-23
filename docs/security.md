@@ -281,7 +281,16 @@ tree and what it does not cover — so neither half is mistaken for the other:
    name accepts any certificate a trusted CA ever signed; `verify_hostname = false`
    is the documented way to keep the chain check and drop the name check (an IP
    literal, or a certificate whose SAN cannot express the address), and the startup
-   log marks such a process `chain-only`. What is still missing: a connection with
+   log marks such a process `chain-only`. The two providers do not agree on the address
+   half yet: OpenSSL compares an IP literal against the iPAddress entries byte for byte
+   (`::1` and `0:0:0:0:0:0:0:1` are one address, and `::2` is a different one), while
+   mbedTLS 3.5 compares dNSName and CN only and therefore refuses every IP literal. That
+   refusal is fail-closed rather than a hole -- the chain is still checked and a name that
+   cannot be compared cannot pass -- but a deployment that reaches v6 endpoints by
+   address needs the OpenSSL provider, or `verify_hostname = false` with the chain kept.
+   Teaching mbedTLS to compare iPAddress entries changes what `tls::Capabilities` has to
+   report, which is a new `TINYRPC_TLS_ABI_VERSION`, so it is a separate change rather
+   than a quiet one. What is still missing: a connection with
    no TLS context speaks plaintext; nothing ties the certificate subject to the
    credential a call carries, so an authenticated transport and an authenticated
    call are two independent facts. Rotating the material no longer needs a restart:
@@ -340,8 +349,9 @@ tree and what it does not cover — so neither half is mistaken for the other:
    callers may call which service.
 3. **Per-peer and per-identity quotas ship, and only one of them is installed for you.**
    `governance::PeerRateLimiter` keys a bucket by network block — IPv4 reduced to its
-   /24 and IPv6 to its /64, so a client that opens a hundred sockets is still one
-   peer — with a 200/s refill, a burst of 400, an LRU bound of 4096 keys and 64 in
+   /24 and IPv6 to its /64, both derived from the address bytes rather than from the text
+   a peer writes, so two spellings of one address are one bucket and a v4-mapped peer over
+   a v6 socket (`::ffff:a.b.c.d`) counts as the v4 peer it is — with a 200/s refill, a burst of 400, an LRU bound of 4096 keys and 64 in
    flight calls per connection. `governance::IdentityRateLimiter` keys a bucket by the
    identity the auth link resolved (100/s, burst 200, 4096 keys), and charges a call
    with no identity to its peer key instead, so a deployment without auth does not gain

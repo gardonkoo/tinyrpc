@@ -17,10 +17,12 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/acceptor.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
+#include "tinyrpc/net/listener.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -29,46 +31,7 @@
 
 namespace tinyrpc {
 
-namespace detail {
-
-// Accepts pending peers; the callback returns false to stop listening.
-class AcceptHandler : public EventHandler {
-public:
-    AcceptHandler(IoDriver& driver, FdGuard listener, std::function<bool()> on_accept)
-        : driver_holder_(driver),
-          driver_(driver_holder_.get()),
-          listener_(std::move(listener)),
-          on_accept_(std::move(on_accept)) {}
-
-    AcceptHandler(Reactor& reactor, FdGuard listener, std::function<bool()> on_accept)
-        : driver_holder_(reactor),
-          driver_(driver_holder_.get()),
-          listener_(std::move(listener)),
-          on_accept_(std::move(on_accept)) {}
-
-    ~AcceptHandler() override { (void)driver_.remove(listener_.get()); }
-
-    bool handle_read() override { return on_accept_ ? on_accept_() : false; }
-
-    bool handle_write() override { return true; }
-
-    void handle_error() override {
-        TINYRPC_LOG_ERROR("listener reported a reactor error");
-        (void)driver_.remove(listener_.get());
-    }
-
-    NativeSocket fd() const override { return listener_.get(); }
-
-    IoDriver& io_driver() noexcept { return driver_; }
-
-private:
-    ::tinyrpc::net::internal::IoDriverHolder driver_holder_;
-    IoDriver& driver_;
-    FdGuard listener_;
-    std::function<bool()> on_accept_;
-};
-
-}  // namespace detail
+namespace detail {}  // namespace detail
 
 // Owns every accepted server side connection of one endpoint.
 //
@@ -123,27 +86,23 @@ public:
         if (acceptor_) {
             return make_ok();
         }
-        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG);
+        auto listener = listen_tcp(ip, port, SERVER_LISTEN_BACKLOG);
         if (!listener.has_value()) {
             TINYRPC_LOG_ERROR("failed to create listener on %s:%u", std::string(ip).c_str(), port);
             return listener.error();
         }
-        const auto bound = bound_port(listener->get());
-        if (!bound.has_value()) {
-            return bound.error();
-        }
+        const std::uint16_t bound = listener->port();
 
-        auto acceptor = std::make_unique<detail::AcceptHandler>(
-            driver_, std::move(*listener), [this] { return accept_pending(); });
-        const auto accepted =
-            driver_.add(acceptor->fd(), acceptor.get(), EventMask::READABLE | EventMask::EDGE);
+        auto acceptor = std::make_unique<Acceptor>(driver_, std::move(*listener),
+                                                   [this] { return accept_pending(); });
+        const Expected<void> accepted = acceptor->start();
         if (!accepted.has_value()) {
             TINYRPC_LOG_ERROR("failed to register listener with the reactor: %s",
                               std::string(tinyrpc::to_string(accepted.error())).c_str());
             return accepted.error();
         }
         acceptor_ = std::move(acceptor);
-        port_ = bound.value();
+        port_ = bound;
 
         if (const Expected<void> clock = start_clock(); !clock.has_value()) {
             acceptor_.reset();
@@ -460,7 +419,7 @@ private:
     Connection::FrameHandler handler_;
     std::function<void(std::uint64_t)> close_hook_;
     Options options_;
-    std::unique_ptr<detail::AcceptHandler> acceptor_;
+    std::unique_ptr<Acceptor> acceptor_;
     std::unique_ptr<::tinyrpc::net::internal::PeriodicTimer> clock_;
     TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};
     std::unordered_map<std::uint64_t, std::unique_ptr<Connection>> connections_;

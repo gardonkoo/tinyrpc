@@ -107,43 +107,26 @@ public:
     // acknowledged. A connection that gets this far can be called on.
     Expected<void> connect(std::string_view ip, std::uint16_t port) {
         close();
-        const auto address = make_ipv4_address(ip, port);
+        const auto address = make_socket_address(ip, port);
         if (!address.has_value()) {
             return ErrorCode::ADDRESS_INVALID;
         }
-        auto socket = create_tcp_socket();
+        auto socket = create_tcp_socket(address->family());
         if (!socket.has_value()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
         FdGuard guard = std::move(*socket);
         const NativeSocket fd = guard.get();
-        if (::connect(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) != 0) {
-            if (!socket_error_would_block(::tinyrpc::net::internal::last_socket_error())) {
-                return ErrorCode::HTTP_CONNECTION_REFUSED;
-            }
-            const Clock::time_point deadline =
-                Clock::now() + std::chrono::milliseconds(options_.connect_timeout_ms);
-            if (!wait_ready(fd, false, true, deadline)) {
-                return ErrorCode::CONNECTION_TIMEOUT;
-            }
-            int error = 0;
-#if defined(TINYRPC_IO_WINSOCK)
-            int length = static_cast<int>(sizeof(error));
-            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) !=
-                    0 ||
-                error != 0) {
-                return ErrorCode::HTTP_CONNECTION_REFUSED;
-            }
-#else
-            socklen_t length = sizeof(error);
-            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error != 0) {
-                return ErrorCode::HTTP_CONNECTION_REFUSED;
-            }
-#endif
+        const DialResult dial = dial_socket(fd, *address, options_.connect_timeout_ms);
+        if (dial.status == DialResult::Status::TIMED_OUT) {
+            return ErrorCode::CONNECTION_TIMEOUT;
         }
-        int nodelay = 1;
-        (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay),
-                           sizeof(nodelay));
+        if (dial.status == DialResult::Status::FAILED) {
+            // This client answers a dial it could not complete the same way, refused or not: a
+            // caller holding an h2 connection has nothing to do with the difference.
+            return ErrorCode::HTTP_CONNECTION_REFUSED;
+        }
+        (void)set_socket_option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
 
         // Where the record layer comes from: the [tls] section this client carries, or a context
         // handed over directly. Resolved before the preface is written, so a wiring mistake is an
@@ -161,7 +144,7 @@ public:
             transport_.reset();
             return ErrorCode::SOCKET_IO_ERROR;
         }
-        authority_ = std::string(ip);
+        authority_ = bracketed_host(ip);
         authority_ += ':';
         authority_ += std::to_string(port);
 
