@@ -108,8 +108,14 @@ public:
     bool peer_finished() const;
 
     // The call ended without its handler finishing it: the peer reset the stream, the deadline
-    // passed, or the connection closed.
+    // passed, or the connection closed. The first reason is the one reported: a stream the peer
+    // reset is then erased, and that erasure must not relabel the reset.
     bool cancelled() const;
+
+    // The steady clock instant this call must be over by, 0 when it has none. A streaming call
+    // obeys its caller's `grpc-timeout` exactly as a unary one does, and a handler that wants to
+    // stop before the endpoint stops it for it reads the same instant here.
+    std::uint64_t deadline_ms() const noexcept;
 
     const std::string& path() const noexcept;
 
@@ -151,6 +157,9 @@ struct GrpcStream::State {
     std::size_t queued_bytes = 0;
     std::string path;
     std::uint32_t stream_id = 0;
+    // Armed before the handler starts, from the caller's `grpc-timeout` or the endpoint's
+    // fallback; the sweep reads it off the stream, and the handler reads it off this.
+    std::uint64_t deadline_ms = 0;
     // The request headers, captured when the call was admitted: a streaming method is a method
     // like any other, and the layer that dispatches it reads the same credentials its unary
     // sibling does. Kept in the connection's own pair form rather than converted, so a header
@@ -204,10 +213,14 @@ struct GrpcStream::State {
 
     // Reactor side: the stream is over for a reason other than its handler. A parked recv() wakes
     // up with this error instead of waiting for a message that will never come.
+    //
+    // The first reason is the one the handler sees. Cancelling a call and then erasing its stream
+    // are two reasons arriving together, and the erasure is the consequence, not a second verdict:
+    // a reset call must report RPC_CANCELLED, not the closed connection the erasure brings with it.
     void abandon(ErrorCode error) {
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (settled) {
+            if (settled || failure != ErrorCode::OK) {
                 return;
             }
             failure = error;
@@ -330,6 +343,11 @@ inline bool GrpcStream::peer_finished() const {
 inline bool GrpcStream::cancelled() const {
     std::lock_guard<std::mutex> lock(state_->mutex);
     return state_->failure != ErrorCode::OK;
+}
+
+inline std::uint64_t GrpcStream::deadline_ms() const noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->deadline_ms;
 }
 
 class Http2Server {
@@ -1687,6 +1705,11 @@ private:
             if (found->second.context != nullptr) {
                 found->second.context->cancel();
             }
+            // A streaming handler is parked in recv(), not watching a context: DEADLINE_EXCEEDED
+            // is what wakes it, and it has to be the reason it reports before the stream is erased.
+            if (found->second.call != nullptr) {
+                found->second.call->abandon(ErrorCode::DEADLINE_EXCEEDED);
+            }
             write_trailers_only(stream_id, GrpcStatus::DeadlineExceeded,
                                 "the call deadline expired");
             if (!outgoing_.empty() && !flush()) {
@@ -2011,7 +2034,9 @@ private:
             server_.errors_.fetch_add(1, std::memory_order_relaxed);
             // The peer gave up on this call. A handler already running for it can see that through
             // its context and stop early, and the answer it would have produced is dropped when it
-            // arrives, because the stream is no longer there to receive it.
+            // arrives, because the stream is no longer there to receive it. A streaming handler is
+            // parked in recv(), so the cancellation is what wakes it -- and it stays the reason it
+            // reports, whatever the erasure below adds.
             const auto cancelled = streams_.find(frame.stream_id);
             if (cancelled != streams_.end() && cancelled->second.context != nullptr) {
                 cancelled->second.context->cancel();
@@ -2407,37 +2432,35 @@ private:
             begin_call(stream_id, handler, std::move(request));
         }
 
-        // Works out how long this call may take and, when the answer is not "as long as it likes",
-        // arms the deadline the sweep answers on and hands the handler a context to watch.
+        // The budget this call itself asks for: its own `grpc-timeout`, which is part of the
+        // protocol and therefore always obeyed, and the endpoint's default, which is off unless
+        // configured. Zero means no deadline, and that stays the cheap path: nothing armed, no
+        // sweep work, nothing for the handler to watch.
         //
-        // Two sources, in that order: the peer's own `grpc-timeout`, which is part of the protocol
-        // and therefore always obeyed, and the endpoint's default, which is off unless configured.
-        // Neither means no deadline, and that stays the cheap path: no context, no armed stream, no
-        // sweep work for this call.
-        //
-        // False means the call was answered here and dispatch must stop: a malformed header, or a
-        // clock that would not start, both of which are better said now than discovered by a peer
-        // that waits forever.
+        // INVALID_ARGUMENT is a malformed header. The caller answers it, because a budget that
+        // cannot be read is better refused now than discovered by a peer that waits forever.
+        Expected<std::uint32_t> call_budget_ms(
+            const std::vector<std::pair<std::string, std::string>>& metadata) const {
+            for (const auto& entry : metadata) {
+                if (entry.first == "grpc-timeout") {
+                    return ::tinyrpc::http2::internal::parse_grpc_timeout(entry.second);
+                }
+            }
+            return server_.options_.default_call_deadline_ms;
+        }
+
+        // Arms the deadline a unary call is answered against, if it has one. False means the call
+        // was answered here and dispatch must stop: a malformed header, or a clock that would not
+        // start, both of which are better said now than discovered by a peer that waits forever.
         bool arm_deadline(std::uint32_t stream_id, GrpcRequest& request, Stream& stream) {
-            std::uint32_t budget_ms = 0;
-            for (const auto& entry : stream.metadata) {
-                if (entry.first != "grpc-timeout") {
-                    continue;
-                }
-                const auto parsed = ::tinyrpc::http2::internal::parse_grpc_timeout(entry.second);
-                if (!parsed.has_value()) {
-                    server_.errors_.fetch_add(1, std::memory_order_relaxed);
-                    write_trailers_only(stream_id, GrpcStatus::InvalidArgument,
-                                        "malformed grpc-timeout");
-                    return false;
-                }
-                budget_ms = parsed.value();
-                break;
+            const auto budget_ms = call_budget_ms(stream.metadata);
+            if (!budget_ms.has_value()) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, GrpcStatus::InvalidArgument,
+                                    "malformed grpc-timeout");
+                return false;
             }
-            if (budget_ms == 0) {
-                budget_ms = server_.options_.default_call_deadline_ms;
-            }
-            if (budget_ms == 0) {
+            if (budget_ms.value() == 0) {
                 return true;
             }
             if (!server_.ensure_clock().has_value()) {
@@ -2446,12 +2469,40 @@ private:
                                     "the endpoint could not arm the call deadline");
                 return false;
             }
-            stream.deadline_ms = steady_now_ms() + budget_ms;
+            stream.deadline_ms = steady_now_ms() + budget_ms.value();
             ++armed_deadlines_;
             // A shared owner, not a pointer into the stream: the answer can outlive the stream it
             // belongs to, and the handler must not be reading freed memory when it does.
             stream.context = std::shared_ptr<CallContext>(new CallContext(stream.deadline_ms));
             request.context = stream.context;
+            return true;
+        }
+
+        // The same budget for a streaming call, which has no unary reply to hand a context to: the
+        // instant reaches the handler through `GrpcStream::deadline_ms()`, and the sweep ends the
+        // call if it runs past. Armed before the handler starts, so no work happens under a
+        // deadline nobody is watching.
+        bool arm_stream_deadline(std::uint32_t stream_id, Stream& stream,
+                                 const std::shared_ptr<GrpcStream::State>& call) {
+            const auto budget_ms = call_budget_ms(stream.metadata);
+            if (!budget_ms.has_value()) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, GrpcStatus::InvalidArgument,
+                                    "malformed grpc-timeout");
+                return false;
+            }
+            if (budget_ms.value() == 0) {
+                return true;
+            }
+            if (!server_.ensure_clock().has_value()) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, GrpcStatus::Internal,
+                                    "the endpoint could not arm the call deadline");
+                return false;
+            }
+            stream.deadline_ms = steady_now_ms() + budget_ms.value();
+            ++armed_deadlines_;
+            call->deadline_ms = stream.deadline_ms;
             return true;
         }
 
@@ -2601,6 +2652,9 @@ private:
             call->path = stream.path;
             call->stream_id = stream_id;
             call->metadata = stream.metadata;
+            if (!arm_stream_deadline(stream_id, stream, call)) {
+                return false;
+            }
             // Two ways back to the socket, both of them a post: the write belongs to the reactor
             // that owns the connection, and a worker must not touch its buffers.
             const std::uint64_t connection_id = id_;
