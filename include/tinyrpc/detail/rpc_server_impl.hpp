@@ -41,6 +41,7 @@
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/internal/accept_dispatcher.hpp"
+#include "tinyrpc/net/listener.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/resolve.hpp"
@@ -987,17 +988,13 @@ public:
 
         // One listener owned by the server, dispatched round-robin to the
         // reactors.
-        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG);
+        auto listener = listen_tcp(ip, port, SERVER_LISTEN_BACKLOG);
         if (!listener.has_value()) {
             TINYRPC_LOG_ERROR("failed to create the shared listener on %s:%u",
                               std::string(ip).c_str(), port);
             return listener.error();
         }
-        const Expected<std::uint16_t> bound = bound_port(listener->get());
-        if (!bound.has_value()) {
-            return bound.error();
-        }
-        port_ = bound.value();
+        port_ = listener->port();
         set_endpoint_labels(ip, port_);
         std::size_t started_endpoints = 0;
         for (std::size_t index = 0; index < endpoints_.size(); ++index) {
@@ -1033,7 +1030,8 @@ public:
         published_accept_divergences_.store(0, std::memory_order_relaxed);
         accept_dispatcher_ = ::tinyrpc::net::internal::AcceptDispatcher(endpoints_.size());
         acceptor_ = std::make_unique<tinyrpc::detail::AcceptHandler>(
-            *endpoints_[0].reactor, std::move(*listener), [this] { return accept_round_robin(); });
+            *endpoints_[0].reactor, std::move(*listener).release(),
+            [this] { return accept_round_robin(); });
         const Expected<void> added = endpoints_[0].reactor->add(
             acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {

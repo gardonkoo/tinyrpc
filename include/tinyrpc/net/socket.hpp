@@ -162,6 +162,18 @@ struct SocketAddress {
     }
 
     int family() const noexcept { return static_cast<int>(storage.ss_family); }
+
+    // The port the bytes carry, in host byte order. A family this seam does not carry
+    // answers 0 instead of reading a union member of the wrong shape.
+    std::uint16_t port() const noexcept {
+        if (storage.ss_family == AF_INET) {
+            return ntohs(reinterpret_cast<const sockaddr_in*>(&storage)->sin_port);
+        }
+        if (storage.ss_family == AF_INET6) {
+            return ntohs(reinterpret_cast<const sockaddr_in6*>(&storage)->sin6_port);
+        }
+        return 0;
+    }
 };
 
 // Strips the brackets a host with a port is written in: "[::1]" is the literal "::1". A
@@ -426,14 +438,25 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
     return guard;
 }
 
-// Reads back the local port of a bound socket, useful when binding port 0.
-inline Expected<std::uint16_t> bound_port(NativeSocket fd) {
-    sockaddr_in address{};
-    SocketLength length = static_cast<SocketLength>(sizeof(address));
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+// Reads back the local address of a bound socket. A port 0 request comes back as the
+// port the kernel chose, and the family travels with the bytes, so nothing above this
+// has to know which family it asked for.
+inline Expected<SocketAddress> bound_address(NativeSocket fd) {
+    SocketAddress address{};
+    address.length = static_cast<SocketLength>(sizeof(address.storage));
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address.storage), &address.length) != 0) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
-    return ntohs(address.sin_port);
+    return address;
+}
+
+// Reads back the local port of a bound socket, useful when binding port 0.
+inline Expected<std::uint16_t> bound_port(NativeSocket fd) {
+    const Expected<SocketAddress> address = bound_address(fd);
+    if (!address.has_value()) {
+        return address.error();
+    }
+    return address->port();
 }
 
 // Platform-neutral classification of the last socket error.

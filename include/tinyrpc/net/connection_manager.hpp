@@ -21,6 +21,7 @@
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
+#include "tinyrpc/net/listener.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -123,18 +124,15 @@ public:
         if (acceptor_) {
             return make_ok();
         }
-        auto listener = create_tcp_listener(ip, port, SERVER_LISTEN_BACKLOG);
+        auto listener = listen_tcp(ip, port, SERVER_LISTEN_BACKLOG);
         if (!listener.has_value()) {
             TINYRPC_LOG_ERROR("failed to create listener on %s:%u", std::string(ip).c_str(), port);
             return listener.error();
         }
-        const auto bound = bound_port(listener->get());
-        if (!bound.has_value()) {
-            return bound.error();
-        }
+        const std::uint16_t bound = listener->port();
 
         auto acceptor = std::make_unique<detail::AcceptHandler>(
-            driver_, std::move(*listener), [this] { return accept_pending(); });
+            driver_, std::move(*listener).release(), [this] { return accept_pending(); });
         const auto accepted =
             driver_.add(acceptor->fd(), acceptor.get(), EventMask::READABLE | EventMask::EDGE);
         if (!accepted.has_value()) {
@@ -143,7 +141,7 @@ public:
             return accepted.error();
         }
         acceptor_ = std::move(acceptor);
-        port_ = bound.value();
+        port_ = bound;
 
         if (const Expected<void> clock = start_clock(); !clock.has_value()) {
             acceptor_.reset();

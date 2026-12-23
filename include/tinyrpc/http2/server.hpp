@@ -41,6 +41,7 @@
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
+#include "tinyrpc/net/listener.hpp"
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/alpn.hpp"
@@ -609,23 +610,20 @@ public:
         if (!prepared) {
             return prepared.error();
         }
-        auto listener = create_tcp_listener(ip, port);
+        auto listener = listen_tcp(ip, port);
         if (!listener.has_value()) {
             return listener.error();
         }
-        const auto bound = bound_port(listener->get());
-        if (!bound.has_value()) {
-            return bound.error();
-        }
-        acceptor_ =
-            std::make_unique<Acceptor>(std::move(*listener), [this] { return accept_pending(); });
+        const std::uint16_t bound = listener->port();
+        acceptor_ = std::make_unique<Acceptor>(std::move(*listener).release(),
+                                               [this] { return accept_pending(); });
         const auto added = driver_holder_.get().add(acceptor_->fd(), acceptor_.get(),
                                                     EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
             acceptor_.reset();
             return added.error();
         }
-        port_ = bound.value();
+        port_ = bound;
         TINYRPC_LOG_INFO("http2 server listening on %s:%u", std::string(ip).c_str(), port_);
         return make_ok();
     }

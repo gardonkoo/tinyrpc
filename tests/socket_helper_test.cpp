@@ -1,6 +1,7 @@
 // Error paths of the socket helpers: every one of them has to report a failure
 // instead of returning a descriptor the caller cannot use.
 #include "test_socket_compat.hpp"
+#include "tinyrpc/net/listener.hpp"
 #include "tinyrpc/net/socket.hpp"
 
 #include <cstdint>
@@ -203,6 +204,23 @@ TEST(SocketHelperTest, RefusesAnAddressThatCarriesNoLength) {
     EXPECT_EQ(tinyrpc::bind_socket(socket->get(), empty).error(), ErrorCode::INVALID_ARGUMENT);
     EXPECT_EQ(tinyrpc::connect_socket(socket->get(), empty, 100).error(),
               ErrorCode::INVALID_ARGUMENT);
+}
+
+// The listener is the pair a server used to hold by hand: the descriptor and the port it
+// hoped for. Reading the port back once, inside, is what lets port 0 be a real answer.
+TEST(SocketHelperTest, AListenerReportsThePortTheKernelChose) {
+    auto listener = tinyrpc::listen_tcp("127.0.0.1", 0, 4);
+    ASSERT_TRUE(listener.has_value()) << tinyrpc::to_string(listener.error());
+    EXPECT_NE(listener->port(), 0U);
+    EXPECT_EQ(listener->family(), AF_INET);
+    EXPECT_EQ(listener->address().family(), AF_INET);
+    EXPECT_EQ(listener->address().port(), listener->port());
+
+    // Handing the descriptor to an accept loop does not lose the address: the server that
+    // just gave the socket away can still report where it is listening.
+    const tinyrpc::FdGuard fd = std::move(*listener).release();
+    EXPECT_TRUE(fd.valid());
+    EXPECT_NE(listener->port(), 0U);
 }
 
 TEST(SocketHelperTest, BindsAndAcceptsThroughTheHelpers) {

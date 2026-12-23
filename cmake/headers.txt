@@ -57,6 +57,7 @@ public tinyrpc/net/connection_manager.hpp
 public tinyrpc/net/default_reactor.hpp
 public tinyrpc/net/io_driver.hpp
 public tinyrpc/net/io_status.hpp
+public tinyrpc/net/listener.hpp
 public tinyrpc/net/reactor.hpp
 public tinyrpc/net/resolver.hpp
 public tinyrpc/net/socket.hpp
