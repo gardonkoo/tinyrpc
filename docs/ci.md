@@ -197,6 +197,19 @@ A dispatched run is not a substitute for the gate. `ci-required` reads the pull-
 a fix still has to reach it; the dispatch exists to shorten the loop between "one backend is
 red" and "I know why", not to replace the verdict.
 
+A failed job inside a run can also be retried without re-running the workflow and without spending
+the legs that already passed:
+
+```bash
+gh run rerun <run-id> --failed        # attempt 2: only the jobs that failed
+gh run view <run-id> --json attempt   # which attempt a log belongs to
+```
+
+Both attempts survive, and that is what makes the form useful for a flaky leg: attempt 1 keeps the
+assertion text that names the case, attempt 2 says whether the same input fails again, and the run
+id plus the attempt is the record of both. A retry that passes does not erase the failure it was
+retrying -- it sits beside it.
+
 ## Requesting the full CI
 
 Add the `ci:full` label to a pull request, push to `main`, use
