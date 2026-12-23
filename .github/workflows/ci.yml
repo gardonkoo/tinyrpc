@@ -96,7 +96,11 @@ jobs:
             --full-label "${FULL_LABEL:-false}" \
             --changed-file "${RUNNER_TEMP}/changed.txt" >>"${GITHUB_OUTPUT}"
 
-  linux:
+  # Named for the family it covers, not for one kernel in it: this call runs Ubuntu, CentOS, the
+  # distro matrix, macOS, FreeBSD and Solaris, and every check those jobs report is prefixed with
+  # this id. Calling it `linux` made the macOS leg arrive as `linux / macos / clang` -- a check name
+  # naming one platform while sitting under another, which is the shape this issue exists to remove.
+  unix:
     needs: [changes]
     if: needs.changes.result == 'success' && needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/ci-linux.yml
@@ -110,6 +114,16 @@ jobs:
     uses: ./.github/workflows/ci-windows.yml
     with:
       tier: ${{ needs.changes.outputs.tier }}
+      code: ${{ needs.changes.outputs.code == 'true' }}
+
+  # Its own workflow so a single red backend can be re-run on its own, without the MSVC and
+  # MinGW legs beside it: `gh workflow run ci-cygwin.yml -f backend=iocp`. The pull-request path
+  # still runs all three through this call.
+  cygwin:
+    needs: [changes]
+    if: needs.changes.result == 'success'
+    uses: ./.github/workflows/ci-cygwin.yml
+    with:
       code: ${{ needs.changes.outputs.code == 'true' }}
 
   quality:
@@ -145,34 +159,107 @@ jobs:
   ci-required:
     name: ci-required
     if: always()
-    needs: [changes, linux, windows, quality, packaging, benchmark, soak]
+    needs: [changes, unix, windows, cygwin, quality, packaging, benchmark, soak]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Verify every required gate
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -uo pipefail
           failed=0
+          unverified=()
+
+          # `cancelled` is two different events wearing one word: the leg ran and was torn down,
+          # which is a verdict on this change, or the leg never got a runner at all, which is a
+          # fact about the hosted pool and says nothing about the code. `needs.<id>.result` cannot
+          # tell them apart, so ask GitHub which cancelled jobs ever started -- one that was never
+          # assigned carries no `started_at` and no steps.
+          cancelled_jobs() {
+            local attempt out
+            for attempt in 1 2 3; do
+              if out=$(gh api \
+                  "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
+                  --jq '.jobs[] | select(.conclusion == "cancelled")
+                        | "\(.name)\t\(.started_at // "none")\t\(.steps | length)"'); then
+                printf '%s' "${out}"
+                return 0
+              fi
+              echo "::warning::job list unavailable (attempt ${attempt}); retrying" >&2
+              sleep $(( attempt * 5 ))
+            done
+            return 1
+          }
+
+          # True only when every cancelled job under this gate never started. A single job that did
+          # start makes this a real cancellation, and that must stay red.
+          capacity_only() {
+            awk -F'\t' -v gate="$1" '
+              index($1, gate " / ") == 1 || $1 == gate {
+                if ($2 == "none" || $3 + 0 == 0) never = 1; else started = 1
+              }
+              END { exit (never && !started) ? 0 : 1 }
+            ' <<< "$2"
+          }
+
+          results="${{ needs.changes.result }} ${{ needs.unix.result }} ${{ needs.windows.result }} ${{ needs.cygwin.result }} ${{ needs.quality.result }} ${{ needs.packaging.result }} ${{ needs.benchmark.result }} ${{ needs.soak.result }}"
+          job_rows=""
+          case " ${results} " in
+            *" cancelled "*) job_rows=$(cancelled_jobs) || job_rows="" ;;
+          esac
+
           check() {
-            name="$1"
-            result="$2"
+            local name="$1" result="$2" job="${3:-$1}"
             echo "${name}: ${result}"
             case "${result}" in
               success|skipped) ;;
+              cancelled)
+                if [ -n "${job_rows}" ] && capacity_only "${job}" "${job_rows}"; then
+                  echo "::warning::${name} was cancelled before a runner started; this run reached no verdict on it"
+                  unverified+=("${name}")
+                else
+                  echo "::error::${name} was cancelled after it started"
+                  failed=1
+                fi
+                ;;
               *)
                 echo "::error::${name} gate ended as ${result}"
                 failed=1
                 ;;
             esac
           }
-          check changes "${{ needs.changes.result }}"
-          check linux "${{ needs.linux.result }}"
+          # The third argument is the name GitHub reports for the job, which is the job's `name:`
+          # and not its id. A called workflow prefixes it with the caller (`unix / macos / clang`),
+          # so the id is enough there; `changes` overrides its `name:` and has to say so.
+          check changes "${{ needs.changes.result }}" "changed paths"
+          check unix "${{ needs.unix.result }}"
           check windows "${{ needs.windows.result }}"
+          check cygwin "${{ needs.cygwin.result }}"
           check quality "${{ needs.quality.result }}"
           check packaging "${{ needs.packaging.result }}"
           check benchmark "${{ needs.benchmark.result }}"
           check soak "${{ needs.soak.result }}"
+
+          # A runner the pool could not place is not a code failure, so it must not turn this check
+          # red -- but it must not pass silently either: the run owes a verdict, and the summary has
+          # to name the platform it still owes one for.
+          if [ "${#unverified[@]}" -gt 0 ]; then
+            {
+              echo "### Gates this run did not verify"
+              echo
+              echo "Cancelled before a runner was assigned, so they say nothing about this change:"
+              echo
+              for gate in "${unverified[@]}"; do
+                echo "- \`${gate}\` -- no runner available"
+              done
+              echo
+              echo "Re-run the workflow once capacity is back; the verdict is still owed."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
           exit "${failed}"
 
       - name: Publish CI timing summary

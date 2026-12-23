@@ -1,0 +1,113 @@
+# The three Cygwin backends, in a workflow of their own.
+#
+# They are here, and not in `ci-windows.yml`, because of what a red one costs. Each backend is
+# a self-contained 30-to-60-minute leg on `windows-2022` and shares nothing with MSVC or MinGW,
+# so when one of them fails the answer is "run that backend again", not "run forty minutes of
+# Windows again". A job inside a reusable workflow has no entry point of its own -- GitHub can
+# re-run failed jobs, but only within the run that owns them -- so while these legs lived in
+# `ci-windows.yml`, one flaky backend meant re-running MSVC and MinGW beside it, or nothing.
+#
+# `workflow_dispatch` is that missing verb: pick a backend, get one leg and the toolchain
+# snapshot it restores from. `workflow_call` keeps the normal path intact, so a pull request
+# still runs all three through `ci.yml` and the coverage is unchanged.
+
+name: CI Cygwin
+
+on:
+  workflow_call:
+    inputs:
+      code:
+        description: Whether the backend legs should run
+        required: true
+        type: boolean
+      backend:
+        description: Which backend legs to run (all, poll, winpoll, iocp)
+        required: false
+        type: string
+        default: all
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: Which backend legs to run
+        required: true
+        type: choice
+        options:
+          - all
+          - poll
+          - winpoll
+          - iocp
+        default: all
+      code:
+        description: Whether the backend legs should run
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Cygwin gets one toolchain and three backends. This job only fills the cached
+  # install root; the backend jobs below run in parallel and restore it, so the
+  # package download happens once per toolchain version instead of once per job.
+  windows-cygwin-env:
+    name: windows / cygwin (toolchain snapshot)
+    if: inputs.code
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cygwin-env
+        with:
+          mode: install
+
+  windows-cygwin:
+    name: windows / cygwin (poll reactor)
+    if: inputs.code && (inputs.backend == 'all' || inputs.backend == 'poll')
+    needs: windows-cygwin-env
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cygwin-env
+        with:
+          mode: restore
+      - uses: ./.github/actions/cygwin-build
+        with:
+          backend: poll
+          build-dir: build/cygwin
+          ccache-key: poll
+
+  windows-cygwin-winpoll:
+    name: windows / cygwin (winpoll reactor)
+    if: inputs.code && (inputs.backend == 'all' || inputs.backend == 'winpoll')
+    needs: windows-cygwin-env
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cygwin-env
+        with:
+          mode: restore
+      - uses: ./.github/actions/cygwin-build
+        with:
+          backend: winpoll
+          build-dir: build/cygwin-winpoll
+          ccache-key: winpoll
+
+  windows-cygwin-iocp:
+    name: windows / cygwin (iocp backend)
+    if: inputs.code && (inputs.backend == 'all' || inputs.backend == 'iocp')
+    needs: windows-cygwin-env
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/cygwin-env
+        with:
+          mode: restore
+      - uses: ./.github/actions/cygwin-build
+        with:
+          backend: iocp
+          build-dir: build/cygwin-iocp
+          ccache-key: iocp

@@ -33,16 +33,23 @@ them unconditionally. CI and build-system changes force the full tier.
 ## Workflows
 
 - `.github/workflows/ci-linux.yml` — Linux test matrices, macOS, FreeBSD, Solaris,
-  Ubuntu 22.04 and CentOS Stream 9 containers, header-only build.
-- `.github/workflows/ci-windows.yml` — MSVC, MinGW UCRT64, and the three Cygwin
-  backends (`poll`, `winpoll`, `iocp`). `windows-cygwin-env` installs Cygwin once into a
-  fixed root (`C:\cygwin64`) and publishes it as a cache entry keyed on the package list;
-  the three backend jobs restore that same root in parallel instead of installing again,
-  then run `.github/actions/cygwin-build`, which builds the compiled core
-  (`TINYRPC_HEADER_ONLY=OFF`), restores/saves dependency and ccache entries per backend,
-  and runs `ctest --parallel`. All three Cygwin checks are required on a pull request;
-  `iocp` is no longer full-tier only, because the shared root keeps the parallel wall
-  clock close to a single leg.
+  Ubuntu 22.04 and CentOS Stream 9 containers, header-only build. Its caller job in `ci.yml` is
+  named `unix`, so the checks it reports read `unix / <job>`: the workflow covers six systems and
+  naming the caller `linux` is what made the macOS leg arrive as `linux / macos / clang`.
+- `.github/workflows/ci-windows.yml` — MSVC and MinGW UCRT64.
+- `.github/workflows/ci-cygwin.yml` — the three Cygwin backends (`poll`, `winpoll`, `iocp`).
+  `windows-cygwin-env` installs Cygwin once into a fixed root (`C:\cygwin64`) and publishes it
+  as a cache entry keyed on the package list; the three backend jobs restore that same root in
+  parallel instead of installing again, then run `.github/actions/cygwin-build`, which builds
+  the compiled core (`TINYRPC_HEADER_ONLY=OFF`), restores/saves dependency and ccache entries
+  per backend, and runs `ctest --parallel`. All three Cygwin checks are required on a pull
+  request; `iocp` is no longer full-tier only, because the shared root keeps the parallel wall
+  clock close to a single leg. They live in their own workflow so one red backend can be
+  re-run alone (see [Re-running one slow leg](#re-running-one-slow-leg)). The fetched
+  dependencies -- OpenSSL, zlib, zstd, lz4 -- are cached once for all three legs, because they
+  are built from `CMakeLists.txt` and `cmake/` and the backend switch never reaches them. The
+  compiler cache stays per backend: `-DTINYRPC_IO_BACKEND` is a compile definition on every
+  translation unit, so no two legs can produce the same ccache key.
 - `.github/workflows/ci-quality.yml` — version, format, socket seam, standalone
   headers, IWYU, clang-tidy, coverage (full tier), fuzz smoke/full, focused fault-injection
   cases.
@@ -58,8 +65,8 @@ MSVC and MinGW cache `_deps`; MSVC and Cygwin run `ctest --parallel`.
 The `grpc-interop` job is the one leg whose client is not built from this tree: a fixture server
 with `TINYRPC_BUILD_INTEROP=ON`, a pinned `grpcurl` and the `grpc-go` program under
 `tools/grpc_interop/`. It is what turns "our client accepts what we send" into a claim about a real
-client. The job lives in `ci-linux.yml`, so `ci-required` depends on it; the harness it runs is
-described in [docs/grpc_interop.md](grpc_interop.md).
+client. The job lives in `ci-linux.yml`, so `ci-required` depends on the `unix` caller; the harness
+it runs is described in [docs/grpc_interop.md](grpc_interop.md).
 
 Two gates keep the address-family work of #165 from eroding. `scripts/check_socket_family.sh`
 runs in the quality tier and asks two questions. The first fails when `AF_INET`, `AF_INET6`,
@@ -131,6 +138,19 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
   check set, the drivers or an IDL document re-aims every unit and falls back to the full
   pass, and every push to `main` takes the full pass. A narrowed pass can cost time, never
   coverage.
+- **What the include gate accepts**: `scripts/iwyu_check.sh` fails on the remove class only -- a
+  `- #include` line IWYU lists under "should remove these lines", in the translation unit being
+  compiled. The add class is advice, not a verdict, and it is advice this tree often has to
+  decline: a suggested `<stdint.h>` is never added, because clang-tidy's
+  `modernize-deprecated-headers` rejects that spelling, so taking IWYU's word would fail the
+  same change on the next gate. Two rules follow for anyone reading the report. Do not add a
+  header the unit already reaches in the other spelling -- `<cstdint>` next to a proposed
+  `<stdint.h>`, `<cstdio>` next to `<stdio.h>` -- the duplicate satisfies nothing and the gate
+  sees one include where the source now has two. And do not act on a block attributed to a
+  header rather than to the `.cpp`: the launcher judges the translation unit only, because for a
+  header-only library IWYU's view of a header is the view from one instantiation, which yields
+  removals that do not compile (a type named only in a template signature looks unused).
+
 - **Soak**: `scripts/soak.sh` repeats the suite and fails if RSS grows by more than
   `max(25%, 32 MiB)` or the open descriptor count grows by more than 8. It ends inside
   the budget it was given rather than one pass past it, and it writes the growth table
@@ -144,6 +164,51 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
 - **Timing**: `ci-required` runs `scripts/ci_metrics.py`, writes the per-job wall time
   and runner-minute totals to `$GITHUB_STEP_SUMMARY`, and uploads `ci-metrics.json`.
   These numbers are the before/after record for CI cost and the critical path.
+- **Unavailable runners**: `cancelled` covers two unrelated events, and `ci-required` tells
+  them apart before deciding. A leg that was cancelled after a runner picked it up is a
+  verdict on the change and stays red. A leg that was cancelled without a runner ever being
+  assigned is a fact about the hosted pool, so it does not turn the gate red; the jobs API is
+  asked which cancelled jobs ever started (a job GitHub never placed has no `started_at` and
+  no steps) and the step summary names each gate the run still owes a verdict on. That keeps a
+  scarce label from reading as either a pass or a code failure, and it leaves the gap visible
+  instead of silent -- re-run the workflow once capacity returns.
+
+## Re-running one slow leg
+
+A job inside a reusable workflow has no entry point of its own: GitHub can re-run failed jobs,
+but only inside the run that owns them, so a red Cygwin backend used to mean re-running the
+MSVC and MinGW legs beside it, or nothing at all. The legs that are slow and self-contained
+therefore live in workflows that also accept `workflow_dispatch`:
+
+```bash
+# one Cygwin backend, from the branch under test
+gh workflow run ci-cygwin.yml --ref <branch> -f backend=iocp
+
+# the soak gate at a shorter budget, instead of waiting for the night
+gh workflow run soak.yml --ref <branch> -f minutes=3
+```
+
+`backend` is `all`, `poll`, `winpoll` or `iocp`. `all` is what the pull-request path passes
+through `ci.yml`, so the dispatch form runs a subset of the same legs and not a different
+build. The run that comes back is independent of the pull-request run: it can be re-run,
+cancelled or ignored without touching the gate that has to stay green.
+
+A dispatched run is not a substitute for the gate. `ci-required` reads the pull-request run, so
+a fix still has to reach it; the dispatch exists to shorten the loop between "one backend is
+red" and "I know why", not to replace the verdict.
+
+A failed job inside a run can also be retried without re-running the workflow and without spending
+the legs that already passed:
+
+```bash
+gh run rerun <run-id> --failed        # attempt 2: only the jobs that failed
+gh run view <run-id> --json attempt   # which attempt a log belongs to
+```
+
+Both attempts survive, and that is what makes the form useful for a flaky leg: attempt 1 keeps the
+assertion text that names the case, attempt 2 says whether the same input fails again, and the run
+id plus the attempt is the record of both. A retry that passes does not erase the failure it was
+retrying -- it sits beside it.
 
 ## Requesting the full CI
 
