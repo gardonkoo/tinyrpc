@@ -144,6 +144,14 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
 - **Timing**: `ci-required` runs `scripts/ci_metrics.py`, writes the per-job wall time
   and runner-minute totals to `$GITHUB_STEP_SUMMARY`, and uploads `ci-metrics.json`.
   These numbers are the before/after record for CI cost and the critical path.
+- **Unavailable runners**: `cancelled` covers two unrelated events, and `ci-required` tells
+  them apart before deciding. A leg that was cancelled after a runner picked it up is a
+  verdict on the change and stays red. A leg that was cancelled without a runner ever being
+  assigned is a fact about the hosted pool, so it does not turn the gate red; the jobs API is
+  asked which cancelled jobs ever started (a job GitHub never placed has no `started_at` and
+  no steps) and the step summary names each gate the run still owes a verdict on. That keeps a
+  scarce label from reading as either a pass or a code failure, and it leaves the gap visible
+  instead of silent -- re-run the workflow once capacity returns.
 
 ## Requesting the full CI
 
