@@ -117,6 +117,10 @@ public:
     // stop before the endpoint stops it for it reads the same instant here.
     std::uint64_t deadline_ms() const noexcept;
 
+    // The shape the route declared for this method. A handler cannot make it wrong by reading it,
+    // and the endpoint has already refused the shapes this handle could not honor.
+    GrpcMethodKind kind() const noexcept;
+
     const std::string& path() const noexcept;
 
     std::uint32_t stream_id() const noexcept;
@@ -157,6 +161,16 @@ struct GrpcStream::State {
     std::size_t queued_bytes = 0;
     std::string path;
     std::uint32_t stream_id = 0;
+    // The shape the route declared, and the two limits it becomes: one request message for a
+    // server-streaming method, one answer for a client-streaming one, and zero -- no limit -- for
+    // the directions the shape leaves open.
+    GrpcMethodKind kind = GrpcMethodKind::Bidi;
+    std::size_t request_limit = 0;
+    std::size_t answer_limit = 0;
+    // Counted under the same lock as the queues they gate, so a caller cannot get past a limit by
+    // arriving while the handler is between two reads.
+    std::size_t requests_pushed = 0;
+    std::size_t answers_sent = 0;
     // Armed before the handler starts, from the caller's `grpc-timeout` or the endpoint's
     // fallback; the sweep reads it off the stream, and the handler reads it off this.
     std::uint64_t deadline_ms = 0;
@@ -184,6 +198,14 @@ struct GrpcStream::State {
     bool settled = false;
     ErrorCode failure = ErrorCode::OK;
 
+    // Reactor side: whether the method's shape has room for one more request message. A
+    // server-streaming method takes exactly one, and a second is a caller that did not read the
+    // proto rather than a handler that is slow.
+    bool accepts_another_request() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return request_limit == 0 || requests_pushed < request_limit;
+    }
+
     // Reactor side: one complete message, in arrival order, with what it cost on the wire.
     bool push(Buffer message, std::size_t wire_bytes = 0) {
         {
@@ -195,6 +217,7 @@ struct GrpcStream::State {
                 return false;
             }
             queued_bytes += message.size();
+            requests_pushed += 1;
             incoming.push_back(Queued{std::move(message), wire_bytes});
         }
         ready.notify_one();
@@ -295,16 +318,23 @@ inline Expected<void> GrpcStream::send(BufferView payload) {
         if (state_->settled) {
             return ErrorCode::INVALID_ARGUMENT;
         }
+        // The shape says how many answers the method has: a client-streaming method answers
+        // once, and a second write is a handler that disagrees with its own declaration.
+        if (state_->answer_limit != 0 && state_->answers_sent >= state_->answer_limit) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
         // A message the peer's window cannot take yet is held until it opens, so a handler that
         // writes faster than the peer reads is refused here rather than allowed to grow.
         if (state_->reserved_bytes + framed.size() > GRPC_STREAM_PENDING_BYTES) {
             return ErrorCode::RESOURCE_EXHAUSTED;
         }
+        state_->answers_sent += 1;
         state_->reserved_bytes += framed.size();
         emit = state_->emit;
     }
     if (emit == nullptr || !emit(framed)) {
         std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->answers_sent -= 1;
         state_->reserved_bytes -= framed.size();
         return ErrorCode::CONNECTION_CLOSED;
     }
@@ -350,6 +380,11 @@ inline std::uint64_t GrpcStream::deadline_ms() const noexcept {
     return state_->deadline_ms;
 }
 
+inline GrpcMethodKind GrpcStream::kind() const noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->kind;
+}
+
 class Http2Server {
 public:
     using Handler = std::function<GrpcReply(const GrpcRequest&)>;
@@ -362,6 +397,12 @@ public:
     // returning without a verdict ends the stream with OK, exactly as `RpcServer`'s stream
     // handler does.
     using StreamHandler = std::function<void(GrpcStream)>;
+
+    // A streaming route: what answers it, and the shape of the method behind it.
+    struct StreamRoute {
+        StreamHandler handler;
+        GrpcMethodKind kind = GrpcMethodKind::Bidi;
+    };
 
     // The one payload encoding this endpoint speaks, and the name it answers to on the wire.
     //
@@ -494,14 +535,22 @@ public:
         prefix_routes_.emplace_back(std::move(prefix), std::move(handler));
     }
 
-    // A route that speaks streams. Exact paths only for now: a streaming method is one name, and
-    // a prefix that answered every method of a service would have to know each one's shape.
+    // A route that speaks streams, and the shape of the method behind it. Exact paths only: a
+    // streaming method is one name with one shape, and a prefix that answered every method of a
+    // service would have to know a shape per method.
+    //
+    // The shape is declared here because the wire does not carry it -- a caller's frames look the
+    // same whatever the method is -- and the endpoint holds each caller to what was declared: a
+    // server-streaming method is refused a second request message, a client-streaming one a second
+    // answer, a `Unary` path a stream at all. `Bidi`, the default, is the shape that constrains
+    // nothing, which is what a route with no declaration has always been served as.
     //
     // Neither this nor `route` is "the unary one": a path registered here is answered by the
     // stream handler even if a unary handler exists for it, and a path with no streaming route
     // takes the unary path unchanged.
-    void route_stream(std::string path, StreamHandler handler) {
-        stream_routes_.insert_or_assign(std::move(path), std::move(handler));
+    void route_stream(std::string path, StreamHandler handler,
+                      GrpcMethodKind kind = GrpcMethodKind::Bidi) {
+        stream_routes_.insert_or_assign(std::move(path), StreamRoute{std::move(handler), kind});
     }
 
     // The services the route table implies: a gRPC path is `/package.Service/Method`, so what
@@ -897,7 +946,7 @@ private:
         }
         return best;
     }
-    const StreamHandler* resolve_stream(std::string_view path) const {
+    const StreamRoute* resolve_stream(std::string_view path) const {
         const auto exact = stream_routes_.find(std::string(path));
         return exact == stream_routes_.end() ? nullptr : &exact->second;
     }
@@ -2193,8 +2242,8 @@ private:
             // exactly as a native stream starts from its START frame. Whatever the unary path
             // decided above -- method, content type, concurrency, GOAWAY -- has been decided for
             // this call too, and a route registered here is never dispatched as unary.
-            if (const StreamHandler* stream_handler = server_.resolve_stream(stream.path)) {
-                if (!start_stream_call(stream_id, stream, *stream_handler)) {
+            if (const StreamRoute* stream_route = server_.resolve_stream(stream.path)) {
+                if (!start_stream_call(stream_id, stream, *stream_route)) {
                     return true;
                 }
                 if (stream.remote_closed && stream.call != nullptr) {
@@ -2640,7 +2689,7 @@ private:
         // answered here instead, which happens when there is nowhere to run a handler that may
         // block: recv() waits, and the reactor has one job.
         bool start_stream_call(std::uint32_t stream_id, Stream& stream,
-                               const StreamHandler& handler) {
+                               const StreamRoute& route) {
             const auto pool = server_.options_.handler_pool;
             if (pool == nullptr) {
                 server_.errors_.fetch_add(1, std::memory_order_relaxed);
@@ -2648,10 +2697,27 @@ private:
                                     "streaming routes need a handler pool");
                 return false;
             }
+            // A unary method declared on the streaming table: the caller opened a stream on a
+            // path whose shape is one message in and one message out, and it learns that now
+            // instead of from a conversation that cannot end well.
+            if (route.kind == GrpcMethodKind::Unary) {
+                server_.errors_.fetch_add(1, std::memory_order_relaxed);
+                write_trailers_only(stream_id, GrpcStatus::Unimplemented,
+                                    "a unary method has no stream shape");
+                return false;
+            }
             auto call = std::make_shared<GrpcStream::State>();
             call->path = stream.path;
             call->stream_id = stream_id;
             call->metadata = stream.metadata;
+            call->kind = route.kind;
+            // The shape, as the two limits the directions are held to. The steering is here, on
+            // the transport, because it is the only layer that sees the frames a handler cannot.
+            if (route.kind == GrpcMethodKind::ServerStreaming) {
+                call->request_limit = 1;
+            } else if (route.kind == GrpcMethodKind::ClientStreaming) {
+                call->answer_limit = 1;
+            }
             if (!arm_stream_deadline(stream_id, stream, call)) {
                 return false;
             }
@@ -2706,7 +2772,7 @@ private:
                     });
             };
             stream.call = call;
-            const auto submitted = pool->submit([handler, call] {
+            const auto submitted = pool->submit([handler = route.handler, call] {
                 try {
                     handler(GrpcStream(call));
                 } catch (const std::exception& error) {
@@ -2769,6 +2835,10 @@ private:
                 Buffer message{BufferView(stream.body).subview(GRPC_PREFIX_SIZE,
                                                                prefix.value().length)};
                 stream.body.erase(0, framed);
+                if (!stream.call->accepts_another_request()) {
+                    return refuse_stream(stream_id, stream, ErrorCode::INVALID_ARGUMENT,
+                                         "this method takes one request message");
+                }
                 if (!stream.call->push(std::move(message), framed)) {
                     return refuse_stream(stream_id, stream, ErrorCode::RESOURCE_EXHAUSTED,
                                          "the handler is not reading its stream");
@@ -3222,7 +3292,7 @@ private:
     std::unordered_map<std::string, Handler> routes_;
     // Streaming routes, kept apart from the unary table: a path in here is answered by its stream
     // handler, and `resolve` is never asked about it.
-    std::unordered_map<std::string, StreamHandler> stream_routes_;
+    std::unordered_map<std::string, StreamRoute> stream_routes_;
     // The subset of `routes_` answered on the first complete message instead of on half-close:
     // a key rather than a second handler table, so the two cannot disagree about which paths
     // exist.

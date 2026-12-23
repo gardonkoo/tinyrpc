@@ -32,10 +32,11 @@ namespace tinyrpc::rpc {
 // handed to the call as PeerMetadata, and whatever the call writes into its ReplyMetadata
 // travels back in the reply's header block.
 //
-// What it deliberately does not do: asynchronous services and streaming methods. Both answer
-// through state a synchronous handler call cannot wait for (see
-// RpcServer::invoke_unary), so a gRPC caller that reaches one is told UNIMPLEMENTED instead
-// of being left on a stream that will never produce a message.
+// What it deliberately does not do: asynchronous services. They answer through state a synchronous
+// handler call cannot wait for (see RpcServer::invoke_unary), so a gRPC caller that reaches one is
+// told UNIMPLEMENTED instead of being left on a call that will never produce an answer. Streaming
+// methods are served -- `serve()` below -- and the shape of each one is declared when the route is
+// registered on the endpoint, because the wire does not carry it.
 class GrpcBridge {
 public:
     explicit GrpcBridge(RpcServer& server) : server_(server) {}
@@ -109,8 +110,9 @@ public:
 
     // One streaming call, as the endpoint sees it. Which paths stream is not a fact the wire
     // carries -- gRPC states the method kind in the proto, not in the request -- so the
-    // application registers the streaming paths on the endpoint and hands them here; what the
-    // stream means is then the service table's business, exactly as it is for a unary path.
+    // application registers the streaming paths on the endpoint, together with the shape each one
+    // declares, and hands them here; what the stream means is then the service table's business,
+    // exactly as it is for a unary path, and the shape has already been held to by the transport.
     //
     // The verdict is admission: when it fails the transport is still this function's, so the
     // failure is written back instead of being left for a handler that will never run.

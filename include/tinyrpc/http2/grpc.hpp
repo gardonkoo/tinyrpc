@@ -156,6 +156,22 @@ inline GrpcStatus grpc_status_from_error(ErrorCode error) noexcept {
     }
 }
 
+// The four shapes a gRPC method can have. The wire does not carry this: a caller's frames look the
+// same whether it sends one message or a hundred, so the shape lives in the proto and the endpoint
+// has to be told it. Declared here, once per streaming route, it becomes something the transport
+// can hold a caller to instead of a fact only the handler knows.
+enum class GrpcMethodKind {
+    // One request, one answer, and no stream at all. A path declared this way is not a streaming
+    // route, and a caller that opens a stream on it is told so rather than served half a method.
+    Unary = 0,
+    // One request, any number of answers.
+    ServerStreaming = 1,
+    // Any number of requests, exactly one answer.
+    ClientStreaming = 2,
+    // Neither direction is bounded. The default, because it is the shape that constrains nothing.
+    Bidi = 3,
+};
+
 inline constexpr std::size_t GRPC_PREFIX_SIZE = 5;
 
 // The five byte prefix: one compressed flag, then the message length in four bytes.

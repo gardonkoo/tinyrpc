@@ -118,6 +118,7 @@ add_executable(tinyrpc_tests
     http2_grpc_client_stream_test.cpp
     http2_grpc_bidi_stream_test.cpp
     http2_grpc_cancel_test.cpp
+    http2_grpc_method_kind_test.cpp
     rpc_invoke_stream_test.cpp
     grpc_bridge_stream_test.cpp
     grpc_metadata_test.cpp

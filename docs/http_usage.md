@@ -691,10 +691,10 @@ deliberately does not do, each of which would be its own piece of work:
   different framing in front of the same handlers.
 
 Health checking and reflection are not on that list: `grpc.health.v1.Health/Check` is a unary
-call, so it is served, and `grpc.reflection.v1(alpha).ServerReflection` is answered one message at
-a time, which is the exchange grpcurl and grpc-go actually send (see
-[Well-known services](#well-known-services) and [Reflection](#reflection)). What is not served is
-streaming: `Health/Watch` answers `UNIMPLEMENTED` with a reason rather than going unanswered.
+call, so it is served, `Health/Watch` is a server stream that carries the status a probe asks for
+and then one answer per change, and `grpc.reflection.v1(alpha).ServerReflection` is answered one
+message at a time, which is the exchange grpcurl and grpc-go actually send (see
+[Well-known services](#well-known-services) and [Reflection](#reflection)).
 
 ### Compressed messages
 
@@ -914,8 +914,12 @@ bytes of encoder against a protobuf runtime this tree does not carry. A request 
 message does not have is `INVALID_ARGUMENT` rather than a `SERVING` answer to something the
 endpoint did not understand.
 
-`Health/Watch` is server streaming, so it answers `UNIMPLEMENTED` until the handler signature is a
-stream (#121), with a sentence naming the gap rather than a bare status.
+`Health/Watch` is server streaming: one request names the service, the answer for it follows, and
+another follows on every change until the caller goes away -- a drain reaches a load balancer on
+the connection it is already using, without a poll or a reconnect. A status re-asserted unchanged
+sends nothing, and a name nobody registered is `NOT_FOUND`, the same answer `Check` gives it. Like
+every streaming route it needs the endpoint's handler pool; without one the endpoint answers
+`INTERNAL` and says why.
 
 ### Reflection
 
