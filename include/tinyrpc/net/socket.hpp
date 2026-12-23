@@ -91,18 +91,32 @@ inline Expected<void> prepare_socket(NativeSocket fd) {
 #endif
 }
 
-// Creates an unconnected IPv4 TCP socket with the project's default flags.
-inline Expected<FdGuard> create_tcp_socket() {
+// The length argument the socket calls take: an int under Winsock, socklen_t under
+// POSIX. Spelling it once keeps the two ABIs from needing separate branches just to
+// agree on an integer type, and keeps the choice out of every call site.
+#if defined(TINYRPC_IO_WINSOCK)
+using SocketLength = int;
+#else
+using SocketLength = socklen_t;
+#endif
+
+// Creates an unconnected TCP socket of `family` with the project's default flags. The
+// family is a parameter instead of a constant so a caller that has already parsed an
+// address asks for the family that address carries; nothing here decides addressing.
+inline Expected<FdGuard> create_tcp_socket(int family) {
+    if (family != AF_INET && family != AF_INET6) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
 #if defined(TINYRPC_IO_WINSOCK)
     if (!::tinyrpc::net::internal::ensure_winsock().has_value()) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
-    const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    const SOCKET fd = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
     if (fd == INVALID_SOCKET) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
 #else
-    const int fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    const int fd = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
@@ -115,12 +129,31 @@ inline Expected<FdGuard> create_tcp_socket() {
     return guard;
 }
 
+// The family a socket actually carries, asked of the kernel rather than remembered by
+// the caller: a backend that has to pre-create the socket it will accept into (the IOCP
+// one does) learns the listener's family here instead of assuming IPv4. Only a socket
+// that is already bound or connected answers this: Winsock refuses getsockname() on an
+// unbound socket with WSAEINVAL, so a caller that needs the family of a fresh socket has
+// to record the one it asked for instead of reading it back.
+inline Expected<int> socket_family(NativeSocket fd) {
+    sockaddr_storage storage{};
+    SocketLength length = static_cast<SocketLength>(sizeof(storage));
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&storage), &length) != 0) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+    const int family = static_cast<int>(storage.ss_family);
+    if (family != AF_INET && family != AF_INET6) {
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+    return family;
+}
+
 // One address in either family, carrying the length bind() and connect() ask for. The
 // family and the length travel with the bytes on purpose: parsing decides the family, and
 // nothing above this seam has to hold a sockaddr_in or branch on AF_INET.
 struct SocketAddress {
     sockaddr_storage storage{};
-    socklen_t length = 0;
+    SocketLength length = 0;
 
     // The address as the syscall layer spells it.
     const sockaddr* sockaddr_ptr() const noexcept {
@@ -171,7 +204,7 @@ inline Expected<SocketAddress> make_socket_address(std::string_view ip, std::uin
     ipv4.sin_port = htons(port);
     if (::inet_pton(AF_INET, text.c_str(), &ipv4.sin_addr) == 1) {
         std::memcpy(&address.storage, &ipv4, sizeof(ipv4));
-        address.length = static_cast<socklen_t>(sizeof(ipv4));
+        address.length = static_cast<SocketLength>(sizeof(ipv4));
         return address;
     }
     sockaddr_in6 ipv6{};
@@ -179,7 +212,7 @@ inline Expected<SocketAddress> make_socket_address(std::string_view ip, std::uin
     ipv6.sin6_port = htons(port);
     if (::inet_pton(AF_INET6, text.c_str(), &ipv6.sin6_addr) == 1) {
         std::memcpy(&address.storage, &ipv6, sizeof(ipv6));
-        address.length = static_cast<socklen_t>(sizeof(ipv6));
+        address.length = static_cast<SocketLength>(sizeof(ipv6));
         return address;
     }
     return ErrorCode::INVALID_ARGUMENT;
@@ -209,17 +242,10 @@ inline bool can_dial(std::string_view ip, std::uint16_t port) {
 // colon form for IPv6, with no port.
 inline std::string peer_text(NativeSocket fd) {
     sockaddr_storage storage{};
-#if defined(TINYRPC_IO_WINSOCK)
-    int length = static_cast<int>(sizeof(storage));
+    SocketLength length = static_cast<SocketLength>(sizeof(storage));
     if (::getpeername(fd, reinterpret_cast<sockaddr*>(&storage), &length) != 0) {
         return std::string();
     }
-#else
-    socklen_t length = static_cast<socklen_t>(sizeof(storage));
-    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&storage), &length) != 0) {
-        return std::string();
-    }
-#endif
     char text[INET6_ADDRSTRLEN] = {0};
     if (storage.ss_family == AF_INET) {
         auto* address = reinterpret_cast<sockaddr_in*>(&storage);
@@ -247,7 +273,7 @@ inline Expected<FdGuard> create_tcp_listener(std::string_view ip, std::uint16_t 
         return address.error();
     }
 
-    auto socket = create_tcp_socket();
+    auto socket = create_tcp_socket(address->sin_family);
     if (!socket.has_value()) {
         return socket.error();
     }
@@ -314,7 +340,7 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
         return address.error();
     }
 
-    auto socket = create_tcp_socket();
+    auto socket = create_tcp_socket(address->sin_family);
     if (!socket.has_value()) {
         return socket.error();
     }
@@ -373,17 +399,10 @@ inline Expected<FdGuard> connect_tcp(std::string_view ip, std::uint16_t port,
 // Reads back the local port of a bound socket, useful when binding port 0.
 inline Expected<std::uint16_t> bound_port(NativeSocket fd) {
     sockaddr_in address{};
-#if defined(TINYRPC_IO_WINSOCK)
-    int length = static_cast<int>(sizeof(address));
+    SocketLength length = static_cast<SocketLength>(sizeof(address));
     if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
         return ErrorCode::SOCKET_IO_ERROR;
     }
-#else
-    socklen_t length = sizeof(address);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) < 0) {
-        return ErrorCode::SOCKET_IO_ERROR;
-    }
-#endif
     return ntohs(address.sin_port);
 }
 

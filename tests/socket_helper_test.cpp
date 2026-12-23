@@ -18,12 +18,12 @@ TEST(SocketHelperTest, ParsesLiteralsOfBothFamiliesIntoOneAddress) {
     const auto ipv4 = tinyrpc::make_socket_address("127.0.0.1", 8080);
     ASSERT_TRUE(ipv4.has_value()) << tinyrpc::to_string(ipv4.error());
     EXPECT_EQ(ipv4->family(), AF_INET);
-    EXPECT_EQ(ipv4->length, static_cast<socklen_t>(sizeof(sockaddr_in)));
+    EXPECT_EQ(ipv4->length, static_cast<tinyrpc::SocketLength>(sizeof(sockaddr_in)));
 
     const auto bracketed = tinyrpc::make_socket_address("[::1]", 8080);
     ASSERT_TRUE(bracketed.has_value()) << tinyrpc::to_string(bracketed.error());
     EXPECT_EQ(bracketed->family(), AF_INET6);
-    EXPECT_EQ(bracketed->length, static_cast<socklen_t>(sizeof(sockaddr_in6)));
+    EXPECT_EQ(bracketed->length, static_cast<tinyrpc::SocketLength>(sizeof(sockaddr_in6)));
 
     // A bare literal is the same address as the bracketed one: the brackets are syntax for
     // a host that carries a port, not part of the address.
@@ -80,6 +80,7 @@ TEST(SocketHelperTest, RejectsClosedAndInvalidDescriptors) {
     EXPECT_EQ(tinyrpc::set_nonblocking(-1).error(), ErrorCode::SOCKET_IO_ERROR);
     EXPECT_EQ(tinyrpc::accept_connection(-1).error(), ErrorCode::SOCKET_IO_ERROR);
     EXPECT_EQ(tinyrpc::bound_port(-1).error(), ErrorCode::SOCKET_IO_ERROR);
+    EXPECT_EQ(tinyrpc::socket_family(-1).error(), ErrorCode::SOCKET_IO_ERROR);
 
     std::uint8_t buffer[8];
     bool peer_closed = true;
@@ -126,6 +127,43 @@ TEST(SocketHelperTest, FillsTheWholeBufferBeforeReturning) {
     EXPECT_FALSE(peer_closed);
     tinyrpc::test::close_socket(fds[0]);
     tinyrpc::test::close_socket(fds[1]);
+}
+
+// A socket is created for the family the caller asked for, and the family it ended up
+// with is read back from the kernel instead of remembered: the backend that has to
+// pre-create its accept socket learns the listener's family that way. The read-back needs
+// a bound socket -- Winsock answers getsockname() on an unbound socket with WSAEINVAL, so
+// probing before bind would report a failure that says nothing about the family.
+TEST(SocketHelperTest, ReportsTheFamilyASocketWasCreatedWith) {
+    const auto ipv4 = tinyrpc::create_tcp_socket(AF_INET);
+    ASSERT_TRUE(ipv4.has_value()) << tinyrpc::to_string(ipv4.error());
+    const auto address = tinyrpc::make_socket_address("127.0.0.1", 0);
+    ASSERT_TRUE(address.has_value());
+    const auto bound = tinyrpc::bind_socket(ipv4->get(), address.value());
+    ASSERT_TRUE(bound.has_value()) << tinyrpc::to_string(bound.error());
+    const auto family = tinyrpc::socket_family(ipv4->get());
+    ASSERT_TRUE(family.has_value());
+    EXPECT_EQ(family.value(), AF_INET);
+}
+
+TEST(SocketHelperTest, CreatesAnIPv6SocketWhereTheHostCarriesOne) {
+    if (!tinyrpc::test::has_ipv6_loopback()) {
+        GTEST_SKIP() << "this host cannot bind the IPv6 loopback";
+    }
+    const auto ipv6 = tinyrpc::create_tcp_socket(AF_INET6);
+    ASSERT_TRUE(ipv6.has_value()) << tinyrpc::to_string(ipv6.error());
+    const auto address = tinyrpc::make_socket_address("::1", 0);
+    ASSERT_TRUE(address.has_value());
+    const auto bound = tinyrpc::bind_socket(ipv6->get(), address.value());
+    ASSERT_TRUE(bound.has_value()) << tinyrpc::to_string(bound.error());
+    const auto family = tinyrpc::socket_family(ipv6->get());
+    ASSERT_TRUE(family.has_value());
+    EXPECT_EQ(family.value(), AF_INET6);
+}
+
+// A family this transport does not carry is a caller bug, not a socket failure.
+TEST(SocketHelperTest, RefusesASocketFamilyThisTransportDoesNotCarry) {
+    EXPECT_EQ(tinyrpc::create_tcp_socket(AF_UNSPEC).error(), ErrorCode::INVALID_ARGUMENT);
 }
 
 TEST(SocketHelperTest, BindsAndAcceptsThroughTheHelpers) {

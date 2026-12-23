@@ -468,7 +468,7 @@ private:
             return ErrorCode::ADDRESS_INVALID;
         }
 
-        auto socket = create_tcp_socket();
+        auto socket = create_tcp_socket(address->sin_family);
         if (!socket.has_value()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
