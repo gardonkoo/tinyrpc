@@ -151,16 +151,57 @@ TEST(DnsRegistryTest, SkipsANameThatDoesNotResolve) {
     EXPECT_EQ(registry.value()->unresolved_name_count(), 1U);
 }
 
-// A name that resolves to addresses this socket layer cannot dial contributes nothing;
-// counting it as unresolved is the honest answer to "why is this replica missing".
-TEST(DnsRegistryTest, SkipsAddressesThatCannotBeDialled) {
+// A v6 answer is an address this layer dials now, so it belongs in the table. Skipping it was
+// the transport's limit, not the registry's opinion.
+TEST(DnsRegistryTest, KeepsAV6Answer) {
     auto source = std::make_shared<MutableRegistry>();
     source->set({spec("alpha", "svc-a", 9000)});
 
-    auto registry = DnsRegistry::open(source, 100,
-                                      [](std::string_view, std::uint16_t) -> Expected<EndpointSet> {
-                                          return EndpointSet{Endpoint{"::1", 9000}};
-                                      });
+    auto registry = DnsRegistry::open(
+        source, 100, [](std::string_view, std::uint16_t port) -> Expected<EndpointSet> {
+            return EndpointSet{Endpoint{"::1", port}};
+        });
+    ASSERT_TRUE(registry.has_value()) << tinyrpc::to_string(registry.error());
+
+    const auto snapshot = registry.value()->snapshot();
+    ASSERT_TRUE(snapshot.has_value()) << tinyrpc::to_string(snapshot.error());
+    ASSERT_EQ(snapshot->size(), 1U);
+    EXPECT_EQ(snapshot->at(0).name, "alpha");
+    EXPECT_EQ(snapshot->at(0).host, "::1");
+    EXPECT_EQ(registry.value()->unresolved_name_count(), 0U);
+}
+
+// Both families in one answer is two nodes, numbered so a call can say which one it landed on.
+TEST(DnsRegistryTest, NumbersABothFamilyAnswerAsTwoNodes) {
+    auto source = std::make_shared<MutableRegistry>();
+    source->set({spec("alpha", "svc-a", 9000)});
+
+    auto registry = DnsRegistry::open(
+        source, 100, [](std::string_view, std::uint16_t port) -> Expected<EndpointSet> {
+            return EndpointSet{Endpoint{"10.0.0.1", port}, Endpoint{"::1", port}};
+        });
+    ASSERT_TRUE(registry.has_value()) << tinyrpc::to_string(registry.error());
+
+    const auto snapshot = registry.value()->snapshot();
+    ASSERT_TRUE(snapshot.has_value()) << tinyrpc::to_string(snapshot.error());
+    ASSERT_EQ(snapshot->size(), 2U);
+    EXPECT_EQ(snapshot->at(0).name, "alpha#0");
+    EXPECT_EQ(snapshot->at(0).host, "10.0.0.1");
+    EXPECT_EQ(snapshot->at(1).name, "alpha#1");
+    EXPECT_EQ(snapshot->at(1).host, "::1");
+    EXPECT_EQ(registry.value()->unresolved_name_count(), 0U);
+}
+
+// What is still skipped is an answer that is not an address at all: a name nobody could dial even
+// with both families, counted as unresolved so the table says why the replica is missing.
+TEST(DnsRegistryTest, SkipsAnAnswerThatIsNotAnAddress) {
+    auto source = std::make_shared<MutableRegistry>();
+    source->set({spec("alpha", "svc-a", 9000)});
+
+    auto registry = DnsRegistry::open(
+        source, 100, [](std::string_view, std::uint16_t port) -> Expected<EndpointSet> {
+            return EndpointSet{Endpoint{"svc-a.internal", port}};
+        });
     ASSERT_TRUE(registry.has_value()) << tinyrpc::to_string(registry.error());
 
     const auto snapshot = registry.value()->snapshot();

@@ -18,6 +18,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/load_balancer.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/registry/registry.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -132,10 +133,45 @@ Buffer payload_of(std::string_view text) {
 TEST(RpcDiscoveryTest, AddsOneNodePerAddressANameResolvesTo) {
     EchoServer server;
     RpcClient client;
+    // What the name answers with is what the client registers, both families included: the v6 half
+    // of a dual-stack answer is a replica in its own right, not an address this transport refuses.
+    // Asking the resolver here keeps the expectation honest on a host whose localhost is v4 only.
+    const Expected<tinyrpc::EndpointSet> answers =
+        tinyrpc::Resolver{}.resolve("localhost", server.port());
+    ASSERT_TRUE(answers.has_value()) << tinyrpc::to_string(answers.error());
     ASSERT_TRUE(client.add_node("echo", "localhost", server.port()).has_value());
-    // localhost may answer with 127.0.0.1 and ::1; either way the node is dialable, which
-    // is what the literal-only resolver could not promise.
     EXPECT_GE(client.node_count(), 1U);
+    EXPECT_EQ(client.node_count(), answers.value().size());
+}
+
+// A row in either family becomes a node. The v6 one is what the old dialability filter threw away
+// -- it logged that this transport could not reach ::1 and dropped the replica -- and both pools
+// draw from the same connection budget, so a second node spends the same ceiling rather than
+// halving anyone's share.
+TEST(RpcDiscoveryTest, RegistersARegistryRowInEitherFamily) {
+    EchoServer server;
+    BackendNodeSpec v4;
+    v4.name = "alpha-v4";
+    v4.host = "127.0.0.1";
+    v4.port = server.port();
+    BackendNodeSpec v6;
+    v6.name = "alpha-v6";
+    v6.host = "::1";
+    v6.port = server.port();
+    auto scripted = std::make_unique<ScriptedRegistry>(std::vector<BackendNodeSpec>{v4, v6});
+
+    RpcClient client;
+    ASSERT_TRUE(client.set_registry(std::move(scripted)).has_value());
+    EXPECT_EQ(client.node_count(), 2U);
+}
+
+// A literal names exactly one node, and that node is callable: widening the dialler must not have
+// moved the single-address path anywhere.
+TEST(RpcDiscoveryTest, CallsANodeAddedByItsLiteral) {
+    EchoServer server;
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server.port()).has_value());
+    EXPECT_EQ(client.node_count(), 1U);
     Buffer request = payload_of("hello");
     const Expected<Buffer> response = client.call("Echo", "Echo", request.view());
     ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
