@@ -131,6 +131,19 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
   check set, the drivers or an IDL document re-aims every unit and falls back to the full
   pass, and every push to `main` takes the full pass. A narrowed pass can cost time, never
   coverage.
+- **What the include gate accepts**: `scripts/iwyu_check.sh` fails on the remove class only -- a
+  `- #include` line IWYU lists under "should remove these lines", in the translation unit being
+  compiled. The add class is advice, not a verdict, and it is advice this tree often has to
+  decline: a suggested `<stdint.h>` is never added, because clang-tidy's
+  `modernize-deprecated-headers` rejects that spelling, so taking IWYU's word would fail the
+  same change on the next gate. Two rules follow for anyone reading the report. Do not add a
+  header the unit already reaches in the other spelling -- `<cstdint>` next to a proposed
+  `<stdint.h>`, `<cstdio>` next to `<stdio.h>` -- the duplicate satisfies nothing and the gate
+  sees one include where the source now has two. And do not act on a block attributed to a
+  header rather than to the `.cpp`: the launcher judges the translation unit only, because for a
+  header-only library IWYU's view of a header is the view from one instantiation, which yields
+  removals that do not compile (a type named only in a template signature looks unused).
+
 - **Soak**: `scripts/soak.sh` repeats the suite and fails if RSS grows by more than
   `max(25%, 32 MiB)` or the open descriptor count grows by more than 8. It ends inside
   the budget it was given rather than one pass past it, and it writes the growth table
