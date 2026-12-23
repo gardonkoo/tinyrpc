@@ -23,6 +23,7 @@
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/acceptor.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
@@ -173,18 +174,17 @@ public:
             return listener.error();
         }
         const std::uint16_t bound = listener->port();
-        acceptor_ = std::make_unique<Acceptor>(std::move(*listener).release(),
+        acceptor_ = std::make_unique<Acceptor>(driver_, std::move(*listener),
                                                [this] { return accept_pending(); });
-        const auto added =
-            driver_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
-        if (!added.has_value()) {
+        const Expected<void> started = acceptor_->start();
+        if (!started.has_value()) {
             acceptor_.reset();
-            return added.error();
+            return started.error();
         }
         clock_ = std::make_unique<::tinyrpc::net::internal::PeriodicTimer>(
             driver_, TIMER_WHEEL_TICK_MS, [this] { on_tick(); });
         if (!clock_->valid()) {
-            (void)driver_.remove(acceptor_->fd());
+            acceptor_->close();
             acceptor_.reset();
             clock_.reset();
             return ErrorCode::SOCKET_IO_ERROR;
@@ -199,7 +199,7 @@ public:
     // already handed over belong to their server and are not touched here.
     void stop() {
         if (acceptor_ != nullptr) {
-            (void)driver_.remove(acceptor_->fd());
+            acceptor_->close();
             acceptor_.reset();
         }
         if (clock_ != nullptr) {
@@ -239,21 +239,6 @@ private:
 
     // Four bytes: `PRI ` from the preface, which is enough to tell h2c from a request line.
     static constexpr std::size_t SNIFF_BYTES = 4;
-
-    class Acceptor : public EventHandler {
-    public:
-        Acceptor(FdGuard fd, std::function<bool()> on_accept)
-            : fd_(std::move(fd)), on_accept_(std::move(on_accept)) {}
-
-        bool handle_read() override { return on_accept_(); }
-        bool handle_write() override { return true; }
-        void handle_error() override {}
-        NativeSocket fd() const override { return fd_.get(); }
-
-    private:
-        FdGuard fd_;
-        std::function<bool()> on_accept_;
-    };
 
     static std::uint64_t steady_now_ms() noexcept {
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(

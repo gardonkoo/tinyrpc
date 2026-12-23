@@ -216,6 +216,8 @@ private:
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         address.sin_port = 0;
+        // A loopback socket pair that only wakes the loop: it is a wake channel, not a
+        // service listener, so it stays IPv4 whatever the server ends up serving.
         if (::bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
             return ErrorCode::SOCKET_IO_ERROR;
         }

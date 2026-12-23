@@ -37,6 +37,7 @@
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/exemplar.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/acceptor.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
@@ -1029,11 +1030,9 @@ public:
         published_accept_comparisons_.store(0, std::memory_order_relaxed);
         published_accept_divergences_.store(0, std::memory_order_relaxed);
         accept_dispatcher_ = ::tinyrpc::net::internal::AcceptDispatcher(endpoints_.size());
-        acceptor_ = std::make_unique<tinyrpc::detail::AcceptHandler>(
-            *endpoints_[0].reactor, std::move(*listener).release(),
-            [this] { return accept_round_robin(); });
-        const Expected<void> added = endpoints_[0].reactor->add(
-            acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
+        acceptor_ = std::make_unique<tinyrpc::Acceptor>(
+            *endpoints_[0].reactor, std::move(*listener), [this] { return accept_round_robin(); });
+        const Expected<void> added = acceptor_->start();
         if (!added.has_value()) {
             acceptor_.reset();
             rollback_start(started_endpoints);
@@ -3635,7 +3634,7 @@ private:
     ErrorCode wire_error_ = ErrorCode::OK;
     std::uint16_t port_ = 0;
     // Shared listener of the reactor pool, registered on the first reactor.
-    std::unique_ptr<tinyrpc::detail::AcceptHandler> acceptor_;
+    std::unique_ptr<tinyrpc::Acceptor> acceptor_;
     ::tinyrpc::net::internal::AcceptDispatcher accept_dispatcher_{1};
     // Resolved in start() from the two accept options; the accept path reads it instead of
     // deciding per connection which rule applies.

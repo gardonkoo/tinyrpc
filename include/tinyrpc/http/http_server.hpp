@@ -25,6 +25,7 @@
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_stream.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/acceptor.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
@@ -187,13 +188,12 @@ public:
             return listener.error();
         }
         const std::uint16_t bound = listener->port();
-        acceptor_ = std::make_unique<Acceptor>(std::move(*listener).release(),
+        acceptor_ = std::make_unique<Acceptor>(driver_, std::move(*listener),
                                                [this] { return accept_pending(); });
-        const auto added =
-            driver_.add(acceptor_->fd(), acceptor_.get(), EventMask::READABLE | EventMask::EDGE);
-        if (!added.has_value()) {
+        const Expected<void> started = acceptor_->start();
+        if (!started.has_value()) {
             acceptor_.reset();
-            return added.error();
+            return started.error();
         }
         port_ = bound;
         TINYRPC_LOG_INFO("http admin server listening on %s:%u", std::string(ip).c_str(), port_);
@@ -286,7 +286,7 @@ public:
     // dispatching those same connections.
     void stop() {
         if (acceptor_ != nullptr) {
-            (void)driver_.remove(acceptor_->fd());
+            acceptor_->close();
             acceptor_.reset();
         }
         clock_.reset();
@@ -370,21 +370,6 @@ public:
 
 private:
     friend class HttpConnection;
-
-    class Acceptor : public EventHandler {
-    public:
-        Acceptor(FdGuard fd, std::function<bool()> on_accept)
-            : fd_(std::move(fd)), on_accept_(std::move(on_accept)) {}
-
-        bool handle_read() override { return on_accept_(); }
-        bool handle_write() override { return true; }
-        void handle_error() override {}
-        NativeSocket fd() const override { return fd_.get(); }
-
-    private:
-        FdGuard fd_;
-        std::function<bool()> on_accept_;
-    };
 
     class HttpConnection : public EventHandler {
     public:

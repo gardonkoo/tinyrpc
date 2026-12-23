@@ -38,6 +38,7 @@
 #include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/acceptor.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
@@ -615,13 +616,12 @@ public:
             return listener.error();
         }
         const std::uint16_t bound = listener->port();
-        acceptor_ = std::make_unique<Acceptor>(std::move(*listener).release(),
+        acceptor_ = std::make_unique<Acceptor>(driver_holder_.get(), std::move(*listener),
                                                [this] { return accept_pending(); });
-        const auto added = driver_holder_.get().add(acceptor_->fd(), acceptor_.get(),
-                                                    EventMask::READABLE | EventMask::EDGE);
-        if (!added.has_value()) {
+        const Expected<void> started = acceptor_->start();
+        if (!started.has_value()) {
             acceptor_.reset();
-            return added.error();
+            return started.error();
         }
         port_ = bound;
         TINYRPC_LOG_INFO("http2 server listening on %s:%u", std::string(ip).c_str(), port_);
@@ -748,7 +748,7 @@ public:
     void stop() {
         close_offload_gate();
         if (acceptor_ != nullptr) {
-            (void)driver_holder_.get().remove(acceptor_->fd());
+            acceptor_->close();
             acceptor_.reset();
         }
         if (clock_ != nullptr) {
@@ -1054,7 +1054,7 @@ private:
             observer();
         }
         if (acceptor_ != nullptr) {
-            (void)driver_holder_.get().remove(acceptor_->fd());
+            acceptor_->close();
             acceptor_.reset();
         }
         for (auto& entry : connections_) {
@@ -1235,21 +1235,6 @@ private:
         }
         connection->second->deliver_reply(stream_id, reply);
     }
-
-    class Acceptor : public EventHandler {
-    public:
-        Acceptor(FdGuard fd, std::function<bool()> on_accept)
-            : fd_(std::move(fd)), on_accept_(std::move(on_accept)) {}
-
-        bool handle_read() override { return on_accept_(); }
-        bool handle_write() override { return true; }
-        void handle_error() override {}
-        NativeSocket fd() const override { return fd_.get(); }
-
-    private:
-        FdGuard fd_;
-        std::function<bool()> on_accept_;
-    };
 
     // Per-stream state. A unary call needs little: what the request named, the body as it
     // arrives, and whatever part of the reply the peer's window has not let out yet.

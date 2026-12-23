@@ -1,18 +1,22 @@
 
 #include <cstdint>
+#include <functional>
+#include <string>
 #include <utility>
 
-#include <gtest/gtest.h>
-
+#include "gtest/gtest.h"
 #include "test_socket_compat.hpp"
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/net/acceptor.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
-#include "tinyrpc/net/reactor.hpp"
+#include "tinyrpc/net/listener.hpp"
+#include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -140,42 +144,45 @@ TEST(ConnectionManagerTest, StartsTwiceWithoutRebinding) {
     EXPECT_EQ(manager.port(), port);
 }
 
-// The accept handler is a plain event handler: it answers with whatever its
-// callback decides, and an error report unregisters the listener instead of
-// leaving a broken descriptor in the set.
-TEST(AcceptHandlerTest, ReportsThroughItsOwner) {
+// The acceptor is a plain event handler: it answers with whatever its callback decides, and
+// an error report unregisters the listener instead of leaving a broken descriptor in the set.
+TEST(AcceptorTest, ReportsThroughItsOwner) {
     tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
-    tinyrpc::FdGuard listener = make_peer();
-    const int fd = listener.get();
+    auto listener = tinyrpc::listen_tcp("127.0.0.1", 0);
+    ASSERT_TRUE(listener.has_value());
+    const tinyrpc::NativeSocket fd = listener->fd();
+    const std::uint16_t port = listener->port();
 
     int calls = 0;
-    tinyrpc::detail::AcceptHandler handler(reactor, std::move(listener), [&calls] {
+    tinyrpc::Acceptor acceptor(reactor, std::move(*listener), [&calls] {
         ++calls;
         return true;
     });
-    ASSERT_TRUE(reactor.add(fd, &handler, tinyrpc::EventMask::READABLE | tinyrpc::EventMask::EDGE)
-                    .has_value());
+    ASSERT_TRUE(acceptor.start().has_value());
 
-    EXPECT_TRUE(handler.handle_read());
+    EXPECT_TRUE(acceptor.handle_read());
     EXPECT_EQ(calls, 1);
-    EXPECT_TRUE(handler.handle_write());
-    EXPECT_EQ(handler.fd(), fd);
+    EXPECT_TRUE(acceptor.handle_write());
+    EXPECT_EQ(acceptor.fd(), fd);
+    EXPECT_EQ(acceptor.port(), port);
+    EXPECT_EQ(acceptor.family(), AF_INET);
 
-    handler.handle_error();
-    // The listener is gone, so a second report cannot find it and still leaves
-    // the handler's descriptor unchanged.
-    handler.handle_error();
-    EXPECT_EQ(handler.fd(), fd);
+    acceptor.handle_error();
+    // The listener is already unregistered, so a second report finds nothing to remove and
+    // still leaves the handler's descriptor unchanged.
+    acceptor.handle_error();
+    EXPECT_EQ(acceptor.fd(), fd);
 }
 
-TEST(AcceptHandlerTest, StopsListeningWithoutACallback) {
+TEST(AcceptorTest, StopsListeningWithoutACallback) {
     tinyrpc::DefaultReactor reactor;
     ASSERT_TRUE(reactor.open().has_value());
-    tinyrpc::FdGuard listener = make_peer();
-    tinyrpc::detail::AcceptHandler handler(reactor, std::move(listener), nullptr);
+    auto listener = tinyrpc::listen_tcp("127.0.0.1", 0);
+    ASSERT_TRUE(listener.has_value());
+    tinyrpc::Acceptor acceptor(reactor, std::move(*listener), nullptr);
 
-    EXPECT_FALSE(handler.handle_read());
+    EXPECT_FALSE(acceptor.handle_read());
 }
 
 TEST(PeriodicTimerTest, TicksOnEveryRead) {
