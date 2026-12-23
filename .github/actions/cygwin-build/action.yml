@@ -36,16 +36,25 @@ runs:
         }
         & $bash -lc "uname -o && g++ --version | head -n 1"
 
+    # Shared across the three backends on purpose. A fetched dependency is built by its own
+    # ExternalProject from CMakeLists.txt and cmake/, so all three legs fetch and build the same
+    # OpenSSL, zlib, zstd and lz4 -- `-DTINYRPC_IO_BACKEND` never reaches one. Keying this per
+    # backend made each leg build that set again on every run; the key is shared, the first leg
+    # to save wins, and because a cache entry is immutable that entry is exactly what the other
+    # two restore on the next run. The race costs a save, never a cache.
     - name: Cache fetched dependencies
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.build-dir }}/_deps
-        key: deps-${{ runner.os }}-cygwin-${{ inputs.backend }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+        key: deps-${{ runner.os }}-cygwin-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
         restore-keys: |
-          deps-${{ runner.os }}-cygwin-${{ inputs.backend }}-
+          deps-${{ runner.os }}-cygwin-
 
-    # One cache per backend: the three jobs run concurrently and a shared key would let
-    # them overwrite each other, because a GitHub cache entry is immutable once written.
+    # One compiler cache per backend, and the reason is not only the race. `-DTINYRPC_IO_BACKEND`
+    # reaches every translation unit as a compile definition, so the three legs never produce the
+    # same ccache key and a shared cache would hold three disjoint sets under one name -- a
+    # restore would pay the decompression for hits that cannot exist. Per backend also keeps the
+    # three concurrent jobs from writing the same immutable entry.
     - name: Restore the compiler cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

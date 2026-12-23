@@ -43,7 +43,11 @@ them unconditionally. CI and build-system changes force the full tier.
   per backend, and runs `ctest --parallel`. All three Cygwin checks are required on a pull
   request; `iocp` is no longer full-tier only, because the shared root keeps the parallel wall
   clock close to a single leg. They live in their own workflow so one red backend can be
-  re-run alone (see [Re-running one slow leg](#re-running-one-slow-leg)).
+  re-run alone (see [Re-running one slow leg](#re-running-one-slow-leg)). The fetched
+  dependencies -- OpenSSL, zlib, zstd, lz4 -- are cached once for all three legs, because they
+  are built from `CMakeLists.txt` and `cmake/` and the backend switch never reaches them. The
+  compiler cache stays per backend: `-DTINYRPC_IO_BACKEND` is a compile definition on every
+  translation unit, so no two legs can produce the same ccache key.
 - `.github/workflows/ci-quality.yml` — version, format, socket seam, standalone
   headers, IWYU, clang-tidy, coverage (full tier), fuzz smoke/full, focused fault-injection
   cases.
