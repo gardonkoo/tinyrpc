@@ -63,6 +63,10 @@ TEST(SocketHelperTest, RejectsAnAddressThatIsNotAnIPv4Literal) {
     EXPECT_EQ(tinyrpc::make_ipv4_address("", 80).error(), ErrorCode::INVALID_ARGUMENT);
     EXPECT_FALSE(tinyrpc::create_tcp_listener("localhost", 0).has_value());
     EXPECT_FALSE(tinyrpc::connect_tcp("localhost", 1, 50).has_value());
+    // Speaking the other family is a later commit: the composition still refuses the
+    // literal, and the refusal is the parser's, not a lost socket call.
+    EXPECT_EQ(tinyrpc::create_tcp_listener("::1", 0).error(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(tinyrpc::connect_tcp("::1", 1, 50).error(), ErrorCode::INVALID_ARGUMENT);
 }
 
 // The client asks this before it registers a node, so the important answer is the
@@ -164,6 +168,41 @@ TEST(SocketHelperTest, CreatesAnIPv6SocketWhereTheHostCarriesOne) {
 // A family this transport does not carry is a caller bug, not a socket failure.
 TEST(SocketHelperTest, RefusesASocketFamilyThisTransportDoesNotCarry) {
     EXPECT_EQ(tinyrpc::create_tcp_socket(AF_UNSPEC).error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+// The listener and the dialer are now compositions over these four, so they are exercised
+// on their own: one binds, one listens, one connects, one accepts.
+TEST(SocketHelperTest, BindsListensConnectsAndAcceptsThroughThePrimitives) {
+    const auto listen_address = tinyrpc::make_socket_address("127.0.0.1", 0);
+    ASSERT_TRUE(listen_address.has_value());
+    auto listener = tinyrpc::create_tcp_socket(listen_address->family());
+    ASSERT_TRUE(listener.has_value());
+    const auto bound = tinyrpc::bind_socket(listener->get(), listen_address.value());
+    ASSERT_TRUE(bound.has_value()) << tinyrpc::to_string(bound.error());
+    const auto listening = tinyrpc::listen_socket(listener->get(), 8);
+    ASSERT_TRUE(listening.has_value()) << tinyrpc::to_string(listening.error());
+    const auto port = tinyrpc::bound_port(listener->get());
+    ASSERT_TRUE(port.has_value());
+
+    auto client = tinyrpc::create_tcp_socket(AF_INET);
+    ASSERT_TRUE(client.has_value());
+    const auto dial_address = tinyrpc::make_socket_address("127.0.0.1", port.value());
+    ASSERT_TRUE(dial_address.has_value());
+    const auto connected = tinyrpc::connect_socket(client->get(), dial_address.value(), 2000);
+    ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
+    ASSERT_GT(tinyrpc::wait_socket_ready(listener->get(), true, false, 2000), 0);
+    auto accepted = tinyrpc::accept_socket(listener->get());
+    ASSERT_TRUE(accepted.has_value()) << tinyrpc::to_string(accepted.error());
+}
+
+// An address with no length is one a caller can build but no syscall can use.
+TEST(SocketHelperTest, RefusesAnAddressThatCarriesNoLength) {
+    auto socket = tinyrpc::create_tcp_socket(AF_INET);
+    ASSERT_TRUE(socket.has_value());
+    const tinyrpc::SocketAddress empty{};
+    EXPECT_EQ(tinyrpc::bind_socket(socket->get(), empty).error(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(tinyrpc::connect_socket(socket->get(), empty, 100).error(),
+              ErrorCode::INVALID_ARGUMENT);
 }
 
 TEST(SocketHelperTest, BindsAndAcceptsThroughTheHelpers) {
