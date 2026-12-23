@@ -139,6 +139,12 @@ public:
         return send(out);
     }
 
+    // Hands window back to the endpoint: what a reader that is keeping up does, and what a case
+    // has to do by hand when it wants an answer that queues behind the window to finish.
+    bool window_update(std::uint32_t stream_id, std::uint32_t increment) {
+        return send(raw_h2::make_window_update(stream_id, increment));
+    }
+
     // One DATA frame, with END_STREAM only when the case says the peer is done. Splitting a
     // message across frames and ending the peer's half on a frame boundary of its own choosing
     // are both behaviours a foreign client has and this peer has to be able to reproduce.

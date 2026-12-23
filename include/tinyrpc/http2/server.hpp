@@ -162,6 +162,10 @@ struct GrpcStream::State {
     // Ends the stream with this error's status. Installed by the connection; the call is already
     // settled by the time an end arrives twice.
     std::function<bool(ErrorCode error)> end;
+    // Bytes the handler queued that the peer's window has not let out yet. A bidirectional
+    // method writes while it reads, so this is where "the peer is not keeping up" becomes
+    // visible to the writer; the connection lowers it as it flushes.
+    std::size_t reserved_bytes = 0;
     // Returns window credit to the peer for one consumed message. Installed by the connection;
     // the read side calls it, never the reactor, because consumption is what it accounts for.
     std::function<void(std::size_t bytes)> credit;
@@ -278,9 +282,17 @@ inline Expected<void> GrpcStream::send(BufferView payload) {
         if (state_->settled) {
             return ErrorCode::INVALID_ARGUMENT;
         }
+        // A message the peer's window cannot take yet is held until it opens, so a handler that
+        // writes faster than the peer reads is refused here rather than allowed to grow.
+        if (state_->reserved_bytes + framed.size() > GRPC_STREAM_PENDING_BYTES) {
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        state_->reserved_bytes += framed.size();
         emit = state_->emit;
     }
     if (emit == nullptr || !emit(framed)) {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->reserved_bytes -= framed.size();
         return ErrorCode::CONNECTION_CLOSED;
     }
     return make_ok();
@@ -2730,7 +2742,9 @@ private:
         }
 
         // Reactor thread: one message the handler queued. False when the stream is no longer here,
-        // which is the ordinary race with a reset and not an error worth a frame.
+        // which is the ordinary race with a reset and not an error worth a frame. How much a
+        // handler may hold ahead of the peer's window is decided in `GrpcStream::send`, before the
+        // post, because that is the only place a refusal can still reach the handler.
         bool write_stream_message(std::uint32_t stream_id, const std::string& payload) {
             const auto found = streams_.find(stream_id);
             if (found == streams_.end()) {
@@ -2978,6 +2992,10 @@ private:
                 stream.pending.erase(0, length);
                 stream.send_window -= allowed;
                 connection_window_ -= allowed;
+                if (stream.call != nullptr) {
+                    std::lock_guard<std::mutex> lock(stream.call->mutex);
+                    stream.call->reserved_bytes -= length;
+                }
             }
             if (stream.trailers_sent || stream.trailers.empty()) {
                 return;

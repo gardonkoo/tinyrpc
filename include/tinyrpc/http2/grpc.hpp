@@ -329,11 +329,17 @@ struct GrpcReply {
 // How large a `google.rpc.Status` may be before it is dropped, and how many `Any` entries it may
 // carry. Both are the receiver's budget as much as the sender's: a details trailer is a header
 // value, every proxy in the path holds it, and 4 KiB is already eleven times a `grpc-message`.
-// How many unread message bytes one streaming call may have queued for its handler. A handler
-// that stops reading holds up one call, not the process: past this the message is refused and the
-// call is answered RESOURCE_EXHAUSTED, which is what backpressure looks like from the peer's side
-// until commit c6 turns the refusal into a pause on the receive window instead.
+// How many unread message bytes one streaming call may have queued for its handler. The normal
+// backpressure is the peer's own window, which this endpoint only opens as the handler reads
+// (see `GrpcStream::recv`); this bound is the backstop for a handler that never reads at all, and
+// past it the message is refused and the call answered RESOURCE_EXHAUSTED.
 inline constexpr std::size_t GRPC_STREAM_QUEUE_BYTES = 1024 * 1024;
+
+// What one streaming answer may hold ahead of the peer's window. A bidirectional method writes
+// while it reads, so the peer's window bounds what is on the wire and says nothing about what the
+// endpoint remembers; this is the bound on the rest, and a write past it is refused rather than
+// grown.
+inline constexpr std::size_t GRPC_STREAM_PENDING_BYTES = 1024 * 1024;
 
 inline constexpr std::size_t GRPC_STATUS_DETAILS_MAX_BYTES = 4096;
 inline constexpr std::size_t GRPC_STATUS_DETAILS_MAX_ENTRIES = 16;
