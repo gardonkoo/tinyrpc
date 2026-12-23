@@ -114,9 +114,11 @@ public:
     // HEADERS for a call that keeps its half of the stream open. A streaming caller sends its
     // messages one frame at a time, so its request headers cannot carry END_STREAM; this is that
     // call minus the body, which `data()` supplies frame by frame.
+    // HEADERS only: the body follows in `data()`. `end_stream` closes the peer's half on the
+    // HEADERS, which is what a client-streaming call that carries no message sends.
     bool open_call(std::string_view path,
                    std::vector<std::pair<std::string, std::string>> extra = {},
-                   std::uint32_t stream_id = 1) {
+                   std::uint32_t stream_id = 1, bool end_stream = false) {
         std::vector<std::pair<std::string, std::string>> headers{
             {":method", "POST"},
             {":scheme", "http"},
@@ -130,8 +132,10 @@ public:
         }
         const std::string block = encoder_.encode(headers);
         std::string out;
-        raw_h2::append_frame(out, raw_h2::FrameType::Headers, raw_h2::FLAG_END_HEADERS, stream_id,
-                             block);
+        raw_h2::append_frame(out, raw_h2::FrameType::Headers,
+                             end_stream ? raw_h2::FLAG_END_HEADERS | raw_h2::FLAG_END_STREAM
+                                        : raw_h2::FLAG_END_HEADERS,
+                             stream_id, block);
         return send(out);
     }
 

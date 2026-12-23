@@ -137,9 +137,17 @@ private:
 // handler that never reads must not let one peer's stream grow the process without limit, and the
 // refusal is answered as RESOURCE_EXHAUSTED rather than swallowed.
 struct GrpcStream::State {
+    // One complete message and the bytes it cost on the wire. The wire size travels with the
+    // message because the peer is owed exactly that much window back when the handler reads it,
+    // and the five byte prefix is part of what it spent.
+    struct Queued {
+        Buffer message;
+        std::size_t wire_bytes = 0;
+    };
+
     std::mutex mutex;
     std::condition_variable ready;
-    std::deque<Buffer> incoming;
+    std::deque<Queued> incoming;
     std::size_t queued_bytes = 0;
     std::string path;
     std::uint32_t stream_id = 0;
@@ -154,14 +162,17 @@ struct GrpcStream::State {
     // Ends the stream with this error's status. Installed by the connection; the call is already
     // settled by the time an end arrives twice.
     std::function<bool(ErrorCode error)> end;
+    // Returns window credit to the peer for one consumed message. Installed by the connection;
+    // the read side calls it, never the reactor, because consumption is what it accounts for.
+    std::function<void(std::size_t bytes)> credit;
     // Set by a handler that handed the stream on: the endpoint no longer ends it on return.
     bool adopted = false;
     bool peer_finished = false;
     bool settled = false;
     ErrorCode failure = ErrorCode::OK;
 
-    // Reactor side: one complete message, in arrival order.
-    bool push(Buffer message) {
+    // Reactor side: one complete message, in arrival order, with what it cost on the wire.
+    bool push(Buffer message, std::size_t wire_bytes = 0) {
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (settled || failure != ErrorCode::OK) {
@@ -171,7 +182,7 @@ struct GrpcStream::State {
                 return false;
             }
             queued_bytes += message.size();
-            incoming.push_back(std::move(message));
+            incoming.push_back(Queued{std::move(message), wire_bytes});
         }
         ready.notify_one();
         return true;
@@ -224,21 +235,33 @@ inline bool GrpcStream::adopted() const noexcept {
 }
 
 inline Expected<bool> GrpcStream::recv(Buffer& out) {
-    std::unique_lock<std::mutex> lock(state_->mutex);
-    state_->ready.wait(lock, [this] {
-        return !state_->incoming.empty() || state_->peer_finished ||
-               state_->failure != ErrorCode::OK;
-    });
-    if (!state_->incoming.empty()) {
-        out = std::move(state_->incoming.front());
+    std::size_t wire_bytes = 0;
+    std::function<void(std::size_t)> credit;
+    {
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        state_->ready.wait(lock, [this] {
+            return !state_->incoming.empty() || state_->peer_finished ||
+                   state_->failure != ErrorCode::OK;
+        });
+        if (state_->incoming.empty()) {
+            if (state_->failure != ErrorCode::OK) {
+                return state_->failure;
+            }
+            return false;
+        }
+        out = std::move(state_->incoming.front().message);
+        wire_bytes = state_->incoming.front().wire_bytes;
         state_->incoming.pop_front();
         state_->queued_bytes -= out.size();
-        return true;
+        credit = state_->credit;
     }
-    if (state_->failure != ErrorCode::OK) {
-        return state_->failure;
+    // The peer is owed the credit for what the handler read, not for what merely arrived: that
+    // is what makes the peer's own window the backpressure a slow handler needs, instead of the
+    // queue bound being the normal path that fails the call.
+    if (credit != nullptr && wire_bytes > 0) {
+        credit(wire_bytes);
     }
-    return false;
+    return true;
 }
 
 inline Expected<void> GrpcStream::send(BufferView payload) {
@@ -1041,6 +1064,28 @@ private:
         TINYRPC_LOG_DEBUG("http2 connection id=%llu stream id=%u answered DEADLINE_EXCEEDED",
                           static_cast<unsigned long long>(connection_id),
                           static_cast<unsigned>(stream_id));
+    }
+
+    // Reactor thread. A streaming handler read a message, so its peer may send that much more.
+    // Nothing is counted when the stream is gone: a reset races consumption the same way it races
+    // a write, and a frame about a call that no longer exists is not an answer.
+    void on_offloaded_stream_credit(std::uint64_t connection_id, std::uint32_t stream_id,
+                                    std::size_t bytes) {
+        const auto iterator = connections_.find(connection_id);
+        if (iterator == connections_.end() || iterator->second->closed()) {
+            return;
+        }
+        H2Connection& connection = *iterator->second;
+        if (!connection.release_stream_credit(stream_id, bytes)) {
+            return;
+        }
+        if (!connection.flush()) {
+            connection.close();
+            return;
+        }
+        if (connection.wants_writable()) {
+            connection.reactor_modify_write();
+        }
     }
 
     // Reactor thread. One message a streaming handler queued comes back here to be written, and
@@ -2179,7 +2224,12 @@ private:
             stream.recv_window -= data_size;
             connection_recv_window_ -= data_size;
             const auto credit = static_cast<std::uint32_t>(payload.size());
-            stream.pending_recv_credit += credit;
+            // The connection window is returned on arrival so one slow stream cannot stall the
+            // others sharing the connection; a streaming call's own window is returned when its
+            // handler consumes the message (see `GrpcStream::recv`), which is the backpressure.
+            if (stream.call == nullptr) {
+                stream.pending_recv_credit += credit;
+            }
             pending_connection_credit_ += credit;
             // A streaming call parses its own message boundaries out of the same buffer, so the
             // unary cap on the whole body does not apply: each message is bounded in feed_stream
@@ -2573,6 +2623,22 @@ private:
                 });
                 return true;
             };
+            // Credit for a consumed message: posted like the two writes, because the window and
+            // the frames it produces belong to the reactor that owns the connection.
+            call->credit = [server, gate, connection_id, stream_id](std::size_t bytes) {
+                std::lock_guard<std::mutex> lock(gate->mutex);
+                if (!gate->alive) {
+                    return;
+                }
+                server->driver_holder_.get().post(
+                    [server, gate, connection_id, stream_id, bytes] {
+                        std::lock_guard<std::mutex> held(gate->mutex);
+                        if (!gate->alive) {
+                            return;
+                        }
+                        server->on_offloaded_stream_credit(connection_id, stream_id, bytes);
+                    });
+            };
             stream.call = call;
             const auto submitted = pool->submit([handler, call] {
                 try {
@@ -2633,10 +2699,11 @@ private:
                 if (stream.body.size() < GRPC_PREFIX_SIZE + prefix.value().length) {
                     break;
                 }
+                const std::size_t framed = GRPC_PREFIX_SIZE + prefix.value().length;
                 Buffer message{BufferView(stream.body).subview(GRPC_PREFIX_SIZE,
                                                                prefix.value().length)};
-                stream.body.erase(0, GRPC_PREFIX_SIZE + prefix.value().length);
-                if (!stream.call->push(std::move(message))) {
+                stream.body.erase(0, framed);
+                if (!stream.call->push(std::move(message), framed)) {
                     return refuse_stream(stream_id, stream, ErrorCode::RESOURCE_EXHAUSTED,
                                          "the handler is not reading its stream");
                 }
@@ -2677,6 +2744,28 @@ private:
             }
             stream.pending.append(payload);
             flush_stream(stream_id, stream);
+            return true;
+        }
+
+        // Reactor thread: the handler consumed a message, so the peer may spend that much of its
+        // window again. Answered for a stream that is still here and still owes a reason to read:
+        // after the peer's END there is nothing left for it to send, and credit for a stream that
+        // has gone is a frame about a call that no longer exists.
+        bool release_stream_credit(std::uint32_t stream_id, std::size_t bytes) {
+            if (bytes == 0) {
+                return false;
+            }
+            const auto found = streams_.find(stream_id);
+            if (found == streams_.end()) {
+                return false;
+            }
+            Stream& stream = found->second;
+            if (stream.remote_closed) {
+                return false;
+            }
+            const auto granted = static_cast<std::uint32_t>(bytes);
+            stream.recv_window += static_cast<std::int64_t>(granted);
+            outgoing_ += ::tinyrpc::http2::internal::make_window_update(stream_id, granted);
             return true;
         }
 
