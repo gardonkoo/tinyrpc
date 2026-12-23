@@ -43,8 +43,9 @@ them unconditionally. CI and build-system changes force the full tier.
   and runs `ctest --parallel`. All three Cygwin checks are required on a pull request;
   `iocp` is no longer full-tier only, because the shared root keeps the parallel wall
   clock close to a single leg.
-- `.github/workflows/ci-quality.yml` — version, format, standalone headers, IWYU,
-  clang-tidy, coverage (full tier), fuzz smoke/full, focused fault-injection cases.
+- `.github/workflows/ci-quality.yml` — version, format, socket seam, standalone
+  headers, IWYU, clang-tidy, coverage (full tier), fuzz smoke/full, focused fault-injection
+  cases.
 - `.github/workflows/ci-packaging.yml` — installed package, Conan, vcpkg, system
   dependencies and both TLS backends.
 - `.github/workflows/benchmark.yml` and `.github/workflows/soak.yml` — reusable
@@ -59,6 +60,20 @@ with `TINYRPC_BUILD_INTEROP=ON`, a pinned `grpcurl` and the `grpc-go` program un
 `tools/grpc_interop/`. It is what turns "our client accepts what we send" into a claim about a real
 client. The job lives in `ci-linux.yml`, so `ci-required` depends on it; the harness it runs is
 described in [docs/grpc_interop.md](grpc_interop.md).
+
+Two gates keep the address-family work of #165 from eroding. `scripts/check_socket_family.sh`
+runs in the quality tier and asks two questions. The first fails when `AF_INET`, `AF_INET6`,
+`sockaddr_in`, `sockaddr_in6` or an `in_addr` appears outside `net/socket.hpp`, `net/internal/`
+and `tests/`: everything above the seam is supposed to hold a `SocketAddress`, and a stray
+`AF_INET` at a new call site compiles and tests green while becoming a second opinion about what
+v4 means. The second fails the same way for a raw `recv`, `send`, `accept`, `sendmsg` or `WSASend`
+call outside those three paths: a transport that spells the io itself behind a `#if` is the other
+half of the same bug, two copies of one function body where each has to be right on its own.
+`scripts/v6_gate.sh` runs on the gcc/release x86-64 Linux leg, after the tree it built has already
+passed `ctest`: every v6 case
+skips when the host cannot bind `::1`, which is honest everywhere except on the leg whose job is to
+prove v6 works, so the gate probes the loopback itself, runs the v6 surface and fails on a single
+`SKIPPED` line. `docs/configuration.md` records the policy both are guarding.
 
 ## Local reproduction
 

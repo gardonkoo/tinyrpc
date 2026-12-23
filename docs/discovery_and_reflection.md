@@ -38,12 +38,14 @@ Two conclusions follow, and they are the whole design:
    built-in one needs no new dispatch path. The plan assumed the server kept a method map
    for that service to read; section 10 records that it does not, and what replaced it.
 
-The layer that is still thin is the transport itself: the resolver returns both address
-families, but `net/socket.hpp` parses with `inet_pton(AF_INET, ...)`, so an IPv6 answer is
-one the socket layer cannot dial. `RpcClient::add_node` filters those out through
-`can_dial()` instead of letting a call fail later, which is why "register only what the
-transport can dial" is a rule and not a convenience. IPv6 becomes reachable on the day
-that parser does, and the filter follows it without another edit.
+The layer that used to be thin was the transport itself, and #165 closed it: the resolver
+always returned both address families, and `net/socket.hpp` now parses both of them, so an
+IPv6 answer is one the socket layer can dial. `RpcClient::add_node` registers every answer
+the resolver returns, and `can_dial()` now means "this literal parses" rather than "this is
+v4", so the rule did not need a second edit on the day the parser learned v6 -- it simply
+stopped rejecting. A name that answers with both families therefore registers one node per
+address, keyed `host/address`, and the pool dials both; see section 10 for the budget that
+pays for it and section 11 for the one case that still lands on this filter.
 
 ## 2. The three decisions this document settles
 
@@ -112,7 +114,10 @@ Expected<EndpointSet, ErrorCode> resolve(std::string_view host, std::uint16_t po
   caller receives all of them and may register each as a node. Silent "take the first"
   is how a service ends up pinned to one of three replicas.
 - **IPv4 and IPv6.** `getaddrinfo` with `AF_UNSPEC`, then a filter for `SOCK_STREAM`.
-  This also makes `socket.hpp`'s `inet_pton` path a fast path rather than the only path.
+  Answers of both families come back as text, and each one is dialable: the endpoint is
+  text because the caller hands it to `make_socket_address`, which decides the family. A
+  family this seam does not carry is skipped by `socket_address_from_native`, so the
+  filter is the seam's verdict rather than a second list of families kept here.
 - **Bounded cache.** `DNS_CACHE_MAX_ENTRIES` (256) with `DNS_CACHE_TTL_MS` (30s), keyed
   by host:port, storing the full set. Negative results are cached for
   `DNS_NEGATIVE_TTL_MS` (5s) — short, because a negative answer during a rolling deploy
@@ -256,16 +261,22 @@ plan that is silently contradicted by the code is worse than no plan.
   `apply_registry_deltas()` is public for an application that would rather drive it from
   its own loop. Resolution still never runs on a reactor -- `call()` is a caller's thread.
 
-- **A name is registered only where the transport can dial it.** The resolver asks
-  `getaddrinfo()` with `AF_UNSPEC` and gets both families; the socket layer parses
-  literals with `inet_pton(AF_INET)` and speaks IPv4 only. Registering `::1` therefore
-  buys nothing and costs a call -- the balancer gives it a turn, `connect()` answers
-  `INVALID_ARGUMENT`, and only the retry saves the caller. `add_node` now asks
-  `can_dial()`, which is `make_ipv4_address()` asked one question, and skips what the
-  transport cannot use with a log line naming it. The predicate is the parser, not a
-  second table of address families, so the day IPv6 reaches the transport the filter
-  follows it without another edit. A name whose every answer is skipped is `NOT_FOUND`,
-  which is exactly what it means for the caller.
+- **Every answer the resolver returns is registered.** One name may answer with an A and
+  an AAAA record, and both are endpoints a caller can reach, so both become nodes; a name
+  with two answers of one family becomes two nodes as well, distinguished by the address
+  suffix in the node name (`host/address`). `add_node` still asks `can_dial()`, but the
+  predicate is now `make_socket_address()` rather than an IPv4 parser, so it rejects a
+  malformed literal and not a family. The socket budget is the process-wide
+  `ConnectionBudget`: each pool applies for its nodes against that budget, and a
+  dual-stack name costs two nodes' worth of sockets because it is two nodes. It is not
+  halved per node, because a budget that shrinks a node's share silently would cap a
+  healthy replica at half the connections of a single-stack one.
+
+  What this cannot fix is a name that answers AAAA while the peer listens on v4 only: the
+  AAAA node is dialable, the dial fails, and `SOCKET_IO_ERROR` is not retryable, so that
+  node stays out of service until the name changes. Choosing the family by racing the two
+  dials (Happy Eyeballs) is the usual answer and is out of scope here; a name whose
+  addresses are not interchangeable should be published as two entries.
 
 The substantive decisions are unchanged: resolution at add and apply time only, removal as
 a drain rather than a drop, and a watch callback whose only job is to fill a bounded queue.
@@ -281,9 +292,10 @@ a drain rather than a drop, and a watch callback whose only job is to fill a bou
 - **`DnsRegistry` has no SRV support.** It resolves A/AAAA records for the host and port
   the source entry already carries, so weights and ports come from the entry rather than
   from the name.
-- **IPv6 is resolved and then filtered.** See the transport note above: the client knows
-  the address and refuses to dial it, which is honest, but it is still a missing
-  transport family rather than a missing discovery feature.
+- **A dual-stack name has no family preference.** Both answers are nodes of equal weight,
+  so a peer that listens on one family only is a name published wrong rather than a
+  transport limitation; section 10 records the failed-node consequence and the two ways
+  out. Happy Eyeballs is not implemented.
 - **Reflection enumerates what the application published, not what the server registered.**
   `ReflectionCatalog` is filled by the application; a handler registered without a
   catalogue entry is invisible to a reflection client, and nothing cross-checks the two.

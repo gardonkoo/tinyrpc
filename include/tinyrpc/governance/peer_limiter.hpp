@@ -48,7 +48,7 @@ inline std::string peer_key(std::string_view peer) {
         return std::string(peer);
     }
     const SocketAddress address = without_v4_mapping(*parsed);
-    const unsigned prefix = address.family() == AF_INET ? PEER_KEY_V4_PREFIX : PEER_KEY_V6_PREFIX;
+    const unsigned prefix = address.is_ipv4() ? PEER_KEY_V4_PREFIX : PEER_KEY_V6_PREFIX;
     const Expected<std::string> network = network_text(address, prefix);
     if (!network.has_value()) {
         return std::string(peer);

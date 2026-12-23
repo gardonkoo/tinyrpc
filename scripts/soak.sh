@@ -192,7 +192,11 @@ while [ "$(date +%s)" -lt "${deadline}" ]; do
         # /proc is the only place a Linux process reports its own footprint, and this
         # script is Linux-only for the same reason the reactor is.
         rss_kb="$(awk '/^VmRSS:/ {print $2}' "/proc/${pid}/status" 2>/dev/null || echo 0)"
-        open_fds="$(ls "/proc/${pid}/fd" 2>/dev/null | wc -l)"
+        # The pass can end between the `kill -0` probe above and this read. `ls` then fails on a
+        # directory that is already gone, and under `pipefail` that failure becomes this script's
+        # own exit status: the run stops with code 2 and no diagnostic, which reads exactly like a
+        # usage error. A missing directory means the descriptors are gone, which is a zero.
+        open_fds="$(ls "/proc/${pid}/fd" 2>/dev/null | wc -l || true)"
         echo "$((now - start_epoch)),${passes},${rss_kb:-0},${open_fds}" >> "${SAMPLES}"
         sleep "${SAMPLE_SECONDS}"
     done

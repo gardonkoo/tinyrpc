@@ -98,6 +98,42 @@ jobs:
           [ -n "${test_binary}" ] || { echo "::error::tinyrpc_tests.exe not found"; exit 1; }
           bash scripts/check_providers.sh "${test_binary}"
 
+  # Windows has no container network to borrow either, so this is the macOS leg on another
+  # host: a v4 listener on `0.0.0.0` and a v6 listener on `::`, two clients, two answers.
+  # `::1` is the only v6 address this host has, and that is deliberate -- the claim is that
+  # the code carries the family end to end, not that a route exists. The script probes both
+  # loopbacks first, so a host with v6 switched off fails instead of passing on v4 alone.
+  # `_deps` is restored from the msvc job's cache: the examples need the fetched OpenSSL and
+  # the codecs, and rebuilding them here would add ten minutes for a tree the cache already has.
+  windows-ipv6-dual-stack:
+    name: ipv6 / dual stack (windows loopback)
+    if: inputs.code && inputs.tier == 'full'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/v6-dual-stack/_deps
+          key: deps-${{ runner.os }}-msvc-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-msvc-
+      - name: Configure the examples
+        shell: pwsh
+        run: |
+          cmake -S . -B build/v6-dual-stack -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DTINYRPC_BUILD_EXAMPLES=ON `
+            -DTINYRPC_BUILD_TESTS=OFF -DTINYRPC_BUILD_IDLC=OFF `
+            -DTINYRPC_BUILD_BENCHMARK=OFF -DTINYRPC_BUILD_FUZZ=OFF `
+            -DTINYRPC_ENABLE_COMPRESSION=ON -DTINYRPC_ENABLE_TLS=ON
+      - name: Build the shipped examples
+        shell: pwsh
+        run: cmake --build build/v6-dual-stack --config Release --target tinyrpc_example_tls_server tinyrpc_example_tls_client --parallel
+      - name: Serve and dial v4 and v6 on the loopback
+        shell: bash
+        run: bash scripts/v6_dual_stack.sh --mode loopback --build-dir build/v6-dual-stack
+
   # Cygwin gets one toolchain and three backends. This job only fills the cached
   # install root; the backend jobs below run in parallel and restore it, so the
   # package download happens once per toolchain version instead of once per job.

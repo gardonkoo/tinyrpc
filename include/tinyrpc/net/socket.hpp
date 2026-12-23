@@ -189,6 +189,11 @@ struct SocketAddress {
 
     int family() const noexcept { return static_cast<int>(storage.ss_family); }
 
+    // Whether these bytes are a v4 address. A caller picking a policy per family asks this
+    // instead of comparing family() against AF_INET, so the constant stays on this side of
+    // the seam and a policy file cannot grow a second opinion about what v4 means.
+    bool is_ipv4() const noexcept { return storage.ss_family == AF_INET; }
+
     // The port the bytes carry, in host byte order. A family this seam does not carry
     // answers 0 instead of reading a union member of the wrong shape.
     std::uint16_t port() const noexcept {
@@ -297,30 +302,23 @@ inline std::string bracketed_host(std::string_view host) {
     return bracketed;
 }
 
-// The peer address of an accepted socket, as the kernel reports it: dotted for IPv4 and
-// colon form for IPv6, with no port.
-inline std::string peer_text(NativeSocket fd) {
-    sockaddr_storage storage{};
-    SocketLength length = static_cast<SocketLength>(sizeof(storage));
-    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&storage), &length) != 0) {
-        return std::string();
+// Adopts an address the syscall layer produced -- getaddrinfo's ai_addr, the source a recvfrom
+// fills in -- into the same struct parsing produces, so a caller never holds a sockaddr_in of
+// its own. A family this seam does not carry, a null pointer, and a length the storage cannot
+// hold all answer INVALID_ARGUMENT: truncating an address would be a wrong peer, not a short one.
+inline Expected<SocketAddress> socket_address_from_native(const sockaddr* address,
+                                                          SocketLength length) {
+    if (address == nullptr || length == 0 ||
+        static_cast<std::size_t>(length) > sizeof(sockaddr_storage)) {
+        return ErrorCode::INVALID_ARGUMENT;
     }
-    char text[INET6_ADDRSTRLEN] = {0};
-    if (storage.ss_family == AF_INET) {
-        auto* address = reinterpret_cast<sockaddr_in*>(&storage);
-        if (::inet_ntop(AF_INET, &address->sin_addr, text, sizeof(text)) == nullptr) {
-            return std::string();
-        }
-        return std::string(text);
+    if (address->sa_family != AF_INET && address->sa_family != AF_INET6) {
+        return ErrorCode::INVALID_ARGUMENT;
     }
-    if (storage.ss_family == AF_INET6) {
-        auto* address = reinterpret_cast<sockaddr_in6*>(&storage);
-        if (::inet_ntop(AF_INET6, &address->sin6_addr, text, sizeof(text)) == nullptr) {
-            return std::string();
-        }
-        return std::string(text);
-    }
-    return std::string();
+    SocketAddress adopted{};
+    std::memcpy(&adopted.storage, address, static_cast<std::size_t>(length));
+    adopted.length = length;
+    return adopted;
 }
 
 // The address as the family it really is. A v4 peer that arrived over a v6 socket is reported as
@@ -392,6 +390,35 @@ inline Expected<std::string> network_text(const SocketAddress& address, unsigned
         return std::string(text);
     }
     return ErrorCode::INVALID_ARGUMENT;
+}
+
+// The address as text, unmasked: what inet_ntop writes for these bytes, with no port and no
+// brackets. The resolver needs this because getaddrinfo answers in bytes and the endpoint it
+// hands upward is text.
+inline Expected<std::string> address_text(const SocketAddress& address) {
+    return network_text(address, address.is_ipv4() ? 32u : 128u);
+}
+
+// The peer address of an accepted socket, as the kernel reports it: dotted for IPv4 and
+// colon form for IPv6, with no port. It lives below the text helpers because it is one of
+// their callers -- the kernel's answer is adopted into the seam and written back out the
+// same way a parsed literal is.
+inline std::string peer_text(NativeSocket fd) {
+    sockaddr_storage storage{};
+    SocketLength length = static_cast<SocketLength>(sizeof(storage));
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&storage), &length) != 0) {
+        return std::string();
+    }
+    const Expected<SocketAddress> address =
+        socket_address_from_native(reinterpret_cast<const sockaddr*>(&storage), length);
+    if (!address.has_value()) {
+        return std::string();
+    }
+    const Expected<std::string> text = address_text(*address);
+    if (!text.has_value()) {
+        return std::string();
+    }
+    return text.value();
 }
 
 // Binds a socket to an address from the seam, and makes that address reusable in the
