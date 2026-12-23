@@ -111,6 +111,40 @@ public:
         return send(out);
     }
 
+    // HEADERS for a call that keeps its half of the stream open. A streaming caller sends its
+    // messages one frame at a time, so its request headers cannot carry END_STREAM; this is that
+    // call minus the body, which `data()` supplies frame by frame.
+    bool open_call(std::string_view path,
+                   std::vector<std::pair<std::string, std::string>> extra = {},
+                   std::uint32_t stream_id = 1) {
+        std::vector<std::pair<std::string, std::string>> headers{
+            {":method", "POST"},
+            {":scheme", "http"},
+            {":path", std::string(path)},
+            {":authority", "127.0.0.1"},
+            {"content-type", std::string(::tinyrpc::http2::GRPC_CONTENT_TYPE)},
+            {"te", "trailers"},
+        };
+        for (auto& field : extra) {
+            headers.push_back(std::move(field));
+        }
+        const std::string block = encoder_.encode(headers);
+        std::string out;
+        raw_h2::append_frame(out, raw_h2::FrameType::Headers, raw_h2::FLAG_END_HEADERS, stream_id,
+                             block);
+        return send(out);
+    }
+
+    // One DATA frame, with END_STREAM only when the case says the peer is done. Splitting a
+    // message across frames and ending the peer's half on a frame boundary of its own choosing
+    // are both behaviours a foreign client has and this peer has to be able to reproduce.
+    bool data(std::uint32_t stream_id, std::string_view bytes, bool end_stream) {
+        std::string out;
+        raw_h2::append_frame(out, raw_h2::FrameType::Data,
+                             end_stream ? raw_h2::FLAG_END_STREAM : 0, stream_id, bytes);
+        return send(out);
+    }
+
     // Consumes whatever the endpoint sends for `timeout_ms`, acknowledging each PING when
     // `answer` is set. Returns how many probes were answered; `closed` reports EOF.
     std::size_t pump(int timeout_ms, bool answer, bool* closed = nullptr) {

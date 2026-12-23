@@ -329,6 +329,12 @@ struct GrpcReply {
 // How large a `google.rpc.Status` may be before it is dropped, and how many `Any` entries it may
 // carry. Both are the receiver's budget as much as the sender's: a details trailer is a header
 // value, every proxy in the path holds it, and 4 KiB is already eleven times a `grpc-message`.
+// How many unread message bytes one streaming call may have queued for its handler. A handler
+// that stops reading holds up one call, not the process: past this the message is refused and the
+// call is answered RESOURCE_EXHAUSTED, which is what backpressure looks like from the peer's side
+// until commit c6 turns the refusal into a pause on the receive window instead.
+inline constexpr std::size_t GRPC_STREAM_QUEUE_BYTES = 1024 * 1024;
+
 inline constexpr std::size_t GRPC_STATUS_DETAILS_MAX_BYTES = 4096;
 inline constexpr std::size_t GRPC_STATUS_DETAILS_MAX_ENTRIES = 16;
 
