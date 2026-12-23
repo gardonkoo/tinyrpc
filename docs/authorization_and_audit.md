@@ -92,10 +92,11 @@ contract, the CSRF guard and which durability to pick — are in
 - `peer_text()` reads the peer address at accept, before a TLS transport takes the
   descriptor, and `Connection` carries it. The server copies it onto `CallContext::peer`;
   `getpeername()` per call would be a syscall on the hot path.
-- `peer_key()` aggregates: IPv4 to `/24`, IPv6 to `/64` when four groups are written out,
-  and anything it cannot reduce (a compressed IPv6, a unix peer, garbage) is keyed as
-  written rather than expanded -- merging unrelated peers into one bucket is worse than a
-  fine key. Empty stays empty and is not charged.
+- `peer_key()` aggregates: IPv4 to `/24`, IPv6 to `/64`, both derived from the address
+  bytes rather than the text, so a compressed literal is reduced like any other and
+  `::ffff:a.b.c.d` counts as the IPv4 peer it is. Anything it cannot parse (a unix peer, a
+  hostname, garbage) is keyed as written -- merging unrelated peers into one bucket is worse
+  than a fine key. Empty stays empty and is not charged.
 - `PeerRateLimiter` holds one token bucket per aggregated key, bounded by
   `PEER_LIMIT_MAX_KEYS`, evicting the least recently used when full: a map keyed by
   something the peer chooses is how a limiter becomes the leak it was meant to prevent. A

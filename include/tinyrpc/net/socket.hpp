@@ -323,6 +323,77 @@ inline std::string peer_text(NativeSocket fd) {
     return std::string();
 }
 
+// The address as the family it really is. A v4 peer that arrived over a v6 socket is reported as
+// ::ffff:a.b.c.d, and that is one peer with the v4 address it carries, not a v6 address of its own;
+// anything else is returned unchanged. The twelve-byte prefix is compared directly rather than
+// through IN6_IS_ADDR_V4MAPPED because the macro is spelled differently by the two ABIs' headers
+// and this is the definition it stands for.
+inline SocketAddress without_v4_mapping(SocketAddress address) {
+    if (address.family() != AF_INET6) {
+        return address;
+    }
+    const auto* mapped = reinterpret_cast<const sockaddr_in6*>(&address.storage);
+    const std::uint8_t* bytes = mapped->sin6_addr.s6_addr;
+    for (int index = 0; index < 10; ++index) {
+        if (bytes[index] != 0) {
+            return address;
+        }
+    }
+    if (bytes[10] != 0xFF || bytes[11] != 0xFF) {
+        return address;
+    }
+    sockaddr_in plain{};
+    plain.sin_family = AF_INET;
+    std::memcpy(&plain.sin_addr, bytes + 12, 4);
+    SocketAddress unmapped{};
+    std::memcpy(&unmapped.storage, &plain, sizeof(plain));
+    unmapped.length = static_cast<SocketLength>(sizeof(plain));
+    return unmapped;
+}
+
+// The address's network part at `prefix_bits`, written the way inet_ntop writes it: no port, no
+// family scaffolding, and the canonical compressed form for v6. This is the block a limiter counts
+// under, so it has to be derived from the bytes -- two spellings of one prefix ("::1" and
+// "0:0:0:0:0:0:0:1") are the same block, and comparing the text would say they are not.
+inline Expected<std::string> network_text(const SocketAddress& address, unsigned prefix_bits) {
+    sockaddr_storage masked{};
+    std::memcpy(&masked, &address.storage, sizeof(masked));
+    char text[INET6_ADDRSTRLEN] = {0};
+    if (address.family() == AF_INET) {
+        if (prefix_bits > 32) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        auto* plain = reinterpret_cast<sockaddr_in*>(&masked);
+        // Mask the network-order octets in place: sin_addr already holds the address in network
+        // order, so the prefix is the leading bits of those four bytes and no host-order round trip
+        // is needed. Calling ntohl/htonl here would also mean calling a macro on the BSDs, where
+        // <netinet/in.h> defines them as macros -- and a "::ntohl(" spelled with the scope
+        // qualifier does not survive that expansion.
+        auto* octets = reinterpret_cast<unsigned char*>(&plain->sin_addr);
+        for (unsigned bit = prefix_bits; bit < 32; ++bit) {
+            octets[bit / 8] &= static_cast<unsigned char>(~(0x80u >> (bit % 8)));
+        }
+        if (::inet_ntop(AF_INET, &plain->sin_addr, text, sizeof(text)) == nullptr) {
+            return ErrorCode::SOCKET_IO_ERROR;
+        }
+        return std::string(text);
+    }
+    if (address.family() == AF_INET6) {
+        if (prefix_bits > 128) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        auto* wide = reinterpret_cast<sockaddr_in6*>(&masked);
+        for (unsigned bit = prefix_bits; bit < 128; ++bit) {
+            wide->sin6_addr.s6_addr[bit / 8] &= static_cast<unsigned char>(~(0x80u >> (bit % 8)));
+        }
+        if (::inet_ntop(AF_INET6, &wide->sin6_addr, text, sizeof(text)) == nullptr) {
+            return ErrorCode::SOCKET_IO_ERROR;
+        }
+        return std::string(text);
+    }
+    return ErrorCode::INVALID_ARGUMENT;
+}
+
 // Binds a socket to an address from the seam, and makes that address reusable in the
 // sense each platform means. POSIX wants SO_REUSEADDR so a restart after a crash is not
 // a wait; Winsock's SO_REUSEADDR lets a second process steal an active port, so exclusive

@@ -11,6 +11,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/socket.hpp"
 
 namespace tinyrpc::governance {
 
@@ -20,70 +21,41 @@ namespace tinyrpc::governance {
 inline constexpr char PEER_SHED_REASON_RATE[] = "rate";
 inline constexpr char PEER_SHED_REASON_IN_FLIGHT[] = "in_flight";
 
+// The block each family is counted under: the smallest one an operator hands a single machine.
+inline constexpr unsigned PEER_KEY_V4_PREFIX = 24;
+inline constexpr unsigned PEER_KEY_V6_PREFIX = 64;
+
 // Turns a peer address into the key connections are counted under.
 //
 // One socket is not a peer: a client that opens a hundred connections is still one
 // caller, and a limiter keyed by address literal is bypassed by the second connection and
 // defeated by the thousandth. So an IPv4 address is reduced to its /24 and an IPv6
-// address to its /64 -- the smallest blocks an operator hands one machine -- and only the
-// text that cannot be reduced that way (a unix peer, a hostname, a malformed address) is
-// keyed verbatim. Empty input stays empty: there is nothing to count, and inventing a key
-// would turn "unknown peer" into one shared bucket.
+// address to its /64, and only the text that cannot be reduced that way (a unix peer, a
+// hostname, a malformed address) is keyed verbatim. Empty input stays empty: there is
+// nothing to count, and inventing a key would turn "unknown peer" into one shared bucket.
+//
+// The reduction is done on the address bytes, not on the text. A compressed v6 literal
+// ("::1") carries no group boundary to chop at, and two spellings of one prefix are still
+// one prefix -- parsing first means a peer cannot evade the bucket by writing its address
+// differently, and it means ::ffff:a.b.c.d counts as the v4 peer it is rather than as a
+// v6 block nothing else shares.
 inline std::string peer_key(std::string_view peer) {
     if (peer.empty()) {
         return std::string();
     }
-    if (peer.find(':') != std::string_view::npos) {
-        // IPv6: the first four groups when the text carries them plainly. A compressed
-        // form ("::1", "fe80::1") has fewer than four groups and is keyed as written
-        // rather than expanded here -- getting that expansion wrong would merge unrelated
-        // peers into one bucket, which is worse than a fine-grained key.
-        std::size_t start = 0;
-        std::size_t groups = 0;
-        std::string key;
-        while (start < peer.size() && groups < 4) {
-            const std::size_t colon = peer.find(':', start);
-            const std::string_view group = colon == std::string_view::npos
-                                               ? peer.substr(start)
-                                               : peer.substr(start, colon - start);
-            if (group.empty()) {
-                // The compression marker: stop and use what was read so far.
-                break;
-            }
-            if (!key.empty()) {
-                key.push_back(':');
-            }
-            key.append(group);
-            ++groups;
-            if (colon == std::string_view::npos) {
-                break;
-            }
-            start = colon + 1;
-        }
-        if (groups < 4) {
-            // Four groups are not there to agree on, so the address is keyed as written.
-            return std::string(peer);
-        }
-        key.append("/64");
-        return key;
-    }
-    // IPv4: three octets and a zero, so every address in one /24 lands on the same key.
-    std::size_t dots = 0;
-    std::size_t prefix = 0;
-    for (std::size_t index = 0; index < peer.size(); ++index) {
-        if (peer[index] == '.') {
-            ++dots;
-            if (dots == 3) {
-                prefix = index;
-                break;
-            }
-        }
-    }
-    if (dots < 3) {
+    const Expected<SocketAddress> parsed = make_socket_address(peer, 0);
+    if (!parsed.has_value()) {
         return std::string(peer);
     }
-    std::string key(peer.substr(0, prefix));
-    key.append(".0/24");
+    const SocketAddress address = without_v4_mapping(*parsed);
+    const unsigned prefix = address.family() == AF_INET ? PEER_KEY_V4_PREFIX : PEER_KEY_V6_PREFIX;
+    const Expected<std::string> network = network_text(address, prefix);
+    if (!network.has_value()) {
+        return std::string(peer);
+    }
+    std::string key = network.value();
+    key.push_back('/');
+    key.append(std::to_string(prefix));
     return key;
 }
 

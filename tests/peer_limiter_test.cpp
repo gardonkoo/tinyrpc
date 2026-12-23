@@ -49,20 +49,35 @@ TEST(PeerKeyTest, AggregatesIpv4ByItsSlash24) {
 }
 
 TEST(PeerKeyTest, AggregatesIpv6ByItsSlash64) {
-    EXPECT_EQ(peer_key("2001:db8:0:0:1:2:3:4"), "2001:db8:0:0/64");
+    EXPECT_EQ(peer_key("2001:db8:0:0:1:2:3:4"), "2001:db8::/64");
     EXPECT_EQ(peer_key("2001:db8:0:0:1:2:3:4"), peer_key("2001:db8:0:0:9:9:9:9"));
+    // Two spellings of one prefix are one bucket: the key comes from the bytes, so writing the
+    // address the long way buys a peer nothing.
+    EXPECT_EQ(peer_key("2001:db8:0:0:1:2:3:4"),
+              peer_key("2001:0db8:0000:0000:0009:0009:0009:0009"));
 }
 
-// A compressed address has no fourth group to agree on, so it is keyed as written rather
-// than expanded here: merging unrelated peers into one bucket is worse than a fine key.
-TEST(PeerKeyTest, KeysACompressedIpv6AsWritten) {
-    EXPECT_EQ(peer_key("fe80::1"), "fe80::1");
-    EXPECT_EQ(peer_key("::1"), "::1");
+// The text has no group boundary to chop a compressed form at, which is why the key is built from
+// the bytes instead: "::1" and "::2" are in one /64 and the limiter has to agree.
+TEST(PeerKeyTest, AggregatesACompressedIpv6ByItsBytes) {
+    EXPECT_EQ(peer_key("::1"), "::/64");
+    EXPECT_EQ(peer_key("fe80::1"), "fe80::/64");
+    EXPECT_EQ(peer_key("::1"), peer_key("::2"));
+    EXPECT_NE(peer_key("fe80::1"), peer_key("::1"));
+}
+
+// A v4 peer that arrived over a v6 socket is that v4 peer, not a v6 block of its own; otherwise the
+// same caller would be counted twice for the same traffic.
+TEST(PeerKeyTest, FoldsAV4MappedAddressIntoItsSlash24) {
+    EXPECT_EQ(peer_key("::ffff:10.1.2.3"), "10.1.2.0/24");
+    EXPECT_EQ(peer_key("::ffff:10.1.2.3"), peer_key("10.1.2.3"));
+    EXPECT_NE(peer_key("::ffff:10.1.2.3"), peer_key("::ffff:10.1.3.4"));
 }
 
 TEST(PeerKeyTest, LeavesWhatItCannotReduceAlone) {
     EXPECT_EQ(peer_key(""), "");
     EXPECT_EQ(peer_key("unix:/tmp/sock"), "unix:/tmp/sock");
+    EXPECT_EQ(peer_key("example.internal"), "example.internal");
     EXPECT_EQ(peer_key("127.0.0.1"), "127.0.0.0/24");
 }
 
