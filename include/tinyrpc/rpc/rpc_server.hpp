@@ -274,6 +274,20 @@ public:
                                   BufferView request, codec::FrameMetadata metadata = {},
                                   CallHeaders headers = {});
 
+    // Runs one streaming call over a stream the transport provides, through the same
+    // registration table, interceptor chain, completion hooks and one-settlement rule a stream
+    // that arrived on this server's own connections takes. The returned verdict is admission:
+    // OK means a worker now owns the stream, and anything else means the caller still owns it
+    // and should end it.
+    //
+    // What this path deliberately has no opinion on is time. There is no request id, no
+    // connection and no deadline wheel here, because the caller that owns the transport owns
+    // its clock: a deadline or a cancellation arrives as a failure from that transport, not as
+    // a frame this server can time out.
+    Expected<void> invoke_stream(std::string_view service, std::string_view method,
+                                 std::shared_ptr<idl::MessageStream> transport,
+                                 codec::FrameMetadata metadata = {});
+
     Expected<void> start(std::string_view ip, std::uint16_t port);
 
     // Starts the async worker pool once the listener is up.

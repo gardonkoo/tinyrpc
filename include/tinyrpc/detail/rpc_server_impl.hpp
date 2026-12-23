@@ -91,6 +91,11 @@ struct RpcServer::ServerStream::State {
     std::string service;
     std::string method;
     std::string trace_fields;
+    // The stream a transport handed over, when this one did not arrive on a connection this
+    // server accepted: an HTTP/2 gRPC stream, or anything else speaking idl::MessageStream.
+    // When it is set, recv/send/end route through it and the connection fields below stay
+    // unused -- there is no connection, no request id and no window to keep.
+    std::shared_ptr<idl::MessageStream> transport;
     std::uint64_t request_id = 0;
     std::uint64_t connection_id = 0;
     std::weak_ptr<ConnectionManager> manager;
@@ -191,6 +196,23 @@ TINYRPC_CORE_INLINE RpcServer::RequestContext::RequestContext(std::shared_ptr<St
     : state_(std::move(state)) {}
 
 TINYRPC_CORE_INLINE Expected<bool> RpcServer::ServerStream::recv(Buffer& out) {
+    if (state_->transport != nullptr) {
+        std::shared_ptr<idl::MessageStream> transport;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (state_->failure != ErrorCode::OK) {
+                return state_->failure;
+            }
+            transport = state_->transport;
+        }
+        const Expected<bool> received = transport->recv(out);
+        if (received.has_value() && received.value()) {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->bytes_in += out.size();
+            ++state_->messages_in;
+        }
+        return received;
+    }
     std::shared_ptr<ConnectionManager> manager;
     Reactor* reactor = nullptr;
     std::uint64_t connection_id = 0;
@@ -239,6 +261,25 @@ TINYRPC_CORE_INLINE Expected<bool> RpcServer::ServerStream::recv(Buffer& out) {
 TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::send(BufferView payload) {
     if (payload.size() > RPC_FRAME_MAX_PAYLOAD_SIZE) {
         return ErrorCode::LIMIT_EXCEEDED;
+    }
+    if (state_->transport != nullptr) {
+        std::shared_ptr<idl::MessageStream> transport;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (state_->failure != ErrorCode::OK) {
+                return state_->failure;
+            }
+            if (state_->finished) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            if (state_->bytes_out + payload.size() > RPC_STREAM_MAX_TOTAL_BYTES) {
+                return ErrorCode::RESOURCE_EXHAUSTED;
+            }
+            state_->bytes_out += payload.size();
+            ++state_->messages_out;
+            transport = state_->transport;
+        }
+        return transport->send(payload);
     }
     codec::FrameHeader header;
     header.type = codec::MessageType::STREAM_MESSAGE;
@@ -339,6 +380,29 @@ TINYRPC_CORE_INLINE std::uint64_t RpcServer::ServerStream::request_id() const no
 TINYRPC_CORE_INLINE RpcServer::ServerStream::ServerStream(std::shared_ptr<State> state)
     : state_(std::move(state)) {}
 TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::end(ErrorCode error) {
+    if (state_->transport != nullptr) {
+        std::shared_ptr<idl::MessageStream> transport;
+        std::function<void(ErrorCode)> settle;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (state_->finished) {
+                return make_ok();
+            }
+            state_->finished = true;
+            state_->failure = error;
+            settle = state_->settle;
+            transport = state_->transport;
+        }
+        if (error == ErrorCode::OK) {
+            (void)transport->finish();
+        } else {
+            (void)transport->fail(error);
+        }
+        if (settle) {
+            settle(error);
+        }
+        return make_ok();
+    }
     codec::FrameHeader header;
     header.type = codec::MessageType::STREAM_END;
     header.status = codec::to_rpc_status(error);
@@ -672,6 +736,121 @@ public:
                                   service.data(), static_cast<int>(method.size()), method.data(),
                                   what != nullptr ? what : "unknown exception");
             });
+    }
+
+    // Runs one streaming call over a stream the transport handed over. Everything a handler
+    // is entitled to is kept -- the registration lookup, admission through the same chain, the
+    // completion hooks, one settlement -- and everything that belongs to a connection this
+    // server accepted is left out, because there is none.
+    Expected<void> invoke_stream(std::string_view service, std::string_view method,
+                                 std::shared_ptr<idl::MessageStream> transport,
+                                 codec::FrameMetadata metadata = {}) {
+        if (transport == nullptr) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        if (failed_ || endpoints_.empty()) {
+            return ErrorCode::SOCKET_IO_ERROR;
+        }
+        const ServiceEntry* entry = find_entry(service);
+        if (entry == nullptr) {
+            return ErrorCode::SERVICE_NOT_FOUND;
+        }
+        if (entry->stream_handler == nullptr) {
+            return ErrorCode::NOT_SUPPORTED;
+        }
+        // Admission only, on a copy of the metadata: auth, scope and the limiters decide before
+        // a worker slot is spent on a conversation that may last minutes, and the completion
+        // hooks travel on to the stream so they run when the conversation ends.
+        codec::FrameMetadata chain_metadata = metadata;
+        CallContext call(service, method, chain_metadata, BufferView{});
+        const Expected<Buffer> admitted = except_guard(
+            [&]() {
+                return interceptors_.invoke_deferred(call, [&]() -> Expected<Buffer> {
+                    return Buffer{};
+                });
+            },
+            [&](const char* what) {
+                TINYRPC_LOG_ERROR("stream %.*s.%.*s threw: %s",
+                                  static_cast<int>(service.size()), service.data(),
+                                  static_cast<int>(method.size()), method.data(),
+                                  what != nullptr ? what : "unknown exception");
+            });
+        if (!admitted) {
+            run_completion_hooks(call.take_completion_hooks(), admitted);
+            return admitted.error();
+        }
+        auto state = std::make_shared<ServerStream::State>();
+        state->service.assign(service);
+        state->method.assign(method);
+        state->transport = std::move(transport);
+        state->started = Clock::now();
+        state->settle = [this, weak_state = std::weak_ptr<ServerStream::State>(state)](
+                            ErrorCode error) {
+            const std::shared_ptr<ServerStream::State> active = weak_state.lock();
+            if (active == nullptr) {
+                return;
+            }
+            // No counters and no connection to forget: a stream this server did not accept is
+            // not part of any endpoint's stream accounting.
+            settle_stream(active, error, nullptr);
+        };
+        if (const auto identity = call.attributes.find(std::string(kCallerIdentityAttribute));
+            identity != call.attributes.end()) {
+            state->caller = identity->second;
+        }
+        if (const auto scope = call.attributes.find(std::string(kCallerScopeAttribute));
+            scope != call.attributes.end()) {
+            state->scope = scope->second;
+        }
+        state->completion_hooks = call.take_completion_hooks();
+        // The handler is copied out of the entry before the task is queued: the table is live,
+        // and a registration that lands after this call must not change what this call runs.
+        const std::shared_ptr<StreamHandler> handler = entry->stream_handler;
+        const std::shared_ptr<ThreadPool> pool = pool_for(state->service);
+        if (pool == nullptr) {
+            const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+            std::vector<CompletionHook> hooks;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                hooks = std::move(state->completion_hooks);
+                state->settled = true;
+            }
+            run_completion_hooks(std::move(hooks), refused);
+            return ErrorCode::OVERLOADED;
+        }
+        // The task ends the stream when the handler returns without a verdict, exactly as the
+        // task a frame'd stream is dispatched into does.
+        const Expected<void> queued = pool->submit([handler, state]() {
+            ServerStream stream(state);
+            except_guard(
+                [&]() {
+                    (*handler)(stream);
+                    (void)stream.finish();
+                },
+                [&](const char* what) {
+                    TINYRPC_LOG_ERROR("stream %.*s.%.*s threw: %s",
+                                      static_cast<int>(state->service.size()),
+                                      state->service.data(),
+                                      static_cast<int>(state->method.size()),
+                                      state->method.data(),
+                                      what != nullptr ? what : "unknown exception");
+                },
+                [&]() { (void)stream.fail(ErrorCode::INTERNAL_ERROR); });
+        });
+        if (!queued) {
+            TINYRPC_LOG_WARN("worker pool rejected stream %s.%s", state->service.c_str(),
+                             state->method.c_str());
+            const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+            std::vector<CompletionHook> hooks;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                hooks = std::move(state->completion_hooks);
+                state->settled = true;
+            }
+            run_completion_hooks(std::move(hooks), refused);
+            return ErrorCode::OVERLOADED;
+        }
+        return make_ok();
     }
 
     // What the governance links did since the last scrape. The limiters own the only exact
@@ -3606,6 +3785,11 @@ TINYRPC_CORE_INLINE Expected<Buffer> RpcServer::invoke_unary(std::string_view se
                                                              codec::FrameMetadata metadata,
                                                              CallHeaders headers) {
     return core_->invoke_unary(service, method, request, std::move(metadata), headers);
+}
+TINYRPC_CORE_INLINE Expected<void> RpcServer::invoke_stream(
+    std::string_view service, std::string_view method,
+    std::shared_ptr<idl::MessageStream> transport, codec::FrameMetadata metadata) {
+    return core_->invoke_stream(service, method, std::move(transport), std::move(metadata));
 }
 TINYRPC_CORE_INLINE Expected<void> RpcServer::start(std::string_view ip, std::uint16_t port) {
     return core_->start(ip, port);

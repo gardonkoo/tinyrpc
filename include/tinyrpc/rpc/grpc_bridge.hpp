@@ -107,6 +107,47 @@ public:
         return reply;
     }
 
+    // One streaming call, as the endpoint sees it. Which paths stream is not a fact the wire
+    // carries -- gRPC states the method kind in the proto, not in the request -- so the
+    // application registers the streaming paths on the endpoint and hands them here; what the
+    // stream means is then the service table's business, exactly as it is for a unary path.
+    //
+    // The verdict is admission: when it fails the transport is still this function's, so the
+    // failure is written back instead of being left for a handler that will never run.
+    void serve(http2::GrpcStream stream) const {
+        auto transport = std::make_shared<http2::GrpcStream>(std::move(stream));
+        // From here the stream belongs to the service table: the handler runs on a worker and
+        // ends it, so this endpoint's pool must not end it when this call returns.
+        transport->adopt();
+        std::string_view service;
+        std::string_view method;
+        if (!split_path(transport->path(), service, method)) {
+            (void)transport->fail(ErrorCode::INVALID_ARGUMENT);
+            return;
+        }
+        codec::FrameMetadata metadata;
+        // The same credential mapping the unary path performs, for the same reason: a streaming
+        // caller meets the same auth link. Other headers are the transport's own and are not
+        // part of the RPC metadata block.
+        for (const auto& field : transport->metadata()) {
+            if (field.first != "authorization" && field.first != "x-tinyrpc-token") {
+                continue;
+            }
+            std::string_view value = field.second;
+            constexpr std::string_view BEARER_PREFIX = "Bearer ";
+            if (value.size() > BEARER_PREFIX.size() &&
+                equals_ignore_case(value.substr(0, BEARER_PREFIX.size()), BEARER_PREFIX)) {
+                value.remove_prefix(BEARER_PREFIX.size());
+            }
+            metadata.auth_token = std::string(value.substr(0, codec::RPC_METADATA_MAX_TOKEN_SIZE));
+        }
+        const Expected<void> admitted =
+            server_.invoke_stream(service, method, transport, std::move(metadata));
+        if (!admitted) {
+            (void)transport->fail(admitted.error());
+        }
+    }
+
 private:
     // `/package.Service/Method` into its two halves. The last slash is the boundary because a
     // package name may contain dots but a gRPC method name never contains a slash.

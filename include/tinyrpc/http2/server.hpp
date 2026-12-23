@@ -115,6 +115,15 @@ public:
 
     std::uint32_t stream_id() const noexcept;
 
+    const std::vector<std::pair<std::string, std::string>>& metadata() const noexcept;
+
+    // The handler is handing this stream to code that will end it later -- an RPC worker, say --
+    // so returning from the handler must not end it. Whoever adopts it owns that verdict, and
+    // the endpoint keeps its hands off: one stream, one end.
+    void adopt();
+
+    bool adopted() const noexcept;
+
 private:
     Expected<void> end_with(ErrorCode error);
 
@@ -134,12 +143,19 @@ struct GrpcStream::State {
     std::size_t queued_bytes = 0;
     std::string path;
     std::uint32_t stream_id = 0;
+    // The request headers, captured when the call was admitted: a streaming method is a method
+    // like any other, and the layer that dispatches it reads the same credentials its unary
+    // sibling does. Kept in the connection's own pair form rather than converted, so a header
+    // arrives at that layer exactly as it arrived here.
+    std::vector<std::pair<std::string, std::string>> metadata;
     // Queues one framed message on the wire. False when the connection or the stream is gone, so
     // the handler learns its write was refused instead of believing it was sent.
     std::function<bool(std::string payload)> emit;
     // Ends the stream with this error's status. Installed by the connection; the call is already
     // settled by the time an end arrives twice.
     std::function<bool(ErrorCode error)> end;
+    // Set by a handler that handed the stream on: the endpoint no longer ends it on return.
+    bool adopted = false;
     bool peer_finished = false;
     bool settled = false;
     ErrorCode failure = ErrorCode::OK;
@@ -191,6 +207,21 @@ inline GrpcStream::GrpcStream(std::shared_ptr<State> state) : state_(std::move(s
 inline const std::string& GrpcStream::path() const noexcept { return state_->path; }
 
 inline std::uint32_t GrpcStream::stream_id() const noexcept { return state_->stream_id; }
+
+inline const std::vector<std::pair<std::string, std::string>>& GrpcStream::metadata()
+    const noexcept {
+    return state_->metadata;
+}
+
+inline void GrpcStream::adopt() {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->adopted = true;
+}
+
+inline bool GrpcStream::adopted() const noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->adopted;
+}
 
 inline Expected<bool> GrpcStream::recv(Buffer& out) {
     std::unique_lock<std::mutex> lock(state_->mutex);
@@ -2507,6 +2538,7 @@ private:
             auto call = std::make_shared<GrpcStream::State>();
             call->path = stream.path;
             call->stream_id = stream_id;
+            call->metadata = stream.metadata;
             // Two ways back to the socket, both of them a post: the write belongs to the reactor
             // that owns the connection, and a worker must not touch its buffers.
             const std::uint64_t connection_id = id_;
@@ -2549,14 +2581,19 @@ private:
                     TINYRPC_LOG_ERROR("stream handler for %s threw: %s", call->path.c_str(),
                                       error.what());
                     (void)GrpcStream(call).fail(ErrorCode::INTERNAL_ERROR);
+                    return;
                 } catch (...) {
                     TINYRPC_LOG_ERROR("stream handler for %s threw an unknown exception",
                                       call->path.c_str());
                     (void)GrpcStream(call).fail(ErrorCode::INTERNAL_ERROR);
+                    return;
                 }
                 // Returning without a verdict ends the stream with OK, the contract a native
-                // stream handler already has.
-                (void)GrpcStream(call).finish();
+                // stream handler already has. A handler that adopted the stream ended it
+                // elsewhere, on another thread and possibly after this one returned.
+                if (!GrpcStream(call).adopted()) {
+                    (void)GrpcStream(call).finish();
+                }
             });
             if (!submitted.has_value()) {
                 server_.shed_calls_.fetch_add(1, std::memory_order_relaxed);
