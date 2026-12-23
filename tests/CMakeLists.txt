@@ -21,6 +21,7 @@ add_custom_target(tinyrpc_fuzz_corpus
 add_executable(tinyrpc_tests
     expected_test.cpp
     socket_helper_test.cpp
+    ipv6_round_trip_test.cpp
     resolver_test.cpp
     registry_test.cpp
     rpc_discovery_test.cpp
