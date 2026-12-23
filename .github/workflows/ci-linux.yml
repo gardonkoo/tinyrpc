@@ -196,39 +196,35 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build and test
         run: bash scripts/build.sh --toolchain clang release
-
-  # macOS carries no docker daemon, so the same claim is made the way that host can carry it:
-  # a v4 listener on `0.0.0.0` and a v6 listener on `::`, each dialled by its own client from
-  # its own family. Two listeners is the shape this library ships
-  # (`IPV6_V6ONLY=SERVE_ONE_FAMILY`), so this leg proves the shipped shape instead of a
-  # convenience one a single dual-stack socket could fake. Both families are probed before
-  # either is run: a host without `::1` fails rather than reporting a v4-only pass.
-  ipv6-dual-stack-macos:
-    name: ipv6 / dual stack (macOS loopback)
-    if: inputs.code && inputs.tier == 'full'
-    # A macOS runner is a scarce slot, not a pool: when this job asked for one at the same moment
-    # as `macos / clang`, it queued behind the leg that got it, waited out the platform's queue
-    # window and was cancelled with no runner assigned and no step ever started. Ordering it after
-    # `macos` costs nothing in wall-clock time that the build was not going to spend anyway, and
-    # it means the two legs never compete for the one slot.
-    needs: macos
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # macOS carries no docker daemon, so the dual-stack claim is made the way that host can
+      # carry it: a v4 listener on `0.0.0.0` and a v6 listener on `::`, each dialled by its own
+      # client from its own family. Two listeners is the shape this library ships
+      # (`IPV6_V6ONLY=SERVE_ONE_FAMILY`), and both families are probed before either is run, so a
+      # host without `::1` fails rather than reporting a v4-only pass.
+      #
+      # It runs here rather than in a job of its own because a hosted macOS runner is a scarce
+      # slot, not a pool: the second job queued behind this one, was cancelled with no runner
+      # assigned, and -- carrying `needs: macos` -- reported `skipping`, which is neither a pass
+      # nor a failure, so the "macOS carries both families" claim silently dropped out of the run
+      # while the graph still read as complete. One job, one slot, one check name that says what
+      # it covers.
       - name: Build the shipped examples
+        if: inputs.tier == 'full'
         shell: bash
         run: |
-          cmake -S . -B build/v6-dual-stack \
+          # Reuses the tree `build.sh` just built and tested: the samples are the only targets
+          # this configure adds, so the scarce runner does not pay for a second tree.
+          cmake -S . -B build/clang/release \
             -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_BUILD_TESTS=ON \
             -DTINYRPC_BUILD_EXAMPLES=ON \
-            -DTINYRPC_BUILD_TESTS=OFF \
-            -DTINYRPC_BUILD_IDLC=OFF
-          cmake --build build/v6-dual-stack \
+            -DTINYRPC_CXX_COMPILER=clang
+          cmake --build build/clang/release \
             --target tinyrpc_example_tls_server tinyrpc_example_tls_client -j "$(sysctl -n hw.ncpu)"
       - name: Serve and dial v4 and v6 on the loopback
+        if: inputs.tier == 'full'
         shell: bash
-        run: bash scripts/v6_dual_stack.sh --mode loopback --build-dir build/v6-dual-stack
+        run: bash scripts/v6_dual_stack.sh --mode loopback --build-dir build/clang/release
 
   freebsd:
     name: freebsd / clang
