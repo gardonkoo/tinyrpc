@@ -44,7 +44,6 @@ add_executable(tinyrpc_tests
     log_edge_test.cpp
     interval_log_gate_test.cpp
     thread_pool_test.cpp
-    memory_pool_test.cpp
     reactor_test.cpp
     event_loop_test.cpp
     io_driver_test.cpp

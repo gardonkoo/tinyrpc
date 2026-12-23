@@ -101,6 +101,11 @@ and the compiled core) are mutually exclusive and must not be mixed in one proce
    the same release that removes the thing.
 3. Remove it only in a release that is allowed to break (a `MINOR` before `1.0.0`, a
    `MAJOR` after), with a **Removed** entry naming the release that deprecated it.
+4. Skip the window only when nothing can reach the thing: a header, type, constant or
+   configuration section that no code path consumes and no published build could have
+   exercised is removed outright, with a **Removed** entry saying why the window was skipped.
+   The bar is "unreachable", not "unpopular" -- a reachable API still gets its deprecated
+   release first.
 
 ## Support
 

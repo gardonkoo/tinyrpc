@@ -164,7 +164,7 @@ job's `benchmark-report` artifact by `scripts/bench_gate.py chart`.
 | Document | Contents |
 | --- | --- |
 | [docs/getting_started.md](docs/getting_started.md) | Build, install, Conan/vcpkg packages, header-only option, third-party dependencies |
-| [docs/architecture.md](docs/architecture.md) | Repository layout, reactors, connections, thread and memory pools, timers, shutdown |
+| [docs/architecture.md](docs/architecture.md) | Repository layout, reactors, connections, the thread pool, timers, shutdown |
 | [docs/design.md](docs/design.md) | Layered structure, thread model, ownership/RAII conventions, error propagation, backpressure and limits |
 | [docs/public_api.md](docs/public_api.md) | Public entry point, header/namespace boundary, stability tiers, compatibility rules |
 | [docs/rpc_usage.md](docs/rpc_usage.md) | IDL compiler, `map`/`oneof`, logging, `RpcServer`/`RpcChannel`, client pool and facade |

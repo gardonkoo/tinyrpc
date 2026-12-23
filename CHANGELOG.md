@@ -139,7 +139,7 @@ numbers themselves are written down once, in
   follow it, and a key the section does not know is refused by name instead of
   ignored — the one section in the dialect that does not tolerate typos.
   Documented in
-  [`docs/config_spec.md`](docs/config_spec.md#27-tls-section).
+  [`docs/config_spec.md`](docs/config_spec.md#26-tls-section).
 - The Winsock readiness poller is a selectable backend (#111): `-DTINYRPC_IO_BACKEND=winpoll`
   builds the `WSAPoll` reactor that already existed but was reachable only as the former
   native-Windows default, so a Windows or Cygwin build can choose readiness (`winpoll`) or
@@ -693,6 +693,15 @@ numbers themselves are written down once, in
   `[tls]` section of the startup INI is the only way to enable TLS, choose a backend or
   name material, so what a process trusts is in the same file as every other deployment
   decision instead of in whatever environment the launcher happened to set.
+- The memory pool: `include/tinyrpc/memory/memory_pool.hpp`, `MemoryPool` and `MemoryBlock`,
+  the `[memory_pool]` INI section, the `MEMORY_POOL_*` constants and
+  `MEMORY_POOL_INVALID_BLOCK`. Nothing acquired a block -- the pool had no consumer anywhere in
+  the tree -- and it could not have served a request even if something had: blocks are fixed at
+  4 KiB and a block never spans a boundary, while an ordinary request body is larger. A surface
+  that nothing consumes and no caller can reach is removed outright rather than deprecated, per
+  `docs/release_policy.md`, so there is no window to wait out. Code `180` is retired and will not
+  be reused. A configuration file that still carries `[memory_pool]` keeps loading, because the
+  INI layer has no section whitelist.
 
 ### Changed
 - Packaging proves the fully enabled feature combination instead of all eight (#183). Each of the

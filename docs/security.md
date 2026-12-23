@@ -139,8 +139,6 @@ disagrees with `Host` or for browser evidence without the custom header.
 | Timer wheel tick | 100 ms | `TIMER_WHEEL_TICK_MS` |
 | Thread pool pending tasks | 65536 | `THREAD_POOL_MAX_PENDING_TASK_COUNT` |
 | Thread pool workers | 2..64 | `THREAD_POOL_MIN_WORKER_COUNT` / `THREAD_POOL_MAX_WORKER_COUNT` |
-| Memory block size | 4 KiB | `MEMORY_POOL_BLOCK_SIZE` |
-| Memory block cap | 65536 | `MEMORY_POOL_MAX_BLOCK_COUNT` |
 
 ## 4. DoS attack surface and existing mitigations
 

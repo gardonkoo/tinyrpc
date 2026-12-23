@@ -48,7 +48,6 @@
 #include "tinyrpc/idl/schema.hpp"
 #include "tinyrpc/log/interval_log_gate.hpp"
 #include "tinyrpc/log/logger.hpp"
-#include "tinyrpc/memory/memory_pool.hpp"
 #include "tinyrpc/metrics/exemplar.hpp"
 #include "tinyrpc/metrics/otlp_pusher.hpp"
 #include "tinyrpc/metrics/registry.hpp"

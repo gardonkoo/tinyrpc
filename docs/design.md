@@ -20,7 +20,6 @@ downward: a layer may use the layers below it, but never the ones above.
 | Codec | `codec/endian.hpp`, `codec/varint.hpp`, `codec/zigzag.hpp`, `codec/frame.hpp` | Little-endian load/store, LEB128 varint, ZigZag, frame header and body encode/decode | Base |
 | Config | `config/ini.hpp`, `config/json.hpp` | Bounded INI parser and restricted recursive-descent JSON parser | Base, `log` |
 | Governance | `governance/circuit_breaker.hpp`, `governance/rate_limiter.hpp`, `governance/load_balancer.hpp`, `rpc/retry.hpp` | Circuit breaker, token bucket limiter, backend health isolation, latency measurement and P2C / round-robin balancing, retry policy and retry budget | Base, `log` |
-| Memory | `memory/memory_pool.hpp` | Fixed-block pool with tagged free list and RAII blocks | Base |
 | Timer | `timer/timer_wheel.hpp` | Single-threaded hashed timing wheel with explicit clock | Base |
 | Concurrency | `concurrency/thread_pool.hpp` | Business thread pool with bounded queue, soft growth, idle reclaim | Base, `log`, `mpsc_queue` |
 | Log | `log/logger.hpp` | Asynchronous logger: caller-side formatting, one background writer thread | Base, `mpsc_queue` |
@@ -303,9 +302,6 @@ The HTTP layer has two sides:
 
 ### 3.4 Pooled handles
 
-- `MemoryBlock` is an RAII handle: returning from scope returns the block
-  to the pool; `release()` returns it early. A double release is rejected
-  with `MEMORY_POOL_INVALID_BLOCK` instead of corrupting the free list.
 - `ConnectionLease` is a move-only RAII handle over a pooled `RpcChannel`.
   When the lease dies, the channel returns to the idle queue; a disconnected
   channel is closed instead of parked, so a broken peer never re-enters the
@@ -350,7 +346,7 @@ generic argument/state errors (0..7), buffer and parsing errors (20..25),
 frame protocol errors (40..42), configuration errors (60..64), network and
 IO errors (80..85), RPC level errors (100..106), message serialization
 errors (120..124), IDL compiler errors (140..151), logger, thread pool,
-memory pool, socket and HTTP admin errors (160..214), synchronous HTTP
+socket and HTTP admin errors (160..214), synchronous HTTP
 client errors (215..218). `to_string(ErrorCode)`
 maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
 
@@ -591,11 +587,3 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
 - Client-side pooled channels expire lazily on acquire: a channel idle
   longer than `idle_timeout_ms` (default `CLIENT_CONNECTION_IDLE_TIMEOUT_MS =
   30000`) is closed instead of parked.
-
-### 5.4 Memory pool ceiling
-
-Fixed blocks are `MEMORY_POOL_BLOCK_SIZE = 4096` bytes, preallocated
-`MEMORY_POOL_PREALLOCATED_BLOCK_COUNT = 1024`, capped at
-`MEMORY_POOL_MAX_BLOCK_COUNT = 65536`. Beyond the cap `acquire()` fails fast
-with `RESOURCE_EXHAUSTED` rather than growing without bound. Payloads larger
-than one block must not use the pool.

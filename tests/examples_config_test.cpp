@@ -79,9 +79,28 @@ TEST(ExamplesServerConfigTest, LoadsServerIni) {
 
     EXPECT_TRUE(document->has_section("server"));
     EXPECT_TRUE(document->has_section("thread_pool"));
-    EXPECT_TRUE(document->has_section("memory_pool"));
     EXPECT_TRUE(document->has_section("log"));
     EXPECT_TRUE(document->has_section("trace"));
+}
+
+// A file written against a build that still shipped the memory pool has to keep loading:
+// the INI layer has no section whitelist, so an unknown section is data, not an error.
+TEST(ExamplesServerConfigTest, StillLoadsAFileThatCarriesTheRetiredMemoryPoolSection) {
+    const std::string text =
+        "[server]\n"
+        "listen = 0.0.0.0:9000\n"
+        "\n"
+        "[memory_pool]\n"
+        "block_size = 4096\n"
+        "max_blocks = 65536\n";
+    const auto document = IniDocument::parse(text);
+    ASSERT_TRUE(document.has_value()) << tinyrpc::to_string(document.error());
+
+    EXPECT_TRUE(document->has_section("server"));
+    EXPECT_TRUE(document->has_section("memory_pool"));
+    const auto blocks = document->get_int("memory_pool", "max_blocks");
+    ASSERT_TRUE(blocks.has_value());
+    EXPECT_EQ(blocks.value(), 65536);
 }
 
 TEST(ExamplesServerConfigTest, TraceSectionResolvesIntoTheDocumentedOptions) {
