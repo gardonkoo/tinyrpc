@@ -1,3 +1,10 @@
+# Windows legs: MSVC and MinGW here, Cygwin in `ci-cygwin.yml`.
+#
+# The three Cygwin backends moved out because a single red backend needs an entry point of its
+# own -- `gh workflow run ci-cygwin.yml -f backend=iocp` -- and a job inside a reusable workflow
+# can only be re-run as part of the run that owns it. This file no longer runs them; `ci.yml`
+# calls both workflows, so the pull-request path is unchanged.
+
 name: CI Windows
 
 on:
@@ -134,67 +141,3 @@ jobs:
         shell: bash
         run: bash scripts/v6_dual_stack.sh --mode loopback --build-dir build/v6-dual-stack
 
-  # Cygwin gets one toolchain and three backends. This job only fills the cached
-  # install root; the backend jobs below run in parallel and restore it, so the
-  # package download happens once per toolchain version instead of once per job.
-  windows-cygwin-env:
-    name: windows / cygwin (toolchain snapshot)
-    if: inputs.code
-    runs-on: windows-2022
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/cygwin-env
-        with:
-          mode: install
-
-  windows-cygwin:
-    name: windows / cygwin (poll reactor)
-    if: inputs.code
-    needs: windows-cygwin-env
-    runs-on: windows-2022
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/cygwin-env
-        with:
-          mode: restore
-      - uses: ./.github/actions/cygwin-build
-        with:
-          backend: poll
-          build-dir: build/cygwin
-          ccache-key: poll
-
-  windows-cygwin-winpoll:
-    name: windows / cygwin (winpoll reactor)
-    if: inputs.code
-    needs: windows-cygwin-env
-    runs-on: windows-2022
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/cygwin-env
-        with:
-          mode: restore
-      - uses: ./.github/actions/cygwin-build
-        with:
-          backend: winpoll
-          build-dir: build/cygwin-winpoll
-          ccache-key: winpoll
-
-  windows-cygwin-iocp:
-    name: windows / cygwin (iocp backend)
-    if: inputs.code
-    needs: windows-cygwin-env
-    runs-on: windows-2022
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/cygwin-env
-        with:
-          mode: restore
-      - uses: ./.github/actions/cygwin-build
-        with:
-          backend: iocp
-          build-dir: build/cygwin-iocp
-          ccache-key: iocp

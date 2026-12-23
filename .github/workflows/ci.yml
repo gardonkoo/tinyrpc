@@ -112,6 +112,16 @@ jobs:
       tier: ${{ needs.changes.outputs.tier }}
       code: ${{ needs.changes.outputs.code == 'true' }}
 
+  # Its own workflow so a single red backend can be re-run on its own, without the MSVC and
+  # MinGW legs beside it: `gh workflow run ci-cygwin.yml -f backend=iocp`. The pull-request path
+  # still runs all three through this call.
+  cygwin:
+    needs: [changes]
+    if: needs.changes.result == 'success'
+    uses: ./.github/workflows/ci-cygwin.yml
+    with:
+      code: ${{ needs.changes.outputs.code == 'true' }}
+
   quality:
     needs: [changes]
     if: needs.changes.result == 'success'
@@ -145,7 +155,7 @@ jobs:
   ci-required:
     name: ci-required
     if: always()
-    needs: [changes, linux, windows, quality, packaging, benchmark, soak]
+    needs: [changes, linux, windows, cygwin, quality, packaging, benchmark, soak]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -191,7 +201,7 @@ jobs:
             ' <<< "$2"
           }
 
-          results="${{ needs.changes.result }} ${{ needs.linux.result }} ${{ needs.windows.result }} ${{ needs.quality.result }} ${{ needs.packaging.result }} ${{ needs.benchmark.result }} ${{ needs.soak.result }}"
+          results="${{ needs.changes.result }} ${{ needs.linux.result }} ${{ needs.windows.result }} ${{ needs.cygwin.result }} ${{ needs.quality.result }} ${{ needs.packaging.result }} ${{ needs.benchmark.result }} ${{ needs.soak.result }}"
           job_rows=""
           case " ${results} " in
             *" cancelled "*) job_rows=$(cancelled_jobs) || job_rows="" ;;
@@ -223,6 +233,7 @@ jobs:
           check changes "${{ needs.changes.result }}" "changed paths"
           check linux "${{ needs.linux.result }}"
           check windows "${{ needs.windows.result }}"
+          check cygwin "${{ needs.cygwin.result }}"
           check quality "${{ needs.quality.result }}"
           check packaging "${{ needs.packaging.result }}"
           check benchmark "${{ needs.benchmark.result }}"

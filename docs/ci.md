@@ -34,15 +34,16 @@ them unconditionally. CI and build-system changes force the full tier.
 
 - `.github/workflows/ci-linux.yml` — Linux test matrices, macOS, FreeBSD, Solaris,
   Ubuntu 22.04 and CentOS Stream 9 containers, header-only build.
-- `.github/workflows/ci-windows.yml` — MSVC, MinGW UCRT64, and the three Cygwin
-  backends (`poll`, `winpoll`, `iocp`). `windows-cygwin-env` installs Cygwin once into a
-  fixed root (`C:\cygwin64`) and publishes it as a cache entry keyed on the package list;
-  the three backend jobs restore that same root in parallel instead of installing again,
-  then run `.github/actions/cygwin-build`, which builds the compiled core
-  (`TINYRPC_HEADER_ONLY=OFF`), restores/saves dependency and ccache entries per backend,
-  and runs `ctest --parallel`. All three Cygwin checks are required on a pull request;
-  `iocp` is no longer full-tier only, because the shared root keeps the parallel wall
-  clock close to a single leg.
+- `.github/workflows/ci-windows.yml` — MSVC and MinGW UCRT64.
+- `.github/workflows/ci-cygwin.yml` — the three Cygwin backends (`poll`, `winpoll`, `iocp`).
+  `windows-cygwin-env` installs Cygwin once into a fixed root (`C:\cygwin64`) and publishes it
+  as a cache entry keyed on the package list; the three backend jobs restore that same root in
+  parallel instead of installing again, then run `.github/actions/cygwin-build`, which builds
+  the compiled core (`TINYRPC_HEADER_ONLY=OFF`), restores/saves dependency and ccache entries
+  per backend, and runs `ctest --parallel`. All three Cygwin checks are required on a pull
+  request; `iocp` is no longer full-tier only, because the shared root keeps the parallel wall
+  clock close to a single leg. They live in their own workflow so one red backend can be
+  re-run alone (see [Re-running one slow leg](#re-running-one-slow-leg)).
 - `.github/workflows/ci-quality.yml` — version, format, socket seam, standalone
   headers, IWYU, clang-tidy, coverage (full tier), fuzz smoke/full, focused fault-injection
   cases.
@@ -165,6 +166,30 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
   no steps) and the step summary names each gate the run still owes a verdict on. That keeps a
   scarce label from reading as either a pass or a code failure, and it leaves the gap visible
   instead of silent -- re-run the workflow once capacity returns.
+
+## Re-running one slow leg
+
+A job inside a reusable workflow has no entry point of its own: GitHub can re-run failed jobs,
+but only inside the run that owns them, so a red Cygwin backend used to mean re-running the
+MSVC and MinGW legs beside it, or nothing at all. The legs that are slow and self-contained
+therefore live in workflows that also accept `workflow_dispatch`:
+
+```bash
+# one Cygwin backend, from the branch under test
+gh workflow run ci-cygwin.yml --ref <branch> -f backend=iocp
+
+# the soak gate at a shorter budget, instead of waiting for the night
+gh workflow run soak.yml --ref <branch> -f minutes=3
+```
+
+`backend` is `all`, `poll`, `winpoll` or `iocp`. `all` is what the pull-request path passes
+through `ci.yml`, so the dispatch form runs a subset of the same legs and not a different
+build. The run that comes back is independent of the pull-request run: it can be re-run,
+cancelled or ignored without touching the gate that has to stay green.
+
+A dispatched run is not a substitute for the gate. `ci-required` reads the pull-request run, so
+a fix still has to reach it; the dispatch exists to shorten the loop between "one backend is
+red" and "I know why", not to replace the verdict.
 
 ## Requesting the full CI
 
