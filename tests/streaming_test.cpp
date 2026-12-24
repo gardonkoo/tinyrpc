@@ -419,8 +419,8 @@ TEST_F(RpcStreamTest, RefusesEveryOperationOnASettledStream) {
     BufferView payload("hello");
     ASSERT_TRUE(stream.send(payload).has_value());
 
-    for (int attempt = 0;
-         attempt < 200 && report->done.load(std::memory_order_acquire) == 0; ++attempt) {
+    for (int attempt = 0; attempt < 200 && report->done.load(std::memory_order_acquire) == 0;
+         ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ASSERT_EQ(report->done.load(std::memory_order_acquire), 1);

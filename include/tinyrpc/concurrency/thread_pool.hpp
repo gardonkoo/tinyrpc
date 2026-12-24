@@ -118,7 +118,8 @@ public:
             return ErrorCode::RESOURCE_EXHAUSTED;
         }
         TINYRPC_LOG_INFO("thread pool started: workers=%zu max_workers=%zu queue_capacity=%zu",
-                         core_->workers_, core_->options_.max_workers, core_->options_.queue_capacity);
+                         core_->workers_, core_->options_.max_workers,
+                         core_->options_.queue_capacity);
         return make_ok();
     }
 
@@ -329,7 +330,8 @@ private:
             if (!woken && core->workers_ > core->options_.min_workers &&
                 core->pending_.load(std::memory_order_relaxed) == 0) {
                 --core->workers_;
-                TINYRPC_LOG_DEBUG("thread pool reclaimed an idle worker, %zu remain", core->workers_);
+                TINYRPC_LOG_DEBUG("thread pool reclaimed an idle worker, %zu remain",
+                                  core->workers_);
                 core->idle_cv_.notify_all();
                 return;
             }

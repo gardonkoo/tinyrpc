@@ -407,8 +407,7 @@ TEST(ThreadPoolTest, AStopRaceLosesNoTaskAndNeverWrapsThePendingCount) {
     // Everything the pool said yes to was run before stop() returned, and every submission
     // got a verdict.
     EXPECT_EQ(pool.completed_count(), accepted.load(std::memory_order_relaxed));
-    EXPECT_EQ(accepted.load(std::memory_order_relaxed) +
-                  refused.load(std::memory_order_relaxed),
+    EXPECT_EQ(accepted.load(std::memory_order_relaxed) + refused.load(std::memory_order_relaxed),
               static_cast<std::size_t>(SUBMITTER_COUNT) * TASKS_PER_SUBMITTER);
 }
 

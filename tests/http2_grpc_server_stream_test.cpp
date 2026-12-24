@@ -253,7 +253,8 @@ TEST_F(GrpcServerStreamTest, ShutdownWakesAHandlerParkedInTheTransport) {
     ASSERT_TRUE(peer != nullptr);
     ASSERT_TRUE(peer->open_call("/Streams.Parked/Watch"));
     ASSERT_TRUE(peer->data(1, grpc_message("hello"), false));
-    ASSERT_TRUE(eventually([this] { return parked_->parked.load(std::memory_order_acquire) == 1; }));
+    ASSERT_TRUE(
+        eventually([this] { return parked_->parked.load(std::memory_order_acquire) == 1; }));
 
     const auto started = std::chrono::steady_clock::now();
     rpc_->stop();
