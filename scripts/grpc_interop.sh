@@ -22,7 +22,8 @@
 #   3. Echo             a unary call round trips bytes through HPACK and the message framing.
 #   4. Fail             a non-OK status crosses as one: code, message, and the call ends.
 #   5. Big (300 KB)     the answer crosses the 64 KiB default window several times.
-#   6. Big under gzip   the same answer compressed, which grpcurl asks for by default.
+#   6. Big under gzip   the same answer compressed, counted on the wire: `grpc-encoding` never
+#                       reaches an application, so the bytes an answer costs are the observable.
 #   7. EchoMeta         request metadata reaches the handler, reply metadata reaches the client.
 #   8. ServerStream     grpcurl opens a server stream from the descriptor it read and collects
 #                       three answers, in order, on one call.
@@ -33,7 +34,10 @@
 #   9b. facade client   the other direction: tinyrpc dials a grpc-go endpoint through
 #                       rpc::GrpcClient. Every leg above has this tree answering, so a mistake in
 #                       what it writes would pass all of them -- the reader there is the writer's
-#                       own reflection (issue #172).
+#                       own reflection (issue #172). The request is gzip-encoded and the reply may
+#                       be: grpc-go registers no codec of its own, so the endpoint imports one, and
+#                       a missing import shows up here as a refused call rather than a silent
+#                       identity path (issue #174).
 
 set -euo pipefail
 
@@ -107,17 +111,24 @@ echo "fixture: ${SERVER}"
 # The fixture decides its own port when asked for 0 and prints it, so two runs on one machine
 # cannot collide and this script never has to guess a free one.
 LOG="$(mktemp)"
+PROXY_PY=""
+PROXY_COUNTER=""
+PROXY_PORT_LOG=""
+PROXY_PID=""
 TLS_LOG=""
 TLS_DIR=""
 TLS_PID=""
 GO_PID=""
 cleanup() {
-    for pid in "${SERVER_PID}" "${TLS_PID}" "${GO_PID}"; do
+    for pid in "${SERVER_PID}" "${PROXY_PID}" "${TLS_PID}" "${GO_PID}"; do
         [ -n "${pid}" ] || continue
         kill "${pid}" 2>/dev/null || true
         wait "${pid}" 2>/dev/null || true
     done
-    rm -f "${LOG}" ${TLS_LOG:+"${TLS_LOG}"}
+    rm -f "${LOG}" \
+        ${PROXY_PY:+"${PROXY_PY}"} ${PROXY_COUNTER:+"${PROXY_COUNTER}"} \
+        ${PROXY_PORT_LOG:+"${PROXY_PORT_LOG}"} \
+        ${TLS_LOG:+"${TLS_LOG}"}
     [ -n "${TLS_DIR}" ] && rm -rf "${TLS_DIR}"
     return 0
 }
@@ -198,14 +209,114 @@ BIG="$("${GRPCURL}" -plaintext -import-path "${PROTO_DIR}" -proto "${PROTO_FILE}
 printf '%s' "${BIG}" | python3 -c "${BIG_CHECK}" || fail "Big (plain) did not arrive intact"
 note "Big returns 300000 bytes past the flow-control window, unaltered"
 
-# grpcurl sends `grpc-accept-encoding: gzip` on every call, so this leg answers compressed when the
-# endpoint has a compressor -- the same bytes, negotiated rather than assumed.
-BIG_GZIP="$("${GRPCURL}" -plaintext -import-path "${PROTO_DIR}" -proto "${PROTO_FILE}" -d '{"size":300000}' "${ADDRESS}" "${SERVICE}/Big")"
-printf '%s' "${BIG_GZIP}" | python3 -c "${BIG_CHECK}" || fail "Big (gzip) did not arrive intact"
-note "Big returns the same bytes with grpc-accept-encoding: gzip"
+# 6. The same answer, asked for compressed.
+#
+# `grpc-encoding` is a transport header: every gRPC client consumes it and hands the application a
+# decoded message, so no client's own output can show whether the answer was compressed -- an
+# assertion on that header from `grpcurl` reads a line the library never prints. What does separate
+# the two is the cost of the answer on the wire, so this leg measures it with a counting proxy in
+# front of the fixture. No control call is needed and none can be built: `grpcurl` advertises
+# `grpc-accept-encoding: gzip` on every call of its own accord, so what comes back here is whatever
+# the fixture decides, and a plain answer can never cost fewer downstream bytes than the message it
+# carries. Fewer bytes with every byte of the message intact is therefore the compression.
+PROXY_PY="$(mktemp)"
+PROXY_COUNTER="$(mktemp)"
+PROXY_PORT_LOG="$(mktemp)"
+cat >"${PROXY_PY}" <<'PROXY'
+import socket
+import sys
+import threading
 
-# 7. Metadata both ways. `-v` writes the header block to stderr, which is where grpcurl reports
-# what it received rather than what it asked for.
+counter, upstream_port = sys.argv[1], int(sys.argv[2])
+served = socket.socket()
+served.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+served.bind(("127.0.0.1", 0))
+served.listen(8)
+print(served.getsockname()[1], flush=True)
+
+lock = threading.Lock()
+total = 0
+
+
+def forward(src, dst, counted):
+    global total
+    try:
+        while True:
+            chunk = src.recv(65536)
+            if not chunk:
+                break
+            if counted:
+                with lock:
+                    total += len(chunk)
+                    with open(counter, "w") as handle:
+                        handle.write(str(total))
+            dst.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def handle(client):
+    global total
+    # One count per connection: the leg reads this file after its call returns, and a stale total
+    # from an earlier connection would make a compressed answer look like a plain one.
+    with lock:
+        total = 0
+        with open(counter, "w") as handle:
+            handle.write("0")
+    try:
+        upstream = socket.create_connection(("127.0.0.1", upstream_port))
+    except OSError:
+        client.close()
+        return
+    threads = [
+        threading.Thread(target=forward, args=(client, upstream, False), daemon=True),
+        threading.Thread(target=forward, args=(upstream, client, True), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    client.close()
+    upstream.close()
+
+
+while True:
+    connection, _ = served.accept()
+    threading.Thread(target=handle, args=(connection,), daemon=True).start()
+PROXY
+UPSTREAM_PORT="${ADDRESS##*:}"
+python3 "${PROXY_PY}" "${PROXY_COUNTER}" "${UPSTREAM_PORT}" >"${PROXY_PORT_LOG}" 2>&1 &
+PROXY_PID=$!
+PROXY_PORT=""
+for _ in $(seq 1 50); do
+    PROXY_PORT="$(sed -n '1p' "${PROXY_PORT_LOG}")"
+    [ -n "${PROXY_PORT}" ] && break
+    if ! kill -0 "${PROXY_PID}" 2>/dev/null; then
+        cat "${PROXY_PORT_LOG}" >&2
+        fail "the counting proxy exited before it started listening"
+    fi
+    sleep 0.1
+done
+[ -n "${PROXY_PORT}" ] || fail "the counting proxy never printed its port"
+
+BIG_GZIP="$("${GRPCURL}" -plaintext -import-path "${PROTO_DIR}" -proto "${PROTO_FILE}" \
+    -d '{"size":300000}' "127.0.0.1:${PROXY_PORT}" "${SERVICE}/Big")"
+# The counter is rewritten after every forwarded chunk and the client has the whole answer by the
+# time it returns, so this read happens after the last write.
+sleep 0.2
+GZIP_BYTES="$(cat "${PROXY_COUNTER}")"
+printf '%s' "${BIG_GZIP}" | python3 -c "${BIG_CHECK}" || fail "Big (gzip) did not arrive intact"
+[ "${GZIP_BYTES:-0}" -lt 100000 ] ||
+    fail "Big cost ${GZIP_BYTES} bytes downstream for a 400 KB answer, so it went out uncompressed"
+note "Big returns its 300000 bytes costing only ${GZIP_BYTES} bytes downstream, and intact"
+
+# 7. Metadata both ways. `-v` reports what arrived beside the answer, and which stream it writes
+# that to -- stdout or stderr -- is not something to depend on, so both are merged before reading.
 META="$("${GRPCURL}" -plaintext -v -H 'x-interop-token: grpcurl' -import-path "${PROTO_DIR}" -proto "${PROTO_FILE}" -d '{}' \
     "${ADDRESS}" "${SERVICE}/EchoMeta" 2>&1)"
 printf '%s' "${META}" | grep -qi "x-interop-echo: grpcurl" ||
@@ -254,7 +365,9 @@ echo
 # leg above has the C++ side answering, so a mistake in what this library *writes* -- a head block
 # only its own decoder tolerates, a `grpc-timeout` in a unit nobody else uses, a message prefix
 # framed differently -- would pass all of them, because the reader is the writer's reflection. The
-# three checks are round trip, a status that is not OK, and an answer past the default window.
+# three checks are round trip, a status that is not OK, and an answer past the default window. They
+# run compressed in both directions: the facade gzips its request and advertises gzip for the
+# reply, so the compressor on each side is read by the other implementation rather than by itself.
 if [ -n "${GO_SERVER}" ] && [ -n "${FACADE_CLIENT}" ]; then
     GO_LOG="$(mktemp)"
     "${GO_SERVER}" -port 0 >"${GO_LOG}" 2>&1 &

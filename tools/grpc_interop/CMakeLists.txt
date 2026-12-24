@@ -43,8 +43,10 @@ target_link_libraries(tinyrpc_interop_server PRIVATE Threads::Threads tinyrpc::t
 
 # The other direction, so the harness has both: this program is tinyrpc as the caller and grpc-go
 # as the answer, which is the only way a mistake in what this library writes gets caught by
-# something that does not share its decoder. It needs neither the compressor nor the TLS provider
-# -- plaintext unary calls are the whole of what it asserts -- so it links only the library.
+# something that does not share its decoder. It links the compressor for the same reason: it sends
+# its requests gzip-encoded, so a framed message whose flag and `grpc-encoding` disagree is refused
+# by grpc-go instead of by our own decoder. It needs no TLS provider -- these legs are plaintext.
 add_executable(tinyrpc_interop_facade_client facade_client.cpp)
 tinyrpc_apply_build_options(tinyrpc_interop_facade_client)
-target_link_libraries(tinyrpc_interop_facade_client PRIVATE Threads::Threads tinyrpc::tinyrpc)
+target_link_libraries(tinyrpc_interop_facade_client PRIVATE Threads::Threads tinyrpc::tinyrpc
+                                                           tinyrpc_compress)

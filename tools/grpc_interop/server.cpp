@@ -23,6 +23,8 @@
 #include <thread>
 #include <vector>
 
+#include "tinyrpc/codec/compression.hpp"
+#include "tinyrpc/compress/registry.hpp"
 #include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -560,6 +562,20 @@ int main(int argc, char** argv) {
 
     Http2Server::Options options;
     options.handler_pool = handler_pool;
+    // The harness has a leg that calls this endpoint with `grpc-accept-encoding: gzip` and reads
+    // the answer, and a leg is only evidence when the capability behind it is switched on. Left
+    // empty, this endpoint answers identity for every call and the leg would compare bytes that
+    // were never compressed -- a check that passes by not testing what it names. So the fixture
+    // configures what it is asked to demonstrate, and the harness asserts the header it produces.
+    options.grpc_compression.encoding = "gzip";
+    options.grpc_compression.compressor = tinyrpc::compress::make_compressor("gzip", 1);
+    if (options.grpc_compression.compressor == nullptr) {
+        std::fprintf(stderr,
+                     "the build has no gzip compressor; the harness's gzip leg has nothing "
+                     "to exercise\n");
+        handler_pool->stop();
+        return 1;
+    }
     bool tls_on = !certificate.empty();
     if (tls_on) {
         const auto assembly = make_tls(certificate, key, provider);
