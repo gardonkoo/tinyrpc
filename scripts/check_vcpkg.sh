@@ -25,19 +25,30 @@ fail() {
 }
 
 usage() {
-    echo "usage: scripts/check_vcpkg.sh <vcpkg-root> [--default-features | --header-only True|False --compression True|False --tls True|False]" >&2
+    echo "usage: scripts/check_vcpkg.sh <vcpkg-root> [--default-features | --index 0..7 | --header-only True|False --compression True|False --tls True|False]" >&2
 }
 
 mode="all"
 header_only_arg=""
 compression_arg=""
 tls_arg=""
+index_arg=""
 vcpkg_root="${VCPKG_ROOT:-}"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --default-features)
+            [ "${mode}" != "index" ] ||
+                fail "--default-features and --index are mutually exclusive"
             mode="default"
             shift
+            ;;
+        --index)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            [ "${mode}" != "default" ] ||
+                fail "--default-features and --index are mutually exclusive"
+            mode="index"
+            index_arg="$2"
+            shift 2
             ;;
         --header-only)
             [ "$#" -ge 2 ] || { usage; exit 2; }
@@ -70,10 +81,16 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -n "${header_only_arg}${compression_arg}${tls_arg}" ]; then
-    [ "${mode}" = "all" ] || fail "--default-features cannot be combined with a feature selection"
+    [ "${mode}" = "all" ] || fail "--default-features and --index cannot be combined with a feature selection"
     [ -n "${header_only_arg}" ] && [ -n "${compression_arg}" ] && [ -n "${tls_arg}" ] ||
         fail "--header-only, --compression and --tls must be supplied together"
     mode="combo"
+fi
+if [ "${mode}" = "index" ]; then
+    case "${index_arg}" in
+        [0-7]) ;;
+        *) fail "--index expects 0..7, got: ${index_arg}" ;;
+    esac
 fi
 
 [ -n "${vcpkg_root}" ] || { usage; echo "usage: scripts/check_vcpkg.sh <vcpkg-root>" >&2; exit 2; }
@@ -105,7 +122,7 @@ normalize_bool() {
 combos=()
 if [ "${mode}" = "combo" ]; then
     combos+=("$(normalize_bool "${header_only_arg}") $(normalize_bool "${compression_arg}") $(normalize_bool "${tls_arg}")")
-elif [ "${mode}" = "all" ]; then
+elif [ "${mode}" = "all" ] || [ "${mode}" = "index" ]; then
     for header_only in False True; do
         for compression in False True; do
             for tls in False True; do
@@ -113,6 +130,12 @@ elif [ "${mode}" = "all" ]; then
             done
         done
     done
+fi
+if [ "${mode}" = "index" ]; then
+    # The list order is the one the CI matrix indexes: header-only outermost, tls
+    # innermost, so index 7 is the fully enabled combination. Asking by index keeps one
+    # definition of the sequence instead of a second copy of the flags in the workflow.
+    combos=("${combos[${index_arg}]}")
 fi
 
 is_windows() {
@@ -407,7 +430,7 @@ for combo in "${combos[@]}"; do
     check_combination "${header_only}" "${compression}" "${tls}"
 done
 
-if [ "${mode}" = "combo" ]; then
+if [ "${mode}" = "combo" ] || [ "${mode}" = "index" ]; then
     echo "check_vcpkg: tinyrpc/${version} checked 1 feature combination"
 else
     echo "check_vcpkg: tinyrpc/${version} checked default features and ${#combos[@]} feature combination(s)"

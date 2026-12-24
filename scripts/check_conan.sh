@@ -27,13 +27,14 @@ fail() {
 }
 
 usage() {
-    echo "usage: scripts/check_conan.sh [/path/to/conan] [--header-only True|False --compression True|False --tls True|False]" >&2
+    echo "usage: scripts/check_conan.sh [/path/to/conan] [--index 0..7 | --header-only True|False --compression True|False --tls True|False]" >&2
 }
 
 conan="conan"
 header_only_arg=""
 compression_arg=""
 tls_arg=""
+index_arg=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --header-only)
@@ -49,6 +50,11 @@ while [ "$#" -gt 0 ]; do
         --tls)
             [ "$#" -ge 2 ] || { usage; exit 2; }
             tls_arg="$2"
+            shift 2
+            ;;
+        --index)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            index_arg="$2"
             shift 2
             ;;
         --help|-h)
@@ -82,7 +88,25 @@ normalize_bool() {
 }
 
 combos=()
-if [ -n "${header_only_arg}${compression_arg}${tls_arg}" ]; then
+if [ -n "${index_arg}" ]; then
+    [ -z "${header_only_arg}${compression_arg}${tls_arg}" ] ||
+        fail "--index cannot be combined with --header-only/--compression/--tls"
+    case "${index_arg}" in
+        [0-7]) ;;
+        *) fail "--index expects 0..7, got: ${index_arg}" ;;
+    esac
+    # The list order is the one the CI matrix indexes: header-only outermost, tls
+    # innermost, so index 7 is the fully enabled combination. Asking by index keeps one
+    # definition of the sequence instead of a second copy of the flags in the workflow.
+    for header_only in False True; do
+        for compression in False True; do
+            for tls in False True; do
+                combos+=("${header_only} ${compression} ${tls}")
+            done
+        done
+    done
+    combos=("${combos[${index_arg}]}")
+elif [ -n "${header_only_arg}${compression_arg}${tls_arg}" ]; then
     [ -n "${header_only_arg}" ] && [ -n "${compression_arg}" ] && [ -n "${tls_arg}" ] ||
         fail "--header-only, --compression and --tls must be supplied together"
     combos+=("$(normalize_bool "${header_only_arg}") $(normalize_bool "${compression_arg}") $(normalize_bool "${tls_arg}")")
