@@ -221,10 +221,16 @@ TINYRPC_CORE_INLINE Expected<bool> RpcServer::ServerStream::recv(Buffer& out) {
     std::uint64_t request_id = 0;
     std::uint32_t credit = 0;
     std::unique_lock<std::mutex> lock(state_->mutex);
+    if (state_->settled) {
+        return ErrorCode::RPC_CANCELLED;
+    }
     state_->ready.wait(lock, [this]() {
         return !state_->incoming.empty() || state_->input_closed ||
                state_->failure != ErrorCode::OK;
     });
+    if (state_->settled) {
+        return ErrorCode::RPC_CANCELLED;
+    }
     if (!state_->incoming.empty()) {
         out = std::move(state_->incoming.front());
         state_->incoming.pop_front();
@@ -292,6 +298,9 @@ TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::send(BufferView payl
     std::uint64_t connection_id = 0;
     {
         std::unique_lock<std::mutex> lock(state_->mutex);
+        if (state_->settled) {
+            return ErrorCode::RPC_CANCELLED;
+        }
         if (state_->failure != ErrorCode::OK) {
             return state_->failure;
         }
@@ -387,6 +396,9 @@ TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::end(ErrorCode error)
         std::function<void(ErrorCode)> settle;
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
+            if (state_->settled) {
+                return ErrorCode::RPC_CANCELLED;
+            }
             if (state_->finished) {
                 return make_ok();
             }
@@ -414,6 +426,9 @@ TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::end(ErrorCode error)
     std::function<void(ErrorCode)> settle;
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->settled) {
+            return ErrorCode::RPC_CANCELLED;
+        }
         if (state_->finished) {
             return make_ok();
         }
@@ -2632,6 +2647,11 @@ private:
             timer = state->deadline_timer;
             manager = state->manager;
             reactor = state->reactor;
+            // Nothing this stream does from here on may reach the reactor. Settlement runs
+            // while the reactor that owns the connection is still alive, but a handler is not
+            // obliged to return when its call ends: the operations below refuse a settled
+            // stream instead of borrowing a pointer that its owner may already have dropped.
+            state->reactor = nullptr;
         }
         // The wheel belongs to the reactor, and a handler that ends its own stream is
         // on a worker, so the cancellation is posted instead of called from here.

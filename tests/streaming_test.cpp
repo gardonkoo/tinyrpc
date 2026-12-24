@@ -380,6 +380,56 @@ TEST_F(RpcStreamTest, WakesTheHandlerWhenTheCallerCancels) {
     EXPECT_EQ(observed_.load(), ErrorCode::RPC_CANCELLED);
 }
 
+TEST_F(RpcStreamTest, RefusesEveryOperationOnASettledStream) {
+    // A handler that ends the call and then keeps using the stream. Settlement already dropped
+    // the reactor that settled it, so a recv() that waited on that reactor again would park
+    // forever and a send() would post into one its owner may since have destroyed. Every
+    // operation on a settled stream therefore answers the same thing, whatever it asked for.
+    struct Report {
+        std::atomic<ErrorCode> first{ErrorCode::OK};
+        std::atomic<ErrorCode> late_recv{ErrorCode::OK};
+        std::atomic<ErrorCode> late_send{ErrorCode::OK};
+        std::atomic<ErrorCode> late_finish{ErrorCode::OK};
+        std::atomic<int> done{0};
+    };
+    const std::shared_ptr<Report> report = std::make_shared<Report>();
+    const Expected<void> registered =
+        server_->register_stream_service("Sealed", [report](RpcServer::ServerStream stream) {
+            Buffer incoming;
+            const Expected<bool> first = stream.recv(incoming);
+            report->first.store(first.has_value() ? ErrorCode::OK : first.error());
+            (void)stream.finish();
+            Buffer again;
+            const Expected<bool> late_recv = stream.recv(again);
+            report->late_recv.store(late_recv.has_value() ? ErrorCode::OK : late_recv.error());
+            BufferView answer("late");
+            const Expected<void> late_send = stream.send(answer);
+            report->late_send.store(late_send.has_value() ? ErrorCode::OK : late_send.error());
+            const Expected<void> late_finish = stream.finish();
+            report->late_finish.store(late_finish.has_value() ? ErrorCode::OK
+                                                              : late_finish.error());
+            report->done.store(1, std::memory_order_release);
+        });
+    ASSERT_TRUE(registered.has_value());
+
+    RpcChannel channel("127.0.0.1", port(), 3000);
+    Expected<RpcChannel::Stream> opened = channel.open_stream("Sealed", "Once");
+    ASSERT_TRUE(opened.has_value());
+    RpcChannel::Stream stream = std::move(opened.value());
+    BufferView payload("hello");
+    ASSERT_TRUE(stream.send(payload).has_value());
+
+    for (int attempt = 0;
+         attempt < 200 && report->done.load(std::memory_order_acquire) == 0; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(report->done.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(report->first.load(std::memory_order_acquire), ErrorCode::OK);
+    EXPECT_EQ(report->late_recv.load(std::memory_order_acquire), ErrorCode::RPC_CANCELLED);
+    EXPECT_EQ(report->late_send.load(std::memory_order_acquire), ErrorCode::RPC_CANCELLED);
+    EXPECT_EQ(report->late_finish.load(std::memory_order_acquire), ErrorCode::RPC_CANCELLED);
+}
+
 TEST_F(RpcStreamTest, StopsTheCallerAtItsDeadline) {
     const Expected<void> registered =
         server_->register_stream_service("Quiet", [](RpcServer::ServerStream stream) {

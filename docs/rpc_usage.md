@@ -560,8 +560,12 @@ Three rules follow from it:
    there is nothing left for the peer to wait for. An async handler that returns without
    `reply()` leaves its caller waiting until its own deadline, so it must answer. In both
    shapes, once the call is over a later write is refused rather than duplicated:
-   `reply()` writes nothing, `send()` returns `INVALID_ARGUMENT`, and `finish()`/`fail()`
-   return OK.
+   `reply()` writes nothing, and every operation on a settled stream — `recv()`, `send()`,
+   `finish()` and `fail()` — answers `RPC_CANCELLED`. Settlement drops the reactor that
+   settled the call, so the refusal is also what keeps a handler that outlives its call from
+   waiting on, or posting into, an object its owner may already have destroyed. A gRPC
+   stream keeps answering `INVALID_ARGUMENT` for a write past its own `finish()`, because
+   that verdict is the transport's to make and it already knew.
 2. **Hooks observe, they do not decide.** A completion hook sees the final
    `Expected<Buffer>` and must not change it. A hook that throws is logged and the
    remaining hooks still run, because a link that holds a resource — the limit link's
