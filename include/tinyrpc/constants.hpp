@@ -100,6 +100,11 @@ inline constexpr std::size_t RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE = RPC_FRAME_M
 // a batch, which is what tells structured bytes from entropy coded ones, and costs a few
 // microseconds against the compressor call it may avoid.
 inline constexpr std::size_t RPC_COMPRESSION_PROBE_BYTES = 4096;
+// The same floor for HTTP bodies. The framing that makes compression worth it -- the coding
+// header, the compressor's own block header -- costs the same bytes whatever the transport,
+// so an HTTP response under this size travels plain unless the operator raises the floor or
+// the caller refuses identity outright.
+inline constexpr std::size_t HTTP_COMPRESSION_MIN_BODY_SIZE = 512;
 // Share of the sampled four byte sequences that must repeat for a payload to be worth a
 // compressor call, in percent. Text, JSON and protobuf repeat at ten percent and above;
 // random and already compressed bytes repeat far below one. One percent sits in the gap.
