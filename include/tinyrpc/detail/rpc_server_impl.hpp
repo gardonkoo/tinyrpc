@@ -1189,12 +1189,12 @@ public:
         return make_ok();
     }
 
-    // Empties both tables under the lock, then joins every pool it dropped. Joining is
-    // bounded: a worker is not interruptible once it is inside a task, and the task that
-    // can outlive a shutdown is a stream handler parked on a peer that never speaks again.
-    // A pool that does not come back is kept alive (and reported) instead of destroyed,
-    // because its threads are detached and still point at it -- the alternative is a
-    // shutdown that waits for the stream's own deadline, or worse, forever.
+    // Empties both tables under the lock, then stops every pool it dropped. The wait is
+    // bounded: a worker is not interruptible once it is inside a task, and the task that can
+    // outlive a shutdown is a stream handler parked on a peer that never speaks again. A pool
+    // that does not come back is still released -- its worker holds the pool's state through a
+    // shared_ptr, so what outlives the shutdown is that one thread running caller code and not
+    // the pool itself, which is destroyed here.
     void release_pools() {
         std::vector<std::shared_ptr<ThreadPool>> dropped;
         {
@@ -1214,23 +1214,11 @@ public:
             }
             if (!pool->stop_for(std::chrono::milliseconds(THREAD_POOL_STOP_GRACE_MS))) {
                 TINYRPC_LOG_WARN(
-                    "worker pool did not come back within %u ms, leaving it alive rather "
-                    "than blocking the shutdown",
+                    "worker pool did not come back within %u ms; its remaining worker owns the "
+                    "pool state and releases it when the handler returns",
                     THREAD_POOL_STOP_GRACE_MS);
-                park_pool(pool);
             }
         }
-    }
-
-    // Holds on to a pool a shutdown could not join. The list is deliberately immortal and
-    // process wide: the detached worker threads of such a pool point at it, so destroying it
-    // would be the one thing worse than leaking it. Only a shutdown that hit a handler which
-    // could not be woken ever reaches this, and that shutdown already logged.
-    static void park_pool(std::shared_ptr<ThreadPool> pool) {
-        static std::mutex mutex;
-        static auto* parked = new std::vector<std::shared_ptr<ThreadPool>>();  // NOLINT
-        std::lock_guard<std::mutex> lock(mutex);
-        parked->push_back(std::move(pool));
     }
 
     // The pool that runs a service's handlers, held for the length of the dispatch. A service

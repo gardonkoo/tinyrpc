@@ -911,6 +911,24 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- The async worker pool keeps its books under the lock that stops it (#173). `submit()` read the
+  admission flag and then pushed, so a stop that landed between the two lost the task it had just
+  answered for, and the pending count was a separate pass that could wrap when a task was rejected
+  after being counted. Admission and counting now happen in the same critical section as the
+  decision to stop, `start()` is refused while workers exist, and the stopping flag is set once
+  rather than cleared on the way out. A pool whose `stop_for()` deadline passes is retired instead
+  of leaked: `park_pool` used to keep that pool -- and every worker inside it -- alive for the rest
+  of the process, so one handler that never returned pinned a pool forever. The pool state now
+  lives in a block the last worker releases, the pool object can be destroyed while that worker is
+  still inside caller code, `start()` answers `THREAD_POOL_NOT_RUNNING` from then on, and what a
+  handler that never returns costs is that one thread.
+- A stream's handler is reachable by the shutdown that cancels it (#173). The gRPC bridge handed a
+  `ServerStream::State` to its handler without registering it where `cancel_all_streams()` looks,
+  so a stop could not wake a handler parked in the transport and had to wait out the grace period;
+  the state is tracked for the life of the call and the cancellation reaches the transport the
+  handler is waiting on. A settled stream also stops hanging: `recv()`, `send()`, `finish()` and
+  `fail()` answer `RPC_CANCELLED` once the call has settled, and the state drops its reactor, so a
+  handler that outlives its stream cannot follow a freed pointer.
 - A request whose message is empty is sent uncompressed (#174). `http2::Client` compressed
   whatever it was handed once `request_compressor` was set, and every compressor in this tree
   refuses an empty input, so a call whose message was zero bytes failed on the caller's side

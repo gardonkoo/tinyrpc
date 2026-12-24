@@ -148,6 +148,13 @@ event loops:
   stalled by slow consumers.
 - A task exception is contained per task: it is counted in `failed_count()`
   and does not kill the worker.
+- `stop()` waits for the accepted tasks without a bound; `stop_for(timeout)`
+  gives the running ones a deadline and then retires the pool. A retired pool
+  accepts nothing, `start()` keeps answering `THREAD_POOL_NOT_RUNNING`, and the
+  pool object may be destroyed while its last worker is still inside caller
+  code: that worker owns the state the pool used to own and releases it when the
+  handler returns. A handler that never returns therefore costs one thread, not
+  the pool and not the shutdown of the process.
 - `RpcServer` routes async services through a pool it owns
   (`RpcServer::Options::worker_count`, see 2.3.1). The pool is sized
   `min_workers == max_workers == worker_count`, so a burst waits in the bounded

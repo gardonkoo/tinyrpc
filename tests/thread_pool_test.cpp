@@ -250,6 +250,62 @@ TEST(ThreadPoolTest, StopForReportsAWorkerThatIsStillInsideATask) {
     ASSERT_TRUE(wait_until([&pool] { return pool.worker_count() == 0; }, std::chrono::seconds(5)));
 }
 
+// A stop that gives up is a decision, not a delay: the pool may be destroyed, and the state
+// its remaining worker is still reading is kept alive by that worker instead. Starting again
+// is refused for good, because the thread that outlived the stop belongs to a pool nobody
+// will ever drain.
+TEST(ThreadPoolTest, AStopThatGivesUpRetiresThePoolForGood) {
+    ThreadPool pool({1, 1, 4, 50});
+    ASSERT_TRUE(pool.start().has_value());
+
+    std::atomic<bool> parked{false};
+    std::atomic<bool> release{false};
+    ASSERT_TRUE(submit_with_retry(pool, [&parked, &release] {
+        parked.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }));
+    ASSERT_TRUE(wait_until([&parked] { return parked.load(std::memory_order_acquire); },
+                           std::chrono::seconds(5)));
+
+    EXPECT_FALSE(pool.stop_for(std::chrono::milliseconds(20)));
+    EXPECT_EQ(pool.start().error(), ErrorCode::THREAD_POOL_NOT_RUNNING);
+    EXPECT_FALSE(pool.submit([] {}).has_value());
+    EXPECT_FALSE(pool.stop_for(std::chrono::milliseconds(1)));
+
+    release.store(true, std::memory_order_release);
+    ASSERT_TRUE(wait_until([&pool] { return pool.worker_count() == 0; }, std::chrono::seconds(5)));
+}
+
+// The case the abandoned state exists for: the pool object goes away while its last worker is
+// still inside caller code. Nothing the worker reads may belong to the destroyed object, so the
+// task has to run to completion and report it without touching freed memory.
+TEST(ThreadPoolTest, ADestroyedPoolLeavesItsWorkerWithStateItStillOwns) {
+    auto pool = std::make_unique<ThreadPool>(ThreadPool::Options{1, 1, 4, 50});
+    ASSERT_TRUE(pool->start().has_value());
+
+    std::atomic<bool> parked{false};
+    std::atomic<bool> release{false};
+    std::atomic<int> finished{0};
+    ASSERT_TRUE(submit_with_retry(*pool, [&parked, &release, &finished] {
+        parked.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        finished.store(1, std::memory_order_release);
+    }));
+    ASSERT_TRUE(wait_until([&parked] { return parked.load(std::memory_order_acquire); },
+                           std::chrono::seconds(5)));
+
+    EXPECT_FALSE(pool->stop_for(std::chrono::milliseconds(20)));
+    pool.reset();
+
+    release.store(true, std::memory_order_release);
+    ASSERT_TRUE(wait_until([&finished] { return finished.load(std::memory_order_acquire) == 1; },
+                           std::chrono::seconds(5)));
+}
+
 // Nothing to collect is a success, not a timeout: the same call on an idle pool returns
 // true, and calling it twice is not an error.
 TEST(ThreadPoolTest, StopForJoinsAnIdlePool) {
