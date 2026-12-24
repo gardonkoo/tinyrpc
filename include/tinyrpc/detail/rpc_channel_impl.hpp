@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -84,7 +85,12 @@ public:
     RpcChannelCore(const RpcChannelCore&) = delete;
     RpcChannelCore& operator=(const RpcChannelCore&) = delete;
 
-    ~RpcChannelCore() { close(); }
+    ~RpcChannelCore() {
+        // Reads fall before close(): a future destroyed while its channel is being torn
+        // down must not reach a core that is already unwinding.
+        alive_->store(false, std::memory_order_release);
+        close();
+    }
 
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
                           std::uint32_t timeout_ms = 0) {
@@ -206,6 +212,13 @@ public:
 
     bool connected() const noexcept { return is_valid_native_socket(connection().fd); }
 
+    // Calls this channel is waiting on. Read by the pool that shares the connection, to
+    // decide between lending this one again and opening another.
+    std::size_t inflight_count() const {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        return pending_.size();
+    }
+
     // Version agreed on the current connection; empty before the first
     // successful negotiation and after close().
     std::optional<std::uint16_t> negotiated_version() const noexcept {
@@ -308,6 +321,80 @@ public:
         return Stream(this, std::move(state));
     }
 
+    // Issues a unary call and returns as soon as its bytes are on the wire. The interceptor
+    // chain runs for admission only, on the same terms the server uses for a handler that
+    // answers later: links decide now, may refuse, and whatever hook they registered runs
+    // once when the call ends.
+    std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
+                                             BufferView request, std::uint32_t timeout_ms) {
+        if (service.empty() || method.empty()) {
+            return ready_future(ErrorCode::INVALID_ARGUMENT);
+        }
+        const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
+        const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget);
+        codec::FrameMetadata metadata = call_metadata(budget, call_trace_id(), call_span_id());
+
+        // Admission only, on a copy of the metadata: the links see the request, the frame
+        // they leave behind is what gets written, and the completion hooks travel on to the
+        // slot instead of running here.
+        codec::FrameMetadata chain_metadata = metadata;
+        CallContext context(service, method, chain_metadata, request);
+        const std::shared_ptr<const InterceptorChain> chain = interceptors();
+        std::vector<CompletionHook> hooks;
+        if (chain != nullptr && !chain->empty()) {
+            const Expected<Buffer> admitted =
+                chain->invoke_deferred(context, []() -> Expected<Buffer> { return Buffer{}; });
+            hooks = context.take_completion_hooks();
+            if (!admitted) {
+                run_completion_hooks(std::move(hooks), admitted);
+                return ready_future(admitted.error());
+            }
+        }
+
+        // Connecting is still the caller's thread doing it: a channel that has never been
+        // used has no socket for a future to wait on, and a dial that fails has to fail where
+        // the caller can see it rather than inside a deferred wait.
+        {
+            std::lock_guard<std::mutex> connect(connect_mutex_);
+            const Expected<void> connected = ensure_connected(deadline);
+            if (!connected) {
+                run_completion_hooks(std::move(hooks), Expected<Buffer>(connected.error()));
+                return ready_future(connected.error());
+            }
+            const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
+            if (!negotiated) {
+                run_completion_hooks(std::move(hooks), Expected<Buffer>(negotiated.error()));
+                return ready_future(negotiated.error());
+            }
+        }
+
+        // Kept aside because submit moves the originals into the slot: a submit that refuses
+        // the call before publishing that slot leaves the hooks with nowhere to run, and a
+        // link that took a resource on admission still has to give it back.
+        std::vector<CompletionHook> unhooked = hooks;
+        Expected<Submitted> submitted = submit_multiplexed(service, method, request, chain_metadata,
+                                                           deadline, std::move(hooks));
+        if (!submitted) {
+            run_completion_hooks(std::move(unhooked), Expected<Buffer>(submitted.error()));
+            return ready_future(submitted.error());
+        }
+        const std::uint64_t request_id = submitted->request_id;
+        std::shared_ptr<Pending> slot = std::move(submitted->slot);
+        auto lifetime = std::make_shared<AsyncLifetime>();
+        lifetime->alive = alive_;
+        lifetime->core = this;
+        lifetime->request_id = request_id;
+        // Deferred, not a thread of its own: the wait happens inside whichever thread
+        // collects the future, and a channel already reads for every call in flight, so the
+        // collector of one answer drives all the others. No pool, no detach, no thread to
+        // join -- the same reason the synchronous path has none.
+        return std::async(std::launch::deferred, [this, request_id, slot, lifetime]() {
+            Expected<Buffer> outcome = await_result(Submitted{request_id, slot});
+            lifetime->settled.store(true, std::memory_order_release);
+            return outcome;
+        });
+    }
+
 private:
     codec::TraceId call_trace_id() const {
         if (trace_id_.has_value()) {
@@ -382,15 +469,59 @@ private:
         codec::RpcStatus status = codec::RpcStatus::OK;
         Buffer payload;
         Clock::time_point deadline;
+        // Completion hooks an asynchronous call's admission links left behind. They run
+        // exactly once, at whichever point ends the call: the waiter that takes the answer,
+        // or the abandon that gives up on it. A synchronous call leaves this empty, which is
+        // why nothing about its path changes.
+        std::vector<CompletionHook> hooks;
+    };
+
+    // Owns the "nobody is waiting for this any more" side of an asynchronous call. A future
+    // that is destroyed without being collected destroys the lambda that carries this, and
+    // that is the moment the id has to leave the table -- waiting for a peer to answer a call
+    // whose result has nowhere to go would hold an in-flight slot until the connection died.
+    // `alive` is what keeps a future that outlives its channel from calling into it.
+    struct AsyncLifetime {
+        std::weak_ptr<std::atomic<bool>> alive;
+        RpcChannelCore* core = nullptr;
+        std::uint64_t request_id = 0;
+        std::atomic<bool> settled{false};
+
+        ~AsyncLifetime() {
+            if (settled.load(std::memory_order_acquire)) {
+                return;
+            }
+            const std::shared_ptr<std::atomic<bool>> token = alive.lock();
+            if (token == nullptr || !token->load(std::memory_order_acquire)) {
+                return;
+            }
+            core->settle_abandoned(request_id);
+        }
+    };
+
+    // A call whose bytes are already on the socket and whose id is already in `pending_`.
+    // The split exists so that handing the bytes over and waiting for the answer can be two
+    // different calls: submit returns once the peer has the frame, and only await_result
+    // blocks. Nothing else about a call moves -- the same slot, the same id, the same
+    // deadline, the same cancel path.
+    struct Submitted {
+        std::uint64_t request_id = 0;
+        std::shared_ptr<Pending> slot;
     };
 
     // Several calls share the connection: each registers its id, writes its frame and
-    // then waits for its own slot to be filled by whoever is reading.
-    Expected<Buffer> call_multiplexed(std::string_view service, std::string_view method,
-                                      BufferView request, const codec::FrameMetadata& metadata,
-                                      Clock::time_point deadline) {
+    // then waits for its own slot to be filled by whoever is reading. This half only
+    // registers and writes; the wait lives in await_result.
+    Expected<Submitted> submit_multiplexed(std::string_view service, std::string_view method,
+                                           BufferView request, const codec::FrameMetadata& metadata,
+                                           Clock::time_point deadline,
+                                           std::vector<CompletionHook> hooks = {}) {
         auto slot = std::make_shared<Pending>();
         slot->deadline = deadline;
+        // Set before the slot is published: a reader may dispatch this id the moment the
+        // frame is on the wire, and a hook attached afterwards would be attached to a call
+        // that had already finished.
+        slot->hooks = std::move(hooks);
 
         // The id is minted and registered inside the send lock, so no answer can be
         // read for an id the table does not know yet, and two calls never interleave
@@ -398,7 +529,7 @@ private:
         std::uint64_t request_id = 0;
         {
             std::lock_guard<std::mutex> send(send_mutex_);
-            if (inflight() >= CLIENT_MAX_INFLIGHT_PER_CONNECTION) {
+            if (inflight_count() >= CLIENT_MAX_INFLIGHT_PER_CONNECTION) {
                 return ErrorCode::RESOURCE_EXHAUSTED;
             }
             request_id = next_request_id_++;
@@ -442,6 +573,16 @@ private:
             }
         }
 
+        return Submitted{request_id, std::move(slot)};
+    }
+
+    // Waits for the slot submit_multiplexed registered, reading for every other call in
+    // flight while it does.
+    Expected<Buffer> await_result(const Submitted& submitted) {
+        const std::uint64_t request_id = submitted.request_id;
+        const std::shared_ptr<Pending>& slot = submitted.slot;
+        const Clock::time_point deadline = slot->deadline;
+
         for (;;) {
             {
                 std::lock_guard<std::mutex> lock(slot->mutex);
@@ -455,7 +596,7 @@ private:
                     // so there is a result after all.
                     continue;
                 }
-                return ErrorCode::CONNECTION_TIMEOUT;
+                return finish(slot, Expected<Buffer>(ErrorCode::CONNECTION_TIMEOUT));
             }
             // Whoever wins the read lock reads for everyone; the others wait on their
             // own slot instead of polling the socket, which is what keeps a connection
@@ -473,7 +614,21 @@ private:
             progress_.wait_until(lock, deadline,
                                  [this, observed] { return progress_generation_ != observed; });
         }
-        return take(slot);
+        return finish(slot, take(slot));
+    }
+
+    // The synchronous form: submit, then wait. It is what every existing caller and every
+    // existing test already exercises, so the two halves above are covered by the whole
+    // suite the moment this lands.
+    Expected<Buffer> call_multiplexed(std::string_view service, std::string_view method,
+                                      BufferView request, const codec::FrameMetadata& metadata,
+                                      Clock::time_point deadline) {
+        Expected<Submitted> submitted =
+            submit_multiplexed(service, method, request, metadata, deadline);
+        if (!submitted) {
+            return submitted.error();
+        }
+        return await_result(submitted.value());
     }
 
     Expected<Buffer> take(const std::shared_ptr<Pending>& slot) {
@@ -490,6 +645,48 @@ private:
             return status.error();
         }
         return std::move(slot->payload);
+    }
+
+    // Runs the hooks an asynchronous call left behind, exactly once, and hands the outcome
+    // back. A synchronous call registered none, so this is the identity on that path.
+    Expected<Buffer> finish(const std::shared_ptr<Pending>& slot, Expected<Buffer> outcome) {
+        std::vector<CompletionHook> hooks;
+        {
+            std::lock_guard<std::mutex> lock(slot->mutex);
+            hooks = std::move(slot->hooks);
+        }
+        run_completion_hooks(std::move(hooks), outcome);
+        return outcome;
+    }
+
+    // Ends a call whose future was destroyed: the id leaves the table, the peer is told to
+    // stop working on it, and the admission hooks still run, because a link that took a
+    // resource when it admitted the call has to give it back even when the caller walked away.
+    void settle_abandoned(std::uint64_t request_id) {
+        std::shared_ptr<Pending> slot;
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            const auto found = pending_.find(request_id);
+            if (found != pending_.end()) {
+                slot = found->second;
+            }
+        }
+        if (slot == nullptr) {
+            return;
+        }
+        if (abandon(request_id)) {
+            (void)finish(slot, Expected<Buffer>(ErrorCode::CONNECTION_TIMEOUT));
+            return;
+        }
+        // The answer was taken off the wire in the moment the caller gave up, so there is a
+        // result after all and the hooks deserve to see it rather than a timeout.
+        (void)finish(slot, take(slot));
+    }
+
+    static std::future<Expected<Buffer>> ready_future(ErrorCode error) {
+        std::promise<Expected<Buffer>> promise;
+        promise.set_value(Expected<Buffer>(error));
+        return promise.get_future();
     }
 
     // Reads at most one frame and hands it to its waiter. OK means there is nothing
@@ -702,11 +899,6 @@ private:
                              std::string(tinyrpc::to_string(sent.error())).c_str());
             close();
         }
-    }
-
-    std::size_t inflight() {
-        std::lock_guard<std::mutex> lock(pending_mutex_);
-        return pending_.size();
     }
 
     void release(std::uint64_t request_id) noexcept {
@@ -1348,6 +1540,9 @@ private:
         }
     }
 
+    // Read by AsyncLifetime to decide whether a future outlived its channel. Held by the
+    // core for its whole life, so a successful lock means the core is still there.
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::string host_;
     std::uint16_t port_ = 0;
     std::uint32_t timeout_ms_ = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
@@ -1390,7 +1585,7 @@ private:
     std::mutex send_mutex_;
     // The calls in flight, and the ids that were given up on recently enough that their
     // answer is expected to arrive anyway.
-    std::mutex pending_mutex_;
+    mutable std::mutex pending_mutex_;
     // Bumped whenever the connection makes progress, so a waiter re-checks the read lock
     // instead of sleeping until its deadline with an answer already in the socket.
     std::condition_variable progress_;
@@ -1593,6 +1788,12 @@ TINYRPC_CORE_INLINE Expected<Buffer> RpcChannel::call(std::string_view service,
                                                       std::uint32_t timeout_ms) {
     return core_->call(service, method, request, timeout_ms);
 }
+TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcChannel::call_async(std::string_view service,
+                                                                         std::string_view method,
+                                                                         BufferView request,
+                                                                         std::uint32_t timeout_ms) {
+    return core_->call_async(service, method, request, timeout_ms);
+}
 TINYRPC_CORE_INLINE void RpcChannel::set_trace_pipeline(
     std::shared_ptr<trace::Sampler> sampler, std::shared_ptr<trace::Exporter> exporter) noexcept {
     core_->set_trace_pipeline(std::move(sampler), std::move(exporter));
@@ -1623,6 +1824,9 @@ TINYRPC_CORE_INLINE void RpcChannel::set_tls(tinyrpc::tls::Assembly assembly) {
 }
 TINYRPC_CORE_INLINE bool RpcChannel::connected() const noexcept {
     return core_->connected();
+}
+TINYRPC_CORE_INLINE std::size_t RpcChannel::inflight_count() const noexcept {
+    return core_->inflight_count();
 }
 TINYRPC_CORE_INLINE std::optional<std::uint16_t> RpcChannel::negotiated_version() const noexcept {
     return core_->negotiated_version();

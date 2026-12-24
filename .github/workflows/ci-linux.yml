@@ -180,12 +180,23 @@ jobs:
       - name: Build the fixture server
         run: |
           cmake -S . -B build/interop -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_INTEROP=ON
-          cmake --build build/interop --target tinyrpc_interop_server -j "$(nproc)"
+          cmake --build build/interop --target tinyrpc_interop_server tinyrpc_interop_facade_client -j "$(nproc)"
       - name: Build the grpc-go client
         run: go build -o "${RUNNER_TEMP}/bin/interop_client" .
         working-directory: tools/grpc_interop/client
+      # The same language stack on the other side of the socket: a grpc-go endpoint the facade
+      # client dials. Without it every leg has this tree answering, and a mistake in what this
+      # library writes would be read back by its own decoder.
+      - name: Build the grpc-go server
+        run: go build -o "${RUNNER_TEMP}/bin/interop_server" .
+        working-directory: tools/grpc_interop/goserver
       - name: Run the interoperability harness
-        run: bash scripts/grpc_interop.sh --build-dir build/interop --go-client "${RUNNER_TEMP}/bin/interop_client"
+        run: |
+          bash scripts/grpc_interop.sh \
+            --build-dir build/interop \
+            --go-client "${RUNNER_TEMP}/bin/interop_client" \
+            --go-server "${RUNNER_TEMP}/bin/interop_server" \
+            --facade-client build/interop/tools/grpc_interop/tinyrpc_interop_facade_client
 
   macos:
     name: macos / clang

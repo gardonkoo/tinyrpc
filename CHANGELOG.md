@@ -12,6 +12,31 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- The interoperability harness runs the other direction (#172): `tools/grpc_interop/goserver` is a
+  grpc-go endpoint, `tools/grpc_interop/facade_client` drives it through `rpc::GrpcClient`, and the
+  script grew a `9b` leg that starts one and runs the other. Until now every leg had this tree
+  answering, so a mistake in what the library writes was read back by its own decoder; three
+  checks now cross the other way -- a round trip, a status that is not OK, and 300 KB past the
+  default flow-control window.
+- The client side has a facade (#172): `rpc/grpc_client.hpp` takes `/package.Service/Method` as two
+  names, borrows an `http2::Client` instead of owning a connection, and carries the caller's
+  `PeerMetadata` and `auth_token` (`authorization: Bearer <token>`) through the same filter the
+  server applies to a peer's headers, so a second `grpc-timeout` cannot be smuggled past the
+  deadline the call was given. A refusal stays an answer: `GrpcFailure` carries the mapped
+  `ErrorCode` beside the peer's `GrpcStatus`, and `to_string(GrpcFailure)` prints both, because
+  FAILED_PRECONDITION, ABORTED and DATA_LOSS have no code of their own and would otherwise be one
+  indistinguishable `INTERNAL_ERROR` in a log. `error_from_grpc_status` is the reverse of the
+  mapping the server already had, and every status a server can produce round trips through the
+  pair.
+- The HTTP/2 client speaks the deadline and compression vocabulary of the server it talks
+  to (#172): `unary(path, message, timeout_ms)` writes `grpc-timeout` from the budget
+  (`NS` for whole seconds, `Nm` otherwise, so the unit never rounds it up),
+  `ClientOptions::accept_encodings` becomes the `grpc-accept-encoding` list, and a
+  compressed reply is decoded only when the `grpc-encoding` it names is one of those
+  entries -- a name this client never advertised fails the call with
+  `GRPC_INVALID_MESSAGE` instead of handing the caller a block it did not agree to.
+  `ClientOptions::request_compressor`/`request_encoding` compress the request, injected
+  rather than looked up in the registry so the client works in a build without one.
 - gRPC streaming, all three shapes (#121): `Http2Server::route_stream()` answers a path message by
   message with a `GrpcStream` (`recv`/`send`/`finish`/`fail`, no five-byte prefix to spell), and
   the shape is declared where the route is registered -- `GrpcMethodKind` -- because the wire does

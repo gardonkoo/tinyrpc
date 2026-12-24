@@ -13,6 +13,7 @@
 #
 # Usage:
 #   scripts/grpc_interop.sh --go-client PATH [--build-dir DIR] [--grpcurl PATH] [--port N]
+#                            [--go-server PATH] [--facade-client PATH]
 #
 # The legs, and what each one is the only place to catch:
 #   1. list             reflection answers a real client with no `-proto` (issue #119, c5).
@@ -29,6 +30,10 @@
 #                       deadline, and the streaming shapes grpcurl cannot drive: client streaming,
 #                       bidirectional echo, a reader slower than the writer, and a cancel and a
 #                       deadline on a live stream (issue #121).
+#   9b. facade client   the other direction: tinyrpc dials a grpc-go endpoint through
+#                       rpc::GrpcClient. Every leg above has this tree answering, so a mistake in
+#                       what it writes would pass all of them -- the reader there is the writer's
+#                       own reflection (issue #172).
 
 set -euo pipefail
 
@@ -36,6 +41,8 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${PROJECT_DIR}/build/gcc/release"
 GRPCURL="$(command -v grpcurl || true)"
 GO_CLIENT=""
+GO_SERVER=""
+FACADE_CLIENT=""
 PORT=0
 
 while [ $# -gt 0 ]; do
@@ -50,6 +57,14 @@ while [ $# -gt 0 ]; do
             ;;
         --go-client)
             GO_CLIENT="${2:?--go-client needs a path}"
+            shift 2
+            ;;
+        --go-server)
+            GO_SERVER="${2:?--go-server needs a path}"
+            shift 2
+            ;;
+        --facade-client)
+            FACADE_CLIENT="${2:?--facade-client needs a path}"
             shift 2
             ;;
         --port)
@@ -95,8 +110,9 @@ LOG="$(mktemp)"
 TLS_LOG=""
 TLS_DIR=""
 TLS_PID=""
+GO_PID=""
 cleanup() {
-    for pid in "${SERVER_PID}" "${TLS_PID}"; do
+    for pid in "${SERVER_PID}" "${TLS_PID}" "${GO_PID}"; do
         [ -n "${pid}" ] || continue
         kill "${pid}" 2>/dev/null || true
         wait "${pid}" 2>/dev/null || true
@@ -234,6 +250,34 @@ echo
 "${GO_CLIENT}" -address "${ADDRESS}"
 echo
 
+# 9b. The other direction, which only a caller can test: this tree dials a grpc-go endpoint. Every
+# leg above has the C++ side answering, so a mistake in what this library *writes* -- a head block
+# only its own decoder tolerates, a `grpc-timeout` in a unit nobody else uses, a message prefix
+# framed differently -- would pass all of them, because the reader is the writer's reflection. The
+# three checks are round trip, a status that is not OK, and an answer past the default window.
+if [ -n "${GO_SERVER}" ] && [ -n "${FACADE_CLIENT}" ]; then
+    GO_LOG="$(mktemp)"
+    "${GO_SERVER}" -port 0 >"${GO_LOG}" 2>&1 &
+    GO_PID=$!
+    GO_ADDRESS=""
+    for _ in $(seq 1 100); do
+        GO_ADDRESS="$(sed -n 's/^grpc interop go server listening on \(.*\)$/\1/p' "${GO_LOG}" | head -1)"
+        [ -n "${GO_ADDRESS}" ] && break
+        if ! kill -0 "${GO_PID}" 2>/dev/null; then
+            cat "${GO_LOG}" >&2
+            fail "the grpc-go server exited before it started listening"
+        fi
+        sleep 0.1
+    done
+    [ -n "${GO_ADDRESS}" ] || { cat "${GO_LOG}" >&2; fail "the grpc-go server never printed its line"; }
+    "${FACADE_CLIENT}" --address "${GO_ADDRESS}" ||
+        fail "the client facade did not survive a grpc-go endpoint"
+    note "tinyrpc as the caller: Echo, a NotFound, and 300 KB from grpc-go"
+    rm -f "${GO_LOG}"
+else
+    echo "  ..  --go-server and --facade-client not both given: the caller leg did not run" >&2
+fi
+
 # 10-12. The same endpoint over TLS. The material is the certificate every TLS test in this tree
 # already uses (`tests/tls_fixture.hpp`, CN=localhost with SAN DNS:localhost), lifted out here
 # rather than committed again: a harness with its own private key is a key that gets copied into
@@ -326,4 +370,4 @@ fi
 # died would have passed every assertion above.
 kill -0 "${SERVER_PID}" 2>/dev/null || { cat "${LOG}" >&2; fail "the fixture exited during the run"; }
 
-echo "gRPC interop passed: 8 grpcurl legs, the grpc-go client (12 checks: unary, health, and all three streaming shapes with backpressure, cancel and deadline), and the TLS legs against ${ADDRESS}"
+echo "gRPC interop passed: 8 grpcurl legs, the grpc-go client (12 checks: unary, health, and all three streaming shapes with backpressure, cancel and deadline), the facade client (3 checks the other way round), and the TLS legs against ${ADDRESS}"

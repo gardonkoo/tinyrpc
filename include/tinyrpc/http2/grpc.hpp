@@ -156,6 +156,57 @@ inline GrpcStatus grpc_status_from_error(ErrorCode error) noexcept {
     }
 }
 
+// The reverse: the code this framework's caller sees for a status a gRPC peer answered with.
+//
+// Three statuses have no counterpart in ErrorCode -- FAILED_PRECONDITION, ABORTED and DATA_LOSS
+// describe conditions this framework does not distinguish -- and they land on INTERNAL_ERROR
+// rather than growing the enum for a vocabulary nothing else here speaks. That is a lossy
+// mapping on purpose, so the status itself is never thrown away: a caller that needs to tell
+// them apart reads the GrpcStatus it was handed, and rpc::to_string(GrpcFailure) prints both,
+// so a log line still says FAILED_PRECONDITION and not merely INTERNAL_ERROR.
+//
+// Everything grpc_status_from_error can produce round trips: for each of those statuses,
+// grpc_status_from_error(error_from_grpc_status(s)) is s again. UNKNOWN is not one of them --
+// that function has no case returning it -- which is why it is free to fall back the way the
+// three above do.
+inline ErrorCode error_from_grpc_status(GrpcStatus status) noexcept {
+    switch (status) {
+        case GrpcStatus::Ok:
+            return ErrorCode::OK;
+        case GrpcStatus::Cancelled:
+            return ErrorCode::RPC_CANCELLED;
+        case GrpcStatus::InvalidArgument:
+            return ErrorCode::INVALID_ARGUMENT;
+        case GrpcStatus::DeadlineExceeded:
+            return ErrorCode::DEADLINE_EXCEEDED;
+        case GrpcStatus::NotFound:
+            return ErrorCode::NOT_FOUND;
+        case GrpcStatus::AlreadyExists:
+            return ErrorCode::ALREADY_EXISTS;
+        case GrpcStatus::PermissionDenied:
+            return ErrorCode::PERMISSION_DENIED;
+        case GrpcStatus::ResourceExhausted:
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        case GrpcStatus::OutOfRange:
+            return ErrorCode::OUT_OF_RANGE;
+        case GrpcStatus::Unimplemented:
+            return ErrorCode::NOT_SUPPORTED;
+        case GrpcStatus::Unavailable:
+            // The one status a caller should retry against another node, which is exactly what
+            // the load balancer counts this code as.
+            return ErrorCode::NO_AVAILABLE_BACKEND;
+        case GrpcStatus::Unauthenticated:
+            return ErrorCode::UNAUTHENTICATED;
+        case GrpcStatus::Unknown:
+        case GrpcStatus::FailedPrecondition:
+        case GrpcStatus::Aborted:
+        case GrpcStatus::Internal:
+        case GrpcStatus::DataLoss:
+            return ErrorCode::INTERNAL_ERROR;
+    }
+    return ErrorCode::INTERNAL_ERROR;
+}
+
 // The four shapes a gRPC method can have. The wire does not carry this: a caller's frames look the
 // same whether it sends one message or a hundred, so the shape lives in the proto and the endpoint
 // has to be told it. Declared here, once per streaming route, it becomes something the transport

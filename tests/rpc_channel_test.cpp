@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -531,6 +532,173 @@ TEST(RpcChannelMultiplexTest, SendsTheSecondCallBeforeTheFirstAnswerIsIn) {
     EXPECT_TRUE(first_text == "one" || second_text == "one");
     EXPECT_TRUE(first_text == "two" || second_text == "two");
     EXPECT_EQ(channel.negotiated_version().value_or(0), tinyrpc::RPC_PROTOCOL_VERSION);
+}
+
+// The asynchronous form is submit-then-collect: the bytes are out when call_async returns,
+// and the answer is read by whichever thread collects a future. These four cover the two
+// halves separately and then together.
+TEST(RpcChannelAsyncTest, ReturnsTheAnswerThroughTheFuture) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame frame;
+        if (!read_frame(fd, incoming, frame)) {
+            return;
+        }
+        if (!answer(fd, frame.header.request_id, text(frame.payload))) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 4000);
+
+    std::future<Expected<Buffer>> future =
+        channel.call_async("Echo", "Call", BufferView(std::string_view("hello")), 4000);
+    const Expected<Buffer> got = future.get();
+
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(text(got.value()), "hello");
+}
+
+TEST(RpcChannelAsyncTest, SubmitsTwoCallsBeforeCollectingEither) {
+    auto overlapped = std::make_shared<std::atomic<bool>>(false);
+    ScriptedPeer peer([overlapped](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame first;
+        if (!read_frame(fd, incoming, first)) {
+            return;
+        }
+        // Both calls were issued before either future was collected, so the second request
+        // is already behind the first one: either in the buffer just read, or in the socket.
+        bool second_arrived = incoming.size() > 0;
+        if (!second_arrived) {
+            pollfd pending{};
+            pending.fd = fd;
+            pending.events = POLLIN;
+            second_arrived = tinyrpc::test::poll(&pending, 1, 3000) > 0;
+        }
+        if (!second_arrived) {
+            return;
+        }
+        overlapped->store(true, std::memory_order_release);
+        if (!answer(fd, first.header.request_id, text(first.payload))) {
+            return;
+        }
+        PeerFrame second;
+        if (!read_frame(fd, incoming, second)) {
+            return;
+        }
+        if (!answer(fd, second.header.request_id, text(second.payload))) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 4000);
+
+    std::future<Expected<Buffer>> first =
+        channel.call_async("Echo", "Call", BufferView(std::string_view("one")), 4000);
+    std::future<Expected<Buffer>> second =
+        channel.call_async("Echo", "Call", BufferView(std::string_view("two")), 4000);
+
+    const Expected<Buffer> first_answer = first.get();
+    const Expected<Buffer> second_answer = second.get();
+
+    ASSERT_TRUE(first_answer.has_value());
+    ASSERT_TRUE(second_answer.has_value());
+    EXPECT_EQ(text(first_answer.value()), "one");
+    EXPECT_EQ(text(second_answer.value()), "two");
+    EXPECT_TRUE(overlapped->load(std::memory_order_acquire));
+}
+
+TEST(RpcChannelAsyncTest, CancelsTheCallWhenTheFutureIsDestroyed) {
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    ScriptedPeer peer([cancelled](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        // The answer is never written: the only frame this peer expects next is the cancel
+        // that says nobody is waiting any more.
+        PeerFrame next_frame;
+        if (!read_frame(fd, incoming, next_frame)) {
+            return;
+        }
+        if (next_frame.header.type == MessageType::STREAM_CANCEL) {
+            cancelled->store(true, std::memory_order_release);
+        }
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 4000);
+
+    {
+        // Collected by nobody and destroyed here, which is the moment the id has to leave
+        // the in-flight table instead of waiting for an answer that has nowhere to go.
+        std::future<Expected<Buffer>> dropped =
+            channel.call_async("Echo", "Call", BufferView(std::string_view("gone")), 4000);
+        EXPECT_TRUE(dropped.valid());
+    }
+
+    for (int attempt = 0; attempt < 2000 && !cancelled->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(cancelled->load(std::memory_order_acquire));
+}
+
+TEST(RpcChannelAsyncTest, RunsTheAdmissionHookOnceWhenTheAnswerArrives) {
+    auto hooks = std::make_shared<std::atomic<int>>(0);
+    auto deferred_seen = std::make_shared<std::atomic<bool>>(false);
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame frame;
+        if (!read_frame(fd, incoming, frame)) {
+            return;
+        }
+        if (!answer(fd, frame.header.request_id, text(frame.payload))) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 4000);
+
+    tinyrpc::rpc::InterceptorChain chain;
+    chain.add(
+        [hooks, deferred_seen](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) {
+            deferred_seen->store(context.deferred_completion(), std::memory_order_release);
+            context.on_complete([hooks](const Expected<Buffer>& outcome) {
+                if (outcome.has_value()) {
+                    hooks->fetch_add(1, std::memory_order_acq_rel);
+                }
+            });
+            return next();
+        });
+    channel.set_interceptors(std::move(chain));
+
+    std::future<Expected<Buffer>> future =
+        channel.call_async("Echo", "Call", BufferView(std::string_view("hooked")), 4000);
+    const Expected<Buffer> got = future.get();
+
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(text(got.value()), "hooked");
+    EXPECT_TRUE(deferred_seen->load(std::memory_order_acquire));
+    EXPECT_EQ(hooks->load(std::memory_order_acquire), 1);
 }
 
 }  // namespace

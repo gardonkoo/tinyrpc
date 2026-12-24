@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -145,6 +146,20 @@ public:
     // key, or the retry would land on a node the first attempt never touched.
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
                           std::uint32_t timeout_ms = 0, std::string_view routing_key = {});
+
+    // The same attempt, split where the frame reaches the wire: the bucket, the choice of node,
+    // the connection, the breaker and the ids all run before this returns, the answer and its
+    // verdict are collected later by whoever waits on the future.
+    //
+    // Unary calls share their connections, so what bounds concurrency is
+    // CLIENT_MAX_INFLIGHT_PER_CONNECTION per connection rather than the connection count, and a
+    // connection that fails takes the calls riding it with it.
+    //
+    // The facade must outlive the future: the verdict it records for the balancer and the
+    // breaker is applied when the caller collects.
+    std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
+                                             BufferView request, std::uint32_t timeout_ms = 0,
+                                             std::string_view routing_key = {});
 
     // Span pipeline of this facade. The exporter is the switch, the same way it is on
     // a channel: with none set no span is produced, no id is minted and the wire

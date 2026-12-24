@@ -848,6 +848,57 @@ that pretended otherwise would only move them. A reply larger than
 `ClientOptions::max_message_size` fails the call with `LIMIT_EXCEEDED` instead of
 growing the buffer.
 
+The deadline and the compression travel with the request.
+`unary(path, message, timeout_ms)` writes `grpc-timeout` from the budget it was given -- a
+whole number of seconds as `NS`, anything else as `Nm`, so the unit never rounds the
+budget up -- and `ClientOptions::accept_encodings` becomes the `grpc-accept-encoding`
+list. A reply that arrives compressed is decoded only when the `grpc-encoding` it names is
+one of those entries: the flag in the five byte prefix is not on its own an invitation, and
+a name this client never advertised fails the call with `GRPC_INVALID_MESSAGE` rather than
+handing the caller a block it did not agree to. `ClientOptions::request_compressor` and
+`request_encoding` are what compress the request; they are injected rather than looked up
+in the registry, so the header stays usable in a build that carries no compressor.
+
+### A gRPC client facade
+
+`include/tinyrpc/rpc/grpc_client.hpp` is the mirror of `GrpcBridge`: two names instead of a path,
+the same rules about what a caller may say, and an answer that keeps both vocabularies.
+
+```cpp
+tinyrpc::http2::Client transport;
+transport.connect("127.0.0.1", 9100);
+tinyrpc::rpc::GrpcClient client(transport);
+
+tinyrpc::rpc::GrpcCallOptions options;
+options.timeout_ms = 500;
+options.auth_token = token;
+const auto answered = client.call("tinyrpc.Echo", "Once", tinyrpc::BufferView(payload), options);
+if (!answered) {
+    log(tinyrpc::rpc::to_string(answered.error()));  // INTERNAL_ERROR (gRPC FAILED_PRECONDITION): ...
+}
+```
+
+It borrows an `http2::Client` rather than owning a connection, so reconnect policy stays in one
+place. `GrpcCallOptions::metadata` is a `PeerMetadata`, which means the caller's headers meet the
+same filter a peer's do on the server side: a pseudo header, a connection specific field or a
+`grpc-*` one never reaches the wire, and a second `grpc-timeout` cannot be smuggled past the
+deadline the call was given. `auth_token` becomes `authorization: Bearer <token>`, the shape
+`GrpcBridge` reads.
+
+A refusal is an answer, so it is not flattened into a transport error. `GrpcFailure::code` is what
+the rest of the framework acts on -- a breaker votes on it, a retry policy reads it -- and
+`GrpcFailure::status` is what the peer actually said. The two are not in bijection:
+`FAILED_PRECONDITION`, `ABORTED` and `DATA_LOSS` have no `ErrorCode` of their own and land on
+`INTERNAL_ERROR`. Keeping the status beside the code is what makes those three tell apart in a log,
+and `to_string(GrpcFailure)` prints both -- `INTERNAL_ERROR (gRPC ABORTED): concurrent update`.
+Every status the server side can produce round trips through the pair, which is what
+`GrpcStatusMappingTest` pins.
+
+`scripts/grpc_interop.sh` drives this facade against a grpc-go endpoint
+(`tools/grpc_interop/goserver`). It is the only leg in this tree where what the library writes is
+read by something that does not share its decoder -- a head block only our own HPACK reader
+tolerates, or a `grpc-timeout` in a unit nobody else uses, would pass every other leg.
+
 ### Reading a call before its stream ends
 
 `route()` runs a handler when the caller half-closes, because a unary call is over when the caller

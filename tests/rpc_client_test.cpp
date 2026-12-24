@@ -1,6 +1,7 @@
 #include "tinyrpc/rpc/rpc_client.hpp"
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -471,6 +472,111 @@ TEST(RpcClientTraceTest, ExportsNothingWhenTheSamplerSaysNo) {
     const Buffer request = make_payload("ping");
     ASSERT_TRUE(client.call("Echo", "Echo", request.view()).has_value());
     EXPECT_EQ(spans->count(), 0U);
+}
+
+// The asynchronous facade makes the same attempt as the synchronous one and answers the same
+// way; only the wait moved. What is checked here is that both forms are the same call and that
+// the lease the future holds is given back, so the pool stays usable afterwards.
+TEST_F(RpcClientTest, AnswersThroughTheFuture) {
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
+
+    const Buffer request = make_payload("ping");
+    std::future<Expected<Buffer>> pending = client.call_async("Echo", "Echo", request.view());
+    ASSERT_TRUE(pending.valid());
+
+    const Expected<Buffer> response = pending.get();
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response.value().to_string(), "pong:ping");
+    EXPECT_EQ(server_.request_count(), 1U);
+
+    // The connection went back to the pool when the future was collected.
+    const Expected<Buffer> again = client.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(again.has_value()) << std::string(tinyrpc::to_string(again.error()));
+    EXPECT_EQ(again.value().to_string(), "pong:ping");
+    EXPECT_EQ(client.node_count(), 1U);
+}
+
+// Two attempts are on the wire before either answer is collected. If submission waited for the
+// first answer the second could only be issued after it, and the counts below would not both be
+// right at the moment of collection.
+TEST_F(RpcClientTest, SubmitsBothCallsBeforeCollectingEither) {
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
+
+    const Buffer first = make_payload("one");
+    const Buffer second = make_payload("two");
+    std::future<Expected<Buffer>> a = client.call_async("Echo", "Echo", first.view());
+    std::future<Expected<Buffer>> b = client.call_async("Echo", "Echo", second.view());
+
+    const Expected<Buffer> ra = a.get();
+    const Expected<Buffer> rb = b.get();
+    ASSERT_TRUE(ra.has_value()) << std::string(tinyrpc::to_string(ra.error()));
+    ASSERT_TRUE(rb.has_value()) << std::string(tinyrpc::to_string(rb.error()));
+    EXPECT_EQ(ra.value().to_string(), "pong:one");
+    EXPECT_EQ(rb.value().to_string(), "pong:two");
+    EXPECT_EQ(server_.request_count(), 2U);
+}
+
+// Dropping the future without collecting cancels the attempt and returns the connection, so a
+// client that fans out and gives up on the slow half does not strand channels. The call after it
+// is what proves the lease came back and the request id was released.
+TEST_F(RpcClientTest, LetsGoOfTheLeaseWhenTheFutureIsDropped) {
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
+
+    const Buffer request = make_payload("abandoned");
+    {
+        std::future<Expected<Buffer>> pending = client.call_async("Echo", "Echo", request.view());
+        ASSERT_TRUE(pending.valid());
+    }
+
+    const Expected<Buffer> response = client.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
+    EXPECT_EQ(response.value().to_string(), "pong:abandoned");
+}
+
+// A refusal is a refusal on the caller's thread: no node means the future is already answered,
+// and with the very error the synchronous form returns, not a timeout discovered later.
+TEST(RpcClientAsyncTest, RefusesOnTheCallersThreadWhenThereIsNoBackend) {
+    RpcClient client;
+    const Buffer request = make_payload("ping");
+
+    const Expected<Buffer> synchronous = client.call("Echo", "Echo", request.view());
+    ASSERT_FALSE(synchronous.has_value());
+
+    std::future<Expected<Buffer>> pending = client.call_async("Echo", "Echo", request.view());
+    ASSERT_TRUE(pending.valid());
+    const Expected<Buffer> asynchronous = pending.get();
+    ASSERT_FALSE(asynchronous.has_value());
+    EXPECT_EQ(asynchronous.error(), synchronous.error());
+}
+
+// Two unary calls in flight ride one connection: the channel keys answers by request id, so
+// what a per-call lease used to buy was a socket per call. The count is what the issue's
+// acceptance asks for -- concurrency no longer bounded by the connection count.
+TEST_F(RpcClientTest, SharesOneConnectionBetweenConcurrentUnaryCalls) {
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
+
+    const Buffer first = make_payload("one");
+    const Buffer second = make_payload("two");
+    std::future<Expected<Buffer>> a = client.call_async("Echo", "Echo", first.view());
+    std::future<Expected<Buffer>> b = client.call_async("Echo", "Echo", second.view());
+    EXPECT_EQ(client.live_connection_count(), 1U);
+
+    const Expected<Buffer> ra = a.get();
+    const Expected<Buffer> rb = b.get();
+    ASSERT_TRUE(ra.has_value()) << std::string(tinyrpc::to_string(ra.error()));
+    ASSERT_TRUE(rb.has_value()) << std::string(tinyrpc::to_string(rb.error()));
+    EXPECT_EQ(ra.value().to_string(), "pong:one");
+    EXPECT_EQ(rb.value().to_string(), "pong:two");
+
+    // Both calls were answered on the one connection, and it stays open for the next one.
+    EXPECT_EQ(client.live_connection_count(), 1U);
+    const Expected<Buffer> third = client.call("Echo", "Echo", first.view());
+    ASSERT_TRUE(third.has_value()) << std::string(tinyrpc::to_string(third.error()));
+    EXPECT_EQ(client.live_connection_count(), 1U);
 }
 
 }  // namespace

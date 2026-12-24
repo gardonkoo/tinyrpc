@@ -2,8 +2,10 @@
 #define TINYRPC_RPC_RPC_CHANNEL_HPP
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -39,11 +41,15 @@ namespace detail {
 class RpcChannelCore;
 }
 
-// Synchronous unary client channel over one TCP connection.
+// Unary client channel over one TCP connection.
 //
-// One call writes its request and reads until the response frame carrying the same
-// request id arrives. The implementation is hidden behind a pimpl; the public
-// header only needs the frame, error, buffer and interceptor declarations.
+// Calls share the connection rather than taking turns on it: each registers its request id,
+// writes its frame under the send lock and waits for the slot that carries its own id back,
+// so a slow call does not hold a fast one behind it and the peer may answer in any order.
+// A connection holds up to CLIENT_MAX_INFLIGHT_PER_CONNECTION calls at a time.
+//
+// The implementation is hidden behind a pimpl; the public header only needs the frame,
+// error, buffer and interceptor declarations.
 class RpcChannel {
 public:
     using Clock = std::chrono::steady_clock;
@@ -58,6 +64,18 @@ public:
 
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
                           std::uint32_t timeout_ms = 0);
+
+    // Issues a unary call without waiting for its answer: the request bytes are on the socket
+    // when this returns, and the future becomes ready once the answer has been read. A channel
+    // reads for every call in flight, so collecting one future also drives the others; a future
+    // that is destroyed without being collected cancels its call instead of holding an
+    // in-flight slot until the connection ends.
+    //
+    // The interceptor chain runs for admission only, on the same terms the server uses for a
+    // handler that answers later: a link sees the request, may refuse it, and may register a
+    // completion hook, which runs exactly once when the call ends.
+    std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
+                                             BufferView request, std::uint32_t timeout_ms = 0);
 
     // Span pipeline of this channel. The exporter is the switch.
     void set_trace_pipeline(std::shared_ptr<trace::Sampler> sampler,
@@ -86,6 +104,11 @@ public:
     void set_tls(tinyrpc::tls::Assembly assembly);
 
     bool connected() const noexcept;
+
+    // Calls this channel is waiting on. A connection is shared between callers, so how much
+    // room it has left is what a pool needs in order to decide between reusing it and opening
+    // another one.
+    std::size_t inflight_count() const noexcept;
 
     // Version agreed on the current connection; empty before negotiation and after close().
     std::optional<std::uint16_t> negotiated_version() const noexcept;

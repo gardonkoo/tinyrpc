@@ -21,9 +21,11 @@
 
 #include "reactor_loop.hpp"
 
+#include "tinyrpc/compress/registry.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
+#include "tinyrpc/http2/internal/grpc_timeout.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
@@ -627,6 +629,60 @@ TEST(Http2ClientWireTest, RefusesDataOnAStreamTheClientDidNotOpen) {
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
+}
+// The header the peer reads before the body: the budget this call is prepared to spend, written
+// in a unit a server parses without rounding. A budget under a second keeps its milliseconds,
+// because rounding 1500 up to 2S would hand the peer a deadline the caller did not offer.
+TEST(GrpcTimeoutFormatTest, WritesTheUnitTheBudgetIsSpentIn) {
+    using tinyrpc::http2::internal::format_grpc_timeout;
+    EXPECT_EQ(format_grpc_timeout(3000U), "3S");
+    EXPECT_EQ(format_grpc_timeout(1500U), "1500m");
+    EXPECT_EQ(format_grpc_timeout(1U), "1m");
+    // Zero at this layer is "whatever the connection was configured with" further up, and the
+    // honest answer here is the soonest deadline a peer can act on rather than an absent header.
+    EXPECT_EQ(format_grpc_timeout(0U), "1m");
+}
+
+// The reply side of the same negotiation: a client that advertised zstd reads a zstd body, and
+// the bytes it hands back are the message rather than the compressed form of it.
+TEST(Http2ClientCompressionTest, ReadsAReplyItAdvertised) {
+    const std::shared_ptr<const tinyrpc::codec::Compressor> compressor =
+        tinyrpc::compress::make_compressor("zstd", 1);
+    ASSERT_NE(compressor, nullptr) << "this build carries no zstd compressor";
+
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    tinyrpc::http2::Http2Server::Options options;
+    options.grpc_compression.encoding = "zstd";
+    options.grpc_compression.compressor = compressor;
+    Http2Server server(reactor, options);
+    server.route("/echo/Echo", [](const GrpcRequest& request) {
+        GrpcReply reply;
+        reply.message = "echo:" + request.message;
+        return reply;
+    });
+    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+    std::thread loop([&reactor] { (void)reactor.run(); });
+
+    ClientOptions client_options;
+    client_options.accept_encodings.push_back(tinyrpc::http2::AcceptedEncoding{"zstd", compressor});
+    Client client(client_options);
+    const Expected<void> connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
+
+    // Long enough that the server's own estimator decides compressing is worth it; a handful of
+    // bytes would be answered as they are and this case would prove nothing.
+    const std::string body(4096, 'a');
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view(body)));
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(result.value().status, GrpcStatus::Ok);
+    EXPECT_EQ(result.value().message, "echo:" + body);
+
+    reactor.stop();
+    if (loop.joinable()) {
+        loop.join();
+    }
+    server.stop();
 }
 
 }  // namespace
