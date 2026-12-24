@@ -3028,3 +3028,93 @@ TEST(RpcServerFacadeTest, ThrowingInvokeUnaryInterceptorReturnsInternalError) {
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
 }
+
+// A caller that answers many requests in a row hands the same buffer back each time, and the
+// claim behind that is narrow enough to pin: the storage the reply lands in does not move and
+// does not grow after the first call sized it.
+TEST(RpcServerFacadeTest, InvokeUnaryIntoKeepsTheCallersBuffer) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    ASSERT_TRUE(server
+                    .register_in_place_service(
+                        "Echo",
+                        [](std::string_view, BufferView request, Buffer& out) -> Expected<void> {
+                            out.append(request);
+                            return tinyrpc::make_ok();
+                        })
+                    .has_value());
+    Buffer request;
+    request.append(std::string_view("0123456789abcdef"));
+
+    Buffer reply;
+    const Expected<void> first = server.invoke_unary_into("Echo", "Echo", request.view(), reply);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(reply.to_string(), "0123456789abcdef");
+
+    const std::uint8_t* storage = reply.data();
+    const std::size_t capacity = reply.capacity();
+    ASSERT_GT(capacity, 0U);
+
+    for (int call = 0; call < 8; ++call) {
+        const Expected<void> served =
+            server.invoke_unary_into("Echo", "Echo", request.view(), reply);
+        ASSERT_TRUE(served.has_value());
+        EXPECT_EQ(reply.to_string(), "0123456789abcdef");
+        EXPECT_EQ(reply.data(), storage);
+        EXPECT_EQ(reply.capacity(), capacity);
+    }
+}
+
+// A handler can write part of a reply and then fail. Those bytes must not survive into the next
+// answer: a caller that ignores the error would otherwise send them under the next call's id.
+TEST(RpcServerFacadeTest, InvokeUnaryIntoDropsAPartialReply) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    ASSERT_TRUE(server
+                    .register_in_place_service(
+                        "Half",
+                        [](std::string_view, BufferView, Buffer& out) -> Expected<void> {
+                            out.append(std::string_view("partial"));
+                            return ErrorCode::INTERNAL_ERROR;
+                        })
+                    .has_value());
+    Buffer request;
+    Buffer reply;
+    reply.append(std::string_view("stale"));
+
+    const Expected<void> failed = server.invoke_unary_into("Half", "Half", request.view(), reply);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_TRUE(reply.empty());
+}
+
+// A by-value registration still answers into the caller's buffer: there is one reply path, and
+// which registration it found decides only whether a value is built on the way.
+TEST(RpcServerFacadeTest, InvokeUnaryIntoAnswersAHandlerThatReturnsByValue) {
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor);
+    ASSERT_TRUE(server
+                    .register_service("Echo",
+                                      [](std::string_view, BufferView request) -> Expected<Buffer> {
+                                          Buffer response;
+                                          response.append(request);
+                                          return response;
+                                      })
+                    .has_value());
+    Buffer request;
+    request.append(std::string_view("ping"));
+
+    Buffer reply;
+    const Expected<void> first = server.invoke_unary_into("Echo", "Echo", request.view(), reply);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(reply.to_string(), "ping");
+
+    const std::size_t capacity = reply.capacity();
+    const Expected<void> second = server.invoke_unary_into("Echo", "Echo", request.view(), reply);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(reply.to_string(), "ping");
+    EXPECT_EQ(reply.capacity(), capacity);
+}
