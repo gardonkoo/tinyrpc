@@ -384,11 +384,23 @@ private:
         Clock::time_point deadline;
     };
 
+    // A call whose bytes are already on the socket and whose id is already in `pending_`.
+    // The split exists so that handing the bytes over and waiting for the answer can be two
+    // different calls: submit returns once the peer has the frame, and only await_result
+    // blocks. Nothing else about a call moves -- the same slot, the same id, the same
+    // deadline, the same cancel path.
+    struct Submitted {
+        std::uint64_t request_id = 0;
+        std::shared_ptr<Pending> slot;
+    };
+
     // Several calls share the connection: each registers its id, writes its frame and
-    // then waits for its own slot to be filled by whoever is reading.
-    Expected<Buffer> call_multiplexed(std::string_view service, std::string_view method,
-                                      BufferView request, const codec::FrameMetadata& metadata,
-                                      Clock::time_point deadline) {
+    // then waits for its own slot to be filled by whoever is reading. This half only
+    // registers and writes; the wait lives in await_result.
+    Expected<Submitted> submit_multiplexed(std::string_view service, std::string_view method,
+                                           BufferView request,
+                                           const codec::FrameMetadata& metadata,
+                                           Clock::time_point deadline) {
         auto slot = std::make_shared<Pending>();
         slot->deadline = deadline;
 
@@ -442,6 +454,16 @@ private:
             }
         }
 
+        return Submitted{request_id, std::move(slot)};
+    }
+
+    // Waits for the slot submit_multiplexed registered, reading for every other call in
+    // flight while it does.
+    Expected<Buffer> await_result(const Submitted& submitted) {
+        const std::uint64_t request_id = submitted.request_id;
+        const std::shared_ptr<Pending>& slot = submitted.slot;
+        const Clock::time_point deadline = slot->deadline;
+
         for (;;) {
             {
                 std::lock_guard<std::mutex> lock(slot->mutex);
@@ -474,6 +496,20 @@ private:
                                  [this, observed] { return progress_generation_ != observed; });
         }
         return take(slot);
+    }
+
+    // The synchronous form: submit, then wait. It is what every existing caller and every
+    // existing test already exercises, so the two halves above are covered by the whole
+    // suite the moment this lands.
+    Expected<Buffer> call_multiplexed(std::string_view service, std::string_view method,
+                                      BufferView request, const codec::FrameMetadata& metadata,
+                                      Clock::time_point deadline) {
+        Expected<Submitted> submitted =
+            submit_multiplexed(service, method, request, metadata, deadline);
+        if (!submitted) {
+            return submitted.error();
+        }
+        return await_result(submitted.value());
     }
 
     Expected<Buffer> take(const std::shared_ptr<Pending>& slot) {
