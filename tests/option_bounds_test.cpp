@@ -3,7 +3,6 @@
 // they are empty or assigned over.
 #include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/governance/load_balancer.hpp"
-#include "tinyrpc/memory/memory_pool.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
 #include "tinyrpc/rpc/rpc_client.hpp"
 
@@ -12,7 +11,6 @@
 
 #include <gtest/gtest.h>
 
-#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -37,25 +35,6 @@ TEST(ThreadPoolOptionsTest, RaisesTheWorkerCapToTheFloor) {
     tinyrpc::ThreadPool pool(tinyrpc::ThreadPool::Options{4, 2, 8, 10});
     EXPECT_EQ(pool.options().min_workers, 4U);
     EXPECT_EQ(pool.options().max_workers, 4U);
-}
-
-TEST(MemoryPoolOptionsTest, RoundsThePreallocationUpToAWholeGroup) {
-    tinyrpc::MemoryPool pool({0, tinyrpc::MemoryPool::GROUP_SIZE});
-    EXPECT_EQ(pool.max_block_count(), tinyrpc::MemoryPool::GROUP_SIZE);
-    EXPECT_EQ(pool.total_block_count(), tinyrpc::MemoryPool::GROUP_SIZE);
-    EXPECT_GE(pool.free_block_count(), 1U);
-}
-
-TEST(MemoryPoolOptionsTest, ClampsAnOversizedCapAndDropsTheExtraPreallocation) {
-    tinyrpc::MemoryPool capped(
-        {0, tinyrpc::MEMORY_POOL_MAX_BLOCK_COUNT + tinyrpc::MemoryPool::GROUP_SIZE});
-    EXPECT_EQ(capped.max_block_count(), tinyrpc::MEMORY_POOL_MAX_BLOCK_COUNT);
-
-    // Two groups asked for, one allowed: the preallocation follows the cap.
-    tinyrpc::MemoryPool trimmed(
-        {tinyrpc::MemoryPool::GROUP_SIZE * 2, tinyrpc::MemoryPool::GROUP_SIZE});
-    EXPECT_EQ(trimmed.max_block_count(), tinyrpc::MemoryPool::GROUP_SIZE);
-    EXPECT_EQ(trimmed.total_block_count(), tinyrpc::MemoryPool::GROUP_SIZE);
 }
 
 TEST(ConnectionPoolOptionsTest, NormalizesTheKnobsAndTracksTheBudgetHandover) {

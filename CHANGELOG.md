@@ -139,7 +139,7 @@ numbers themselves are written down once, in
   follow it, and a key the section does not know is refused by name instead of
   ignored — the one section in the dialect that does not tolerate typos.
   Documented in
-  [`docs/config_spec.md`](docs/config_spec.md#27-tls-section).
+  [`docs/config_spec.md`](docs/config_spec.md#26-tls-section).
 - The Winsock readiness poller is a selectable backend (#111): `-DTINYRPC_IO_BACKEND=winpoll`
   builds the `WSAPoll` reactor that already existed but was reachable only as the former
   native-Windows default, so a Windows or Cygwin build can choose readiness (`winpoll`) or
@@ -693,6 +693,15 @@ numbers themselves are written down once, in
   `[tls]` section of the startup INI is the only way to enable TLS, choose a backend or
   name material, so what a process trusts is in the same file as every other deployment
   decision instead of in whatever environment the launcher happened to set.
+- The memory pool: `include/tinyrpc/memory/memory_pool.hpp`, `MemoryPool` and `MemoryBlock`,
+  the `[memory_pool]` INI section, the `MEMORY_POOL_*` constants and
+  `MEMORY_POOL_INVALID_BLOCK`. Nothing acquired a block -- the pool had no consumer anywhere in
+  the tree -- and it could not have served a request even if something had: blocks are fixed at
+  4 KiB and a block never spans a boundary, while an ordinary request body is larger. A surface
+  that nothing consumes and no caller can reach is removed outright rather than deprecated, per
+  `docs/release_policy.md`, so there is no window to wait out. Code `180` is retired and will not
+  be reused. A configuration file that still carries `[memory_pool]` keeps loading, because the
+  INI layer has no section whitelist.
 
 ### Changed
 - Packaging proves the fully enabled feature combination instead of all eight (#183). Each of the
@@ -911,6 +920,24 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- The async worker pool keeps its books under the lock that stops it (#173). `submit()` read the
+  admission flag and then pushed, so a stop that landed between the two lost the task it had just
+  answered for, and the pending count was a separate pass that could wrap when a task was rejected
+  after being counted. Admission and counting now happen in the same critical section as the
+  decision to stop, `start()` is refused while workers exist, and the stopping flag is set once
+  rather than cleared on the way out. A pool whose `stop_for()` deadline passes is retired instead
+  of leaked: `park_pool` used to keep that pool -- and every worker inside it -- alive for the rest
+  of the process, so one handler that never returned pinned a pool forever. The pool state now
+  lives in a block the last worker releases, the pool object can be destroyed while that worker is
+  still inside caller code, `start()` answers `THREAD_POOL_NOT_RUNNING` from then on, and what a
+  handler that never returns costs is that one thread.
+- A stream's handler is reachable by the shutdown that cancels it (#173). The gRPC bridge handed a
+  `ServerStream::State` to its handler without registering it where `cancel_all_streams()` looks,
+  so a stop could not wake a handler parked in the transport and had to wait out the grace period;
+  the state is tracked for the life of the call and the cancellation reaches the transport the
+  handler is waiting on. A settled stream also stops hanging: `recv()`, `send()`, `finish()` and
+  `fail()` answer `RPC_CANCELLED` once the call has settled, and the state drops its reactor, so a
+  handler that outlives its stream cannot follow a freed pointer.
 - A request whose message is empty is sent uncompressed (#174). `http2::Client` compressed
   whatever it was handed once `request_compressor` was set, and every compressor in this tree
   refuses an empty input, so a call whose message was zero bytes failed on the caller's side

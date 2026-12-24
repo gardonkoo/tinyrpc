@@ -107,8 +107,8 @@ enum class ErrorCode : std::uint16_t {
     // Thread pool errors.
     THREAD_POOL_NOT_RUNNING = 170,
 
-    // Memory pool errors.
-    MEMORY_POOL_INVALID_BLOCK = 180,
+    // 180 was MEMORY_POOL_INVALID_BLOCK. It retired with the memory pool, and the number is
+    // not reused: a code that once meant one thing must not quietly start meaning another.
 
     // Network and reactor errors.
     SOCKET_IO_ERROR = 200,
@@ -261,8 +261,6 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "LOG_SINK_OPEN_FAILED";
         case ErrorCode::THREAD_POOL_NOT_RUNNING:
             return "THREAD_POOL_NOT_RUNNING";
-        case ErrorCode::MEMORY_POOL_INVALID_BLOCK:
-            return "MEMORY_POOL_INVALID_BLOCK";
         case ErrorCode::SOCKET_IO_ERROR:
             return "SOCKET_IO_ERROR";
         case ErrorCode::HTTP_MALFORMED_REQUEST:

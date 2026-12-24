@@ -65,30 +65,6 @@ thrown by a task are counted in `failed_count()` and do not kill the worker.
 Submitting concurrently with `stop()` is not supported: `stop()` drains only the
 tasks accepted while it was running.
 
-## Memory pool
-
-```cpp
-#include <tinyrpc/tinyrpc.hpp>
-
-tinyrpc::MemoryPool pool;                       // 1024 preallocated, 65536 cap
-auto block = pool.acquire();                    // Expected<MemoryBlock>
-if (!block.has_value()) {
-    // RESOURCE_EXHAUSTED: every block is checked out and the cap is reached
-}
-block->data()[0] = 0x42;
-const tinyrpc::BufferView view = block->view();
-// MemoryBlock returns the block on scope exit; release() returns it early.
-```
-
-Blocks are fixed at `MEMORY_POOL_BLOCK_SIZE` (4 KiB) and handed out from groups
-of `MEMORY_POOL_BLOCK_GROUP_SIZE` blocks, so the free list only carries a compact
-index. The index list is a Treiber stack with a tagged head counter against ABA;
-each block keeps a magic marker, so a double release is rejected with
-`MEMORY_POOL_INVALID_BLOCK` and counted in `invalid_release_count()` instead of
-corrupting the list. Groups are preallocated and appended on demand under a short
-mutex until `max_blocks`; beyond that `acquire()` fails fast rather than growing
-without bound. Payloads larger than one block must not use the pool.
-
 ## Reactor
 
 ```cpp

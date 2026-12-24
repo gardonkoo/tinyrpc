@@ -25,7 +25,7 @@ by file size, line length, section count and keys per section; violations fail
 with `LIMIT_EXCEEDED` before allocation runs away. Typed accessors report
 `CONFIG_KEY_NOT_FOUND` for missing entries and `CONFIG_PARSE_ERROR` or
 `CONFIG_VALUE_OUT_OF_RANGE` for bad numbers. `examples/server.ini` is a complete
-sample covering the server, thread pool, memory pool and log settings.
+sample covering the server, thread pool and log settings.
 
 ### Dynamic JSON
 

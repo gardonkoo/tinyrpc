@@ -45,11 +45,6 @@ being listed here.
   with `RESOURCE_EXHAUSTED`, idle timeout reclamation, drained `stop()`, and
   metrics for pending, completed, rejected and failed tasks. Exceptions are
   contained per task.
-- Memory pool (`include/tinyrpc/memory/memory_pool.hpp`): fixed 4 KiB blocks in
-  published groups, lock-free tagged Treiber free list, magic marker per block
-  that rejects double releases with `MEMORY_POOL_INVALID_BLOCK`, preallocation
-  plus on-demand growth up to a global block cap, and `MemoryBlock` RAII handles
-  that return the block on scope exit.
 - Reactor (`include/tinyrpc/net/internal/epoll_reactor.hpp`,
   `include/tinyrpc/net/internal/kqueue_reactor.hpp`): edge triggered `epoll_wait()` /
   `kevent()` loops, `eventfd` or self-pipe wakeup for `stop()`, native periodic

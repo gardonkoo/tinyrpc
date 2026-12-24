@@ -7,6 +7,8 @@
 
 #include <cerrno>  // IWYU pragma: keep
 
+#include <atomic>
+#include <chrono>  // IWYU pragma: keep -- <thread> already names its symbols
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -46,6 +48,18 @@ std::string grpc_message(std::string_view payload) {
     return tinyrpc::http2::encode_grpc_message(BufferView(payload));
 }
 
+template <typename Predicate>
+bool eventually(Predicate predicate, std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return predicate();
+}
+
 std::vector<std::string> messages_on(const tinyrpc::test::RawH2Peer& peer,
                                      std::uint32_t stream_id) {
     std::string joined;
@@ -73,6 +87,14 @@ std::vector<std::string> messages_on(const tinyrpc::test::RawH2Peer& peer,
 
 class GrpcServerStreamTest : public ::testing::Test {
 protected:
+    // What the parked handler learned: that it reached the recv() a shutdown has to interrupt,
+    // and what that recv() answered once the call was over.
+    struct ParkedReport {
+        std::atomic<int> parked{0};
+        std::atomic<int> woke{0};
+        std::atomic<int> recv_error{0};
+    };
+
     void SetUp() override {
         ASSERT_TRUE(reactor_.open().has_value());
         Http2Server::Options options;
@@ -115,6 +137,28 @@ protected:
                                               (void)stream.finish();
                                           })
                 .has_value());
+        // A call that parks in recv() waiting for a message the peer never sends: only the
+        // transport's own fail() can end it, which is what a shutdown has to reach.
+        const std::shared_ptr<ParkedReport> parked = parked_;
+        ASSERT_TRUE(rpc_->register_stream_service(
+                            "Streams.Parked",
+                            [parked](RpcServer::ServerStream stream) {
+                                Buffer first;
+                                const Expected<bool> got = stream.recv(first);
+                                if (!got.has_value() || !got.value()) {
+                                    parked->recv_error.store(
+                                        got.has_value() ? 0 : static_cast<int>(got.error()));
+                                    parked->woke.store(1, std::memory_order_release);
+                                    return;
+                                }
+                                parked->parked.store(1, std::memory_order_release);
+                                Buffer again;
+                                const Expected<bool> woken = stream.recv(again);
+                                parked->recv_error.store(
+                                    woken.has_value() ? 0 : static_cast<int>(woken.error()));
+                                parked->woke.store(1, std::memory_order_release);
+                            })
+                        .has_value());
         ASSERT_TRUE(rpc_->start("127.0.0.1", 0).has_value());
         rpc_->start_background();
 
@@ -126,6 +170,8 @@ protected:
         // Routed, but nothing answers to the name: the refusal is the service table's. A path that
         // is not routed at all is a unary request, which c1's own cases cover.
         server_->route_stream("/Streams.Missing/Watch",
+                              [this](GrpcStream stream) { bridge_->serve(std::move(stream)); });
+        server_->route_stream("/Streams.Parked/Watch",
                               [this](GrpcStream stream) { bridge_->serve(std::move(stream)); });
         ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
         loop_ = std::thread([this] { (void)reactor_.run(); });
@@ -158,6 +204,7 @@ protected:
     std::unique_ptr<Http2Server> server_;
     std::unique_ptr<RpcServer> rpc_;
     std::unique_ptr<GrpcBridge> bridge_;
+    std::shared_ptr<ParkedReport> parked_ = std::make_shared<ParkedReport>();
     std::vector<tinyrpc::FdGuard> socket_;
     std::thread loop_;
 };
@@ -195,6 +242,28 @@ TEST_F(GrpcServerStreamTest, RefusesAPathWhoseServiceIsNotRegistered) {
     ASSERT_TRUE(peer->open_call("/Streams.Missing/Watch"));
     ASSERT_TRUE(peer->pump_until([&] { return peer->stream_closed(1); }));
     EXPECT_NE(peer->grpc_status(1), 0);
+}
+
+// A handler waiting for a message the peer will never send is only reachable through the
+// transport it is parked in. Shutdown has to hand the cancellation to that transport, or the
+// worker stays inside the task until the grace timeout and the pool that owns it outlives the
+// server that owned it.
+TEST_F(GrpcServerStreamTest, ShutdownWakesAHandlerParkedInTheTransport) {
+    auto peer = connect_peer();
+    ASSERT_TRUE(peer != nullptr);
+    ASSERT_TRUE(peer->open_call("/Streams.Parked/Watch"));
+    ASSERT_TRUE(peer->data(1, grpc_message("hello"), false));
+    ASSERT_TRUE(
+        eventually([this] { return parked_->parked.load(std::memory_order_acquire) == 1; }));
+
+    const auto started = std::chrono::steady_clock::now();
+    rpc_->stop();
+    const auto waited = std::chrono::steady_clock::now() - started;
+
+    // Well inside THREAD_POOL_STOP_GRACE_MS: the worker was woken, not collected by a timeout.
+    EXPECT_LT(waited, std::chrono::seconds(2));
+    EXPECT_EQ(parked_->woke.load(std::memory_order_acquire), 1);
+    EXPECT_NE(parked_->recv_error.load(std::memory_order_acquire), 0);
 }
 
 }  // namespace

@@ -7,7 +7,7 @@ and ranges are taken from `include/tinyrpc/config/ini.hpp`,
 `include/tinyrpc/rpc/connection_pool.hpp`,
 `include/tinyrpc/net/connection_manager.hpp`,
 `include/tinyrpc/concurrency/thread_pool.hpp`,
-`include/tinyrpc/memory/memory_pool.hpp`, `include/tinyrpc/log/logger.hpp`,
+`include/tinyrpc/log/logger.hpp`,
 `include/tinyrpc/trace/config.hpp` and `include/tinyrpc/http/admin_server.hpp`.
 
 ## 1. INI dialect
@@ -81,15 +81,7 @@ consume.
 | `queue_capacity` | integer | 65536 (`THREAD_POOL_MAX_PENDING_TASK_COUNT`) | At least 1; 0 normalized to 1 | `ThreadPool::Options.queue_capacity` |
 | `idle_timeout_ms` | integer | 60000 (`THREAD_POOL_IDLE_TIMEOUT_MS`) | At least 1; 0 normalized to 1 | `ThreadPool::Options.idle_timeout_ms` |
 
-### 2.3 Memory pool section `[memory_pool]`
-
-| Key | Type | Default | Range / notes | Component |
-| --- | --- | --- | --- | --- |
-| `block_size` | integer | 4096 (`MEMORY_POOL_BLOCK_SIZE`) | Fixed at compile time; blocks larger than one block must not use the pool | `MemoryPool` |
-| `preallocated_blocks` | integer | 1024 (`MEMORY_POOL_PREALLOCATED_BLOCK_COUNT`) | Rounded up to a group of 256 (`MEMORY_POOL_BLOCK_GROUP_SIZE`); capped by `max_blocks` | `MemoryPool::Options.preallocated_blocks` |
-| `max_blocks` | integer | 65536 (`MEMORY_POOL_MAX_BLOCK_COUNT`) | Rounded down to a group of 256; hard capped at 65536 | `MemoryPool::Options.max_blocks` |
-
-### 2.4 Log section `[log]`
+### 2.3 Log section `[log]`
 
 | Key | Type | Default | Range / notes | Component |
 | --- | --- | --- | --- | --- |
@@ -97,7 +89,7 @@ consume.
 | `file` | string | none (stderr sink) | Append path; opening fails with `LOG_SINK_OPEN_FAILED` and the previous sink stays active | `AsyncLogger::set_file` |
 | `console` | bool | `false` | `true` writes to stderr; `false` follows the file sink choice | `AsyncLogger::set_console` |
 
-### 2.5 Client section `[client]`
+### 2.4 Client section `[client]`
 
 Sample file: `examples/client.ini`.
 
@@ -110,7 +102,7 @@ Sample file: `examples/client.ini`.
 | `request_timeout_ms` | integer | 3000 (`CLIENT_DEFAULT_REQUEST_TIMEOUT_MS`) | Per-call deadline; 0 normalized to default | `ConnectionPoolOptions.request_timeout_ms` |
 | `idle_timeout_ms` | integer | 30000 (`CLIENT_CONNECTION_IDLE_TIMEOUT_MS`) | Channels idle past this are closed instead of reused | `ConnectionPoolOptions.idle_timeout_ms` |
 
-### 2.6 Trace section `[trace]`
+### 2.5 Trace section `[trace]`
 
 Sample file: `examples/server.ini`. Parsed by `trace::parse_trace_options`
 (`include/tinyrpc/trace/config.hpp`) and turned into a pipeline by
@@ -152,7 +144,7 @@ Notes:
   for the batch knobs: those numbers describe a queue, and zero of them is a
   configuration error rather than a request for the default.
 
-### 2.7 TLS section `[tls]`
+### 2.6 TLS section `[tls]`
 
 Sample file: `examples/server.ini`. Parsed by `tinyrpc::tls::parse_tls_settings`
 (`include/tinyrpc/net/tls/config.hpp`) into `TlsSettings`, the same struct the
@@ -229,7 +221,7 @@ Notes:
 - `handshake_timeout_ms` has no key yet (`RPC_TLS_HANDSHAKE_TIMEOUT_MS` is the
   only value); it stays on `Options` for callers that build the struct directly.
 
-### 2.8 HTTP server keep-alive (programmatic interface only)
+### 2.7 HTTP server keep-alive (programmatic interface only)
 
 The HTTP server's keep-alive behaviour has **no static INI key and no dynamic
 admin key**. It is configured entirely through the `HttpServer` programmatic
