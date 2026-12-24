@@ -12,6 +12,12 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- The interoperability harness runs the other direction (#172): `tools/grpc_interop/goserver` is a
+  grpc-go endpoint, `tools/grpc_interop/facade_client` drives it through `rpc::GrpcClient`, and the
+  script grew a `9b` leg that starts one and runs the other. Until now every leg had this tree
+  answering, so a mistake in what the library writes was read back by its own decoder; three
+  checks now cross the other way -- a round trip, a status that is not OK, and 300 KB past the
+  default flow-control window.
 - The client side has a facade (#172): `rpc/grpc_client.hpp` takes `/package.Service/Method` as two
   names, borrows an `http2::Client` instead of owning a connection, and carries the caller's
   `PeerMetadata` and `auth_token` (`authorization: Bearer <token>`) through the same filter the

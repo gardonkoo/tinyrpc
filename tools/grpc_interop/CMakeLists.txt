@@ -3,8 +3,8 @@
 # Why a switch of its own rather than part of TINYRPC_BUILD_EXAMPLES: the samples read the shipped
 # ini files and need TLS, while this program serves plaintext gRPC and exists only to be driven by
 # `scripts/grpc_interop.sh`. A consumer of the installed package wants neither, and a default build
-# should not pay for a fixture. The Go client is not built here -- it needs a Go toolchain, which
-# CMake is not the right place to require -- so this directory only carries its sources and the
+# should not pay for a fixture. Neither Go program is built here -- they need a Go toolchain, which
+# CMake is not the right place to require -- so this directory carries their sources and the
 # script builds them.
 #
 # Nothing here is installed or exported: the fixture is a test corpus that happens to be a program.
@@ -40,3 +40,11 @@ tinyrpc_apply_build_options(tinyrpc_interop_server)
 # only that archive compiles.
 target_link_libraries(tinyrpc_interop_server PRIVATE Threads::Threads tinyrpc::tinyrpc
                                                       tinyrpc_compress tinyrpc::tls)
+
+# The other direction, so the harness has both: this program is tinyrpc as the caller and grpc-go
+# as the answer, which is the only way a mistake in what this library writes gets caught by
+# something that does not share its decoder. It needs neither the compressor nor the TLS provider
+# -- plaintext unary calls are the whole of what it asserts -- so it links only the library.
+add_executable(tinyrpc_interop_facade_client facade_client.cpp)
+tinyrpc_apply_build_options(tinyrpc_interop_facade_client)
+target_link_libraries(tinyrpc_interop_facade_client PRIVATE Threads::Threads tinyrpc::tinyrpc)

@@ -40,11 +40,15 @@ struct GrpcFailure {
     std::vector<std::pair<std::string, std::string>> trailers;
 };
 
-// `INTERNAL_ERROR (gRPC FAILED_PRECONDITION): <grpc-message>`, or the code alone when the call
-// never reached a peer. One line, so it lands in a log exactly as it was written.
+// `INTERNAL_ERROR (gRPC FAILED_PRECONDITION): <grpc-message>`, or just the code and its message
+// when the code already says what the status said -- `NOT_FOUND (gRPC NOT_FOUND)` is the same word
+// twice, and a log line that repeats itself teaches a reader to skip it. The bracket appears only
+// where the two vocabularies disagree, which is exactly the case worth reading: one INTERNAL_ERROR
+// is three different statuses and nothing else tells them apart.
 inline std::string to_string(const GrpcFailure& failure) {
     std::string text(::tinyrpc::to_string(failure.code));
-    if (failure.status.has_value()) {
+    if (failure.status.has_value() &&
+        http2::grpc_status_from_error(failure.code) != *failure.status) {
         text.append(" (gRPC ");
         text.append(http2::grpc_status_name(*failure.status));
         text.push_back(')');

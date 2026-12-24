@@ -894,6 +894,11 @@ and `to_string(GrpcFailure)` prints both -- `INTERNAL_ERROR (gRPC ABORTED): conc
 Every status the server side can produce round trips through the pair, which is what
 `GrpcStatusMappingTest` pins.
 
+`scripts/grpc_interop.sh` drives this facade against a grpc-go endpoint
+(`tools/grpc_interop/goserver`). It is the only leg in this tree where what the library writes is
+read by something that does not share its decoder -- a head block only our own HPACK reader
+tolerates, or a `grpc-timeout` in a unit nobody else uses, would pass every other leg.
+
 ### Reading a call before its stream ends
 
 `route()` runs a handler when the caller half-closes, because a unary call is over when the caller
