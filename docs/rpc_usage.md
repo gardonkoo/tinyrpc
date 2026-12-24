@@ -529,6 +529,10 @@ one, so an echo written as a generated service allocates per request whatever th
 reply path does (#186 holds the borrowing decode that would remove it). The counts
 above are about the reply, not about a generated service.
 
+`examples/in_place_echo.cpp` registers both shapes of the same echo and answers two
+calls through each, so the buffer a reply lives in can be watched rather than
+imagined.
+
 #### Which payloads travel compressed
 
 The frame bit is the wire contract; whether to ask for one is a separate decision, and
