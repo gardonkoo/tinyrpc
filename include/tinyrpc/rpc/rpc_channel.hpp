@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -58,6 +59,18 @@ public:
 
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
                           std::uint32_t timeout_ms = 0);
+
+    // Issues a unary call without waiting for its answer: the request bytes are on the socket
+    // when this returns, and the future becomes ready once the answer has been read. A channel
+    // reads for every call in flight, so collecting one future also drives the others; a future
+    // that is destroyed without being collected cancels its call instead of holding an
+    // in-flight slot until the connection ends.
+    //
+    // The interceptor chain runs for admission only, on the same terms the server uses for a
+    // handler that answers later: a link sees the request, may refuse it, and may register a
+    // completion hook, which runs exactly once when the call ends.
+    std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
+                                             BufferView request, std::uint32_t timeout_ms = 0);
 
     // Span pipeline of this channel. The exporter is the switch.
     void set_trace_pipeline(std::shared_ptr<trace::Sampler> sampler,
