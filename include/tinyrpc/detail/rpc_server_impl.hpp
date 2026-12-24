@@ -755,6 +755,67 @@ public:
             });
     }
 
+    // The same call, answering into a buffer the caller keeps. Two shapes reach here, and both
+    // leave the buffer able to serve the next call without allocating: an in-place handler with
+    // nothing in the chain that could replace the payload writes straight into it, and anything
+    // else produces the reply as a value that is appended to it.
+    Expected<void> invoke_unary_into(std::string_view service, std::string_view method,
+                                     BufferView request, Buffer& out,
+                                     codec::FrameMetadata metadata = {}, CallHeaders headers = {}) {
+        if (failed_ || endpoints_.empty()) {
+            return ErrorCode::SOCKET_IO_ERROR;
+        }
+        const ServiceEntry* entry = find_entry(service);
+        if (entry == nullptr) {
+            return ErrorCode::SERVICE_NOT_FOUND;
+        }
+        if (entry->handler == nullptr && entry->in_place_handler == nullptr) {
+            return ErrorCode::NOT_SUPPORTED;
+        }
+        // Only an in-place handler behind a chain that cannot rewrite the payload may write
+        // into the caller's buffer. The tail answers with an empty buffer, the way the
+        // connection path does, because here the reply is the buffer, not the chain's value.
+        if (entry->in_place_handler != nullptr && entry->handler == nullptr &&
+            !interceptors_.rewrites_payload()) {
+            CallContext call(service, method, metadata, request, headers.peer, headers.reply);
+            out.clear();
+            const Expected<Buffer> served = except_guard(
+                [&]() -> Expected<Buffer> {
+                    return interceptors_.invoke(call, [&]() -> Expected<Buffer> {
+                        const Expected<void> encoded =
+                            (*entry->in_place_handler)(method, request, out);
+                        if (!encoded) {
+                            return encoded.error();
+                        }
+                        return Buffer{};
+                    });
+                },
+                [&](const char* what) {
+                    TINYRPC_LOG_ERROR("%.*s.%.*s threw: %s", static_cast<int>(service.size()),
+                                      service.data(), static_cast<int>(method.size()),
+                                      method.data(), what != nullptr ? what : "unknown exception");
+                });
+            if (!served) {
+                // A handler that threw may have written part of a reply before it did, and the
+                // caller must not see those bytes in the next answer.
+                out.clear();
+                return served.error();
+            }
+            return Expected<void>{};
+        }
+        // A by-value handler, or a chain that replaces the payload: the reply exists as a value
+        // first, and only the copy into `out` is avoidable. Clearing first keeps a failed call
+        // from leaving the previous reply in place.
+        out.clear();
+        const Expected<Buffer> reply =
+            invoke_unary(service, method, request, std::move(metadata), headers);
+        if (!reply) {
+            return reply.error();
+        }
+        out.append(reply->view());
+        return Expected<void>{};
+    }
+
     // Runs one streaming call over a stream the transport handed over. Everything a handler
     // is entitled to is kept -- the registration lookup, admission through the same chain, the
     // completion hooks, one settlement -- and everything that belongs to a connection this
@@ -3838,6 +3899,13 @@ TINYRPC_CORE_INLINE Expected<Buffer> RpcServer::invoke_unary(std::string_view se
                                                              codec::FrameMetadata metadata,
                                                              CallHeaders headers) {
     return core_->invoke_unary(service, method, request, std::move(metadata), headers);
+}
+TINYRPC_CORE_INLINE Expected<void> RpcServer::invoke_unary_into(std::string_view service,
+                                                                std::string_view method,
+                                                                BufferView request, Buffer& out,
+                                                                codec::FrameMetadata metadata,
+                                                                CallHeaders headers) {
+    return core_->invoke_unary_into(service, method, request, out, std::move(metadata), headers);
 }
 TINYRPC_CORE_INLINE Expected<void> RpcServer::invoke_stream(
     std::string_view service, std::string_view method,
