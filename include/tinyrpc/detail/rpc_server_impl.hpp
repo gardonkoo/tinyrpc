@@ -803,6 +803,24 @@ public:
             state->scope = scope->second;
         }
         state->completion_hooks = call.take_completion_hooks();
+        // A handed-over stream has no connection to be filed under, but a shutdown has to be
+        // able to fail it, or a handler parked inside the transport keeps the pool open until
+        // the grace runs out. The registry closes under the same lock the sweep takes, so a call
+        // racing the sweep is refused here instead of being queued behind it.
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex_);
+            if (streams_closed_) {
+                std::vector<CompletionHook> hooks;
+                {
+                    std::lock_guard<std::mutex> state_lock(state->mutex);
+                    hooks = std::move(state->completion_hooks);
+                    state->settled = true;
+                }
+                run_completion_hooks(std::move(hooks), Expected<Buffer>(ErrorCode::RPC_CANCELLED));
+                return ErrorCode::RPC_CANCELLED;
+            }
+            handed_over_.push_back(state);
+        }
         // The handler is copied out of the entry before the task is queued: the table is live,
         // and a registration that lands after this call must not change what this call runs.
         const std::shared_ptr<StreamHandler> handler = entry->stream_handler;
@@ -966,6 +984,10 @@ public:
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
             streams_closed_ = false;
+            // Every handed-over stream was failed when the registry closed, and a handler that
+            // has not returned yet unregisters itself when it settles; nothing may survive here
+            // into the next run.
+            handed_over_.clear();
         }
         if (endpoints_.size() == 1) {
             const Expected<void> started = endpoints_[0].manager->start(ip, port);
@@ -2534,6 +2556,15 @@ private:
         }
     }
 
+    // The counterpart of forget_stream for a stream that was handed over by a transport.
+    void forget_handed_over(const std::shared_ptr<ServerStream::State>& state) {
+        std::lock_guard<std::mutex> lock(streams_mutex_);
+        const auto found = std::find(handed_over_.begin(), handed_over_.end(), state);
+        if (found != handed_over_.end()) {
+            handed_over_.erase(found);
+        }
+    }
+
     // Ends every stream, which is what shutdown needs: a handler parked in recv() would
     // otherwise keep the worker pool from being joined until the stream's own deadline.
     // The registry is closed in the same critical section, so a START that was already in
@@ -2550,6 +2581,10 @@ private:
                 }
             }
             streams_.clear();
+            for (const auto& state : handed_over_) {
+                doomed.push_back(state);
+            }
+            handed_over_.clear();
         }
         for (const std::shared_ptr<ServerStream::State>& state : doomed) {
             fail_stream(state, ErrorCode::RPC_CANCELLED);
@@ -2611,6 +2646,7 @@ private:
         }
         note_stream_audit(*state);
         forget_stream(state->connection_id, state->request_id);
+        forget_handed_over(state);
     }
 
     // Marks a stream unusable and tells the peer why, exactly once. Both halves matter: the
@@ -2623,6 +2659,7 @@ private:
         std::shared_ptr<ConnectionManager> manager;
         Reactor* reactor = nullptr;
         std::uint64_t connection_id = 0;
+        std::shared_ptr<idl::MessageStream> transport;
         std::function<void(ErrorCode)> settle;
         {
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -2637,9 +2674,19 @@ private:
             manager = state->manager.lock();
             reactor = state->reactor;
             connection_id = state->connection_id;
+            transport = state->transport;
             header.request_id = state->request_id;
         }
         state->ready.notify_all();
+        // A handler may be parked inside the transport instead of on this state's own
+        // condition variable: an HTTP/2 gRPC stream waits on its own readiness, and only its
+        // own fail() wakes it. Without this the worker stays inside the task and the pool
+        // that owns it can never be joined, which is why a shutdown used to depend on a grace
+        // timeout for a call no peer was going to end. fail() is idempotent on the transport
+        // side, so the connection-closed path reaching an already ended stream is a no-op.
+        if (transport != nullptr) {
+            (void)transport->fail(error);
+        }
         if (settle) {
             settle(error);
         }
@@ -3700,6 +3747,11 @@ private:
     // Without it a stream could be admitted between the sweep and the pool join, and its
     // handler would then park in recv() with nothing left to fail it.
     bool streams_closed_ = false;
+    // Streams a transport handed over instead of a codec connection: the HTTP/2 bridge owns the
+    // stream, so there is no connection id to file it under, but a shutdown still has to be able
+    // to fail it. Kept apart from streams_ rather than under a sentinel key, so that a connection
+    // whose id happens to be that value cannot be swept by accident.
+    std::vector<std::shared_ptr<ServerStream::State>> handed_over_;
     // Copied out of Options at construction: the chain is read on every request and
     // never mutated afterwards, so a request pays a vector walk and no lock.
     InterceptorChain interceptors_;
