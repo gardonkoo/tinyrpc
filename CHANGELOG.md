@@ -12,6 +12,16 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- The client side has a facade (#172): `rpc/grpc_client.hpp` takes `/package.Service/Method` as two
+  names, borrows an `http2::Client` instead of owning a connection, and carries the caller's
+  `PeerMetadata` and `auth_token` (`authorization: Bearer <token>`) through the same filter the
+  server applies to a peer's headers, so a second `grpc-timeout` cannot be smuggled past the
+  deadline the call was given. A refusal stays an answer: `GrpcFailure` carries the mapped
+  `ErrorCode` beside the peer's `GrpcStatus`, and `to_string(GrpcFailure)` prints both, because
+  FAILED_PRECONDITION, ABORTED and DATA_LOSS have no code of their own and would otherwise be one
+  indistinguishable `INTERNAL_ERROR` in a log. `error_from_grpc_status` is the reverse of the
+  mapping the server already had, and every status a server can produce round trips through the
+  pair.
 - The HTTP/2 client speaks the deadline and compression vocabulary of the server it talks
   to (#172): `unary(path, message, timeout_ms)` writes `grpc-timeout` from the budget
   (`NS` for whole seconds, `Nm` otherwise, so the unit never rounds it up),

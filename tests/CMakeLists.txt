@@ -76,6 +76,7 @@ add_executable(tinyrpc_tests
     fuzz_corpus_test.cpp
     streaming_test.cpp
     rpc_client_test.cpp
+    grpc_client_test.cpp
     rpc_client_stream_test.cpp
     rpc_channel_test.cpp
     interceptor_test.cpp

@@ -78,6 +78,7 @@ public tinyrpc/registry/registry.hpp
 public tinyrpc/rpc/authorization.hpp
 public tinyrpc/rpc/connection_pool.hpp
 public tinyrpc/rpc/grpc_bridge.hpp
+public tinyrpc/rpc/grpc_client.hpp
 public tinyrpc/rpc/idempotency.hpp
 public tinyrpc/rpc/identity_limit.hpp
 public tinyrpc/rpc/interceptor.hpp

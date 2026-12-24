@@ -20,9 +20,9 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/grpc_compression.hpp"
 #include "tinyrpc/http2/internal/grpc_timeout.hpp"
-#include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/metrics/registry.hpp"
@@ -112,7 +112,7 @@ class Client {
 public:
     using Clock = std::chrono::steady_clock;
 
-    explicit Client(ClientOptions options = {}) : options_(options) {}
+    explicit Client(ClientOptions options = {}) : options_(std::move(options)) {}
 
     ~Client() { close(); }
 
@@ -217,8 +217,16 @@ public:
     // is the payload without the five byte prefix. `timeout_ms` is the budget for this call; zero
     // means the one the connection was configured with, and either way it is what `grpc-timeout`
     // tells the peer -- a deadline the far end can stop working towards.
+    //
+    // `extra_headers` is the caller's own metadata, which the native protocol carries inside the
+    // frame and this one has to spell out: names must already be lowercase, because HTTP/2 says
+    // so and this function does not fold them for you. Two kinds are dropped here rather than
+    // sent -- a pseudo header, which is the transport's to decide, and a name this function
+    // wrote itself, because a second `grpc-timeout` is a request no endpoint can read and the
+    // one that counts is the deadline this call was given.
     Expected<CallResult> unary(std::string_view path, BufferView message,
-                               std::uint32_t timeout_ms = 0) {
+                               std::uint32_t timeout_ms = 0,
+                               const std::vector<HeaderField>& extra_headers = {}) {
         if (transport_ == nullptr || !peer_ready_) {
             return ErrorCode::CONNECTION_CLOSED;
         }
@@ -226,8 +234,7 @@ public:
             return ErrorCode::LIMIT_EXCEEDED;
         }
         const std::uint32_t budget_ms = timeout_ms == 0 ? options_.request_timeout_ms : timeout_ms;
-        const Clock::time_point deadline =
-            Clock::now() + std::chrono::milliseconds(budget_ms);
+        const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget_ms);
         const std::uint32_t stream_id = next_stream_id_;
         next_stream_id_ += 2;
 
@@ -263,6 +270,22 @@ public:
         }
         if (options_.request_compressor != nullptr && !options_.request_encoding.empty()) {
             headers.emplace_back("grpc-encoding", options_.request_encoding);
+        }
+        for (const HeaderField& field : extra_headers) {
+            if (field.name.empty() || field.name.front() == ':') {
+                continue;
+            }
+            bool taken = false;
+            for (const auto& written : headers) {
+                if (written.first == field.name) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (taken) {
+                continue;
+            }
+            headers.emplace_back(field.name, field.value);
         }
         ::tinyrpc::http2::internal::append_frame(
             wire, ::tinyrpc::http2::internal::FrameType::Headers,
@@ -324,7 +347,7 @@ public:
             const codec::Compressor* decoder = nullptr;
             for (const AcceptedEncoding& encoding : options_.accept_encodings) {
                 if (::tinyrpc::http2::internal::ascii_equal_folded(encoding.name,
-                                                                  reply_encoding_)) {
+                                                                   reply_encoding_)) {
                     decoder = encoding.compressor.get();
                     break;
                 }

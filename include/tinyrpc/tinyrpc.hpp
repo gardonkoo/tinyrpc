@@ -79,6 +79,7 @@
 #include "tinyrpc/rpc/authorization.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
 #include "tinyrpc/rpc/grpc_bridge.hpp"
+#include "tinyrpc/rpc/grpc_client.hpp"
 #include "tinyrpc/rpc/idempotency.hpp"
 #include "tinyrpc/rpc/identity_limit.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
