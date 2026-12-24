@@ -2,6 +2,7 @@
 #define TINYRPC_HTTP2_INTERNAL_GRPC_TIMEOUT_HPP
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 #include "tinyrpc/constants.hpp"
@@ -70,6 +71,22 @@ inline Expected<std::uint32_t> parse_grpc_timeout(std::string_view value) {
         budget_ms = HTTP2_CALL_DEADLINE_MAX_MS;
     }
     return static_cast<std::uint32_t>(budget_ms);
+}
+
+// The header a client sends, in the same unit alphabet the parser above reads. Seconds when the
+// budget is whole seconds and milliseconds otherwise: those are the two units a caller can
+// honour without a rounding step, and writing "1500m" instead of "2S" is what keeps a deadline
+// from being rounded up out from under the caller.
+//
+// A zero budget is one tick of patience rather than no budget: the caller that passed zero meant
+// "whatever the connection is configured with" further up, and by the time a value reaches here
+// the honest answer is the soonest deadline a peer can act on.
+inline std::string format_grpc_timeout(std::uint32_t timeout_ms) {
+    const std::uint32_t budget = timeout_ms == 0 ? 1U : timeout_ms;
+    if (budget % 1000U == 0) {
+        return std::to_string(budget / 1000U) + "S";
+    }
+    return std::to_string(budget) + "m";
 }
 
 }  // namespace tinyrpc::http2::internal

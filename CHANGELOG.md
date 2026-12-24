@@ -12,6 +12,15 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- The HTTP/2 client speaks the deadline and compression vocabulary of the server it talks
+  to (#172): `unary(path, message, timeout_ms)` writes `grpc-timeout` from the budget
+  (`NS` for whole seconds, `Nm` otherwise, so the unit never rounds it up),
+  `ClientOptions::accept_encodings` becomes the `grpc-accept-encoding` list, and a
+  compressed reply is decoded only when the `grpc-encoding` it names is one of those
+  entries -- a name this client never advertised fails the call with
+  `GRPC_INVALID_MESSAGE` instead of handing the caller a block it did not agree to.
+  `ClientOptions::request_compressor`/`request_encoding` compress the request, injected
+  rather than looked up in the registry so the client works in a build without one.
 - gRPC streaming, all three shapes (#121): `Http2Server::route_stream()` answers a path message by
   message with a `GrpcStream` (`recv`/`send`/`finish`/`fail`, no five-byte prefix to spell), and
   the shape is declared where the route is registered -- `GrpcMethodKind` -- because the wire does

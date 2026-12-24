@@ -848,6 +848,17 @@ that pretended otherwise would only move them. A reply larger than
 `ClientOptions::max_message_size` fails the call with `LIMIT_EXCEEDED` instead of
 growing the buffer.
 
+The deadline and the compression travel with the request.
+`unary(path, message, timeout_ms)` writes `grpc-timeout` from the budget it was given -- a
+whole number of seconds as `NS`, anything else as `Nm`, so the unit never rounds the
+budget up -- and `ClientOptions::accept_encodings` becomes the `grpc-accept-encoding`
+list. A reply that arrives compressed is decoded only when the `grpc-encoding` it names is
+one of those entries: the flag in the five byte prefix is not on its own an invitation, and
+a name this client never advertised fails the call with `GRPC_INVALID_MESSAGE` rather than
+handing the caller a block it did not agree to. `ClientOptions::request_compressor` and
+`request_encoding` are what compress the request; they are injected rather than looked up
+in the registry, so the header stays usable in a build that carries no compressor.
+
 ### Reading a call before its stream ends
 
 `route()` runs a handler when the caller half-closes, because a unary call is over when the caller

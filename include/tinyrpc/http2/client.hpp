@@ -15,10 +15,13 @@
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/internal/grpc_compression.hpp"
+#include "tinyrpc/http2/internal/grpc_timeout.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
@@ -53,6 +56,14 @@ namespace tinyrpc::http2 {
 // that advertised ENABLE_PUSH=0 cannot be sent any), and streaming RPCs. A second connection is
 // what concurrency costs, and a caller who needs it keeps a pool of these.
 
+// One reply-compression algorithm this client accepts: the name a peer sees in
+// `grpc-accept-encoding`, and the decompressor behind it. A name here is a promise this client
+// can decode it; a reply compressed with anything else is refused rather than read as text.
+struct AcceptedEncoding {
+    std::string name;
+    std::shared_ptr<const codec::Compressor> compressor;
+};
+
 struct ClientOptions {
     std::uint32_t connect_timeout_ms = CLIENT_DEFAULT_CONNECT_TIMEOUT_MS;
     // One budget for the whole call, not per read: a peer that drips a byte at a time must not
@@ -65,6 +76,22 @@ struct ClientOptions {
     // Where an ALPN rejection is counted. Optional: a caller without a registry pays one null
     // check and still gets the log line, which is the part that names the protocol.
     metrics::Registry* metrics = nullptr;
+
+    // Reply compression this client accepts, each entry naming the encoding and carrying the
+    // decompressor behind it. The names are what `grpc-accept-encoding` advertises, and a reply
+    // that arrives in anything else is refused rather than handed back as text: the peer was
+    // told exactly what this client can decode, so a different name is a peer at fault.
+    //
+    // Injected rather than looked up here because this header is the wire, not the policy: the
+    // build's compressor registry lives in the library, and a caller that wants compression says
+    // which ones it means.
+    std::vector<AcceptedEncoding> accept_encodings;
+
+    // Request compression. Null sends requests as they are and advertises no `grpc-encoding`;
+    // setting a compressor without naming its encoding is refused at call time, because the peer
+    // would otherwise have to guess how to read the payload.
+    std::shared_ptr<const codec::Compressor> request_compressor;
+    std::string request_encoding;
 };
 
 // One answered call.
@@ -187,21 +214,26 @@ public:
     }
 
     // One unary call. `path` is the gRPC method path, `/package.Service/Method`, and `message`
-    // is the payload without the five byte prefix.
-    Expected<CallResult> unary(std::string_view path, BufferView message) {
+    // is the payload without the five byte prefix. `timeout_ms` is the budget for this call; zero
+    // means the one the connection was configured with, and either way it is what `grpc-timeout`
+    // tells the peer -- a deadline the far end can stop working towards.
+    Expected<CallResult> unary(std::string_view path, BufferView message,
+                               std::uint32_t timeout_ms = 0) {
         if (transport_ == nullptr || !peer_ready_) {
             return ErrorCode::CONNECTION_CLOSED;
         }
         if (message.size() > options_.max_message_size) {
             return ErrorCode::LIMIT_EXCEEDED;
         }
+        const std::uint32_t budget_ms = timeout_ms == 0 ? options_.request_timeout_ms : timeout_ms;
         const Clock::time_point deadline =
-            Clock::now() + std::chrono::milliseconds(options_.request_timeout_ms);
+            Clock::now() + std::chrono::milliseconds(budget_ms);
         const std::uint32_t stream_id = next_stream_id_;
         next_stream_id_ += 2;
 
         reply_ = CallResult{};
         reply_body_.clear();
+        reply_encoding_.clear();
         reply_finished_ = false;
         reply_headers_seen_ = false;
         header_block_open_ = false;
@@ -217,7 +249,21 @@ public:
             {":authority", authority_},
             {"content-type", std::string(GRPC_CONTENT_TYPE)},
             {"te", "trailers"},
+            {"grpc-timeout", ::tinyrpc::http2::internal::format_grpc_timeout(budget_ms)},
         };
+        if (!options_.accept_encodings.empty()) {
+            std::string advertising;
+            for (const AcceptedEncoding& encoding : options_.accept_encodings) {
+                if (!advertising.empty()) {
+                    advertising.push_back(',');
+                }
+                advertising.append(encoding.name);
+            }
+            headers.emplace_back("grpc-accept-encoding", std::move(advertising));
+        }
+        if (options_.request_compressor != nullptr && !options_.request_encoding.empty()) {
+            headers.emplace_back("grpc-encoding", options_.request_encoding);
+        }
         ::tinyrpc::http2::internal::append_frame(
             wire, ::tinyrpc::http2::internal::FrameType::Headers,
             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, encoder_.encode(headers));
@@ -226,7 +272,22 @@ public:
             close();
             return head.error();
         }
-        const Expected<void> body = send_body(stream_id, message, deadline);
+        // Compressed before it is framed, so the five byte prefix carries the flag the peer reads
+        // before it decides how to decode. A payload the compressor refuses is a local failure and
+        // never reaches the wire.
+        Buffer squeezed;
+        BufferView payload = message;
+        bool compressed = false;
+        if (options_.request_compressor != nullptr && !options_.request_encoding.empty()) {
+            const Expected<void> squeezed_ok =
+                options_.request_compressor->compress(message, squeezed);
+            if (!squeezed_ok) {
+                return squeezed_ok.error();
+            }
+            payload = squeezed.view();
+            compressed = true;
+        }
+        const Expected<void> body = send_body(stream_id, payload, deadline, compressed);
         if (!body) {
             close();
             return body.error();
@@ -257,10 +318,29 @@ public:
             return ErrorCode::GRPC_INVALID_MESSAGE;
         }
         if (reply_body_[0] != '\0') {
-            // The compressed flag set on a reply this client never asked to have compressed: it
-            // sends no `grpc-accept-encoding`, so a well behaved peer cannot set it, and reading
-            // the bytes as the message would hand back compressed data under a plain name.
-            return ErrorCode::GRPC_INVALID_MESSAGE;
+            // The peer compressed. Only a name this client advertised may arrive here -- anything
+            // else would hand back compressed bytes under a plain name, which is worse than
+            // failing, because the caller has no way to notice.
+            const codec::Compressor* decoder = nullptr;
+            for (const AcceptedEncoding& encoding : options_.accept_encodings) {
+                if (::tinyrpc::http2::internal::ascii_equal_folded(encoding.name,
+                                                                  reply_encoding_)) {
+                    decoder = encoding.compressor.get();
+                    break;
+                }
+            }
+            if (decoder == nullptr) {
+                return ErrorCode::GRPC_INVALID_MESSAGE;
+            }
+            Buffer plain;
+            const Expected<void> decoded = decoder->decompress(
+                BufferView(reply_body_).subview(GRPC_PREFIX_SIZE, length.value()),
+                options_.max_message_size, plain);
+            if (!decoded) {
+                return decoded.error();
+            }
+            reply_.message = plain.to_string();
+            return reply_;
         }
         reply_.message = reply_body_.substr(GRPC_PREFIX_SIZE, length.value());
         return reply_;
@@ -269,6 +349,7 @@ public:
     void close() noexcept {
         transport_.reset();
         incoming_.clear();
+        reply_encoding_.clear();
         peer_ready_ = false;
         protocol_.clear();
         peer_ = ::tinyrpc::http2::internal::PeerSettings{};
@@ -380,8 +461,8 @@ private:
     // Writes one length prefixed message as DATA frames, waiting for the peer's window when the
     // message is larger than what the connection may have in flight.
     Expected<void> send_body(std::uint32_t stream_id, BufferView message,
-                             Clock::time_point deadline) {
-        const std::string prefixed = encode_grpc_message(message);
+                             Clock::time_point deadline, bool compressed = false) {
+        const std::string prefixed = encode_grpc_message(message, compressed);
         BufferView pending(prefixed);
         bool first = true;
         while (!pending.empty() || first) {
@@ -654,6 +735,15 @@ private:
                 }
                 continue;
             }
+            if (field.name == "grpc-encoding") {
+                // Carried on the head block, because that is where a peer says how it encoded
+                // the body it is about to send. A trailer naming it describes nothing this call
+                // can still act on.
+                if (head_block) {
+                    reply_encoding_ = field.value;
+                }
+                continue;
+            }
             if (field.name == "grpc-status") {
                 reply_.status = status_from_text(field.value);
                 continue;
@@ -796,6 +886,8 @@ private:
     bool reply_finished_ = false;
     // The head block of the reply has arrived; the next HEADERS on this stream is trailers.
     bool reply_headers_seen_ = false;
+    // The encoding the peer named for this reply, empty when it sent the body as it is.
+    std::string reply_encoding_;
     // A response header block split across CONTINUATION frames is collected here and decoded
     // once END_HEADERS arrives; `header_fragments_` bounds the fragments of one block.
     std::string header_block_;
