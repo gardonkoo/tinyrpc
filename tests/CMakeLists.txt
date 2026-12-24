@@ -93,6 +93,7 @@ add_executable(tinyrpc_tests
     http_body_test.cpp
     http_content_coding_test.cpp
     http_content_coding_server_test.cpp
+    http_client_content_coding_test.cpp
     http_chunked_request_test.cpp
     http_stream_response_test.cpp
     http_upgrade_test.cpp

@@ -1,6 +1,7 @@
 #ifndef TINYRPC_HTTP_HTTP_CLIENT_HPP
 #define TINYRPC_HTTP_HTTP_CLIENT_HPP
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,10 +12,12 @@
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_message.hpp"
+#include "tinyrpc/http/internal/content_coding.hpp"
 #include "tinyrpc/net/internal/transport_status.hpp"
 #include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/socket.hpp"
@@ -28,6 +31,20 @@
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc::http {
+
+// What this client tells a peer about content codings, and what it undoes on the way back.
+// One list, deliberately: a coding is advertised because a decoder for it is right here, so
+// the two halves cannot drift into "asked for something it cannot read".
+struct ContentDecoding {
+    // Each entry is a coding this client accepts and can decode, in the order it prefers them.
+    // Empty -- the default -- advertises nothing and decodes nothing, which is byte for byte
+    // what this client did before the field existed.
+    std::vector<std::pair<std::string, std::shared_ptr<const codec::Compressor>>> decoders{};
+    // Ceiling on what one body may become while a coding is being undone. It is the same bound
+    // a plain body has to fit -- and it has to be enforced here too, or a peer could slip past
+    // the plain limit by hiding the bytes inside a coding.
+    std::size_t max_decoded_body_size = HTTP_MAX_BODY_SIZE;
+};
 
 // Tunable timeouts for one synchronous request. Connect, write and read budgets
 // are kept separate so a slow dial can be told apart from a slow response.
@@ -51,6 +68,8 @@ struct HttpClientOptions {
     // same either way; the difference is that a chunked upload does not have to know how large
     // the body will be, which is what a caller streaming a body it has not finished needs.
     bool chunked_upload = false;
+    // What this client advertises about codings, and what it undoes. See `ContentDecoding`.
+    ContentDecoding content_coding{};
 };
 
 // One parsed HTTP response handed back to the caller.
@@ -142,7 +161,7 @@ public:
                std::shared_ptr<tls::Context> context = nullptr)
         : host_(std::move(host)),
           port_(port),
-          options_(options),
+          options_(std::move(options)),
           tls_context_(std::move(context)) {}
 
     // Installs the assembly this client dials with. Takes effect on the next request, and an
@@ -632,6 +651,19 @@ private:
         if (!has_custom_header("user-agent")) {
             output += "User-Agent: tinyrpc-http-client/1.0\r\n";
         }
+        // Only what this client can undo: the advertisement is derived from the decoders
+        // rather than configured beside them, so "asked for something it cannot read" is not
+        // a state this client can reach.
+        if (!options_.content_coding.decoders.empty() && !has_custom_header("accept-encoding")) {
+            std::vector<std::string_view> names;
+            names.reserve(options_.content_coding.decoders.size());
+            for (const auto& entry : options_.content_coding.decoders) {
+                names.emplace_back(entry.first);
+            }
+            output += "Accept-Encoding: ";
+            output += internal::format_accept_encoding(names);
+            output += "\r\n";
+        }
         if (!has_custom_header("connection")) {
             output += options_.keep_alive_enabled ? "Connection: keep-alive\r\n"
                                                   : "Connection: close\r\n";
@@ -750,6 +782,10 @@ private:
             version[5] != '1' || (version[7] != '0' && version[7] != '1')) {
             return ErrorCode::HTTP_MALFORMED_RESPONSE;
         }
+        // Read out here, not later: every view into the buffer dies with the next read, and a
+        // body larger than the buffer takes several. The one bit the reuse rule needs from the
+        // version is copied now, while the bytes are still the ones that arrived.
+        const bool http_1_0 = version[7] == '0';
 
         const std::string_view status_text =
             status_line.substr(first_space + 1, second_space - first_space - 1);
@@ -773,6 +809,10 @@ private:
         bool has_content_length = false;
         bool chunked = false;
         bool unsupported_coding = false;
+        // Kept as text and parsed once the head is done: the codings were applied in the order
+        // the field lists them, so the order is part of the answer and cannot be flattened into
+        // "any coding at all".
+        std::string content_encoding;
 
         std::size_t offset = line_end == std::string_view::npos ? head.size() : line_end + 2;
         while (offset < head.size()) {
@@ -832,6 +872,11 @@ private:
                 }
                 content_length = parsed;
                 has_content_length = true;
+            } else if (HttpRequest::equals_ignore_case(name, "content-encoding")) {
+                if (!content_encoding.empty()) {
+                    content_encoding.append(", ");
+                }
+                content_encoding.append(value);
             }
             response.headers.emplace_back(std::string(name), std::string(value));
         }
@@ -881,6 +926,10 @@ private:
             incoming_.clear();
             // The body ended where the peer closed, so there is no socket left to reuse.
             reusable_ = false;
+            const Expected<void> decoded = decode_body(response, content_encoding);
+            if (!decoded.has_value()) {
+                return decoded.error();
+            }
             return response;
         }
         const std::size_t body_start = header_end + 4;
@@ -918,16 +967,80 @@ private:
         // peer closes"), and the peer did not say close.
         const bool framed = bodyless || chunked || has_content_length;
         reusable_ = options_.keep_alive_enabled && framed &&
-                    connection_allows_reuse(version, response.headers);
+                    connection_allows_reuse(http_1_0, response.headers);
+        const Expected<void> decoded = decode_body(response, content_encoding);
+        if (!decoded.has_value()) {
+            return decoded.error();
+        }
         return response;
+    }
+
+    // Undoes the codings a peer named, in the reverse of the order it applied them. A coding
+    // this client has no decoder for is refused rather than handed back labelled plain: the
+    // caller would put bytes it cannot read somewhere that expects text, and the failure would
+    // surface far from its cause. The header goes away with the coding -- it described the
+    // bytes that arrived, and once they are decoded it describes nothing.
+    Expected<void> decode_body(HttpResponseMessage& response, std::string_view header) const {
+        const std::vector<std::string_view> layers = internal::parse_content_encoding(header);
+        if (layers.empty()) {
+            return {};
+        }
+        // The header described the bytes that arrived. Whether they are decoded here or there
+        // were none, it no longer describes what the caller holds, and leaving it would invite
+        // a second decode over a body that is already plain. `Content-Length` goes with it for
+        // the same reason: it counted the bytes on the wire, and the body the caller now holds
+        // is a different length.
+        response.headers.erase(std::remove_if(response.headers.begin(), response.headers.end(),
+                                              [](const std::pair<std::string, std::string>& entry) {
+                                                  return HttpRequest::equals_ignore_case(
+                                                             entry.first, "content-encoding") ||
+                                                         HttpRequest::equals_ignore_case(
+                                                             entry.first, "content-length");
+                                              }),
+                               response.headers.end());
+        // A bodyless status or a zero length body may still name a coding; undoing it over no
+        // bytes is not an error, and a decoder handed an empty block would rightly refuse it.
+        if (response.body.empty()) {
+            return {};
+        }
+        for (auto layer = layers.rbegin(); layer != layers.rend(); ++layer) {
+            if (HttpRequest::equals_ignore_case(*layer, "identity")) {
+                continue;
+            }
+            const codec::Compressor* decoder = find_decoder(*layer);
+            if (decoder == nullptr) {
+                return ErrorCode::HTTP_UNSUPPORTED_CONTENT_CODING;
+            }
+            Buffer plain;
+            const Expected<void> step =
+                decoder->decompress(BufferView(std::string_view{response.body}),
+                                    options_.content_coding.max_decoded_body_size, plain);
+            if (!step.has_value()) {
+                return step.error();
+            }
+            response.body.assign(reinterpret_cast<const char*>(plain.data()), plain.size());
+        }
+        return {};
+    }
+
+    // The decoder for one coding token, or null when this client was not given one. Compared
+    // case-insensitively because codings are tokens, not case-sensitive names.
+    const codec::Compressor* find_decoder(std::string_view coding) const {
+        for (const auto& entry : options_.content_coding.decoders) {
+            if (HttpRequest::equals_ignore_case(entry.first, coding)) {
+                return entry.second.get();
+            }
+        }
+        return nullptr;
     }
 
     // Whether the peer's `Connection` header keeps the socket open, applying the two
     // protocol defaults: HTTP/1.1 reuses unless told to close, HTTP/1.0 closes unless
-    // told to keep alive.
+    // told to keep alive. The version arrives as the one bit this rule needs and not as the
+    // text it was read from: that text is a view into the read buffer, and a body larger than
+    // the buffer is read in several appends, each of which frees the bytes behind the view.
     static bool connection_allows_reuse(
-        std::string_view version, const std::vector<std::pair<std::string, std::string>>& headers) {
-        const bool http_1_0 = version.size() == 8 && version[7] == '0';
+        bool http_1_0, const std::vector<std::pair<std::string, std::string>>& headers) {
         bool saw_keep_alive = false;
         for (const auto& entry : headers) {
             if (!HttpRequest::equals_ignore_case(entry.first, "connection")) {
