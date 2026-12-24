@@ -124,12 +124,16 @@ TEST(ThreadPoolTest, RejectsWhenQueueIsFull) {
     std::size_t accepted = 0;
     std::size_t rejected = 0;
     for (int index = 0; index < 100; ++index) {
+        const std::size_t before = pool.pending_count();
         const auto result = pool.submit([] {});
         if (result.has_value()) {
             ++accepted;
         } else {
             ++rejected;
             EXPECT_EQ(result.error(), ErrorCode::RESOURCE_EXHAUSTED);
+            // A refusal counts nothing: the task never entered the queue, so the count a
+            // rejected submit leaves behind is the one it found.
+            EXPECT_EQ(pool.pending_count(), before);
         }
     }
     EXPECT_GT(rejected, 0U);

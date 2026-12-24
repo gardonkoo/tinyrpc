@@ -110,6 +110,13 @@ public:
         for (std::size_t index = 0; index < core_->options_.min_workers; ++index) {
             spawn_locked(core_);
         }
+        if (core_->workers_ == 0) {
+            // The floor could not be started at all: report the failure the way every other
+            // refusal is reported instead of leaving a pool that accepts tasks nobody runs.
+            core_->accepting_ = false;
+            core_->running_.store(false, std::memory_order_release);
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
         TINYRPC_LOG_INFO("thread pool started: workers=%zu max_workers=%zu queue_capacity=%zu",
                          core_->workers_, core_->options_.max_workers, core_->options_.queue_capacity);
         return make_ok();
@@ -176,20 +183,18 @@ public:
             if (!core->accepting_) {
                 return ErrorCode::THREAD_POOL_NOT_RUNNING;
             }
-            if (!core->queue_.try_push(std::move(task))) {
-                grow_locked(core);
-                core->cv_.notify_one();
-                if (!core->queue_.try_push(std::move(task))) {  // NOLINT(bugprone-use-after-move)
-                    rejected = true;
-                    workers_snapshot = core->workers_;
-                }
-            }
-            if (!rejected) {
-                // Counted under the same lock that a worker takes before it pops, so the
-                // decrement can never outrun the increment.
+            // Grow first, push second: a spawn that fails leaves the queue and the count as they
+            // were, so the refusal the caller reads -- a full queue -- describes the state it
+            // actually left behind.
+            grow_locked(core);
+            if (core->queue_.try_push(std::move(task))) {
+                // Counted under the same lock a worker takes before it pops, so the decrement
+                // can never outrun the increment.
                 core->pending_.fetch_add(1, std::memory_order_relaxed);
-                grow_locked(core);
                 core->cv_.notify_one();
+            } else {
+                rejected = true;
+                workers_snapshot = core->workers_;
             }
         }
         if (rejected) {
@@ -261,9 +266,19 @@ private:
 
     // Must be called with the core's lock held. The worker takes the core, never `this`, so
     // the state it reads stays alive even if the pool object does not.
-    static void spawn_locked(const std::shared_ptr<Core>& core) {
-        std::thread(&ThreadPool::worker_loop, core).detach();
+    //
+    // Thread creation is the one failure std::thread reports as an exception rather than a
+    // value. It is caught here because the caller of submit() asked for a queue slot and has
+    // no way to tell a system_error apart from a task that was in fact queued: the pool either
+    // grows or it does not, and `workers_` only counts threads that exist.
+    static bool spawn_locked(const std::shared_ptr<Core>& core) {
+        try {
+            std::thread(&ThreadPool::worker_loop, core).detach();
+        } catch (...) {
+            return false;
+        }
         ++core->workers_;
+        return true;
     }
 
     // Grows the pool when the backlog is at least twice the worker count.
@@ -278,7 +293,10 @@ private:
         if (core->pending_.load(std::memory_order_relaxed) <= core->workers_ * 2) {
             return;
         }
-        spawn_locked(core);
+        if (!spawn_locked(core)) {
+            TINYRPC_LOG_WARN("thread pool could not grow past %zu worker(s)", core->workers_);
+            return;
+        }
         TINYRPC_LOG_DEBUG("thread pool grew to %zu workers (pending=%zu)", core->workers_,
                           core->pending_.load(std::memory_order_relaxed));
     }

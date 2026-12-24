@@ -147,6 +147,12 @@ event loops:
   stalled by slow consumers.
 - A task exception is contained per task: it is counted in `failed_count()`
   and does not kill the worker.
+- A worker that cannot be started is not an error a submitter has to handle:
+  `std::thread` reports that failure as an exception, and the pool keeps it to
+  itself. The grow is skipped, the queue and the count stay as they were, and
+  the only refusal a caller sees is the one it caused -- a full queue. A floor
+  that cannot be started at all makes `start()` answer `RESOURCE_EXHAUSTED`
+  instead of leaving a pool that accepts work no thread will run.
 - `stop()` waits for the accepted tasks without a bound; `stop_for(timeout)`
   gives the running ones a deadline and then retires the pool. A retired pool
   accepts nothing, `start()` keeps answering `THREAD_POOL_NOT_RUNNING`, and the
