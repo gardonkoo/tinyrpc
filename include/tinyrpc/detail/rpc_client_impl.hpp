@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -286,6 +287,100 @@ public:
             call_once(service, method, request, timeout_ms, trace_id, span_id, routing_key, node);
         export_span(pipeline, span, service, method, result, node);
         return result;
+    }
+
+    // The same attempt the synchronous call makes, split at the point where the frame is on
+    // the wire. Everything up to that point -- the bucket, the choice of node, the lease, the
+    // breaker, the ids on the wire -- runs here, on the caller's thread, so a refusal is a
+    // refusal the caller sees and not something buried in a deferred wait. What is deferred is
+    // the answer, the verdict it carries for the balancer and the breaker, and the span record.
+    //
+    // The lease rides with the future instead of being returned here: the request id it is
+    // waiting for belongs to that connection, and handing the channel back to the pool would
+    // let the next call take it and read an answer that was never meant for it. That is the
+    // same reason the stream handle keeps its lease, and it is also why this does not yet
+    // reduce the connection count -- see the acceptance in the issue.
+    std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
+                                             BufferView request, std::uint32_t timeout_ms,
+                                             std::string_view routing_key) {
+        (void)apply_registry_deltas();
+        const TracePipeline* pipeline = pipeline_.load(std::memory_order_acquire);
+        const bool traced = pipeline != nullptr && pipeline->exporter != nullptr;
+        const codec::TraceId trace_id = call_trace_id(traced);
+        const std::uint64_t span_id = traced ? trace::new_span_id() : 0;
+        const trace::Span span = begin_span(pipeline, trace_id, span_id);
+
+        const std::uint64_t now_ms = now_millis();
+        if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
+            export_span(pipeline, span, service, method,
+                        Expected<Buffer>(ErrorCode::OVERLOADED), nullptr);
+            return ready_future(ErrorCode::OVERLOADED);
+        }
+        const Expected<BackendNode*> selected = balancer_->select(now_ms, routing_key);
+        if (!selected) {
+            export_span(pipeline, span, service, method, Expected<Buffer>(selected.error()),
+                        nullptr);
+            return ready_future(selected.error());
+        }
+        BackendNode* node = selected.value();
+        const std::string node_name = node->name();
+        governance::AttemptGuard attempt(balancer_.get(), node);
+        ConnectionPool* pool = find_pool(node);
+        if (pool == nullptr) {
+            TINYRPC_LOG_ERROR("backend %s has no channel pool", node_name.c_str());
+            export_span(pipeline, span, service, method, Expected<Buffer>(ErrorCode::INTERNAL_ERROR),
+                        node);
+            return ready_future(ErrorCode::INTERNAL_ERROR);
+        }
+        Expected<ConnectionLease> lease = pool->acquire(now_ms);
+        if (!lease) {
+            attempt.fail(now_ms);
+            export_span(pipeline, span, service, method, Expected<Buffer>(lease.error()), node);
+            return ready_future(lease.error());
+        }
+        if (!breaker_.allow(now_ms)) {
+            export_span(pipeline, span, service, method, Expected<Buffer>(ErrorCode::CIRCUIT_OPEN),
+                        node);
+            return ready_future(ErrorCode::CIRCUIT_OPEN);
+        }
+        RpcChannel* channel = lease->channel();
+        if (channel == nullptr) {
+            export_span(pipeline, span, service, method, Expected<Buffer>(ErrorCode::INTERNAL_ERROR),
+                        node);
+            return ready_future(ErrorCode::INTERNAL_ERROR);
+        }
+        if (span_id != 0) {
+            channel->set_trace_context(trace_id, span_id);
+        } else {
+            channel->clear_trace_context();
+        }
+
+        std::future<Expected<Buffer>> inner =
+            channel->call_async(service, method, request, timeout_ms);
+        // The names are copied and the node pointer is dropped for the same reason the lease
+        // is kept: the lambda runs when somebody collects, which may be long after the node
+        // table changed.
+        const std::string service_name(service);
+        const std::string method_name(method);
+        return std::async(std::launch::deferred,
+                          [this, pipeline, span, node_name, service_name, method_name,
+                           attempt = std::move(attempt), lease = std::move(*lease),
+                           inner = std::move(inner)]() mutable -> Expected<Buffer> {
+                              // Held only to keep the connection out of the pool until the
+                              // answer for its request id has been read.
+                              (void)lease;
+                              Expected<Buffer> result = inner.get();
+                              if (result) {
+                                  attempt.succeed();
+                                  breaker_.on_success();
+                              } else if (is_backend_failure(result.error())) {
+                                  attempt.fail(now_millis());
+                                  breaker_.on_failure(now_millis());
+                              }
+                              export_span_record(pipeline, span, service_name, method_name,
+                                                 result, node_name);
+                              return result;
+                          });
     }
 
     // Span pipeline of this facade. The exporter is the switch, the same way it is on
@@ -578,12 +673,25 @@ private:
     static void export_span(const TracePipeline* pipeline, const trace::Span& span,
                             std::string_view service, std::string_view method,
                             const Expected<Buffer>& result, const BackendNode* node) {
+        export_span_record(pipeline, span, service, method, result,
+                           node != nullptr ? node->name() : std::string_view{});
+    }
+
+    static void export_span_record(const TracePipeline* pipeline, const trace::Span& span,
+                                   std::string_view service, std::string_view method,
+                                   const Expected<Buffer>& result, std::string_view peer) {
         if (pipeline == nullptr || pipeline->exporter == nullptr || !span.sampled()) {
             return;
         }
         const codec::RpcStatus status =
             result.has_value() ? codec::RpcStatus::OK : codec::to_rpc_status(result.error());
-        emit_span(pipeline, span, service, method, status, node);
+        emit_span_record(pipeline, span, service, method, status, peer);
+    }
+
+    static std::future<Expected<Buffer>> ready_future(ErrorCode error) {
+        std::promise<Expected<Buffer>> promise;
+        promise.set_value(Expected<Buffer>(error));
+        return promise.get_future();
     }
 
     // The half both paths share: a stream already knows how it ended, so it hands the
@@ -591,12 +699,22 @@ private:
     static void emit_span(const TracePipeline* pipeline, const trace::Span& span,
                           std::string_view service, std::string_view method,
                           codec::RpcStatus status, const BackendNode* node) {
+        emit_span_record(pipeline, span, service, method, status,
+                         node != nullptr ? node->name() : std::string_view{});
+    }
+
+    // The peer as a name rather than as the node object: an asynchronous attempt outlives the
+    // moment the node was chosen, and a registry delta may retire that node before the answer
+    // lands, which is why nothing on the asynchronous path keeps the pointer.
+    static void emit_span_record(const TracePipeline* pipeline, const trace::Span& span,
+                                 std::string_view service, std::string_view method,
+                                 codec::RpcStatus status, std::string_view peer) {
         if (pipeline == nullptr || pipeline->exporter == nullptr || !span.sampled()) {
             return;
         }
         trace::SpanRecord record = span.record(service, method, status, trace::SpanKind::CLIENT);
-        if (node != nullptr) {
-            record.peer = node->name();
+        if (!peer.empty()) {
+            record.peer = std::string(peer);
         }
         pipeline->exporter->export_span(record);
     }
@@ -966,6 +1084,11 @@ TINYRPC_CORE_INLINE Expected<Buffer> RpcClient::call(std::string_view service,
                                                      std::uint32_t timeout_ms,
                                                      std::string_view routing_key) {
     return core_->call(service, method, request, timeout_ms, routing_key);
+}
+TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcClient::call_async(
+    std::string_view service, std::string_view method, BufferView request,
+    std::uint32_t timeout_ms, std::string_view routing_key) {
+    return core_->call_async(service, method, request, timeout_ms, routing_key);
 }
 TINYRPC_CORE_INLINE void RpcClient::set_trace_pipeline(std::shared_ptr<trace::Sampler> sampler,
                                                        std::shared_ptr<trace::Exporter> exporter) {
