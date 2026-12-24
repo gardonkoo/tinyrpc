@@ -53,7 +53,10 @@ is the leg with backpressure in it: the server writes past the 64 KiB window wit
 and the client's slow reads are what releases the credit.
 
 `Big` is the leg that also runs compressed: grpcurl asks for gzip by default, so the second
-invocation of it is the same bytes through the negotiated encoding. `Fail` is the leg that checks
+invocation of it is the same bytes through the negotiated encoding. That second invocation is
+measured rather than read: `grpc-encoding` is a transport header every client consumes, so the
+bytes the answer costs on the wire -- counted by a proxy in front of the fixture -- are what tell
+a compressed answer from a plain one. `Fail` is the leg that checks
 the client's exit status, not only its output: a status code in the trailers that a client does not
 turn into a failed call is a status the client did not read.
 
@@ -67,7 +70,8 @@ turn into a failed call is a status the client did not read.
 3. `Echo` -- a unary call round trips its bytes.
 4. `Fail` -- the call fails, the code is `NotFound`, and the message is the one the handler set.
 5. `Big` -- 300000 bytes come back, and `python3` compares all of them rather than their length.
-6. `Big` under gzip -- the same answer through the compression grpcurl negotiated.
+6. `Big` under gzip -- the same answer, costing far fewer bytes downstream than it carries, and
+   every byte of it intact.
 7. `EchoMeta` -- the header the client sent is echoed in the reply headers.
 8. `ServerStream` -- `grpcurl` opens the call from the descriptor alone and collects three
    answers, in order, one JSON object per line, under a timeout: a stream whose `END_STREAM` never
@@ -77,6 +81,12 @@ turn into a failed call is a status the client did not read.
    messages, `BidiStream` turn by turn, `Window` to a reader slower than the writer, a cancel that
    ends the call as `Canceled` and leaves the connection answering, and a deadline that ends a live
    stream as `DeadlineExceeded`.
+9b. The client facade against the `grpc-go` endpoint -- `Echo`, `Fail` and `Big` through
+   `rpc::GrpcClient`, the one direction where this tree is the caller and every other leg's
+   "the writer checks its own reflection" argument does not apply. The request is gzip-encoded and
+   the reply is advertised as gzip too, so each side's compressor is read by the other
+   implementation: grpc-go registers no codec of its own, and the endpoint imports one, which a
+   missing import would turn into a refused call rather than a quiet identity path.
 10. `grpcurl` over TLS -- the same endpoint restarted behind `--tls-cert/--tls-key`, reached with
    `-cacert` and `-authority localhost`: the handshake, ALPN `h2` and reflection in one call.
 11. The same call with no trust anchor -- it must fail, because a leg that only tests the accepted

@@ -533,6 +533,7 @@ restart, and a reload that would produce them is rejected instead of half applie
 | `HTTP_REDIRECT_CROSS_ORIGIN` | `Location` names another authority or an `https://` target |
 | `HTTP_PARTIAL_RESPONSE` | peer closed before the declared body arrived |
 | `HTTP_MALFORMED_RESPONSE` | status line, headers, `Content-Length` or chunk framing invalid |
+| `HTTP_UNSUPPORTED_CONTENT_CODING` | the answer is coded with something this client has no decoder for |
 | `IO_ERROR` / `SOCKET_IO_ERROR` | other socket or OS failure |
 
 ### Not supported
@@ -546,6 +547,77 @@ restart, and a reload that would produce them is rejected instead of half applie
   replayability rule a streamed `307`/`308` follow would need, are the streaming client's
   business.
 - Proxy `CONNECT`: a tunnel through an intermediary is not dialled by this client.
+
+## Compressed HTTP bodies
+
+A response is encoded only when two independent things agree, and that is deliberate: the
+handler has to say its bytes are worth compressing, and the listener has to be handed
+something to compress them with.
+
+```cpp
+HttpServer::Options options;
+options.content_coding.encoding = "gzip";                    // the token that goes on the wire
+options.content_coding.compressor = gzip_compressor;         // what produces it
+options.content_coding.min_body_size = 512;                  // default: HTTP_COMPRESSION_MIN_BODY_SIZE
+HttpServer server(reactor, options);
+```
+
+```cpp
+HttpResponse response;
+response.body = render_page();
+response.compressible = true;   // off by default, so a handler that writes packed bytes stays out
+```
+
+`compressible` is the handler's statement that these bytes are the kind a coding helps: text,
+JSON, a protobuf batch. A handler that already writes packed bytes -- an archive, a JPEG, a frame
+off the wire -- leaves it false, which is why the flag is opt-in rather than opt-out.
+
+What goes out is decided once per response, before the head is serialized, so `Content-Length`
+and `Content-Encoding` always describe the same bytes:
+
+- No coding configured: identity, no header added, byte for byte what the handler wrote.
+- The handler did not opt in: identity, whatever the caller asked for.
+- The caller advertised this endpoint's coding with a positive quality, the body is at or above
+  `min_body_size`, and the bytes are not already entropic (the estimator that guards the RPC path
+  recognises compressed containers and low-repeat samples): compressed, carrying
+  `Content-Encoding` and `Vary: Accept-Encoding`.
+- The caller refused identity and named nothing this endpoint produces: `406 Not Acceptable`.
+  When its `Accept-Encoding` lists several codings and one of them is this endpoint's, the request
+  is served, not refused.
+- The body is under the floor, or the bytes are already packed: identity. Not a 406 -- the caller
+  gets its answer, just not encoded.
+- The handler already named a `Content-Encoding` or fixed its own `Content-Length`: left exactly as
+  written. Both fields are the handler's framing decision; a second coding on top would name two
+  layers on one head, and a length taken before it would describe bytes nobody sent.
+
+`Vary` is appended to whatever the handler already wrote, never replaced: a handler's own
+`Vary: Origin` is a statement about its answer, and a shared cache reads both.
+
+The client side is one field, because the two halves have to agree:
+
+```cpp
+HttpClientOptions options;
+options.content_coding.decoders.emplace_back("gzip", gzip_compressor);
+HttpClient client(host, port, options);
+```
+
+The advertisement is derived from that list, so this client can only ask for what it can read:
+the request above carries `Accept-Encoding: gzip`. A response that arrives under a coding with no
+decoder here fails the call with `HTTP_UNSUPPORTED_CONTENT_CODING` rather than handing back bytes
+labelled plain; a coding it does have a decoder for that refuses the bytes stays `MALFORMED_FRAME`,
+which is what the compressor already reports. `Content-Encoding` is removed from the headers handed
+back, because those headers now describe the bytes the caller holds, and `Content-Length` goes with
+it -- it counted the bytes on the wire, and the body the caller now holds is a different length. The
+decoded body is bounded
+by `content_coding.max_decoded_body_size` (default `HTTP_MAX_BODY_SIZE`) -- a peer chooses the ratio,
+so a decoder that trusted the framing would let one small answer expand into an arbitrary allocation.
+
+Two things this section does not cover. The default is no advertisement at all, not gzip: this
+client is header-only, and a default that built a decoder would call the compressor registry's
+out-of-line factory from every translation unit that constructs `HttpClientOptions`, which is a link
+error for a consumer that includes headers and nothing else. One line turns it on, as above. And
+`Http2Server`'s data plane is gRPC -- its handlers answer `GrpcReply`, so it has no plain HTTP body
+to encode; gRPC carries its own coding, see [Compressed messages](#compressed-messages).
 
 ## HTTP/2 and gRPC interop
 

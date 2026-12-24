@@ -12,6 +12,23 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- HTTP bodies can carry a content coding (#174), which until now nothing produced or negotiated:
+  `HttpResponse::compressible` is a handler's statement that its bytes are worth compressing,
+  `HttpServer::Options::content_coding` is the one coding a listener produces (name, injected
+  compressor, size floor), and a response whose handler opted in goes out with `Content-Encoding`
+  and a `Vary: Accept-Encoding` appended to whatever the handler already wrote. The decision is
+  made once, before the head is serialized, so `Content-Length` and `Content-Encoding` describe the
+  same bytes; identity is what a caller that asked for nothing gets, and a caller that refused
+  identity while naming nothing this endpoint produces gets `406 Not Acceptable`. On the client
+  side `HttpClientOptions::content_coding` holds the decoders, so the advertisement is derived from
+  what the client can read rather than configured beside it: a reply under a coding it never
+  advertised fails with the new `HTTP_UNSUPPORTED_CONTENT_CODING` instead of being handed back
+  labelled plain, a reply it has a decoder for that refuses the bytes stays `MALFORMED_FRAME`, and
+  the decoded body is bounded by `max_decoded_body_size`. The gRPC interop harness now proves the
+  other plane's compression end to end: the fixture configures `grpc_compression`, the facade client
+  sends gzip-encoded requests that grpc-go decodes, and the `grpcurl` leg counts what its answer
+  costs on the wire -- `grpc-encoding` is a header every client consumes, so the bytes downstream
+  are what separate a compressed answer from a plain one.
 - The interoperability harness runs the other direction (#172): `tools/grpc_interop/goserver` is a
   grpc-go endpoint, `tools/grpc_interop/facade_client` drives it through `rpc::GrpcClient`, and the
   script grew a `9b` leg that starts one and runs the other. Until now every leg had this tree

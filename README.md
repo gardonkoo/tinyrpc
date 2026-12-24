@@ -17,7 +17,7 @@ moved.
 | Calls | unary calls, streaming frames, multiplexing with cancellation, interceptor chains, retries with budget, request deduplication |
 | Governance | round-robin, weighted round-robin and P2C balancers, circuit breaker, token bucket limiter with per-identity buckets |
 | Security | TLS with OpenSSL and mbedTLS compiled into one build, provider selected at runtime, optional client certificates |
-| Compression | zstd, gzip and lz4 payload compression, negotiated per call |
+| Compression | zstd, gzip and lz4 payload compression, negotiated per call, and `Content-Encoding` on the HTTP data plane |
 | Observability | OTLP trace and metric export, HTTP admin plane, call audit |
 | Delivery | CMake install, Conan 2 recipe, vcpkg overlay port, compiled core or header-only |
 
