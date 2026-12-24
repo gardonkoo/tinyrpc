@@ -11,7 +11,6 @@
 
 #include <gtest/gtest.h>
 
-#include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
