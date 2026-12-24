@@ -373,6 +373,11 @@ inline constexpr std::uint32_t CLIENT_CONNECTION_IDLE_TIMEOUT_MS = 30000;
 // cannot bound the socket count of a client that fans out to many nodes. Four nodes' worth:
 // enough for a client across a small cluster, small enough that a process at this ceiling is
 // still far inside a default descriptor limit.
+//
+// A node draws against it twice: once for the pool streams lease from, once for the pool
+// unary calls share. The two caps are per pool, so a node may hold CLIENT_MAX_CONNECTION_PER_NODE
+// of each -- a shared connection carries CLIENT_MAX_INFLIGHT_PER_CONNECTION calls, which is
+// what keeps that second pool small in practice.
 inline constexpr std::size_t CLIENT_DEFAULT_CONNECTION_BUDGET = CLIENT_MAX_CONNECTION_PER_NODE * 4;
 
 // ---------------------------------------------------------------------------

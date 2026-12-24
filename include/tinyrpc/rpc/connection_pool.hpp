@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -97,6 +98,18 @@ inline std::shared_ptr<ConnectionBudget> shared_connection_budget() {
     return budget;
 }
 
+// One reading of the defaults for both pools: a zero cap would build a pool that can never
+// lend, and a zero timeout would make every call wait forever.
+inline ConnectionPoolOptions normalize_pool_options(ConnectionPoolOptions options) {
+    if (options.max_connections == 0) {
+        options.max_connections = 1;
+    }
+    if (options.request_timeout_ms == 0) {
+        options.request_timeout_ms = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
+    }
+    return options;
+}
+
 class ConnectionPool;
 
 // RAII handle over one pooled channel. The channel returns to the pool when the
@@ -129,6 +142,8 @@ public:
 
     const RpcChannel* channel() const noexcept { return channel_.get(); }
 
+    // Calls through the leased channel. Kept because a lease is also what a test uses to
+    // drive one connection directly; the client's unary paths go through SharedChannelPool.
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
                           std::uint32_t timeout_ms = 0) {
         if (channel_ == nullptr) {
@@ -161,7 +176,7 @@ public:
 
     ConnectionPool(std::string host, std::uint16_t port,
                    ConnectionPoolOptions options = ConnectionPoolOptions{})
-        : host_(std::move(host)), port_(port), options_(normalize(options)) {}
+        : host_(std::move(host)), port_(port), options_(normalize_pool_options(options)) {}
 
     ConnectionPool(const ConnectionPool&) = delete;
     ConnectionPool& operator=(const ConnectionPool&) = delete;
@@ -304,16 +319,6 @@ private:
         std::uint64_t idle_since_ms = 0;
     };
 
-    static ConnectionPoolOptions normalize(ConnectionPoolOptions options) {
-        if (options.max_connections == 0) {
-            options.max_connections = 1;
-        }
-        if (options.request_timeout_ms == 0) {
-            options.request_timeout_ms = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
-        }
-        return options;
-    }
-
     // Drops one live channel and returns its slot to the budget. The caller
     // holds mutex_.
     void drop_locked() noexcept {
@@ -355,6 +360,215 @@ inline void ConnectionLease::reset() noexcept {
     pool_ = nullptr;
     channel_.reset();
 }
+
+// Channels shared by unary calls instead of leased to them, one per backend node.
+//
+// A unary call does not need a connection to itself: a channel already keys answers by
+// request id, reads for every call in flight and bounds itself with
+// CLIENT_MAX_INFLIGHT_PER_CONNECTION. A per-call lease therefore bought nothing but a socket
+// per call in flight, and capped concurrency at the connection count. This pool hands the
+// same channel to as many calls as it has room for and opens another only when every channel
+// it holds is full.
+//
+// The structural difference from ConnectionPool is who owns the channel while a call is out.
+// A lease takes the channel away, so the pool cannot lend it again until it comes back; here
+// the pool keeps its own reference the whole time, which is what lets a second caller see the
+// same channel. It also means a channel handed out here outlives a pool that is being torn
+// down, so no deleter reaches back into the pool.
+//
+// What it costs is that a connection is shared luck: an error that closes the socket fails
+// every call riding it, where a leased connection failed only its own. That is the ordinary
+// multiplexed client model, and it is why the breaker still sees one failure per call rather
+// than one per socket -- the calls, not the pool, report what happened.
+class SharedChannelPool {
+public:
+    SharedChannelPool(std::string host, std::uint16_t port,
+                      ConnectionPoolOptions options = ConnectionPoolOptions{})
+        : host_(std::move(host)), port_(port), options_(normalize_pool_options(options)) {}
+
+    SharedChannelPool(const SharedChannelPool&) = delete;
+    SharedChannelPool& operator=(const SharedChannelPool&) = delete;
+
+    ~SharedChannelPool() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (budget_ != nullptr && !channels_.empty()) {
+            budget_->release(channels_.size());
+        }
+    }
+
+    // Lends a channel for one call. The caller drops its reference when the call is over; the
+    // channel stays here, so the next call starts from a connection that is already warm.
+    Expected<std::shared_ptr<RpcChannel>> acquire(std::uint64_t now_ms) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (draining_) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        retire_locked(now_ms);
+        // The emptiest channel that still has room, so a burst fills the sockets already open
+        // before it pays for another one.
+        Entry* chosen = nullptr;
+        for (Entry& entry : channels_) {
+            if (entry.channel->inflight_count() >= CLIENT_MAX_INFLIGHT_PER_CONNECTION) {
+                continue;
+            }
+            if (chosen == nullptr ||
+                entry.channel->inflight_count() < chosen->channel->inflight_count()) {
+                chosen = &entry;
+            }
+        }
+        if (chosen != nullptr) {
+            chosen->last_used_ms = now_ms;
+            return chosen->channel;
+        }
+        if (channels_.size() >= options_.max_connections) {
+            TINYRPC_LOG_WARN("shared pool for %s:%u is full (%zu/%zu)", host_.c_str(), port_,
+                             channels_.size(), options_.max_connections);
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        if (budget_ != nullptr && !budget_->try_acquire()) {
+            TINYRPC_LOG_WARN("process wide connection budget exhausted at %zu channel(s)",
+                             budget_->max_connections());
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        auto channel = std::make_shared<RpcChannel>(host_, port_, options_.request_timeout_ms);
+        ++created_;
+        channels_.push_back(Entry{channel, now_ms});
+        return channel;
+    }
+
+    Expected<std::shared_ptr<RpcChannel>> acquire() { return acquire(now_ms()); }
+
+    // Turns off new loans and lets go of every channel no call is on. A call already out keeps
+    // its channel -- the pool's own reference goes away, which is safe precisely because the
+    // caller holds one too.
+    void begin_drain() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        draining_ = true;
+        for (std::size_t index = 0; index < channels_.size();) {
+            if (channels_[index].channel->inflight_count() != 0) {
+                ++index;
+                continue;
+            }
+            drop_at(index);
+        }
+    }
+
+    // Retires what cannot serve another call. Called when a draining pool is asked whether it
+    // is done, because nothing else ticks for a pool that no longer lends.
+    void sweep(std::uint64_t now_ms) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        retire_locked(now_ms);
+    }
+
+    bool draining() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return draining_;
+    }
+
+    // Channels this pool holds, whether a call is on one or not. A draining pool reaches zero
+    // once the last call it lent to is over.
+    std::size_t live_count() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return channels_.size();
+    }
+
+    std::size_t busy_count() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::size_t busy = 0;
+        for (const Entry& entry : channels_) {
+            if (entry.channel->inflight_count() != 0) {
+                ++busy;
+            }
+        }
+        return busy;
+    }
+
+    std::uint64_t created_count() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return created_;
+    }
+
+    std::uint64_t dropped_count() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return dropped_;
+    }
+
+    const std::string& host() const noexcept { return host_; }
+
+    std::uint16_t port() const noexcept { return port_; }
+
+    const ConnectionPoolOptions& options() const noexcept { return options_; }
+
+    bool set_budget(std::shared_ptr<ConnectionBudget> budget) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (budget == budget_) {
+            return true;
+        }
+        if (budget != nullptr && !budget->try_acquire(channels_.size())) {
+            TINYRPC_LOG_WARN("connection budget cannot cover %zu shared channel(s) to %s:%u",
+                             channels_.size(), host_.c_str(), port_);
+            return false;
+        }
+        if (budget_ != nullptr) {
+            budget_->release(channels_.size());
+        }
+        budget_ = std::move(budget);
+        return true;
+    }
+
+    static std::uint64_t now_ms() noexcept { return ConnectionPool::now_ms(); }
+
+private:
+    struct Entry {
+        std::shared_ptr<RpcChannel> channel;
+        std::uint64_t last_used_ms = 0;
+    };
+
+    // Drops one channel and returns its slot to the budget. The caller holds mutex_.
+    void drop_at(std::size_t index) noexcept {
+        channels_[index].channel.reset();
+        channels_.erase(channels_.begin() + static_cast<std::ptrdiff_t>(index));
+        ++dropped_;
+        if (budget_ != nullptr) {
+            budget_->release();
+        }
+    }
+
+    // A channel with a call on it is never retired, however old its last use looks: it is the
+    // call that is old, not the channel that is idle. Its stamp is refreshed instead, so a
+    // long call does not look idle the moment it ends.
+    void retire_locked(std::uint64_t now_ms) {
+        for (std::size_t index = 0; index < channels_.size();) {
+            Entry& entry = channels_[index];
+            if (entry.channel == nullptr || !entry.channel->connected()) {
+                drop_at(index);
+                continue;
+            }
+            if (entry.channel->inflight_count() != 0) {
+                entry.last_used_ms = now_ms;
+                ++index;
+                continue;
+            }
+            if (draining_ || (now_ms > entry.last_used_ms &&
+                              now_ms - entry.last_used_ms > options_.idle_timeout_ms)) {
+                drop_at(index);
+                continue;
+            }
+            ++index;
+        }
+    }
+
+    std::string host_;
+    std::uint16_t port_;
+    ConnectionPoolOptions options_;
+
+    mutable std::mutex mutex_;
+    std::vector<Entry> channels_;
+    bool draining_ = false;
+    std::uint64_t created_ = 0;
+    std::uint64_t dropped_ = 0;
+    std::shared_ptr<ConnectionBudget> budget_;
+};
 
 }  // namespace tinyrpc::rpc
 

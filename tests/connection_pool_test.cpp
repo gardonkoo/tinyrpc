@@ -261,4 +261,63 @@ TEST_F(ConnectionPoolTest, ReleasesBudgetWhenPoolDies) {
     EXPECT_EQ(budget->live_count(), 0U);
 }
 
+// A unary call does not need a connection to itself, so the pool lends the channel it already
+// has instead of opening one per call. What this checks is the identity, not a count: the
+// second caller seeing the same object is what makes the connection shared.
+TEST_F(ConnectionPoolTest, LendsTheSameChannelBeforeTheFirstIsGivenBack) {
+    tinyrpc::rpc::SharedChannelPool pool("127.0.0.1", server_.port());
+    const Buffer request = payload("ping");
+
+    const auto first = pool.acquire(0);
+    ASSERT_TRUE(first.has_value()) << std::string(tinyrpc::to_string(first.error()));
+    ASSERT_TRUE(first.value()->call("Echo", "Echo", request.view()).has_value());
+
+    const auto second = pool.acquire(0);
+    ASSERT_TRUE(second.has_value()) << std::string(tinyrpc::to_string(second.error()));
+    EXPECT_EQ(first.value().get(), second.value().get());
+    EXPECT_EQ(pool.created_count(), 1U);
+    EXPECT_EQ(pool.live_count(), 1U);
+
+    const auto answer = second.value()->call("Echo", "Echo", request.view());
+    ASSERT_TRUE(answer.has_value()) << std::string(tinyrpc::to_string(answer.error()));
+    EXPECT_EQ(answer.value().to_string(), "pong:ping");
+}
+
+// The pool keeps its own reference, so a channel stays warm after the caller lets go and the
+// next call costs no handshake. That is the whole point of sharing rather than leasing.
+TEST_F(ConnectionPoolTest, KeepsTheChannelWarmAfterTheCallerLetsGo) {
+    tinyrpc::rpc::SharedChannelPool pool("127.0.0.1", server_.port());
+    const Buffer request = payload("warm");
+
+    tinyrpc::rpc::RpcChannel* borrowed = nullptr;
+    {
+        const auto channel = pool.acquire(0);
+        ASSERT_TRUE(channel.has_value()) << std::string(tinyrpc::to_string(channel.error()));
+        borrowed = channel.value().get();
+        ASSERT_TRUE(channel.value()->call("Echo", "Echo", request.view()).has_value());
+    }
+
+    const auto again = pool.acquire(0);
+    ASSERT_TRUE(again.has_value()) << std::string(tinyrpc::to_string(again.error()));
+    EXPECT_EQ(again.value().get(), borrowed);
+    EXPECT_EQ(pool.created_count(), 1U);
+}
+
+// Draining lets go of every channel no call is on and refuses new loans; the connection is
+// closed rather than left to a node nobody can select any more.
+TEST_F(ConnectionPoolTest, DrainsToNothingOnceNoCallIsOnAChannel) {
+    tinyrpc::rpc::SharedChannelPool pool("127.0.0.1", server_.port());
+    const Buffer request = payload("drain");
+    {
+        const auto channel = pool.acquire(0);
+        ASSERT_TRUE(channel.has_value()) << std::string(tinyrpc::to_string(channel.error()));
+        ASSERT_TRUE(channel.value()->call("Echo", "Echo", request.view()).has_value());
+    }
+    EXPECT_EQ(pool.live_count(), 1U);
+
+    pool.begin_drain();
+    EXPECT_EQ(pool.live_count(), 0U);
+    EXPECT_EQ(pool.acquire(0).error(), ErrorCode::CONNECTION_CLOSED);
+}
+
 }  // namespace

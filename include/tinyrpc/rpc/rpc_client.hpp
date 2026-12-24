@@ -148,11 +148,12 @@ public:
                           std::uint32_t timeout_ms = 0, std::string_view routing_key = {});
 
     // The same attempt, split where the frame reaches the wire: the bucket, the choice of node,
-    // the lease, the breaker and the ids all run before this returns, the answer and its
-    // verdict are collected later by whoever waits on the future. The lease stays with the call
-    // until then, because the request id belongs to that connection -- concurrency is therefore
-    // still bounded by the connection count, and the issue tracks the shared-channel half that
-    // lifts it.
+    // the connection, the breaker and the ids all run before this returns, the answer and its
+    // verdict are collected later by whoever waits on the future.
+    //
+    // Unary calls share their connections, so what bounds concurrency is
+    // CLIENT_MAX_INFLIGHT_PER_CONNECTION per connection rather than the connection count, and a
+    // connection that fails takes the calls riding it with it.
     //
     // The facade must outlive the future: the verdict it records for the balancer and the
     // breaker is applied when the caller collects.

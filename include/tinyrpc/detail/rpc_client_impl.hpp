@@ -224,9 +224,11 @@ public:
         std::size_t live = 0;
         for (const NodeSlot& slot : pools_) {
             live += slot.pool->live_count();
+            live += slot.shared->live_count();
         }
         for (const DrainingPool& pool : draining_) {
             live += pool.pool->live_count();
+            live += pool.shared->live_count();
         }
         return live;
     }
@@ -295,11 +297,11 @@ public:
     // refusal the caller sees and not something buried in a deferred wait. What is deferred is
     // the answer, the verdict it carries for the balancer and the breaker, and the span record.
     //
-    // The lease rides with the future instead of being returned here: the request id it is
-    // waiting for belongs to that connection, and handing the channel back to the pool would
-    // let the next call take it and read an answer that was never meant for it. That is the
-    // same reason the stream handle keeps its lease, and it is also why this does not yet
-    // reduce the connection count -- see the acceptance in the issue.
+    // The connection is borrowed from the shared pool and held by the future until the answer
+    // for its request id has been read: the channel keys answers by id, so a second call on the
+    // same connection is not a second conversation, it is another id in the same table. Nothing
+    // is written twice and nothing is read by the wrong caller -- the pool's own reference is
+    // what keeps the channel warm between calls.
     std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
                                              BufferView request, std::uint32_t timeout_ms,
                                              std::string_view routing_key) {
@@ -312,8 +314,8 @@ public:
 
         const std::uint64_t now_ms = now_millis();
         if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
-            export_span(pipeline, span, service, method,
-                        Expected<Buffer>(ErrorCode::OVERLOADED), nullptr);
+            export_span(pipeline, span, service, method, Expected<Buffer>(ErrorCode::OVERLOADED),
+                        nullptr);
             return ready_future(ErrorCode::OVERLOADED);
         }
         const Expected<BackendNode*> selected = balancer_->select(now_ms, routing_key);
@@ -325,30 +327,25 @@ public:
         BackendNode* node = selected.value();
         const std::string node_name = node->name();
         governance::AttemptGuard attempt(balancer_.get(), node);
-        ConnectionPool* pool = find_pool(node);
+        SharedChannelPool* pool = find_shared_pool(node);
         if (pool == nullptr) {
-            TINYRPC_LOG_ERROR("backend %s has no channel pool", node_name.c_str());
-            export_span(pipeline, span, service, method, Expected<Buffer>(ErrorCode::INTERNAL_ERROR),
-                        node);
+            TINYRPC_LOG_ERROR("backend %s has no shared channel pool", node_name.c_str());
+            export_span(pipeline, span, service, method,
+                        Expected<Buffer>(ErrorCode::INTERNAL_ERROR), node);
             return ready_future(ErrorCode::INTERNAL_ERROR);
         }
-        Expected<ConnectionLease> lease = pool->acquire(now_ms);
-        if (!lease) {
+        Expected<std::shared_ptr<RpcChannel>> shared = pool->acquire(now_ms);
+        if (!shared) {
             attempt.fail(now_ms);
-            export_span(pipeline, span, service, method, Expected<Buffer>(lease.error()), node);
-            return ready_future(lease.error());
+            export_span(pipeline, span, service, method, Expected<Buffer>(shared.error()), node);
+            return ready_future(shared.error());
         }
         if (!breaker_.allow(now_ms)) {
             export_span(pipeline, span, service, method, Expected<Buffer>(ErrorCode::CIRCUIT_OPEN),
                         node);
             return ready_future(ErrorCode::CIRCUIT_OPEN);
         }
-        RpcChannel* channel = lease->channel();
-        if (channel == nullptr) {
-            export_span(pipeline, span, service, method, Expected<Buffer>(ErrorCode::INTERNAL_ERROR),
-                        node);
-            return ready_future(ErrorCode::INTERNAL_ERROR);
-        }
+        std::shared_ptr<RpcChannel> channel = std::move(shared.value());
         if (span_id != 0) {
             channel->set_trace_context(trace_id, span_id);
         } else {
@@ -364,11 +361,11 @@ public:
         const std::string method_name(method);
         return std::async(std::launch::deferred,
                           [this, pipeline, span, node_name, service_name, method_name,
-                           attempt = std::move(attempt), lease = std::move(*lease),
+                           attempt = std::move(attempt), channel = std::move(channel),
                            inner = std::move(inner)]() mutable -> Expected<Buffer> {
-                              // Held only to keep the connection out of the pool until the
-                              // answer for its request id has been read.
-                              (void)lease;
+                              // Held only so the connection is not retired while its answer
+                              // is still being read; the pool keeps its own reference.
+                              (void)channel;
                               Expected<Buffer> result = inner.get();
                               if (result) {
                                   attempt.succeed();
@@ -377,8 +374,8 @@ public:
                                   attempt.fail(now_millis());
                                   breaker_.on_failure(now_millis());
                               }
-                              export_span_record(pipeline, span, service_name, method_name,
-                                                 result, node_name);
+                              export_span_record(pipeline, span, service_name, method_name, result,
+                                                 node_name);
                               return result;
                           });
     }
@@ -553,7 +550,12 @@ private:
         // Mutable because draining is the client's edit to a node the balancer owns:
         // taking it as const here only pushed a const_cast to every use.
         BackendNode* node = nullptr;
+        // Streams lease a connection and keep it for the life of the conversation, so a
+        // stream never shares a request id space with an unrelated call.
         std::unique_ptr<ConnectionPool> pool;
+        // Unary calls share these: the channel already answers by request id, so a second
+        // call on the same connection costs nothing and saves a socket.
+        std::unique_ptr<SharedChannelPool> shared;
     };
 
     // A pool whose node discovery removed. It lives until the last call that was already
@@ -562,11 +564,13 @@ private:
     struct DrainingPool {
         std::string name;
         std::unique_ptr<ConnectionPool> pool;
+        std::unique_ptr<SharedChannelPool> shared;
     };
 
     struct PoolSlot {
         const BackendNode* node = nullptr;
         ConnectionPool* pool = nullptr;
+        SharedChannelPool* shared = nullptr;
     };
 
     // Immutable snapshot of the node to pool mapping. Published once per
@@ -607,36 +611,35 @@ private:
         // cannot leave the node looking busy to a strategy that places by load.
         governance::AttemptGuard attempt(balancer_.get(), node);
 
-        ConnectionPool* pool = find_pool(node);
+        SharedChannelPool* pool = find_shared_pool(node);
         if (pool == nullptr) {
-            TINYRPC_LOG_ERROR("backend %s has no channel pool", node->name().c_str());
+            TINYRPC_LOG_ERROR("backend %s has no shared channel pool", node->name().c_str());
             return ErrorCode::INTERNAL_ERROR;
         }
 
-        Expected<ConnectionLease> lease = pool->acquire(now_ms);
-        if (!lease) {
+        Expected<std::shared_ptr<RpcChannel>> shared = pool->acquire(now_ms);
+        if (!shared) {
             // Local capacity, not backend health: shed the node so traffic can
             // spread to its peers, but leave the shared breaker alone.
             attempt.fail(now_ms);
-            return lease.error();
+            return shared.error();
         }
 
         if (!breaker_.allow(now_ms)) {
             return ErrorCode::CIRCUIT_OPEN;
         }
 
+        RpcChannel* channel = shared.value().get();
         // The ids ride on the wire so the backend records the same hop this span
-        // describes. A pooled channel still holds the context of its previous call, so
+        // describes. A shared channel still holds the context of the call before it, so
         // an untraced attempt clears it rather than inheriting someone else's ids.
-        if (RpcChannel* channel = lease->channel(); channel != nullptr) {
-            if (span_id != 0) {
-                channel->set_trace_context(trace_id, span_id);
-            } else {
-                channel->clear_trace_context();
-            }
+        if (span_id != 0) {
+            channel->set_trace_context(trace_id, span_id);
+        } else {
+            channel->clear_trace_context();
         }
 
-        const Expected<Buffer> response = lease->call(service, method, request, timeout_ms);
+        const Expected<Buffer> response = channel->call(service, method, request, timeout_ms);
         if (response) {
             attempt.succeed();
             breaker_.on_success();
@@ -799,7 +802,13 @@ private:
         if (options_.budget != nullptr && !pool->set_budget(options_.budget)) {
             TINYRPC_LOG_WARN("node %s starts without a connection budget", node->name().c_str());
         }
-        pools_.push_back(NodeSlot{node, std::move(pool)});
+        auto shared =
+            std::make_unique<SharedChannelPool>(node->host(), node->port(), options_.pool);
+        if (options_.budget != nullptr && !shared->set_budget(options_.budget)) {
+            TINYRPC_LOG_WARN("node %s shared pool starts without a connection budget",
+                             node->name().c_str());
+        }
+        pools_.push_back(NodeSlot{node, std::move(pool), std::move(shared)});
         return make_ok();
     }
 
@@ -834,7 +843,9 @@ private:
             TINYRPC_LOG_INFO("node %s is draining", node->name().c_str());
             node->mark_draining();
             iterator->pool->begin_drain();
-            draining_.push_back(DrainingPool{node->name(), std::move(iterator->pool)});
+            iterator->shared->begin_drain();
+            draining_.push_back(
+                DrainingPool{node->name(), std::move(iterator->pool), std::move(iterator->shared)});
             // The node object outlives its slot: tables published before this moment still
             // point at it.
             balancer_->retire(node);
@@ -843,8 +854,12 @@ private:
     }
 
     void prune_draining_locked() {
+        const std::uint64_t now = now_millis();
         for (auto iterator = draining_.begin(); iterator != draining_.end();) {
-            if (iterator->pool->live_count() == 0) {
+            // A draining shared pool lends nothing more, so nothing else ticks for it: this is
+            // where the channels whose last call just ended are let go.
+            iterator->shared->sweep(now);
+            if (iterator->pool->live_count() == 0 && iterator->shared->live_count() == 0) {
                 TINYRPC_LOG_INFO("node %s drained, its pool is gone", iterator->name.c_str());
                 iterator = draining_.erase(iterator);
             } else {
@@ -878,13 +893,26 @@ private:
         return nullptr;
     }
 
+    SharedChannelPool* find_shared_pool(const BackendNode* node) const noexcept {
+        const PoolTable* table = table_.load(std::memory_order_acquire);
+        if (table == nullptr) {
+            return nullptr;
+        }
+        for (const PoolSlot& slot : table->slots) {
+            if (slot.node == node) {
+                return slot.shared;
+            }
+        }
+        return nullptr;
+    }
+
     // Rebuilds and publishes the mapping. The caller holds mutex_; superseded
     // tables are kept alive so a reader that loaded one last can finish with it.
     void publish_table_locked() {
         auto table = std::make_unique<PoolTable>();
         table->slots.reserve(pools_.size());
         for (const NodeSlot& slot : pools_) {
-            table->slots.push_back(PoolSlot{slot.node, slot.pool.get()});
+            table->slots.push_back(PoolSlot{slot.node, slot.pool.get(), slot.shared.get()});
         }
         const PoolTable* published = table.get();
         retired_.push_back(std::move(table));
@@ -1086,8 +1114,8 @@ TINYRPC_CORE_INLINE Expected<Buffer> RpcClient::call(std::string_view service,
     return core_->call(service, method, request, timeout_ms, routing_key);
 }
 TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcClient::call_async(
-    std::string_view service, std::string_view method, BufferView request,
-    std::uint32_t timeout_ms, std::string_view routing_key) {
+    std::string_view service, std::string_view method, BufferView request, std::uint32_t timeout_ms,
+    std::string_view routing_key) {
     return core_->call_async(service, method, request, timeout_ms, routing_key);
 }
 TINYRPC_CORE_INLINE void RpcClient::set_trace_pipeline(std::shared_ptr<trace::Sampler> sampler,

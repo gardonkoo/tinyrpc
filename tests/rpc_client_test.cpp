@@ -552,4 +552,31 @@ TEST(RpcClientAsyncTest, RefusesOnTheCallersThreadWhenThereIsNoBackend) {
     EXPECT_EQ(asynchronous.error(), synchronous.error());
 }
 
+// Two unary calls in flight ride one connection: the channel keys answers by request id, so
+// what a per-call lease used to buy was a socket per call. The count is what the issue's
+// acceptance asks for -- concurrency no longer bounded by the connection count.
+TEST_F(RpcClientTest, SharesOneConnectionBetweenConcurrentUnaryCalls) {
+    RpcClient client;
+    ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
+
+    const Buffer first = make_payload("one");
+    const Buffer second = make_payload("two");
+    std::future<Expected<Buffer>> a = client.call_async("Echo", "Echo", first.view());
+    std::future<Expected<Buffer>> b = client.call_async("Echo", "Echo", second.view());
+    EXPECT_EQ(client.live_connection_count(), 1U);
+
+    const Expected<Buffer> ra = a.get();
+    const Expected<Buffer> rb = b.get();
+    ASSERT_TRUE(ra.has_value()) << std::string(tinyrpc::to_string(ra.error()));
+    ASSERT_TRUE(rb.has_value()) << std::string(tinyrpc::to_string(rb.error()));
+    EXPECT_EQ(ra.value().to_string(), "pong:one");
+    EXPECT_EQ(rb.value().to_string(), "pong:two");
+
+    // Both calls were answered on the one connection, and it stays open for the next one.
+    EXPECT_EQ(client.live_connection_count(), 1U);
+    const Expected<Buffer> third = client.call("Echo", "Echo", first.view());
+    ASSERT_TRUE(third.has_value()) << std::string(tinyrpc::to_string(third.error()));
+    EXPECT_EQ(client.live_connection_count(), 1U);
+}
+
 }  // namespace

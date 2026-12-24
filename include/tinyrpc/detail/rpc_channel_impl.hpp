@@ -212,6 +212,13 @@ public:
 
     bool connected() const noexcept { return is_valid_native_socket(connection().fd); }
 
+    // Calls this channel is waiting on. Read by the pool that shares the connection, to
+    // decide between lending this one again and opening another.
+    std::size_t inflight_count() const {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        return pending_.size();
+    }
+
     // Version agreed on the current connection; empty before the first
     // successful negotiation and after close().
     std::optional<std::uint16_t> negotiated_version() const noexcept {
@@ -335,8 +342,8 @@ public:
         const std::shared_ptr<const InterceptorChain> chain = interceptors();
         std::vector<CompletionHook> hooks;
         if (chain != nullptr && !chain->empty()) {
-            const Expected<Buffer> admitted = chain->invoke_deferred(
-                context, []() -> Expected<Buffer> { return Buffer{}; });
+            const Expected<Buffer> admitted =
+                chain->invoke_deferred(context, []() -> Expected<Buffer> { return Buffer{}; });
             hooks = context.take_completion_hooks();
             if (!admitted) {
                 run_completion_hooks(std::move(hooks), admitted);
@@ -365,9 +372,8 @@ public:
         // the call before publishing that slot leaves the hooks with nowhere to run, and a
         // link that took a resource on admission still has to give it back.
         std::vector<CompletionHook> unhooked = hooks;
-        Expected<Submitted> submitted =
-            submit_multiplexed(service, method, request, chain_metadata, deadline,
-                               std::move(hooks));
+        Expected<Submitted> submitted = submit_multiplexed(service, method, request, chain_metadata,
+                                                           deadline, std::move(hooks));
         if (!submitted) {
             run_completion_hooks(std::move(unhooked), Expected<Buffer>(submitted.error()));
             return ready_future(submitted.error());
@@ -382,13 +388,11 @@ public:
         // collects the future, and a channel already reads for every call in flight, so the
         // collector of one answer drives all the others. No pool, no detach, no thread to
         // join -- the same reason the synchronous path has none.
-        return std::async(std::launch::deferred,
-                          [this, request_id, slot, lifetime]() {
-                              Expected<Buffer> outcome =
-                                  await_result(Submitted{request_id, slot});
-                              lifetime->settled.store(true, std::memory_order_release);
-                              return outcome;
-                          });
+        return std::async(std::launch::deferred, [this, request_id, slot, lifetime]() {
+            Expected<Buffer> outcome = await_result(Submitted{request_id, slot});
+            lifetime->settled.store(true, std::memory_order_release);
+            return outcome;
+        });
     }
 
 private:
@@ -509,8 +513,7 @@ private:
     // then waits for its own slot to be filled by whoever is reading. This half only
     // registers and writes; the wait lives in await_result.
     Expected<Submitted> submit_multiplexed(std::string_view service, std::string_view method,
-                                           BufferView request,
-                                           const codec::FrameMetadata& metadata,
+                                           BufferView request, const codec::FrameMetadata& metadata,
                                            Clock::time_point deadline,
                                            std::vector<CompletionHook> hooks = {}) {
         auto slot = std::make_shared<Pending>();
@@ -526,7 +529,7 @@ private:
         std::uint64_t request_id = 0;
         {
             std::lock_guard<std::mutex> send(send_mutex_);
-            if (inflight() >= CLIENT_MAX_INFLIGHT_PER_CONNECTION) {
+            if (inflight_count() >= CLIENT_MAX_INFLIGHT_PER_CONNECTION) {
                 return ErrorCode::RESOURCE_EXHAUSTED;
             }
             request_id = next_request_id_++;
@@ -896,11 +899,6 @@ private:
                              std::string(tinyrpc::to_string(sent.error())).c_str());
             close();
         }
-    }
-
-    std::size_t inflight() {
-        std::lock_guard<std::mutex> lock(pending_mutex_);
-        return pending_.size();
     }
 
     void release(std::uint64_t request_id) noexcept {
@@ -1587,7 +1585,7 @@ private:
     std::mutex send_mutex_;
     // The calls in flight, and the ids that were given up on recently enough that their
     // answer is expected to arrive anyway.
-    std::mutex pending_mutex_;
+    mutable std::mutex pending_mutex_;
     // Bumped whenever the connection makes progress, so a waiter re-checks the read lock
     // instead of sleeping until its deadline with an answer already in the socket.
     std::condition_variable progress_;
@@ -1790,9 +1788,10 @@ TINYRPC_CORE_INLINE Expected<Buffer> RpcChannel::call(std::string_view service,
                                                       std::uint32_t timeout_ms) {
     return core_->call(service, method, request, timeout_ms);
 }
-TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcChannel::call_async(
-    std::string_view service, std::string_view method, BufferView request,
-    std::uint32_t timeout_ms) {
+TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcChannel::call_async(std::string_view service,
+                                                                         std::string_view method,
+                                                                         BufferView request,
+                                                                         std::uint32_t timeout_ms) {
     return core_->call_async(service, method, request, timeout_ms);
 }
 TINYRPC_CORE_INLINE void RpcChannel::set_trace_pipeline(
@@ -1825,6 +1824,9 @@ TINYRPC_CORE_INLINE void RpcChannel::set_tls(tinyrpc::tls::Assembly assembly) {
 }
 TINYRPC_CORE_INLINE bool RpcChannel::connected() const noexcept {
     return core_->connected();
+}
+TINYRPC_CORE_INLINE std::size_t RpcChannel::inflight_count() const noexcept {
+    return core_->inflight_count();
 }
 TINYRPC_CORE_INLINE std::optional<std::uint16_t> RpcChannel::negotiated_version() const noexcept {
     return core_->negotiated_version();
