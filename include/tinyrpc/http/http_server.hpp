@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -24,6 +25,7 @@
 #include "tinyrpc/http/body.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/http_stream.hpp"
+#include "tinyrpc/http/internal/content_coding.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/acceptor.hpp"
 #include "tinyrpc/net/internal/periodic_timer.hpp"
@@ -82,6 +84,24 @@ public:
     // both the transport and the bytes; the server keeps neither.
     using UpgradeHandler = std::function<bool(Upgrade)>;
 
+    // What this listener does with a response whose handler marked it compressible. Empty --
+    // the default -- is identity only: no header is added, no compressor is called, and every
+    // response is byte for byte what the handler wrote, which is what this server did before
+    // the option existed. The same shape the gRPC half already uses, so a deployment that
+    // configures one side configures the other with the same field.
+    struct ContentCoding {
+        // The coding token this endpoint produces, e.g. "gzip". One per server, not a list:
+        // every response it serves is encoded the same way, so a caller's preference order
+        // has exactly one item of this server's to choose from.
+        std::string encoding{};
+        // How to produce it. Injected rather than looked up by name so a header-only user of
+        // this class never reaches the registry's out-of-line factory.
+        std::shared_ptr<const codec::Compressor> compressor{};
+        // Bodies under this many bytes travel plain even when a coding was agreed: the
+        // framing costs more than the run of bytes it would remove.
+        std::size_t min_body_size = HTTP_COMPRESSION_MIN_BODY_SIZE;
+    };
+
     struct Options {
         // Master switch for connection reuse. When false every response carries
         // Connection: close and the socket closes after the response is out.
@@ -117,6 +137,8 @@ public:
         // nobody honours is better refused than half-performed, because the bytes after the
         // head would then be parsed as HTTP by a peer that stopped sending HTTP.
         UpgradeHandler upgrade{};
+        // How this listener encodes a response that opted in. See `ContentCoding`.
+        ContentCoding content_coding{};
     };
 
     using Handler = std::function<HttpResponse(const HttpRequest&)>;
@@ -766,6 +788,12 @@ private:
                 response = server_.reply(codes::INTERNAL_SERVER_ERROR);
             }
             const bool stay_open = keep_alive && !threw;
+            // Before the head is serialized, so `Content-Length` and `Content-Encoding`
+            // describe the same bytes: a coding chosen any later would have to rewrite a head
+            // that is already framed.
+            if (response.compressible) {
+                response = server_.encode_body(std::move(response), request);
+            }
             pending_response_ = true;
             outgoing_ = response.serialize(request.minor_version, stay_open,
                                            request.method != HttpMethod::HEAD);
@@ -1072,6 +1100,94 @@ private:
         // Whether this connection holds an answer counted in the server's in-flight total.
         bool response_counted_ = false;
     };
+
+    // Applies this listener's one content coding to a response whose handler marked it
+    // compressible. Three answers, and only the middle one changes a byte: the response as it
+    // stands (no coding configured, no coding agreed, or bytes not worth the framing), the
+    // encoded body carrying `Content-Encoding` and `Vary`, or a 406 when the caller refused
+    // identity and this endpoint has nothing it can produce.
+    //
+    // A compressor failure is not a fourth answer: the plain body goes out and the failure is
+    // logged, because a response that was ready to send should not become a 500 over an
+    // encoding nobody required.
+    HttpResponse encode_body(HttpResponse response, const HttpRequest& request) const {
+        const std::string& encoding = options_.content_coding.encoding;
+        if (options_.content_coding.compressor == nullptr || encoding.empty() ||
+            !is_http_token(encoding)) {
+            return response;
+        }
+        // A handler that already coded its own bytes, or fixed the length of what it wrote,
+        // owns the framing of its answer. Encoding on top would either name the coding twice
+        // -- a peer reads that as two layers and undoes both -- or leave a length that
+        // describes the bytes before this layer touched them.
+        for (const auto& [name, value] : response.headers) {
+            if (HttpRequest::equals_ignore_case(name, "content-encoding") ||
+                HttpRequest::equals_ignore_case(name, "content-length")) {
+                return response;
+            }
+        }
+        const std::string* accept_header = request.header("accept-encoding");
+        const internal::AcceptEncoding accept = internal::parse_accept_encoding(
+            accept_header == nullptr ? std::string_view{} : std::string_view{*accept_header});
+        const std::vector<std::string_view> supported{encoding};
+        const internal::CodingDecision decision = internal::choose_content_coding(
+            accept, supported, BufferView(std::string_view{response.body}),
+            options_.content_coding.min_body_size);
+
+        if (decision.kind == internal::CodingKind::NOT_ACCEPTABLE) {
+            HttpResponse refusal = reply(codes::NOT_ACCEPTABLE);
+            add_vary(refusal, "Accept-Encoding");
+            return refusal;
+        }
+        if (decision.kind != internal::CodingKind::COMPRESS) {
+            return response;
+        }
+
+        Buffer packed;
+        const Expected<void> encoded = options_.content_coding.compressor->compress(
+            BufferView(std::string_view{response.body}), packed);
+        if (!encoded.has_value()) {
+            TINYRPC_LOG_WARN("http response could not be encoded as %s; sent as identity",
+                             encoding.c_str());
+            return response;
+        }
+        // One copy, forced by the response's own shape: `HttpResponse::body` is a string, so
+        // the compressed bytes move into it once and every later layer -- `serialize`, the
+        // connection's write buffer -- reads them from there without touching them again.
+        response.body.assign(reinterpret_cast<const char*>(packed.data()), packed.size());
+        response.headers.emplace_back("Content-Encoding", encoding);
+        add_vary(response, "Accept-Encoding");
+        return response;
+    }
+
+    // `Vary` has to name every request header the answer depended on, and an answer may
+    // already carry its own list. Appending rather than replacing is what keeps a handler's
+    // `Vary: Origin` intact when this layer adds its own, and what keeps a repeated field name
+    // from turning into a duplicate entry.
+    static void add_vary(HttpResponse& response, std::string_view field) {
+        for (auto& [name, value] : response.headers) {
+            if (!HttpRequest::equals_ignore_case(name, "vary")) {
+                continue;
+            }
+            std::size_t cursor = 0;
+            while (cursor <= value.size()) {
+                const std::size_t comma = value.find(',', cursor);
+                const std::string_view token = trim(std::string_view{value}.substr(
+                    cursor, comma == std::string::npos ? std::string::npos : comma - cursor));
+                if (HttpRequest::equals_ignore_case(token, field)) {
+                    return;
+                }
+                if (comma == std::string::npos) {
+                    break;
+                }
+                cursor = comma + 1;
+            }
+            value.append(", ");
+            value.append(field);
+            return;
+        }
+        response.headers.emplace_back("Vary", std::string{field});
+    }
 
     // A status plus its default text: the reason phrase is what a bare 404 or 405 body says,
     // so a call site names the status once and does not repeat the words.

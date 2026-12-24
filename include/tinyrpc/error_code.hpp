@@ -150,6 +150,11 @@ enum class ErrorCode : std::uint16_t {
     // A redirect pointed at another host:port. This client is bound to one endpoint, so
     // following it would silently change who the request is addressed to.
     HTTP_REDIRECT_CROSS_ORIGIN = 226,
+    // The response body arrived under a coding this client never advertised and has no decoder
+    // for. Distinct from a malformed response: the peer's bytes may be perfectly valid, they
+    // are simply written in a language this endpoint does not speak, and the fix is a decoder
+    // or an advertisement rather than a parser.
+    HTTP_UNSUPPORTED_CONTENT_CODING = 227,
 };
 
 inline std::string_view to_string(ErrorCode code) noexcept {
@@ -294,6 +299,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "HTTP_TOO_MANY_REDIRECTS";
         case ErrorCode::HTTP_REDIRECT_CROSS_ORIGIN:
             return "HTTP_REDIRECT_CROSS_ORIGIN";
+        case ErrorCode::HTTP_UNSUPPORTED_CONTENT_CODING:
+            return "HTTP_UNSUPPORTED_CONTENT_CODING";
         case ErrorCode::HTTP2_MALFORMED_FRAME:
             return "HTTP2_MALFORMED_FRAME";
         case ErrorCode::HTTP2_PROTOCOL_ERROR:

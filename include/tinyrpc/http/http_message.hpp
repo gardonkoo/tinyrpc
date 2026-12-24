@@ -202,6 +202,7 @@ inline constexpr HttpStatus UNAUTHORIZED{401, "Unauthorized"};
 inline constexpr HttpStatus FORBIDDEN{403, "Forbidden"};
 inline constexpr HttpStatus NOT_FOUND{404, "Not Found"};
 inline constexpr HttpStatus METHOD_NOT_ALLOWED{405, "Method Not Allowed"};
+inline constexpr HttpStatus NOT_ACCEPTABLE{406, "Not Acceptable"};
 inline constexpr HttpStatus REQUEST_TIMEOUT{408, "Request Timeout"};
 inline constexpr HttpStatus CONFLICT{409, "Conflict"};
 inline constexpr HttpStatus GONE{410, "Gone"};
@@ -245,6 +246,7 @@ inline constexpr HttpStatus ALL[] = {
     FORBIDDEN,
     NOT_FOUND,
     METHOD_NOT_ALLOWED,
+    NOT_ACCEPTABLE,
     REQUEST_TIMEOUT,
     CONFLICT,
     GONE,
@@ -272,6 +274,12 @@ struct HttpResponse {
     std::string content_type = "text/plain; charset=utf-8";
     std::string body;
     std::vector<std::pair<std::string, std::string>> headers;
+
+    // True when the bytes in `body` may be run through a content coding if the caller asked
+    // for one. Off by default, and deliberately: a handler that already writes packed bytes
+    // -- an archive, an image, a frame off the wire -- is exactly the response a compressor
+    // makes bigger, and it should not have to opt out of something it never wanted.
+    bool compressible = false;
 
     // A 1xx, 204, 205 or 304 answer never carries content, whatever the caller asks for.
     static constexpr bool bodyless(int code) noexcept {

@@ -15,8 +15,10 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "tinyrpc/codec/internal/varint.hpp"
+#include "tinyrpc/compress/registry.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/client.hpp"
@@ -122,7 +124,27 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    Client transport;
+    // This side compresses its request. Compressing is the harder half to get wrong silently --
+    // a framed message whose flag and `grpc-encoding` disagree, or a block another implementation
+    // refuses -- and grpc-go is the decoder that would notice, because it is not ours.
+    tinyrpc::http2::ClientOptions transport_options;
+    transport_options.request_encoding = "gzip";
+    transport_options.request_compressor = tinyrpc::compress::make_compressor("gzip", 1);
+    if (transport_options.request_compressor == nullptr) {
+        std::fprintf(stderr,
+                     "the build has no gzip compressor; the compressed-call check has "
+                     "nothing to send\n");
+        return 1;
+    }
+    // And the reply half. An endpoint told this client accepts gzip is free to answer in it, and
+    // one that does is the only way to see our own decoder read a foreign compressor's bytes. A
+    // client that advertised nothing would have such a reply refused instead, which is why the
+    // advertisement and the decoder come as one entry.
+    auto reply_decoder = tinyrpc::compress::make_compressor("gzip", 1);
+    if (reply_decoder != nullptr) {
+        transport_options.accept_encodings.push_back({"gzip", std::move(reply_decoder)});
+    }
+    Client transport(transport_options);
     const Expected<void> connected = transport.connect(host, static_cast<std::uint16_t>(port));
     if (!connected) {
         const std::string why(tinyrpc::to_string(connected.error()));
@@ -132,10 +154,12 @@ int main(int argc, char** argv) {
     GrpcClient client(transport);
 
     // 1. One unary call, so the request head block, the message framing and the trailers all cross.
+    // The request is gzip-encoded: grpc-go has to decode it before its handler ever sees the
+    // bytes, which is the one thing a test in this tree cannot prove about its own compressor.
     const std::string echo_request = encode_request("hello", 0);
     const auto echoed = client.call("tinyrpc.interop.Interop", "Echo", BufferView(echo_request));
     check(echoed.has_value() && decode_reply_body(echoed.value().message) == "hello",
-          "Echo round trips its bytes through grpc-go");
+          "Echo round trips its bytes through grpc-go with a gzip-encoded request");
 
     // 2. A status that is not OK, mapped to the code this framework acts on while the peer's own
     // status and message survive beside it.
@@ -146,7 +170,8 @@ int main(int argc, char** argv) {
         refused.error().status.has_value() && *refused.error().status == GrpcStatus::NotFound &&
         refused.error().status_message.find("refuses this call") != std::string::npos;
     check(refused_ok, "Fail arrives as NOT_FOUND with the peer's message");
-    if (!refused.has_value()) {
+    if (!refused_ok && !refused.has_value()) {
+        // Only on a failed check: the same line on a passing one reads like the failure it is not.
         std::printf("      log line: %s\n", tinyrpc::rpc::to_string(refused.error()).c_str());
     }
 

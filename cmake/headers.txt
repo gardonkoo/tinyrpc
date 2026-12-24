@@ -110,6 +110,7 @@ internal tinyrpc/compress/internal/lz4_compressor.hpp
 internal tinyrpc/compress/internal/zstd_compressor.hpp
 internal tinyrpc/governance/internal/config_apply.hpp
 internal tinyrpc/http/internal/auth_throttle.hpp
+internal tinyrpc/http/internal/content_coding.hpp
 internal tinyrpc/http/internal/csrf_guard.hpp
 internal tinyrpc/http2/internal/frame.hpp
 internal tinyrpc/http2/internal/grpc_compression.hpp

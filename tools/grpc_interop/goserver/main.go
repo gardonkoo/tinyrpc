@@ -22,6 +22,11 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	// gRPC-Go registers no compressor of its own: a `grpc-encoding: gzip` request is refused with
+	// UNIMPLEMENTED unless something imports the codec, which is a link-time decision and not a
+	// runtime one. The facade leg sends exactly that request, so without this blank import the
+	// endpoint would reject the very call the leg exists to make.
+	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/status"
 )
 
