@@ -24,6 +24,12 @@ namespace tinyrpc {
 //
 // submit() fails fast with RESOURCE_EXHAUSTED when the queue is full instead of
 // blocking IO threads, and stop() drains every accepted task before returning.
+//
+// Admission and shutdown are decided under one lock: a submit() either enqueues
+// its task and counts it before begin_stop() closes the pool, or it sees the
+// closed pool and refuses. There is no window in which a task is counted but no
+// worker will ever look at it, and none in which the count is decremented before
+// it was incremented.
 class ThreadPool {
 public:
     struct Options {
@@ -45,10 +51,16 @@ public:
 
     Expected<void> start() {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (running_.load(std::memory_order_acquire)) {
+        if (accepting_) {
             return make_ok();
         }
-        stopping_ = false;
+        // A stop that is still draining leaves its workers counted in `workers_`. Spawning
+        // now would put two owners on the same counter for the rest of the pool's life, so
+        // the pool refuses instead of guessing which one is right.
+        if (workers_ != 0) {
+            return ErrorCode::THREAD_POOL_NOT_RUNNING;
+        }
+        accepting_ = true;
         running_.store(true, std::memory_order_release);
         for (std::size_t index = 0; index < options_.min_workers; ++index) {
             spawn_locked();
@@ -65,7 +77,6 @@ public:
         }
         std::unique_lock<std::mutex> lock(mutex_);
         idle_cv_.wait(lock, [this] { return workers_ == 0; });
-        stopping_ = false;
         log_stopped();
     }
 
@@ -73,7 +84,7 @@ public:
     // returns true when every worker came back, and false when some are still inside a
     // task after `timeout`. A pool that reports false must not be destroyed -- the threads
     // are detached and still hold `this` -- and it must not be used for new work either,
-    // because `running_` is already false. The caller's remaining option is to keep it
+    // because admission is already closed. The caller's remaining option is to keep it
     // alive, which is what a shutdown does for the pool it could not join.
     [[nodiscard]] bool stop_for(std::chrono::milliseconds timeout) {
         if (!begin_stop()) {
@@ -85,7 +96,6 @@ public:
                              static_cast<long long>(timeout.count()));
             return false;
         }
-        stopping_ = false;
         log_stopped();
         return true;
     }
@@ -98,29 +108,34 @@ public:
         if (!task) {
             return ErrorCode::INVALID_ARGUMENT;
         }
-        if (!running_.load(std::memory_order_acquire)) {
-            return ErrorCode::THREAD_POOL_NOT_RUNNING;
-        }
-
-        if (!queue_.try_push(std::move(task))) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
+        bool rejected = false;
+        std::size_t workers_snapshot = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!accepting_) {
+                return ErrorCode::THREAD_POOL_NOT_RUNNING;
+            }
+            if (!queue_.try_push(std::move(task))) {
+                grow_locked();
+                cv_.notify_one();
+                if (!queue_.try_push(std::move(task))) {  // NOLINT(bugprone-use-after-move)
+                    rejected = true;
+                    workers_snapshot = workers_;
+                }
+            }
+            if (!rejected) {
+                // Counted under the same lock that a worker takes before it pops, so the
+                // decrement can never outrun the increment.
+                pending_.fetch_add(1, std::memory_order_relaxed);
                 grow_locked();
                 cv_.notify_one();
             }
-            if (!queue_.try_push(std::move(task))) {  // NOLINT(bugprone-use-after-move)
-                rejected_.fetch_add(1, std::memory_order_relaxed);
-                TINYRPC_LOG_DEBUG("task rejected: pending=%zu workers=%zu",
-                                  pending_.load(std::memory_order_relaxed), workers_);
-                return ErrorCode::RESOURCE_EXHAUSTED;
-            }
         }
-
-        pending_.fetch_add(1, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            grow_locked();
-            cv_.notify_one();
+        if (rejected) {
+            rejected_.fetch_add(1, std::memory_order_relaxed);
+            TINYRPC_LOG_DEBUG("task rejected: pending=%zu workers=%zu",
+                              pending_.load(std::memory_order_relaxed), workers_snapshot);
+            return ErrorCode::RESOURCE_EXHAUSTED;
         }
         return make_ok();
     }
@@ -145,17 +160,19 @@ public:
     const Options& options() const noexcept { return options_; }
 
 private:
-    // Tells the workers to leave once the queue is empty. Returns false when the pool was
-    // already stopped, which is what makes stop() and stop_for() idempotent pairs.
+    // Closes admission and wakes every worker. Returns false when admission was already
+    // closed, which is what makes stop() and stop_for() idempotent pairs. Admission stays
+    // closed until the next start(): a worker decides to leave on `!accepting_`, so
+    // reopening it at the end of a stop would let a submit that raced the stop be accepted
+    // into a pool that has no worker left to run it.
     bool begin_stop() {
-        if (!running_.exchange(false, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!accepting_) {
             return false;
         }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
-            cv_.notify_all();
-        }
+        accepting_ = false;
+        running_.store(false, std::memory_order_release);
+        cv_.notify_all();
         return true;
     }
 
@@ -192,7 +209,7 @@ private:
     // Grows the pool when the backlog is at least twice the worker count.
     // Must be called with mutex_ held.
     void grow_locked() {
-        if (!running_.load(std::memory_order_acquire) || stopping_) {
+        if (!accepting_) {
             return;
         }
         if (workers_ >= options_.max_workers) {
@@ -212,7 +229,6 @@ private:
             std::function<void()> task;
             if (queue_.try_pop(task)) {
                 pending_.fetch_sub(1, std::memory_order_relaxed);
-                active_.fetch_add(1, std::memory_order_relaxed);
                 lock.unlock();
                 try {
                     task();
@@ -220,18 +236,17 @@ private:
                     failed_.fetch_add(1, std::memory_order_relaxed);
                 }
                 completed_.fetch_add(1, std::memory_order_relaxed);
-                active_.fetch_sub(1, std::memory_order_relaxed);
                 lock.lock();
                 continue;
             }
 
-            if (stopping_ && pending_.load(std::memory_order_relaxed) == 0) {
+            if (!accepting_ && pending_.load(std::memory_order_relaxed) == 0) {
                 break;
             }
 
             const bool woken = cv_.wait_for(
                 lock, std::chrono::milliseconds(options_.idle_timeout_ms),
-                [this] { return stopping_ || pending_.load(std::memory_order_relaxed) != 0; });
+                [this] { return !accepting_ || pending_.load(std::memory_order_relaxed) != 0; });
             if (!woken && workers_ > options_.min_workers &&
                 pending_.load(std::memory_order_relaxed) == 0) {
                 --workers_;
@@ -247,10 +262,9 @@ private:
     Options options_;
     ::tinyrpc::util::internal::MpscQueue<std::function<void()>> queue_;
     std::atomic<bool> running_{false};
-    bool stopping_ = false;    // guarded by mutex_
+    bool accepting_ = false;   // guarded by mutex_
     std::size_t workers_ = 0;  // guarded by mutex_
     std::atomic<std::size_t> pending_{0};
-    std::atomic<std::size_t> active_{0};
     std::atomic<std::uint64_t> completed_{0};
     std::atomic<std::uint64_t> rejected_{0};
     std::atomic<std::uint64_t> failed_{0};

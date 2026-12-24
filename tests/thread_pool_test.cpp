@@ -105,13 +105,21 @@ TEST(ThreadPoolTest, RejectsWhenQueueIsFull) {
     ThreadPool pool({1, 1, 64, 1000});
     ASSERT_TRUE(pool.start().has_value());
 
+    std::atomic<bool> parked{false};
     std::atomic<bool> release{false};
-    ASSERT_TRUE(pool.submit([&release] {
+    ASSERT_TRUE(pool.submit([&parked, &release] {
+                        parked.store(true, std::memory_order_release);
                         while (!release.load(std::memory_order_acquire)) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         }
                     })
                     .has_value());
+    // The assertions below compare the count a refusal leaves behind with the one it found,
+    // which only holds while nobody drains the queue. The sole worker must therefore be
+    // observed inside the parked task before the fill starts; otherwise it takes the parked
+    // task out of the queue in the middle of the loop and legitimately lowers the count.
+    ASSERT_TRUE(wait_until([&parked] { return parked.load(std::memory_order_acquire); },
+                           std::chrono::seconds(5)));
 
     std::size_t accepted = 0;
     std::size_t rejected = 0;
@@ -250,6 +258,98 @@ TEST(ThreadPoolTest, StopForJoinsAnIdlePool) {
     EXPECT_TRUE(pool.stop_for(std::chrono::milliseconds(500)));
     EXPECT_EQ(pool.worker_count(), 0U);
     EXPECT_TRUE(pool.stop_for(std::chrono::milliseconds(500)));
+}
+
+// The gate closes when the stop begins, not when it ends: a stop that has not collected its
+// workers yet must already refuse new work, or a submit could slip in behind the drain and
+// sit in a queue no worker will ever visit again.
+TEST(ThreadPoolTest, StopClosesAdmissionBeforeItDrains) {
+    ThreadPool pool({1, 1, 8, 50});
+    ASSERT_TRUE(pool.start().has_value());
+
+    std::atomic<bool> parked{false};
+    std::atomic<bool> release{false};
+    ASSERT_TRUE(pool.submit([&parked, &release] {
+                        parked.store(true, std::memory_order_release);
+                        while (!release.load(std::memory_order_acquire)) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                    })
+                    .has_value());
+    ASSERT_TRUE(wait_until([&parked] { return parked.load(std::memory_order_acquire); },
+                           std::chrono::seconds(5)));
+
+    std::thread stopper([&pool] { pool.stop(); });
+    ASSERT_TRUE(wait_until([&pool] { return !pool.running(); }, std::chrono::seconds(5)));
+
+    const auto during_stop = pool.submit([] {});
+    ASSERT_FALSE(during_stop.has_value());
+    EXPECT_EQ(during_stop.error(), ErrorCode::THREAD_POOL_NOT_RUNNING);
+    // A start() that arrives mid-drain must not inherit the workers the drain is still
+    // collecting, so it refuses instead of spawning alongside them.
+    const auto restarted = pool.start();
+    ASSERT_FALSE(restarted.has_value());
+    EXPECT_EQ(restarted.error(), ErrorCode::THREAD_POOL_NOT_RUNNING);
+
+    release.store(true, std::memory_order_release);
+    stopper.join();
+    EXPECT_EQ(pool.worker_count(), 0U);
+}
+
+// Every task admitted before the gate closed runs; nothing is counted that no worker will
+// pop, and the pending count never wraps. Both halves used to be possible: admission was
+// decided on a flag read outside the lock, and the count was incremented after the push.
+TEST(ThreadPoolTest, AStopRaceLosesNoTaskAndNeverWrapsThePendingCount) {
+    ThreadPool pool({2, 8, 4096, 50});
+    ASSERT_TRUE(pool.start().has_value());
+
+    std::atomic<bool> watching{true};
+    std::atomic<bool> wrapped{false};
+    std::thread watcher([&pool, &watching, &wrapped] {
+        while (watching.load(std::memory_order_acquire)) {
+            if (pool.pending_count() > (std::size_t{1} << 40)) {
+                wrapped.store(true, std::memory_order_release);
+            }
+            std::this_thread::yield();
+        }
+    });
+
+    static constexpr int SUBMITTER_COUNT = 4;
+    static constexpr int TASKS_PER_SUBMITTER = 2000;
+    std::atomic<std::size_t> accepted{0};
+    std::atomic<std::size_t> refused{0};
+    std::vector<std::thread> submitters;
+    submitters.reserve(SUBMITTER_COUNT);
+    for (int worker = 0; worker < SUBMITTER_COUNT; ++worker) {
+        submitters.emplace_back([&pool, &accepted, &refused] {
+            for (int index = 0; index < TASKS_PER_SUBMITTER; ++index) {
+                const auto result = pool.submit([] {});
+                if (result.has_value()) {
+                    accepted.fetch_add(1, std::memory_order_relaxed);
+                } else if (result.error() == ErrorCode::THREAD_POOL_NOT_RUNNING ||
+                           result.error() == ErrorCode::RESOURCE_EXHAUSTED) {
+                    refused.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    pool.stop();
+    for (std::thread& submitter : submitters) {
+        submitter.join();
+    }
+    watching.store(false, std::memory_order_release);
+    watcher.join();
+
+    EXPECT_FALSE(wrapped.load(std::memory_order_acquire));
+    EXPECT_EQ(pool.pending_count(), 0U);
+    // Everything the pool said yes to was run before stop() returned, and every submission
+    // got a verdict.
+    EXPECT_EQ(pool.completed_count(), accepted.load(std::memory_order_relaxed));
+    EXPECT_EQ(accepted.load(std::memory_order_relaxed) +
+                  refused.load(std::memory_order_relaxed),
+              static_cast<std::size_t>(SUBMITTER_COUNT) * TASKS_PER_SUBMITTER);
 }
 
 }  // namespace
