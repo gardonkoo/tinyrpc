@@ -283,8 +283,10 @@ against it, because a build inside the tree proves nothing about what leaves it:
 `scripts/check_package.sh` (compiled-core and header-only installs),
 `scripts/check_components.sh <build-dir>` (installed components, consumed by another
 project), `scripts/check_system_deps.sh` (the packager shape),
-`scripts/check_conan.sh` (all eight Conan combinations) and
-`scripts/check_vcpkg.sh <vcpkg-root>` (the overlay port's default and eight combinations).
+`scripts/check_conan.sh` (all eight Conan combinations, or one by `--index 0..7`) and
+`scripts/check_vcpkg.sh <vcpkg-root>` (the overlay port's default features and eight
+combinations, or one by `--index 0..7`). CI runs each chain once, at the fully enabled
+combination, and probes the rest only when a manual dispatch asks for all of them.
 
 ## Third-party dependencies
 
