@@ -695,6 +695,17 @@ numbers themselves are written down once, in
   decision instead of in whatever environment the launcher happened to set.
 
 ### Changed
+- Packaging proves the fully enabled feature combination instead of all eight (#183). Each of the
+  four chains -- Conan and vcpkg, on Linux and on Windows -- had an eight-entry matrix, so one
+  library was built thirty-two times per packaging run, twice over: `TINYRPC_DEPS_USE_SYSTEM`
+  defaults to `OFF` in the recipe, so every Conan leg rebuilt OpenSSL, mbedTLS, zlib and zstd
+  through `ExternalProject`, and every vcpkg leg installed its dependencies into a per-combination
+  `installed_root`. Seven of the eight combinations are strict subsets of
+  `header-only=False/compression=True/tls=True`, so a pull request, `main` and the nightly now
+  prove that one; the remaining seven are still provable, by a `workflow_dispatch` run with
+  `packaging_combinations: all`, which fans them out over eight parallel jobs rather than
+  thirty-two serial ones. Both scripts take `--index 0..7`, so the workflow names a position in
+  one sequence instead of repeating the flag triple it means.
 - An HTTP/2 endpoint refuses a transport whose ALPN it did not agree with, including the empty
   negotiation a TLS peer produces when it offers no protocol this endpoint speaks (#119). The
   verdict used to exist only on `Http2Server::adopt`, so a transport that arrived through the

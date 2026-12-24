@@ -19,6 +19,10 @@ on:
         description: TLS or compression paths changed
         required: true
         type: boolean
+      combinations:
+        description: one (the fully enabled combination) or all (every header-only/compression/tls combination)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -38,23 +42,25 @@ jobs:
       - name: Install and consume the package
         run: bash scripts/check_package.sh
 
+  # One job per chain, and one combination unless someone asks for all of them. Seven of the
+  # eight combinations are strict subsets of the fully enabled one: proving them on every
+  # change bought thirty-two full builds of the same library. What the subsets do check --
+  # that a package with a feature off really carries none of its archives -- is a release
+  # question, answered by dispatching the CI workflow with `packaging_combinations: all`,
+  # which fans the eight out over parallel jobs again.
   conan:
-    name: conan (${{ matrix.header-only }}, ${{ matrix.compression }}, ${{ matrix.tls }})
+    name: conan (${{ matrix.combination }})
     if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { header-only: "False", compression: "False", tls: "False" }
-          - { header-only: "False", compression: "False", tls: "True" }
-          - { header-only: "False", compression: "True", tls: "False" }
-          - { header-only: "False", compression: "True", tls: "True" }
-          - { header-only: "True", compression: "False", tls: "False" }
-          - { header-only: "True", compression: "False", tls: "True" }
-          - { header-only: "True", compression: "True", tls: "False" }
-          - { header-only: "True", compression: "True", tls: "True" }
+        # Index 7 is the fully enabled combination, so the representative path is one entry
+        # of the same list rather than a second copy of the flags here. "all" is a manual
+        # dispatch: eight parallel jobs, because eight serial combinations cannot fit in the
+        # 360-minute job ceiling on Windows.
+        combination: ${{ inputs.combinations == 'all' && fromJSON('["0","1","2","3","4","5","6","7"]') || fromJSON('["7"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
@@ -68,29 +74,17 @@ jobs:
           "$RUNNER_TEMP/conan/bin/pip" install --quiet "conan>=2.4,<3"
           "$RUNNER_TEMP/conan/bin/conan" --version
       - name: Create the package and consume it
-        run: |
-          bash scripts/check_conan.sh "$RUNNER_TEMP/conan/bin/conan" \
-            --header-only "${{ matrix.header-only }}" \
-            --compression "${{ matrix.compression }}" \
-            --tls "${{ matrix.tls }}"
+        run: bash scripts/check_conan.sh "$RUNNER_TEMP/conan/bin/conan" --index "${{ matrix.combination }}"
 
   conan-windows:
-    name: windows conan (${{ matrix.header-only }}, ${{ matrix.compression }}, ${{ matrix.tls }})
+    name: windows conan (${{ matrix.combination }})
     if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
     runs-on: windows-2022
     timeout-minutes: 70
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { header-only: "False", compression: "False", tls: "False" }
-          - { header-only: "False", compression: "False", tls: "True" }
-          - { header-only: "False", compression: "True", tls: "False" }
-          - { header-only: "False", compression: "True", tls: "True" }
-          - { header-only: "True", compression: "False", tls: "False" }
-          - { header-only: "True", compression: "False", tls: "True" }
-          - { header-only: "True", compression: "True", tls: "False" }
-          - { header-only: "True", compression: "True", tls: "True" }
+        combination: ${{ inputs.combinations == 'all' && fromJSON('["0","1","2","3","4","5","6","7"]') || fromJSON('["7"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check Perl for building OpenSSL
@@ -108,28 +102,19 @@ jobs:
         shell: bash
         run: |
           temp_dir="$(cygpath -u "$RUNNER_TEMP")"
-          bash scripts/check_conan.sh "${temp_dir}/conan/Scripts/conan.exe" \
-            --header-only "${{ matrix.header-only }}" \
-            --compression "${{ matrix.compression }}" \
-            --tls "${{ matrix.tls }}"
+          bash scripts/check_conan.sh "${temp_dir}/conan/Scripts/conan.exe" --index "${{ matrix.combination }}"
 
   vcpkg:
-    name: vcpkg (${{ matrix.name }})
+    name: vcpkg (${{ matrix.combination }})
     if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: default, kind: default, header-only: "False", compression: "True", tls: "True" }
-          - { name: "False/False/False", kind: explicit, header-only: "False", compression: "False", tls: "False" }
-          - { name: "False/False/True", kind: explicit, header-only: "False", compression: "False", tls: "True" }
-          - { name: "False/True/False", kind: explicit, header-only: "False", compression: "True", tls: "False" }
-          - { name: "True/False/False", kind: explicit, header-only: "True", compression: "False", tls: "False" }
-          - { name: "True/False/True", kind: explicit, header-only: "True", compression: "False", tls: "True" }
-          - { name: "True/True/False", kind: explicit, header-only: "True", compression: "True", tls: "False" }
-          - { name: "True/True/True", kind: explicit, header-only: "True", compression: "True", tls: "True" }
+        # "default" is the fully enabled combination reached the way a consumer reaches it;
+        # 0..7 are the explicit ones, and index 7 repeats the same features on purpose.
+        combination: ${{ inputs.combinations == 'all' && fromJSON('["default","0","1","2","3","4","5","6","7"]') || fromJSON('["default"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
@@ -146,17 +131,14 @@ jobs:
           "$RUNNER_TEMP/vcpkg/vcpkg" version
       - name: Create the package and consume it
         run: |
-          if [ "${{ matrix.kind }}" = "default" ]; then
+          if [ "${{ matrix.combination }}" = "default" ]; then
             bash scripts/check_vcpkg.sh "$RUNNER_TEMP/vcpkg" --default-features
           else
-            bash scripts/check_vcpkg.sh "$RUNNER_TEMP/vcpkg" \
-              --header-only "${{ matrix.header-only }}" \
-              --compression "${{ matrix.compression }}" \
-              --tls "${{ matrix.tls }}"
+            bash scripts/check_vcpkg.sh "$RUNNER_TEMP/vcpkg" --index "${{ matrix.combination }}"
           fi
 
   vcpkg-windows:
-    name: windows vcpkg (${{ matrix.name }})
+    name: windows vcpkg (${{ matrix.combination }})
     if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
     runs-on: windows-2022
     timeout-minutes: 90
@@ -165,15 +147,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: default, kind: default, header-only: "False", compression: "True", tls: "True" }
-          - { name: "False/False/False", kind: explicit, header-only: "False", compression: "False", tls: "False" }
-          - { name: "False/False/True", kind: explicit, header-only: "False", compression: "False", tls: "True" }
-          - { name: "False/True/False", kind: explicit, header-only: "False", compression: "True", tls: "False" }
-          - { name: "True/False/False", kind: explicit, header-only: "True", compression: "False", tls: "False" }
-          - { name: "True/False/True", kind: explicit, header-only: "True", compression: "False", tls: "True" }
-          - { name: "True/True/False", kind: explicit, header-only: "True", compression: "True", tls: "False" }
-          - { name: "True/True/True", kind: explicit, header-only: "True", compression: "True", tls: "True" }
+        combination: ${{ inputs.combinations == 'all' && fromJSON('["default","0","1","2","3","4","5","6","7"]') || fromJSON('["default"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install vcpkg
@@ -191,13 +165,10 @@ jobs:
         run: |
           temp_dir="$(cygpath -u "$RUNNER_TEMP")"
           vcpkg_root="${temp_dir}/vcpkg"
-          if [ "${{ matrix.kind }}" = "default" ]; then
+          if [ "${{ matrix.combination }}" = "default" ]; then
             bash scripts/check_vcpkg.sh "${vcpkg_root}" --default-features
           else
-            bash scripts/check_vcpkg.sh "${vcpkg_root}" \
-              --header-only "${{ matrix.header-only }}" \
-              --compression "${{ matrix.compression }}" \
-              --tls "${{ matrix.tls }}"
+            bash scripts/check_vcpkg.sh "${vcpkg_root}" --index "${{ matrix.combination }}"
           fi
 
   packaging-system:

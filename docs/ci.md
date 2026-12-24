@@ -9,8 +9,8 @@ called workflows stay visible for diagnosis.
 
 | Tier | Trigger | What runs |
 | --- | --- | --- |
-| `pr` | Pull request without `ci:full` | Representative coverage: gcc/clang release and sanitizer legs on x86-64, macOS, FreeBSD, Solaris, one Windows MSVC leg, one Cygwin poll leg, formatting, standalone headers, IWYU over the reached translation units, clang-tidy shards, installed-package smoke, a 30-second fuzz smoke, and packaging/TLS jobs when the changed paths ask for them |
-| `full` | Push to `main`, nightly schedule (`43 1 * * *`), `workflow_dispatch`, `ci:full` label, or any CI/build-system change | All 6 Linux test combinations, MinGW, Cygwin poll + IOCP, distro containers, coverage, all fuzz targets on both compilers, fault injection, Conan, vcpkg, system-deps packaging, both TLS backends, benchmark gate and the 10-minute soak |
+| `pr` | Pull request without `ci:full` | Representative coverage: gcc/clang release and sanitizer legs on x86-64, macOS, FreeBSD, Solaris, one Windows MSVC leg, one Cygwin poll leg, formatting, standalone headers, IWYU over the reached translation units, clang-tidy shards, installed-package smoke, a 30-second fuzz smoke, and packaging/TLS jobs at the fully enabled combination when the changed paths ask for them |
+| `full` | Push to `main`, nightly schedule (`43 1 * * *`), `workflow_dispatch`, `ci:full` label, or any CI/build-system change | All 6 Linux test combinations, MinGW, Cygwin poll + IOCP, distro containers, coverage, all fuzz targets on both compilers, fault injection, Conan, vcpkg and system-deps packaging at the fully enabled combination, both TLS backends, benchmark gate and the 10-minute soak |
 
 The Linux matrix is x86-64 only. The arm64 legs ran on `ubuntu-24.04-arm` and were the
 slowest and least reliable entries, while nothing in the tree is architecture specific:
@@ -29,6 +29,16 @@ The classifier is `scripts/ci_classify.py`, called from the `changes` job. It em
 `windows`. Packaging recipes, system dependency checks and TLS/compression jobs run on
 a normal pull request only when those path flags are set; a full-tier run includes
 them unconditionally. CI and build-system changes force the full tier.
+
+Packaging proves one combination everywhere except when a manual dispatch asks for the rest.
+Each chain — Conan and vcpkg, on Linux and on Windows — is a single job, and that job builds
+the fully enabled combination (`header-only=False`, `compression=True`, `tls=True`) on a pull
+request, on `main` and on the nightly schedule. A `workflow_dispatch` run with
+`packaging_combinations: all` proves all eight instead, as eight parallel jobs, because eight
+serial combinations cannot fit in the 360-minute job ceiling on Windows. Seven of the eight are
+strict subsets of the fully enabled one, so proving them per change bought nothing but
+thirty-two full builds of the same library; what the subsets actually check — that a package
+with a feature off carries none of its archives — is a release question.
 
 ## Workflows
 
@@ -54,7 +64,8 @@ them unconditionally. CI and build-system changes force the full tier.
   headers, IWYU, clang-tidy, coverage (full tier), fuzz smoke/full, focused fault-injection
   cases.
 - `.github/workflows/ci-packaging.yml` — installed package, Conan, vcpkg, system
-  dependencies and both TLS backends.
+  dependencies and both TLS backends. Conan and vcpkg are one job per platform at the
+  fully enabled combination; the other seven run only when a manual dispatch asks for all.
 - `.github/workflows/benchmark.yml` and `.github/workflows/soak.yml` — reusable
   full-tier gates, also dispatchable manually.
 

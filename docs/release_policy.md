@@ -163,8 +163,9 @@ release they are using.
   `conanfile.py` and `scripts/check_packaging_metadata.sh`. All ten platforms — Linux,
   Darwin, FreeBSD, NetBSD, OpenBSD, DragonFly, SunOS, AIX, Windows and CYGWIN — declare
   `core=true`, `compression=true` and `tls=true`. Conan's `validate()` maps `Macos` to
-  `Darwin` and `Cygwin` to `CYGWIN` and supports every resulting combination, including
-  all eight feature combinations on Linux and Windows in CI.
+  `Darwin` and `Cygwin` to `CYGWIN` and supports every resulting combination, all eight of
+  which are buildable on Linux and Windows; CI proves the fully enabled one per change and
+  walks the other seven only when a manual dispatch asks for them.
 
 [vcpkg/](../vcpkg/README.md) carries an overlay port with `header-only`, `compression` and
 `tls` features (all eight combinations), built against vcpkg's own
@@ -178,8 +179,9 @@ call installs `LICENSE` and `THIRD_PARTY_NOTICES.md` together as
 `share/doc/tinyrpc/`. It is an overlay rather than a registry entry because a registry
 portfile pins a release archive and its SHA512, and there is no tag to pin yet.
 
-`scripts/check_conan.sh` is what keeps this honest: for every
-`header-only/compression/tls` combination it creates the package, resolves it from a
+`scripts/check_conan.sh` is what keeps this honest: for whichever
+`header-only/compression/tls` combinations it is asked for -- all eight with no argument,
+one by `--index 0..7`, or an explicit triple -- it creates the package, resolves it from a
 generated `conanfile.txt`, builds a consumer against `find_package(tinyrpc 0.9 CONFIG)`,
 runs it, checks the installed layout (no `libtinyrpc.a` for header-only, no archives for a
 core-only package), and consumes a copied package from a relocated path.
@@ -188,8 +190,9 @@ shapes, the umbrella-only consumer, prefix relocation and the CPack archive;
 `scripts/check_components.sh` and `scripts/check_system_deps.sh` cover the two optional
 `cmake --install` shapes, while `scripts/check_vcpkg.sh` installs the overlay port across
 the default features and all eight combinations and builds the same separate component
-consumer against vcpkg's packages after moving the installed tree. CI runs the full
-combination matrix on Linux and Windows and the relevant shapes on other tiers.
+consumer against vcpkg's packages after moving the installed tree. CI runs the fully enabled
+combination on Linux and Windows on every packaging run and walks the other seven only when a
+manual dispatch asks for all of them, while the relevant shapes cover the other tiers.
 
 **Not published.** The recipe lives in this repository; there is no Conan Center entry
 and no private remote. Consumers therefore `conan create` against the tag themselves, or

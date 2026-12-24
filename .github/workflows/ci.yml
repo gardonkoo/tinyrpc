@@ -23,6 +23,12 @@ on:
   schedule:
     - cron: '43 1 * * *'
   workflow_dispatch:
+    inputs:
+      packaging_combinations:
+        description: Packaging feature combinations to prove
+        type: choice
+        options: [one, all]
+        default: one
 
 permissions:
   contents: read
@@ -143,6 +149,10 @@ jobs:
       code: ${{ needs.changes.outputs.code == 'true' }}
       packaging: ${{ needs.changes.outputs.packaging == 'true' }}
       tls_compress: ${{ needs.changes.outputs.tls_compress == 'true' }}
+      # Every feature combination is a release question: seven of the eight are strict
+      # subsets of the fully enabled one, and proving them per change cost thirty-two full
+      # builds of one library. Only a manual dispatch that asks for them walks all eight.
+      combinations: ${{ inputs.packaging_combinations || 'one' }}
 
   benchmark:
     needs: [changes]
