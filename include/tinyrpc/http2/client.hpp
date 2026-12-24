@@ -298,10 +298,17 @@ public:
         // Compressed before it is framed, so the five byte prefix carries the flag the peer reads
         // before it decides how to decode. A payload the compressor refuses is a local failure and
         // never reaches the wire.
+        //
+        // An empty message is sent as it is, not compressed: gRPC allows a request whose message is
+        // zero bytes, every compressor in this tree refuses an empty input, and a block carrying
+        // nothing but the coding's own header can only grow it. The prefix flag, not the header,
+        // is what a peer reads per message, so an uncompressed empty message under a
+        // `grpc-encoding` this client did advertise is exactly the case that flag exists for.
         Buffer squeezed;
         BufferView payload = message;
         bool compressed = false;
-        if (options_.request_compressor != nullptr && !options_.request_encoding.empty()) {
+        if (options_.request_compressor != nullptr && !options_.request_encoding.empty() &&
+            !message.empty()) {
             const Expected<void> squeezed_ok =
                 options_.request_compressor->compress(message, squeezed);
             if (!squeezed_ok) {

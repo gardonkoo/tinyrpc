@@ -900,6 +900,12 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- A request whose message is empty is sent uncompressed (#174). `http2::Client` compressed
+  whatever it was handed once `request_compressor` was set, and every compressor in this tree
+  refuses an empty input, so a call whose message was zero bytes failed on the caller's side
+  before a byte reached the wire -- which is what the grpc-go leg of the interop harness caught,
+  since gRPC's own empty request is legal. The prefix flag, not the `grpc-encoding` header, is
+  what a peer reads per message, so an empty message now travels as it is.
 - A transport that moved no bytes now says why in its own words (#149). `Transport` gained
   `last_status()` (an `IoStatus`, or nothing when the socket's error code is the only source
   of truth) and `TlsTransport` fills it for every read, write and scatter write, so a

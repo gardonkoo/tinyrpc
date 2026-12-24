@@ -685,4 +685,28 @@ TEST(Http2ClientCompressionTest, ReadsAReplyItAdvertised) {
     server.stop();
 }
 
+// The request side, with nothing to compress: gRPC allows a request whose message is zero bytes,
+// every compressor here refuses an empty input, and a client that compressed anyway would fail the
+// call before a byte reached the wire. grpc-go's own empty request is what caught it -- the facade
+// leg sends one -- so the rule is spelled out here as a case of its own rather than left to an
+// interop run to notice.
+TEST_F(ClientTest, SendsAnEmptyMessageWithoutCompressingIt) {
+    ClientOptions options;
+    options.request_encoding = "gzip";
+    options.request_compressor = tinyrpc::compress::make_compressor("gzip", 1);
+    if (options.request_compressor == nullptr) {
+        GTEST_SKIP() << "this build carries no gzip compressor";
+        return;
+    }
+    Client client(options);
+    const Expected<void> connected = client.connect("127.0.0.1", port());
+    ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
+
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view{}));
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(result.value().status, GrpcStatus::Ok);
+    EXPECT_EQ(result.value().message, "echo:");
+    EXPECT_EQ(server_->request_count(), 1U);
+}
+
 }  // namespace

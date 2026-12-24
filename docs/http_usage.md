@@ -929,7 +929,10 @@ one of those entries: the flag in the five byte prefix is not on its own an invi
 a name this client never advertised fails the call with `GRPC_INVALID_MESSAGE` rather than
 handing the caller a block it did not agree to. `ClientOptions::request_compressor` and
 `request_encoding` are what compress the request; they are injected rather than looked up
-in the registry, so the header stays usable in a build that carries no compressor.
+in the registry, so the header stays usable in a build that carries no compressor. A message
+of zero bytes is the one thing left uncompressed: every compressor here refuses an empty
+input, a block carrying nothing but the coding's own header would only grow it, and the flag
+in the prefix -- not the header -- is what a peer reads per message.
 
 ### A gRPC client facade
 
