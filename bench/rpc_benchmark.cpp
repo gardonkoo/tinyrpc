@@ -29,6 +29,8 @@
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
+#include "allocation_counter.hpp"
+
 namespace {
 
 using tinyrpc::Buffer;
@@ -87,6 +89,21 @@ public:
         if (!registered.has_value()) {
             return;
         }
+        // The same echo written into the caller's buffer, so the two shapes can be measured
+        // against each other without the transport in between.
+        const auto registered_in_place = server_->register_in_place_service(
+            "EchoInPlace",
+            [](std::string_view method, tinyrpc::BufferView request,
+               Buffer& out) -> Expected<void> {
+                if (method != "Echo") {
+                    return ErrorCode::METHOD_NOT_FOUND;
+                }
+                out.append(request);
+                return Expected<void>{};
+            });
+        if (!registered_in_place.has_value()) {
+            return;
+        }
         if (!server_->start("127.0.0.1", 0).has_value()) {
             return;
         }
@@ -116,6 +133,16 @@ public:
     bool started() const noexcept { return started_; }
 
     std::uint16_t port() const noexcept { return server_->port(); }
+
+    // The server side of one reply, without a peer in between.
+    Expected<Buffer> call(tinyrpc::BufferView request) {
+        return server_->invoke_unary("Echo", "Echo", request);
+    }
+
+    // The same call, answering into a buffer the caller keeps across calls.
+    Expected<void> call_into(tinyrpc::BufferView request, Buffer& out) {
+        return server_->invoke_unary_into("EchoInPlace", "Echo", request, out);
+    }
 
 private:
     std::unique_ptr<DefaultReactor> reactor_;
@@ -205,6 +232,105 @@ BENCHMARK(bm_unary_echo)
     ->Arg(524288)
     ->Arg(1048576)
     ->ArgName("payload_bytes");
+
+// What the server side of one reply cost, counted at the allocator rather than read off the
+// code. The transport is out of the picture on purpose: a channel has to decode a reply into
+// storage of its own, and counting that would describe the channel instead of the reply path.
+// The call measured is the one a gateway makes when it fans a call out -- one registered
+// service, one handler, one reply.
+void report_reply_allocations(benchmark::State& state, std::size_t payload_size,
+                              std::size_t allocated, std::size_t replies) {
+    state.SetLabel(std::to_string(payload_size) + "B payload, server side");
+    state.SetBytesProcessed(static_cast<std::int64_t>(replies) *
+                            static_cast<std::int64_t>(payload_size) * 2);
+    state.counters["payload_bytes"] = static_cast<double>(payload_size);
+    // The number the case is about. Counted as a total and divided here rather than per
+    // iteration, so the division cannot drift from what the loop actually did.
+    state.counters["allocs_per_reply"] =
+        replies == 0 ? 0.0 : static_cast<double>(allocated) / static_cast<double>(replies);
+}
+
+// The reply is returned by value: every call allocates a buffer to return it in.
+void bm_local_echo_allocations_by_value(benchmark::State& state) {
+    EchoServer& server = echo_server();
+    if (!server.started()) {
+        state.SkipWithError("failed to start the loopback rpc server");
+        return;
+    }
+    const std::size_t payload_size = static_cast<std::size_t>(state.range(0));
+    const Buffer payload = make_payload(payload_size);
+    {
+        const auto warmup = server.call(payload.view());
+        if (!warmup.has_value()) {
+            state.SkipWithError("warmup call failed");
+            return;
+        }
+    }
+
+    std::size_t allocated = 0;
+    std::size_t replies = 0;
+    for (auto _ : state) {
+        const std::size_t before = bench_count::allocations();
+        const auto reply = server.call(payload.view());
+        const std::size_t after = bench_count::allocations();
+        if (!reply.has_value()) {
+            state.SkipWithError("echo call failed");
+            break;
+        }
+        allocated += after - before;
+        ++replies;
+        benchmark::DoNotOptimize(reply.value().data());
+    }
+    report_reply_allocations(state, payload_size, allocated, replies);
+}
+
+// The sizes stop at 256 bytes on purpose. By 4 KiB both shapes are one memory copy of the reply
+// and little else, and how fast a host copies is not a property of the reply path: the same case
+// read 195 ns here and 1.5 us on the CI runner, which rounded both shapes onto the same number
+// and made the pair look like a 7x and 11x regression against an anchor built from compute-bound
+// cases. The counter above is what these cases are about, and it is exact at every size.
+BENCHMARK(bm_local_echo_allocations_by_value)->Arg(16)->Arg(64)->Arg(256)->ArgName("payload_bytes");
+
+// The reply is written into a buffer the caller keeps, so a steady stream of replies allocates
+// nothing after the first one grew the buffer to size.
+void bm_local_echo_allocations_in_place(benchmark::State& state) {
+    EchoServer& server = echo_server();
+    if (!server.started()) {
+        state.SkipWithError("failed to start the loopback rpc server");
+        return;
+    }
+    const std::size_t payload_size = static_cast<std::size_t>(state.range(0));
+    const Buffer payload = make_payload(payload_size);
+    Buffer out;
+    {
+        // The first call is what gives the buffer its capacity; measuring it would report the
+        // growth of the buffer instead of the cost of a reply.
+        const auto warmup = server.call_into(payload.view(), out);
+        if (!warmup.has_value()) {
+            state.SkipWithError("warmup call failed");
+            return;
+        }
+    }
+
+    std::size_t allocated = 0;
+    std::size_t replies = 0;
+    for (auto _ : state) {
+        const std::size_t before = bench_count::allocations();
+        const auto served = server.call_into(payload.view(), out);
+        const std::size_t after = bench_count::allocations();
+        if (!served.has_value()) {
+            state.SkipWithError("in-place echo call failed");
+            break;
+        }
+        allocated += after - before;
+        ++replies;
+        benchmark::DoNotOptimize(out.data());
+    }
+    report_reply_allocations(state, payload_size, allocated, replies);
+}
+
+// Same sizes as the by-value case above, for the same reason.
+BENCHMARK(bm_local_echo_allocations_in_place)->Arg(16)->Arg(64)->Arg(256)->ArgName("payload_bytes");
 
 // Same call through a pooled channel: exercises the lease acquire / release
 // path and shows the overhead the pool adds on top of a raw channel.

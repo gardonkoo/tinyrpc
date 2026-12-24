@@ -13,6 +13,54 @@
       "ratio": 0.9748375038172638,
       "real_time_ns": 40.90244779961922
     },
+    "bm_local_echo_allocations_by_value/payload_bytes:16": {
+      "allocs_per_reply": 2.0,
+      "bytes_per_second": 329891574.73458076,
+      "cpu_time_ns": 97.00156794166715,
+      "payload_bytes": 16.0,
+      "ratio": 2.6278620620637976,
+      "real_time_ns": 97.003153869385
+    },
+    "bm_local_echo_allocations_by_value/payload_bytes:256": {
+      "allocs_per_reply": 2.0,
+      "bytes_per_second": 4679614192.867155,
+      "cpu_time_ns": 109.41072894009291,
+      "payload_bytes": 256.0,
+      "ratio": 2.964037694084662,
+      "real_time_ns": 109.44096095162733
+    },
+    "bm_local_echo_allocations_by_value/payload_bytes:64": {
+      "allocs_per_reply": 2.0,
+      "bytes_per_second": 1200279373.4661884,
+      "cpu_time_ns": 106.64183924977341,
+      "payload_bytes": 64.0,
+      "ratio": 2.889025915145111,
+      "real_time_ns": 106.67677053464247
+    },
+    "bm_local_echo_allocations_in_place/payload_bytes:16": {
+      "allocs_per_reply": 0.0,
+      "bytes_per_second": 497387651.4146677,
+      "cpu_time_ns": 64.33613683207804,
+      "payload_bytes": 16.0,
+      "ratio": 1.7429253649016587,
+      "real_time_ns": 64.35111685585076
+    },
+    "bm_local_echo_allocations_in_place/payload_bytes:256": {
+      "allocs_per_reply": 0.0,
+      "bytes_per_second": 7882943192.777559,
+      "cpu_time_ns": 64.9503602244781,
+      "payload_bytes": 256.0,
+      "ratio": 1.7595652438723872,
+      "real_time_ns": 64.96463118391365
+    },
+    "bm_local_echo_allocations_in_place/payload_bytes:64": {
+      "allocs_per_reply": 0.0,
+      "bytes_per_second": 2053332616.2630863,
+      "cpu_time_ns": 62.33768410738565,
+      "payload_bytes": 64.0,
+      "ratio": 1.6887854349037714,
+      "real_time_ns": 62.353894966789305
+    },
     "bm_unary_echo/payload_bytes:1048576": {
       "bytes_per_second": 3247719945.484349,
       "cpu_time_ns": 645730.5541125534,

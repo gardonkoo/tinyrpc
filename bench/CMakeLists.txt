@@ -10,7 +10,10 @@ target_link_libraries(tinyrpc_bench PRIVATE benchmark::benchmark)
 
 # End to end unary RPC benchmarks: loopback server plus synchronous clients, so
 # QPS, payload scaling and concurrency scaling are measured over real sockets.
-add_executable(tinyrpc_rpc_bench rpc_benchmark.cpp)
+# The RPC benchmark counts what one reply allocates, which means taking over the process
+# allocator for that executable (allocation_counter.cpp). The codec benchmark has no reply path
+# to measure and keeps the library one.
+add_executable(tinyrpc_rpc_bench rpc_benchmark.cpp allocation_counter.cpp)
 
 tinyrpc_apply_build_options(tinyrpc_rpc_bench)
 target_link_libraries(tinyrpc_rpc_bench PRIVATE benchmark::benchmark Threads::Threads)
