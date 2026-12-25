@@ -963,6 +963,12 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- An uncompressed request that does not fit the byte budget is refused before it is queued
+  (#190): the check a compressed frame gets against its block's declared size now also applies to
+  the payload that arrives plain, which is what makes
+  `SERVER_MAX_INFLIGHT_BYTES_PER_CONNECTION` a ceiling rather than an approximation that
+  overshoots by up to one frame. The request is answered `OVERLOADED` and the connection stays
+  open, the same as a full window; no refusal reaches a handler.
 - A peer that pipelines frames no longer has its connection closed for it (#190): `Connection`
   decoded only once the socket ran dry, so one burst had to fit in the read buffer, and the bound
   it enforced - twice `RPC_FRAME_MAX_TOTAL_SIZE` - is what two legal frames back to back reach.

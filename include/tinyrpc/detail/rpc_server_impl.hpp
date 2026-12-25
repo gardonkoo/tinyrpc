@@ -3063,12 +3063,11 @@ private:
         return scratch.size() < payload.size();
     }
 
-    // What the budget a compressed frame will be charged to can still take. A request is
-    // charged to the per connection payload budget, so what is left of it is the room a block
-    // may claim; a stream message is charged to its stream, and that check runs where the
-    // stream is looked up, so here it only has the per frame ceiling.
-    std::size_t compressed_room(const Connection& connection,
-                                codec::MessageType type) const noexcept {
+    // What the budget a frame will be charged to can still take. A request is charged to the
+    // per connection payload budget, so what is left of it is the room its payload may use; a
+    // stream message is charged to its stream, and that check runs where the stream is looked
+    // up, so here it only has the per frame ceiling.
+    std::size_t payload_room(const Connection& connection, codec::MessageType type) const noexcept {
         if (type != codec::MessageType::UNARY_REQUEST) {
             return RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE;
         }
@@ -3081,15 +3080,14 @@ private:
                                                             : RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE;
     }
 
-    // Answers a compressed frame the budget will not hold, without inflating it. A request gets
+    // Answers a frame the budget will not hold, before any work is spent on it. A request gets
     // the same OVERLOADED a full window sends and the connection stays up: arriving while the
     // server is busy is not the peer's fault. A stream message takes its stream down, which is
     // what the stream budget does to one that goes over after the fact.
-    bool refuse_compressed(Connection& connection, Endpoint& endpoint, const codec::Frame& encoded,
-                           std::size_t room) {
-        TINYRPC_LOG_DEBUG(
-            "connection id=%llu declared more than the %zu bytes left of its budget%s",
-            connection.id(), room, codec::trace_log_fields(encoded.metadata).c_str());
+    bool refuse_over_budget(Connection& connection, Endpoint& endpoint, const codec::Frame& encoded,
+                            std::size_t room) {
+        TINYRPC_LOG_DEBUG("connection id=%llu sent more than the %zu bytes left of its budget%s",
+                          connection.id(), room, codec::trace_log_fields(encoded.metadata).c_str());
         if (encoded.header.type == codec::MessageType::STREAM_MESSAGE) {
             if (stream_budget_log_.admit()) {
                 TINYRPC_LOG_WARN("stream id=%llu sent an oversized compressed message",
@@ -3144,11 +3142,11 @@ private:
             // What the budget this frame will be charged to can still take. A request is
             // charged to the per connection payload budget by `note_request_started` below,
             // with the expanded size, so the room left there is what the block may claim.
-            const std::size_t room = compressed_room(connection, encoded.header.type);
+            const std::size_t room = payload_room(connection, encoded.header.type);
             const std::optional<std::size_t> declared =
                 options_.compressor->declared_size(encoded.payload);
             if (declared.has_value() && declared.value() > room) {
-                return refuse_compressed(connection, endpoint, encoded, room);
+                return refuse_over_budget(connection, endpoint, encoded, room);
             }
             // A block that declares its size is inflated inside that claim, one that does not is
             // inflated inside the room that is left: either way the allocation cannot outgrow
@@ -3160,7 +3158,7 @@ private:
                 if (unpacked.error() == ErrorCode::LIMIT_EXCEEDED) {
                     // An undeclared block that grew past the room, or a claim the decoder could
                     // not honour: the budget refused it, and the peer's framing is not at fault.
-                    return refuse_compressed(connection, endpoint, encoded, room);
+                    return refuse_over_budget(connection, endpoint, encoded, room);
                 }
                 TINYRPC_LOG_WARN("connection id=%llu sent an unreadable compressed payload: %s",
                                  connection.id(),
@@ -3178,6 +3176,17 @@ private:
         const codec::Frame& frame = *source;
         const Buffer& payload_source = expanded_payload ? expanded : connection.read_buffer();
         EndpointCounters& counters = *endpoint.counters;
+        // The same rule for a payload that arrived plain. A compressed frame was checked above
+        // against the size its block declares; this is the frame that carried its bytes on the
+        // wire, so the bytes it holds are the request's own answer to "does it fit". Charging
+        // it here is what turns the budget below from an approximation that overshoots by one
+        // frame into a ceiling.
+        if (!expanded_payload && frame.header.type == codec::MessageType::UNARY_REQUEST) {
+            const std::size_t room = payload_room(connection, frame.header.type);
+            if (frame.payload.size() > room) {
+                return refuse_over_budget(connection, endpoint, frame, room);
+            }
+        }
         if (frame.header.type == codec::MessageType::PING) {
             return handle_ping(connection, frame);
         }
