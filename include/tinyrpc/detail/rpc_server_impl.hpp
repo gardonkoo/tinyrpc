@@ -46,6 +46,7 @@
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/resolve.hpp"
+#include "tinyrpc/rpc/edge_admission.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/trace/exporter.hpp"
@@ -529,6 +530,9 @@ public:
         if (!wire_resource_limits()) {
             return;
         }
+        if (!wire_edge_admission()) {
+            return;
+        }
         Endpoint endpoint;
         endpoint.reactor = &reactor;
         endpoint.counters = std::make_unique<EndpointCounters>();
@@ -563,6 +567,9 @@ public:
             return;
         }
         if (!wire_resource_limits()) {
+            return;
+        }
+        if (!wire_edge_admission()) {
             return;
         }
         if (reactor_count == 0 || reactor_count > SERVER_MAX_ENDPOINT_COUNT) {
@@ -1075,6 +1082,38 @@ public:
                 return false;
             }
         }
+        return true;
+    }
+
+    // Hands the connection manager the policy as the seam it can use: a factory that answers,
+    // for each accepted socket and before a transport exists for it, the accounting that socket
+    // will be judged against. The manager refuses the socket when the answer is empty, which is
+    // how a peer over its connection share costs no handshake.
+    //
+    // A factory the caller installed directly is refused rather than merged with: the policy
+    // charges a socket once, and two factories would answer the same question with two unrelated
+    // verdicts, so the caller's own accounting would silently stop being judged.
+    bool wire_edge_admission() {
+        if (options_.edge_policy == nullptr) {
+            return true;
+        }
+        if (options_.connections.admission_factory != nullptr) {
+            TINYRPC_LOG_ERROR(
+                "connection admission is already wired; remove that factory or the edge policy "
+                "in Options");
+            wire_error_ = ErrorCode::ALREADY_EXISTS;
+            return false;
+        }
+        const std::shared_ptr<governance::EdgePolicy> policy = options_.edge_policy;
+        options_.connections.admission_factory =
+            [policy](std::string_view peer) -> std::shared_ptr<net::AdmissionAccounting> {
+            governance::EdgeConnection admitted =
+                governance::admit_edge(policy, peer, governance::edge_now_ms());
+            if (!admitted.valid()) {
+                return nullptr;
+            }
+            return std::make_shared<EdgeAdmission>(std::move(admitted));
+        };
         return true;
     }
 
@@ -3255,6 +3294,28 @@ private:
             metadata.span_id = span.span_id();
         }
 
+        // The peer's share, asked before this request takes a slot: a connection that is asking
+        // faster than its share is answered rather than closed. Arriving while its own earlier
+        // requests are still running is not a fault in the framing, and dropping the socket would
+        // take the pipelined work on it down with the one request that was over the line.
+        //
+        // The status is the one this protocol already uses for "not now" -- the same OVERLOADED
+        // a full in-flight window sends, which is what `to_rpc_status` maps the local
+        // RESOURCE_EXHAUSTED to. What tells an operator which of the two refusals happened is the
+        // log line and the policy's own rejected_requests counter.
+        if (const std::shared_ptr<net::AdmissionAccounting>& admission = connection.admission();
+            admission != nullptr && !admission->admit_request()) {
+            note_failure(counters);
+            if (edge_quota_log_.admit()) {
+                TINYRPC_LOG_WARN("connection id=%llu refused: edge policy request quota",
+                                 static_cast<unsigned long long>(connection.id()));
+            }
+            export_span(span, frame.service_name.as_string_view(),
+                        frame.method_name.as_string_view(), codec::RpcStatus::OVERLOADED);
+            return send_reply(connection, endpoint, frame, codec::RpcStatus::OVERLOADED,
+                              BufferView{}, false, 0.0, span);
+        }
+
         if (draining_.load(std::memory_order_acquire)) {
             codec::FrameHeader overloaded;
             overloaded.type = codec::MessageType::UNARY_RESPONSE;
@@ -3972,6 +4033,7 @@ private:
     // the request: it ends when the server does, and the destructor reports the tail.
     log::IntervalLogGate refused_request_log_{"refused request"};
     log::IntervalLogGate stream_budget_log_{"stream over its byte budget"};
+    log::IntervalLogGate edge_quota_log_{"edge policy refused a request"};
     log::IntervalLogGate stream_backlog_log_{"stream too far behind"};
     // A stream ends on whichever worker ran it, and an operator may replace the sink at
     // runtime; a short mutex is enough for both and this is not a per message path.

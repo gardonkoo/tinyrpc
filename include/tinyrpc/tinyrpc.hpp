@@ -79,6 +79,7 @@
 #include "tinyrpc/registry/registry.hpp"
 #include "tinyrpc/rpc/authorization.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
+#include "tinyrpc/rpc/edge_admission.hpp"
 #include "tinyrpc/rpc/grpc_bridge.hpp"
 #include "tinyrpc/rpc/grpc_client.hpp"
 #include "tinyrpc/rpc/idempotency.hpp"
