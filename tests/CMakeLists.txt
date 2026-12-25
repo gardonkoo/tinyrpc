@@ -142,6 +142,7 @@ add_executable(tinyrpc_tests
     authorization_test.cpp
     audit_log_test.cpp
     audit_file_sink_test.cpp
+    rotating_file_test.cpp
     audit_admin_test.cpp
     edge_policy_test.cpp
     peer_limiter_test.cpp
