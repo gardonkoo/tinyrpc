@@ -53,6 +53,7 @@
 #include "tinyrpc/metrics/otlp_pusher.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/acceptor.hpp"
+#include "tinyrpc/net/admission.hpp"
 #include "tinyrpc/net/async_resolver.hpp"
 #include "tinyrpc/net/connection.hpp"
 #include "tinyrpc/net/connection_manager.hpp"

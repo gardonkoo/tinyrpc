@@ -17,6 +17,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/net/admission.hpp"
 #include "tinyrpc/net/internal/reactor_io_driver.hpp"
 #include "tinyrpc/net/io_driver.hpp"
 #include "tinyrpc/net/reactor.hpp"
@@ -101,6 +102,13 @@ public:
             // the interest, and the hang-up bit keeps a departing peer visible.
             return true;
         }
+        if (admission_ != nullptr && in_.size() == 0 && pending_requests_.empty()) {
+            // Nothing buffered and nothing outstanding, so the bytes about to arrive open a
+            // transfer nobody is charged for yet and the read budget is judged on them alone.
+            // Half a frame in the buffer is not this: restarting there would let a peer
+            // trickling one large frame reset its own budget on every read.
+            admission_->restart_read_window();
+        }
         for (;;) {
             // Read straight into the buffer tail: recv() fills the storage the
             // decoder will read from, so the bytes cross the kernel boundary
@@ -113,6 +121,15 @@ public:
             if (received.ok() && received.bytes > 0) {
                 in_.commit(static_cast<std::size_t>(received.bytes));
                 last_active_ = std::chrono::steady_clock::now();
+                if (admission_ != nullptr &&
+                    !admission_->note_read(static_cast<std::uint64_t>(received.bytes))) {
+                    // The exit the assembly timeout above uses: a transfer that is not arriving
+                    // fast enough is a close, and the peer is not owed an answer mid-frame.
+                    TINYRPC_LOG_WARN("connection id=%llu closed: behind its read budget",
+                                     static_cast<unsigned long long>(id_));
+                    closed_ = true;
+                    return false;
+                }
                 if (in_.size() > RPC_FRAME_MAX_TOTAL_SIZE * 2) {
                     // Reaching the bound is not a fault on the peer's side: this loop only
                     // decodes once the socket runs dry, so two legal frames back to back, or
@@ -240,6 +257,16 @@ public:
 
     // The peer address from accept(), empty when the kernel had none to give.
     const std::string& peer_address() const noexcept { return peer_; }
+
+    // What the accept path charged for this socket, or null when nothing did. Held here so it is
+    // given back when the connection ends, rather than by whichever close path happens to run.
+    const std::shared_ptr<net::AdmissionAccounting>& admission() const noexcept {
+        return admission_;
+    }
+
+    void set_admission(std::shared_ptr<net::AdmissionAccounting> admission) noexcept {
+        admission_ = std::move(admission);
+    }
 
     // Reactor thread, set by the PING answer.
     void set_negotiated_version(std::uint16_t version) noexcept { negotiated_version_ = version; }
@@ -614,6 +641,7 @@ private:
     std::unique_ptr<Transport> transport_;
     std::uint64_t id_ = 0;
     FrameHandler handler_;
+    std::shared_ptr<net::AdmissionAccounting> admission_;
     std::string peer_;
     // Bytes of a reply being encoded, reused across requests on this connection.
     Buffer in_;

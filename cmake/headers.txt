@@ -51,6 +51,7 @@ public tinyrpc/log/interval_log_gate.hpp
 public tinyrpc/metrics/exemplar.hpp
 public tinyrpc/metrics/otlp_pusher.hpp
 public tinyrpc/metrics/registry.hpp
+public tinyrpc/net/admission.hpp
 public tinyrpc/net/acceptor.hpp
 public tinyrpc/net/async_resolver.hpp
 public tinyrpc/net/connection.hpp

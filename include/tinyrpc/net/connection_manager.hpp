@@ -61,6 +61,14 @@ public:
         // rather than from a read, so a peer that trickles handshake bytes -- and is
         // therefore never idle -- cannot hold the connection open for ever.
         std::uint32_t handshake_timeout_ms = CONNECTION_HANDSHAKE_TIMEOUT_MS;
+
+        // Asked once per accepted socket, after the peer address is read and before the
+        // transport takes the descriptor: a peer over its share is refused while the descriptor
+        // is still a bare accepted socket, before a handshake turns it into work. Returning
+        // null refuses; what it returns is kept by the connection and given back when the
+        // connection ends, so every close path releases the charge without a second hook.
+        std::function<std::shared_ptr<net::AdmissionAccounting>(std::string_view peer)>
+            admission_factory{};
     };
 
     ConnectionManager(Reactor& reactor, Connection::FrameHandler handler)
@@ -163,6 +171,16 @@ public:
         // Read before the transport takes the descriptor: a TLS transport owns it from
         // then on, and the address belongs to the connection rather than to one call.
         std::string peer = peer_text(socket.get());
+        std::shared_ptr<net::AdmissionAccounting> admission;
+        if (options_.admission_factory) {
+            admission = options_.admission_factory(peer);
+            if (admission == nullptr) {
+                rejected_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_WARN("rejecting connection from %s: over its share",
+                                 peer.empty() ? "unknown" : peer.c_str());
+                return ErrorCode::RESOURCE_EXHAUSTED;
+            }
+        }
         std::unique_ptr<Transport> transport = make_transport(std::move(socket));
         if (transport == nullptr || !is_valid_native_socket(transport->fd())) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
@@ -171,6 +189,7 @@ public:
         }
         auto connection = std::make_unique<Connection>(driver_, std::move(transport), id, handler_,
                                                        std::move(peer));
+        connection->set_admission(std::move(admission));
         const auto added =
             driver_.add(connection->fd(), connection.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
