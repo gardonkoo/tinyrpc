@@ -963,6 +963,11 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- The per endpoint in-flight counter moves by an atomic read-modify-write (#190): the three
+  sites that write it - dispatch, the async completion and the inline reply - used a store of a
+  load, which only holds while one thread writes. Nothing about today's behaviour changes (they
+  all run on that endpoint's reactor), but `RpcServer::inflight_requests()`, the graceful
+  shutdown drain predicate and the basis of the method quota no longer rest on that accident.
 - An uncompressed request that does not fit the byte budget is refused before it is queued
   (#190): the check a compressed frame gets against its block's declared size now also applies to
   the payload that arrives plain, which is what makes

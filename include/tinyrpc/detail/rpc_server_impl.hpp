@@ -1670,8 +1670,8 @@ private:
         std::atomic<std::uint64_t> requests{0};
         std::atomic<std::uint64_t> failures{0};
         // Streams open on this endpoint. Written by the reactor that accepted them and by
-        // the workers that end them, so this one is a fetch_add rather than the relaxed
-        // store the request counters get away with.
+        // the workers that end them, so like every counter here it moves by an atomic
+        // read-modify-write rather than by a store of a load.
         std::atomic<std::uint64_t> active_streams{0};
         std::atomic<std::uint32_t> inflight{0};
         // "ip:port" this endpoint answers on. Written once by start(), before
@@ -3241,10 +3241,12 @@ private:
             return true;
         }
 
-        // Single writer (this reactor thread); graceful shutdown only needs an
-        // approximate read, so a relaxed load + store beats an atomic RMW.
-        counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) + 1,
-                                std::memory_order_relaxed);
+        // An atomic read-modify-write, not a store of a load. The reactor that receives the
+        // request and every completion it posts write this counter, and total_inflight()
+        // polls it as the drain predicate; relaxed ordering is enough for a count nothing
+        // orders against, but load-then-store loses updates the moment the writers are not
+        // the same thread, which today only holds by accident.
+        counters.inflight.fetch_add(1, std::memory_order_relaxed);
         note_request(counters);
 
         // A request whose deadline has already passed is answered instead of
@@ -3709,8 +3711,7 @@ private:
         }
         // Closed after the outcome is recorded, so a caller that sees inflight at
         // zero also sees this request in the metrics.
-        counters->inflight.store(counters->inflight.load(std::memory_order_relaxed) - 1,
-                                 std::memory_order_relaxed);
+        counters->inflight.fetch_sub(1, std::memory_order_relaxed);
         // Exported once, because this completion runs once: the reply-once gate
         // means the deadline timer and the handler cannot both land here, so a
         // request that was cut off produces one DEADLINE_EXCEEDED span rather than
@@ -3789,8 +3790,7 @@ private:
         const Expected<void> sent =
             connection.send_frame_scattered(header, frame.service_name, frame.method_name, payload);
         EndpointCounters& counters = *endpoint.counters;
-        counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) - 1,
-                                std::memory_order_relaxed);
+        counters.inflight.fetch_sub(1, std::memory_order_relaxed);
         note_rpc(counters, frame.service_name.as_string_view(), frame.method_name.as_string_view(),
                  routed, status, handler_seconds, span);
         // After the accounting, so a test that waits for the request to leave also
