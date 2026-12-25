@@ -12,6 +12,17 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- A method can be bounded by how many calls it holds in flight at once (#178):
+  `ConcurrencyLimiter` takes a bound per method plus a default for everything the
+  table does not name, keyed by `Package.Service/Method`, and
+  `RpcServer::Options::use_method_quota` wires it under the
+  `governance.method_quota` slot with `method_quota_limiter()` to read or move the
+  bounds while the server runs. A refusal is `RESOURCE_EXHAUSTED` on the server and
+  `OVERLOADED` on the wire, one DEBUG line per shed call, and
+  `tinyrpc_rpc_method_quota_shed_total{method=…}` names the method that was turned
+  away. The bound is a share of the shared worker pool, not a reservation: a method
+  stays answerable while the overrides sum below `worker_count`, which
+  `docs/configuration.md` states and `docs/security.md` §6 records as the gap.
 - A generated stub can answer without copying the request's strings (#186): a `string` or `bytes`
   field annotated `[borrowed = true]` decodes into a `std::string_view` of the payload the frame
   arrived in, so a handler reads those bytes where they lie instead of owning a copy of them. The
