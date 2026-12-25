@@ -13,6 +13,18 @@
       "ratio": 0.9748375038172638,
       "real_time_ns": 40.90244779961922
     },
+    "bm_idl_reply_allocations_borrowed": {
+      "allocs_per_reply": 4.000099980003999,
+      "cpu_time_ns": 713.0881718393194,
+      "ratio": 15.133196593509613,
+      "real_time_ns": 713.1431003272706
+    },
+    "bm_idl_reply_allocations_owned": {
+      "allocs_per_reply": 8.000129754867105,
+      "cpu_time_ns": 1012.0723928354591,
+      "ratio": 21.478256255656742,
+      "real_time_ns": 1012.1460832197453
+    },
     "bm_local_echo_allocations_by_value/payload_bytes:16": {
       "allocs_per_reply": 2.0,
       "bytes_per_second": 329891574.73458076,

@@ -51,6 +51,11 @@ struct FieldDescriptor {
     bool is_group = false;
     // True for a field declared inside an `extend` block.
     bool is_extension = false;
+    // True when this singular string / bytes field is decoded as a view into the request
+    // bytes instead of an owning copy, as asked for by the IDL option `[borrowed = true]`.
+    // The view names memory the caller owns and is valid only while that memory lives: for a
+    // generated stub that is the duration of the handler call, and nothing extends it.
+    bool borrowed = false;
 };
 
 // Static description of one oneof group: the shared name and the field numbers

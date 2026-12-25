@@ -103,11 +103,22 @@ inline std::string cpp_map_value_type(const FieldDescriptor& field) {
     return std::string("std::map<") + cpp_scalar_type(field.key_type) + ", " + value_inner + ">";
 }
 
+// A field annotated `[borrowed = true]` is decoded as a view into the request bytes, so the
+// generated member is a std::string_view: keeping one past the call reads as what it is, a
+// reference to memory the service does not own.
+inline bool is_borrowed_string(const FieldDescriptor& field) noexcept {
+    return field.borrowed && (field.type == FieldType::STRING || field.type == FieldType::BYTES) &&
+           field.label != FieldLabel::REPEATED;
+}
+
 inline std::string cpp_value_type(const FieldDescriptor& field) {
     if (field.type == FieldType::MAP) {
         return cpp_map_value_type(field);
     }
     std::string inner = cpp_inner_type(field.type, field.enum_type, field.message_type);
+    if (is_borrowed_string(field)) {
+        inner = "std::string_view";
+    }
     switch (field.label) {
         case FieldLabel::OPTIONAL:
             if (!field.explicit_presence) {
@@ -533,7 +544,8 @@ inline void emit_to_message(std::string& out, const MessageDescriptor& message) 
             continue;
         }
 
-        const std::string setter = field_setter(field.type);
+        const std::string setter =
+            is_borrowed_string(field) ? "set_borrowed_string" : field_setter(field.type);
         switch (field.label) {
             case FieldLabel::REQUIRED:
                 out += "    out.mutable_field(" + number + ")->" + setter + "(" +
@@ -691,13 +703,17 @@ inline void emit_from_message(std::string& out, const MessageDescriptor& message
                     break;
             }
         } else {
-            const std::string reader =
-                field.type == FieldType::ENUM
-                    ? "static_cast<" +
-                          (field.enum_type != nullptr ? cpp_type_name(field.enum_type->name)
-                                                      : std::string("std::int32_t")) +
-                          ">(%s.as_int64())"
-                    : reader_expression(field.type, "%s");
+            std::string reader;
+            if (is_borrowed_string(field)) {
+                reader = "%s.as_string_view()";
+            } else if (field.type == FieldType::ENUM) {
+                const std::string enum_name = field.enum_type != nullptr
+                                                  ? cpp_type_name(field.enum_type->name)
+                                                  : std::string("std::int32_t");
+                reader = "static_cast<" + enum_name + ">(%s.as_int64())";
+            } else {
+                reader = reader_expression(field.type, "%s");
+            }
             const auto read_from = [&reader](const std::string& source) {
                 std::string text = reader;
                 const std::size_t placeholder = text.find("%s");

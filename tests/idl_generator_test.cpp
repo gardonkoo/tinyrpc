@@ -72,6 +72,30 @@ TEST(IdlGeneratorTest, EmitsTypedDeclarations) {
     EXPECT_NE(header.find("static_cast<Color>((*field).as_int64())"), std::string::npos);
 }
 
+TEST(IdlGeneratorTest, EmitsAViewMemberForABorrowedField) {
+    Schema schema;
+    ASSERT_TRUE(parse_idl(R"IDL(
+syntax = "proto2";
+message M {
+    required string text = 1;
+    optional string note = 2 [borrowed = true];
+}
+)IDL",
+                          schema)
+                    .has_value());
+
+    const auto generated = ::tinyrpc::idl::internal::generate_header(schema, make_options());
+    ASSERT_TRUE(generated.has_value()) << std::string(tinyrpc::to_string(generated.error()));
+    const std::string& header = generated.value();
+
+    EXPECT_NE(header.find("std::string text;  // 1"), std::string::npos);
+    EXPECT_NE(header.find("std::optional<std::string_view> note;  // 2"), std::string::npos);
+    // The struct and the message have to meet through the borrowed setter and reader, not
+    // through the owning ones.
+    EXPECT_NE(header.find("set_borrowed_string("), std::string::npos);
+    EXPECT_NE(header.find(".as_string_view()"), std::string::npos);
+}
+
 TEST(IdlGeneratorTest, OrdersNestedMessagesBeforeContainers) {
     Schema schema;
     ASSERT_TRUE(parse_idl(SOURCE, schema).has_value());

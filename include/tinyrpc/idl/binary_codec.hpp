@@ -118,7 +118,7 @@ inline bool map_key_equal(const FieldValue& left, const FieldValue& right,
         case FieldType::FIXED64:
             return left.as_uint64() == right.as_uint64();
         case FieldType::STRING:
-            return left.as_string() == right.as_string();
+            return left.as_string_view() == right.as_string_view();
         default:
             return false;
     }
@@ -208,7 +208,7 @@ inline bool is_default_value(const FieldDescriptor& field, const FieldValue& val
             return value.as_double() == 0.0;
         case FieldType::STRING:
         case FieldType::BYTES:
-            return value.as_string().empty();
+            return value.as_string_view().empty();
         case FieldType::MESSAGE:
         case FieldType::MAP:
             return value.message() == nullptr;
@@ -327,12 +327,13 @@ inline Expected<void> append_scalar(const FieldDescriptor& field, const FieldVal
 
         case FieldType::STRING:
         case FieldType::BYTES: {
-            const std::string& text = value.as_string();
+            // One read for both forms: a borrowed value names the request bytes the caller
+            // still holds, an owning one names its own storage.
+            const std::string_view text = value.as_string_view();
             if (text.size() > MESSAGE_MAX_STRING_BYTES) {
                 return ErrorCode::LIMIT_EXCEEDED;
             }
-            ::tinyrpc::codec::internal::append_length_prefixed(BufferView{std::string_view(text)},
-                                                               output);
+            ::tinyrpc::codec::internal::append_length_prefixed(BufferView{text}, output);
             return make_ok();
         }
 
@@ -818,6 +819,12 @@ inline Expected<void> read_value(const FieldDescriptor& field, BufferView& input
                 return consumed.error();
             }
             input = input.drop(consumed.value());
+            if (field.borrowed) {
+                // Names bytes inside the caller's buffer: decoding copies nothing, and the
+                // value stays readable only as long as that buffer does.
+                out.set_borrowed_string(text.as_string_view());
+                return make_ok();
+            }
             out.set_string(std::string(text.as_string_view()));
             return make_ok();
         }
@@ -1039,20 +1046,25 @@ inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& 
 
 }  // namespace detail
 
-// Encodes a message to output. The message is validated first (required fields
-// and value ranges), and output is only touched on success.
+// Encodes a message onto the end of output. The message is validated first (required
+// fields), and a failure part way through the fields leaves output exactly as long as it was
+// found: a caller that reuses one buffer across calls never has to throw away a half written
+// message, and never has to hand in a buffer it has not cleared itself.
 inline Expected<void> encode_message(const DynamicMessage& message, Buffer& output) {
     const Expected<void> validated = detail::validate_required_internal(message, 0);
     if (!validated) {
         return validated.error();
     }
 
-    Buffer encoded;
-    const Expected<void> result = detail::encode_message_internal(message, encoded, 0);
+    // Written straight into output rather than into a buffer of its own. The copy cost one
+    // allocation per growth step plus a full pass over the encoded bytes, and the savepoint
+    // below buys back the only thing it was paying for.
+    const std::size_t savepoint = output.size();
+    const Expected<void> result = detail::encode_message_internal(message, output, 0);
     if (!result) {
+        output.resize(savepoint);
         return result.error();
     }
-    output.append(encoded.view());
     return make_ok();
 }
 

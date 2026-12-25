@@ -276,6 +276,11 @@ TEST(IdlParserEdgeTest, ReportsTheFirstProblem) {
         {"message M { repeated int32 a = 1 [packed = maybe]; }", ErrorCode::IDL_SYNTAX_ERROR},
         {"message M { repeated int32 a = 1 [packed true]; }", ErrorCode::IDL_SYNTAX_ERROR},
         {"message M { optional int32 a = 1 [packed = true]; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional int32 a = 1 [borrowed = true]; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { repeated string a = 1 [borrowed = true]; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional string a = 1 [borrowed = maybe]; }", ErrorCode::IDL_SYNTAX_ERROR},
+        {"message M { optional string a = 1 [borrowed = true, default = \"x\"]; }",
+         ErrorCode::IDL_SYNTAX_ERROR},
         {"message M { optional int32 a = 1 [default = ]; }", ErrorCode::IDL_SYNTAX_ERROR},
         {"message M { option foo; }", ErrorCode::IDL_SYNTAX_ERROR},
         {"option foo = 1", ErrorCode::IDL_SYNTAX_ERROR},
@@ -728,6 +733,45 @@ service S {
     EXPECT_TRUE(enumeration->allow_alias);
     ASSERT_EQ(enumeration->value_count, 2U);
     EXPECT_EQ(enumeration->values[1].number, 0);
+}
+
+TEST(IdlParserOptionsTest, ReadsTheBorrowedOptionOnlyWhereItCanWork) {
+    Schema schema;
+    const auto result = parse_idl(R"IDL(
+syntax = "proto2";
+message M {
+    required string owned = 1;
+    optional string note = 2 [borrowed = true];
+    optional bytes blob = 3 [borrowed = true];
+    optional string plain = 4 [borrowed = false];
+}
+)IDL",
+                                  schema);
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+
+    const MessageDescriptor* message = schema.find_message("M");
+    ASSERT_NE(message, nullptr);
+    const FieldDescriptor* note = message->find_field(2);
+    ASSERT_NE(note, nullptr);
+    EXPECT_TRUE(note->borrowed);
+    const FieldDescriptor* blob = message->find_field(3);
+    ASSERT_NE(blob, nullptr);
+    EXPECT_TRUE(blob->borrowed);
+    const FieldDescriptor* owned = message->find_field(1);
+    ASSERT_NE(owned, nullptr);
+    EXPECT_FALSE(owned->borrowed);
+    const FieldDescriptor* plain = message->find_field(4);
+    ASSERT_NE(plain, nullptr);
+    EXPECT_FALSE(plain->borrowed);
+
+    // A proto3 string declares no default, so it can borrow as well.
+    Schema proto3;
+    ASSERT_TRUE(
+        parse_idl("syntax = \"proto3\"; message N { string text = 1 [borrowed = true]; }", proto3)
+            .has_value());
+    const MessageDescriptor* other = proto3.find_message("N");
+    ASSERT_NE(other, nullptr);
+    EXPECT_TRUE(other->find_field(1)->borrowed);
 }
 
 TEST(IdlParserOptionsTest, RejectsDuplicateEnumNumbersWithoutAllowAlias) {

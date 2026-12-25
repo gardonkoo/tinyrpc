@@ -303,6 +303,44 @@ if(TARGET idlc)
 
     gtest_discover_tests(tinyrpc_idlc_features_generated_tests DISCOVERY_TIMEOUT 30)
 
+    # End to end check for borrowed fields: borrowed.idl asks two string-ish fields to decode
+    # as views into the request bytes, and the test below compiles that header and round-trips
+    # it through the typed encode/decode pair and the in-place dispatcher.
+    set(TINYRPC_BORROWED_IDL "${CMAKE_CURRENT_SOURCE_DIR}/data/borrowed.idl")
+    set(TINYRPC_BORROWED_HEADER "${TINYRPC_GENERATED_DIR}/borrowed.idl.hpp")
+    set(TINYRPC_BORROWED_CLIENT_HEADER "${TINYRPC_GENERATED_DIR}/borrowed.idl.client.hpp")
+    set(TINYRPC_BORROWED_SERVER_HEADER "${TINYRPC_GENERATED_DIR}/borrowed.idl.server.hpp")
+
+    add_custom_command(
+        OUTPUT "${TINYRPC_BORROWED_HEADER}" "${TINYRPC_BORROWED_CLIENT_HEADER}"
+               "${TINYRPC_BORROWED_SERVER_HEADER}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${TINYRPC_GENERATED_DIR}"
+        COMMAND $<TARGET_FILE:idlc>
+                --input "${TINYRPC_BORROWED_IDL}"
+                --output "${TINYRPC_BORROWED_HEADER}"
+                --client-output "${TINYRPC_BORROWED_CLIENT_HEADER}"
+                --server-output "${TINYRPC_BORROWED_SERVER_HEADER}"
+                --namespace demo::borrowed
+                --guard TINYRPC_GENERATED_BORROWED_IDL_HPP_
+        DEPENDS idlc "${TINYRPC_BORROWED_IDL}"
+        COMMENT "Generating typed, client and server headers from borrowed.idl"
+        VERBATIM)
+
+    add_executable(tinyrpc_idlc_borrowed_generated_tests
+        idl_borrowed_test.cpp
+        "${TINYRPC_BORROWED_HEADER}"
+        "${TINYRPC_BORROWED_CLIENT_HEADER}"
+        "${TINYRPC_BORROWED_SERVER_HEADER}")
+    tinyrpc_apply_build_options(tinyrpc_idlc_borrowed_generated_tests)
+    target_include_directories(tinyrpc_idlc_borrowed_generated_tests
+        PRIVATE "${TINYRPC_GENERATED_DIR}")
+    target_compile_definitions(tinyrpc_idlc_borrowed_generated_tests
+        PRIVATE TINYRPC_TEST_BORROWED_IDL_PATH="${TINYRPC_BORROWED_IDL}")
+    target_link_libraries(tinyrpc_idlc_borrowed_generated_tests
+        PRIVATE GTest::gmock_main Threads::Threads)
+
+    gtest_discover_tests(tinyrpc_idlc_borrowed_generated_tests DISCOVERY_TIMEOUT 30)
+
     # End to end check for streaming stubs: chat.idl declares one method of each kind, so
     # the generated client and dispatcher are exercised against a real server.
     set(TINYRPC_CHAT_IDL "${CMAKE_CURRENT_SOURCE_DIR}/data/chat.idl")
@@ -383,6 +421,8 @@ if(TARGET idlc)
             "${TINYRPC_FEATURES_HEADER}" "${TINYRPC_FEATURES_CLIENT_HEADER}"
             "${TINYRPC_FEATURES_SERVER_HEADER}"
             "${TINYRPC_CHAT_HEADER}" "${TINYRPC_CHAT_CLIENT_HEADER}" "${TINYRPC_CHAT_SERVER_HEADER}"
+            "${TINYRPC_BORROWED_HEADER}" "${TINYRPC_BORROWED_CLIENT_HEADER}"
+            "${TINYRPC_BORROWED_SERVER_HEADER}"
             "${TINYRPC_SPLIT_HEADER}")
 endif()
 

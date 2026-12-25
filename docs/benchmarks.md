@@ -12,7 +12,8 @@ instead of editing numbers by hand.
 - `tinyrpc_bench` — codec primitives (varint, frame encode/decode).
 - `tinyrpc_rpc_bench` — end to end unary RPC over a loopback socket: a real
   `RpcServer` on its own reactor thread, a real `RpcChannel` (and a
-  `ConnectionPool` variant) on the calling thread, real request/response frames.
+  `ConnectionPool` variant) on the calling thread, real request/response frames. It
+  also counts what a generated stub allocates to answer, with no socket in the path.
 
 ```bash
 cmake -S . -B build/gcc/bench -DCMAKE_BUILD_TYPE=Release -DTINYRPC_BUILD_BENCHMARK=ON
@@ -29,6 +30,15 @@ The RPC benchmark covers three axes:
 | `bm_unary_echo_concurrent` | connection count | 1, 2, 4, 8 threads, 256 B payload |
 | `bm_unary_echo_reactor_pool` | server reactors (round-robin dispatch) | 1, 2, 4, 8 reactors, 4 clients |
 | `bm_unary_echo_pipelined` | in-flight depth vs aggregate QPS | depth 1..1024, 1..16 clients, 1..8 reactors |
+
+Two cases in the same executable take a generated stub instead of a socket:
+`bm_idl_reply_allocations_owned` and `bm_idl_reply_allocations_borrowed` send the same
+64-byte `text` and 64-byte `note` through `dispatch_into` and report `allocs_per_reply`
+rather than a rate, because the count is what the pair is about and it does not move
+with the machine. The only difference between them is `[borrowed = true]` on the note
+(see [docs/rpc_usage.md](rpc_usage.md#answering-without-a-copy-a-borrowed-field)). Both
+are built only when `idlc` is part of the build, since the service they call is
+generated; without the IDL compiler the rest of the benchmarks still build.
 
 `qps` is measured as calls divided by the wall clock time of the loop itself
 (the concurrent case sums the per-thread rates), `us_per_call` is its reciprocal

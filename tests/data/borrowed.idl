@@ -1,0 +1,24 @@
+package demo.borrowed;
+
+// `note` and `blob` ask for their bytes to be borrowed from the request buffer instead of
+// copied out of it, so a stub can answer without allocating per string field.
+message BorrowedRequest {
+    required string text = 1;
+    optional string note = 2 [borrowed = true];
+    optional bytes blob = 3 [borrowed = true];
+    optional int32 count = 4;
+}
+
+// The same shape with the option left off. The pair is what separates the cost of copying a
+// string field from every other allocation a reply makes, so the benchmark measures both.
+message OwnedRequest {
+    required string text = 1;
+    optional string note = 2;
+    optional bytes blob = 3;
+    optional int32 count = 4;
+}
+
+service BorrowedService {
+    rpc Echo(BorrowedRequest) returns (BorrowedRequest);
+    rpc EchoOwned(OwnedRequest) returns (OwnedRequest);
+}

@@ -30,6 +30,13 @@ using tinyrpc::idl::FieldType;
 using tinyrpc::idl::FieldValue;
 using tinyrpc::idl::MessageDescriptor;
 
+// One field value lives in the space of one: its representations are exclusive, so they share a
+// union instead of each owning a member. The bound is what CI's standard libraries produce — 40
+// bytes where std::string is 32, 32 where it is 24 — so anything larger means a member was added
+// beside the union rather than inside it.
+static_assert(sizeof(FieldValue) <= 40, "a field value grew past one representation's worth");
+static_assert(sizeof(DynamicMessage) <= 384, "the inline field table grew with it");
+
 const MessageDescriptor& nested_descriptor() {
     static const FieldDescriptor fields[] = {
         {"name", 1, FieldType::STRING, FieldLabel::REQUIRED, false, nullptr},
@@ -350,6 +357,104 @@ TEST(IdlCodecTest, RejectsOutOfRangeEncodeValues) {
     const auto result = encode_message(message, encoded);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+}
+
+TEST(IdlCodecTest, KeepsOneRepresentationWhenAValueChangesShape) {
+    FieldValue value;
+    value.set_string(std::string(64, 'x'));
+    EXPECT_EQ(value.as_string_view().size(), 64U);
+
+    // A repeated field takes the place of the string rather than sitting beside it, which is
+    // what makes one representation's worth of storage enough.
+    value.add_element().set_int64(7);
+    EXPECT_EQ(value.element_count(), 1U);
+    EXPECT_TRUE(value.as_string_view().empty());
+
+    value.set_borrowed_string(std::string_view("view"));
+    EXPECT_TRUE(value.is_borrowed());
+    EXPECT_TRUE(value.as_string().empty());
+
+    FieldValue copied(value);
+    EXPECT_EQ(copied.as_string_view(), "view");
+    FieldValue moved(std::move(copied));
+    EXPECT_EQ(moved.as_string_view(), "view");
+
+    moved.mutable_string().append("-materialised");
+    EXPECT_FALSE(moved.is_borrowed());
+    EXPECT_EQ(moved.as_string_view(), "view-materialised");
+
+    moved.clear();
+    EXPECT_FALSE(moved.has_value());
+    EXPECT_EQ(moved.element_count(), 0U);
+    EXPECT_TRUE(moved.as_string_view().empty());
+}
+
+TEST(IdlCodecTest, LeavesTheBufferAtItsPreviousLengthWhenEncodingFails) {
+    DynamicMessage message(&all_types_descriptor());
+    message.mutable_field(1)->set_bool(true);
+    message.mutable_field(2)->set_int64(static_cast<std::int64_t>(INT32_MAX) + 1);
+
+    Buffer output;
+    output.append(std::string_view("already here"));
+    const std::size_t before = output.size();
+
+    // The bad value sits behind a good field, so the encoder has already written bytes by the
+    // time it refuses: those bytes must not survive the failure.
+    const tinyrpc::Expected<void> encoded = encode_message(message, output);
+    ASSERT_FALSE(encoded.has_value());
+    EXPECT_EQ(encoded.error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+    EXPECT_EQ(output.size(), before);
+    EXPECT_EQ(output.view().as_string_view(), std::string_view("already here"));
+}
+
+const MessageDescriptor& borrowed_string_descriptor() {
+    static FieldDescriptor fields[] = {
+        {"text", 1, FieldType::STRING, FieldLabel::REQUIRED, false, nullptr},
+        {"note", 2, FieldType::STRING, FieldLabel::OPTIONAL, false, nullptr},
+    };
+    static const MessageDescriptor descriptor{"BorrowedString", fields, 2};
+    fields[1].borrowed = true;
+    return descriptor;
+}
+
+TEST(IdlCodecTest, DecodesABorrowedFieldWithoutCopyingItsBytes) {
+    Buffer encoded;
+    DynamicMessage source(&borrowed_string_descriptor());
+    source.mutable_field(1)->set_string(std::string("hello"));
+    source.mutable_field(2)->set_string(std::string("note-bytes"));
+    ASSERT_TRUE(encode_message(source, encoded).has_value());
+
+    const std::string bytes(encoded.view().as_string_view());
+    DynamicMessage decoded(&borrowed_string_descriptor());
+    ASSERT_TRUE(decode_message(BufferView{std::string_view(bytes)}, decoded).has_value());
+
+    const FieldValue* note = decoded.find_field(2);
+    ASSERT_NE(note, nullptr);
+    ASSERT_TRUE(note->is_borrowed());
+    EXPECT_EQ(note->as_string_view(), "note-bytes");
+    // The view names the input, not a copy of it: that is what makes a borrowed field free,
+    // and it is also what ends when the input does.
+    const char* begin = bytes.data();
+    EXPECT_GE(note->as_string_view().data(), begin);
+    EXPECT_LE(note->as_string_view().data() + note->as_string_view().size(), begin + bytes.size());
+
+    // An unannotated field keeps its own bytes.
+    const FieldValue* text = decoded.find_field(1);
+    ASSERT_NE(text, nullptr);
+    EXPECT_FALSE(text->is_borrowed());
+    EXPECT_EQ(text->as_string(), "hello");
+
+    // Writing the decoded message back out produces the same bytes.
+    Buffer again;
+    ASSERT_TRUE(encode_message(decoded, again).has_value());
+    EXPECT_EQ(again.view().as_string_view(), bytes);
+
+    // Asking for a mutable value materialises the borrowed bytes first.
+    decoded.mutable_field(2)->set_string(std::string("replacement"));
+    const FieldValue* replaced = decoded.find_field(2);
+    ASSERT_NE(replaced, nullptr);
+    EXPECT_FALSE(replaced->is_borrowed());
+    EXPECT_EQ(replaced->as_string(), "replacement");
 }
 
 TEST(IdlCodecTest, NegativeInt32UsesTenByteVarint) {
