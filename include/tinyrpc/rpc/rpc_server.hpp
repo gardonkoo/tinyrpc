@@ -211,7 +211,20 @@ public:
         bool use_identity_limit = false;
         governance::IdentityLimitOptions identity_limit{};
 
-        // Either of the two above whose slot the caller already filled in `interceptors` is
+        // Per method capacity: how many calls one method may hold in flight at once, with an
+        // override per method and a default for the rest. Off by default for the reason the
+        // peer shed is off: the bound is a capacity decision, and a library cannot know the
+        // capacity of the process embedding it. On, it is what keeps one expensive method from
+        // filling the shared worker pool while every other method's callers wait.
+        //
+        // The quota bounds how much of the pool one method occupies; it does not reserve a
+        // worker for anyone. A deployment that relies on it to guarantee headroom for a second
+        // method sets its overrides so their sum stays below `worker_count`, or gives that
+        // method a pool of its own through `service_workers`.
+        bool use_method_quota = false;
+        ConcurrencyLimitOptions method_quota{};
+
+        // Any of the three above whose slot the caller already filled in `interceptors` is
         // refused by start(): two limiters in one chain each see half the traffic and shed at
         // twice the intended rate, which is not a configuration any deployment means.
 
@@ -353,6 +366,8 @@ public:
     std::shared_ptr<governance::PeerRateLimiter> peer_limiter() const noexcept;
 
     std::shared_ptr<governance::IdentityRateLimiter> identity_limiter() const noexcept;
+
+    std::shared_ptr<ConcurrencyLimiter> method_quota_limiter() const noexcept;
 
     // Per pool gauges and shed counts.
     void publish_pool_metrics(metrics::Registry& registry) const;

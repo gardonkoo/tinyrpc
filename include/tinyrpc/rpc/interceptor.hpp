@@ -20,6 +20,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/rpc/peer_metadata.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -437,25 +438,62 @@ inline Interceptor make_audit_interceptor(AuditSink sink) {
     };
 }
 
-// In-flight calls per key. A key is whatever the operator considers one pool of
-// capacity; the link below uses "service.method".
+// The key the per method quota, its overrides and its metric share: "Package.Service/Method".
+// Slash between the two halves because that is how gRPC spells a full method name, and because
+// a dot is legal inside both a service name and a method name -- joining on a dot would leave a
+// key an operator cannot split back apart.
+inline std::string method_quota_key(std::string_view service, std::string_view method) {
+    std::string key;
+    key.reserve(service.size() + 1 + method.size());
+    key.append(service);
+    key.push_back('/');
+    key.append(method);
+    return key;
+}
+
+// What the per method quota admits, and how much each method may hold.
+struct ConcurrencyLimitOptions {
+    // What a method the table does not name may hold. Every method the server can route falls
+    // back to this, so a deployment gets a bound without listing its whole service table.
+    std::size_t default_limit = METHOD_QUOTA_DEFAULT_LIMIT;
+    // Per method overrides, keyed by the strings `method_quota_key` builds. Zero closes the
+    // method: every call to it is refused, which is how one path is taken out of service
+    // without a restart. A key nothing calls costs one map entry and nothing else.
+    std::map<std::string, std::size_t> limits;
+    // What a refused caller is told to wait, in milliseconds, in the debug line the refusal
+    // writes. Advisory, and configurable because only the operator knows how long a call to a
+    // given method takes to free its slot.
+    std::uint32_t retry_hint_ms = METHOD_QUOTA_RETRY_HINT_MS;
+};
+
+// In-flight calls per key. A key is whatever the operator considers one pool of capacity; the
+// link below uses "Package.Service/Method", and the table above can give each one its own bound.
 class ConcurrencyLimiter {
 public:
-    explicit ConcurrencyLimiter(std::size_t limit_per_key) noexcept : limit_(limit_per_key) {}
+    // One number for every key, which is what a caller that never needed a table means.
+    explicit ConcurrencyLimiter(std::size_t limit_per_key) noexcept
+        : options_(ConcurrencyLimitOptions{limit_per_key, {}, METHOD_QUOTA_RETRY_HINT_MS}) {}
+
+    explicit ConcurrencyLimiter(ConcurrencyLimitOptions options) : options_(std::move(options)) {}
 
     // True when the call may proceed, in which case the caller releases exactly once.
     bool acquire(std::string_view key) {
         std::lock_guard<std::mutex> lock(mutex_);
         const std::string owned(key);
+        const std::size_t limit = limit_for_locked(owned);
         const auto it = in_flight_.find(owned);
         if (it == in_flight_.end()) {
-            if (limit_ == 0) {
+            if (limit == 0) {
+                // A closed method is refused before it ever holds a slot, and counted like any
+                // other refusal: an operator who closed it wants to see the calls it turned away.
+                ++rejected_[owned];
                 return false;
             }
             in_flight_.emplace(owned, 1);
             return true;
         }
-        if (it->second >= limit_) {
+        if (it->second >= limit) {
+            ++rejected_[owned];
             return false;
         }
         ++it->second;
@@ -464,8 +502,7 @@ public:
 
     void release(std::string_view key) {
         std::lock_guard<std::mutex> lock(mutex_);
-        const std::string owned(key);
-        const auto it = in_flight_.find(owned);
+        const auto it = in_flight_.find(std::string(key));
         if (it == in_flight_.end()) {
             return;
         }
@@ -484,23 +521,116 @@ public:
         return it == in_flight_.end() ? 0 : it->second;
     }
 
+    // The bound this key is held to: its own entry, or the default.
+    std::size_t limit_for(std::string_view key) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return limit_for_locked(std::string(key));
+    }
+
+    // Live knobs, for an operator who has decided a method is too expensive to admit at the
+    // rate it was. Lowering a bound does not cut off what is already running: those calls
+    // finish, and new ones wait for room under the new number. Like the identity bucket, a
+    // change lands between calls rather than inside one.
+    void set_limit(std::string_view key, std::size_t limit) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        options_.limits[std::string(key)] = limit;
+    }
+
+    void set_default_limit(std::size_t limit) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        options_.default_limit = limit;
+    }
+
+    // A copy, so a reader does not hold the mutex while it walks the table.
+    ConcurrencyLimitOptions options() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return options_;
+    }
+
+    std::uint32_t retry_hint_ms() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return options_.retry_hint_ms;
+    }
+
+    // Publishes the refusals each method has taken, so a shed is attributable instead of only
+    // visible as a lower request rate. Same shape as the peer and identity sheds: the counts
+    // here are absolute and a registry takes deltas, so the last published value per method is
+    // kept and two scrapes in a row report the same total rather than doubling it.
+    //
+    // One label, `method`, carrying the key the operator configured. Splitting it back into a
+    // service and a method would be guessing where the service name ends for a service whose
+    // own name contains the separator, and the quota's unit is the key: the same string a
+    // ConcurrencyLimitOptions table is written in.
+    //
+    // The table is not trimmed here. It only gains a key that was refused, so its size is
+    // bounded by the methods the server routes, and a registry that is full refuses the series
+    // instead of growing.
+    void publish_metrics(metrics::Registry& registry) {
+        std::map<std::string, std::uint64_t> pending;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& entry : rejected_) {
+                const auto published = published_rejected_.find(entry.first);
+                const std::uint64_t seen =
+                    published == published_rejected_.end() ? 0 : published->second;
+                if (entry.second <= seen) {
+                    continue;
+                }
+                pending.emplace(entry.first, entry.second - seen);
+                published_rejected_[entry.first] = entry.second;
+            }
+        }
+        for (const auto& entry : pending) {
+            (void)registry.add_counter("tinyrpc_rpc_method_quota_shed_total",
+                                       "Calls refused by the per method quota",
+                                       {{"method", entry.first}}, entry.second);
+        }
+    }
+
 private:
+    std::size_t limit_for_locked(const std::string& key) const {
+        const auto it = options_.limits.find(key);
+        return it == options_.limits.end() ? options_.default_limit : it->second;
+    }
+
     mutable std::mutex mutex_;
-    std::size_t limit_;
+    ConcurrencyLimitOptions options_;
     std::unordered_map<std::string, std::size_t> in_flight_;
+    // Refusals per key, and what has already reached the registry, so a scrape reports the
+    // difference. Both are guarded by the same mutex as the live count: a refusal and a scrape
+    // that disagreed about which happened first would report a total nobody could reproduce.
+    std::map<std::string, std::uint64_t> rejected_;
+    std::map<std::string, std::uint64_t> published_rejected_;
 };
 
-// Refuses a call with OVERLOADED when its method already has `limit_per_key` calls in
-// flight. Keyed by method rather than by socket, which is what makes it per method
-// capacity instead of per connection fairness.
-inline Interceptor make_limit_interceptor(std::shared_ptr<ConcurrencyLimiter> limiter) {
-    return [limiter = std::move(limiter)](CallContext& context,
-                                          const Next& next) -> Expected<Buffer> {
-        std::string key(context.service);
-        key.push_back('.');
-        key.append(context.method);
+// The slot the server's own per method quota fills. Named so the server can tell a caller who
+// wired this link by hand from a caller who asked for the built-in one: two quotas over one
+// stream each see half the calls and shed at twice the intended rate.
+inline constexpr char METHOD_QUOTA_LINK_NAME[] = "governance.method_quota";
+
+// Refuses a call with RESOURCE_EXHAUSTED when its method already has its bound in flight.
+// Keyed by method rather than by socket, which is what makes it per method capacity instead of
+// per connection fairness -- and what stops a handler blocked inside one method from taking the
+// capacity another method's callers need.
+//
+// RESOURCE_EXHAUSTED rather than OVERLOADED because that is what the peer and identity sheds
+// answer and what the caller can act on; the wire status both map to is OVERLOADED, so the
+// distinction is the server's own bookkeeping, not a promise to a client.
+inline InterceptorLink make_limit_interceptor(std::shared_ptr<ConcurrencyLimiter> limiter) {
+    Interceptor link = [limiter = std::move(limiter)](CallContext& context,
+                                                      const Next& next) -> Expected<Buffer> {
+        const std::string key = method_quota_key(context.service, context.method);
         if (!limiter->acquire(key)) {
-            return ErrorCode::OVERLOADED;
+            // One line per refusal at debug: the caller asked for this level, and the
+            // deployment reads the count rather than the lines. The generic failure line the
+            // dispatch writes stays what it was -- a windowed one, since a shed repeats with
+            // the traffic.
+            const std::uint32_t hint = limiter->retry_hint_ms();
+            TINYRPC_LOG_DEBUG(
+                "method quota spent for %s (limit=%zu, in flight=%zu, retry after %u ms)",
+                key.c_str(), limiter->limit_for(key), limiter->in_flight(key),
+                static_cast<unsigned>(hint));
+            return ErrorCode::RESOURCE_EXHAUSTED;
         }
         // In a sync chain the slot returns however the next link exits, so a refusal
         // further down cannot leak capacity and ratchet the limiter shut. In a deferred
@@ -523,6 +653,9 @@ inline Interceptor make_limit_interceptor(std::shared_ptr<ConcurrencyLimiter> li
         }
         return next();
     };
+    // Admission only: this link refuses or passes the call on, and never touches the reply, so
+    // an in-place handler keeps encoding into the connection's scratch buffer.
+    return InterceptorLink{METHOD_QUOTA_LINK_NAME, std::move(link), false};
 }
 
 }  // namespace tinyrpc::rpc

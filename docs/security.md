@@ -139,6 +139,7 @@ disagrees with `Host` or for browser evidence without the custom header.
 | Timer wheel tick | 100 ms | `TIMER_WHEEL_TICK_MS` |
 | Thread pool pending tasks | 65536 | `THREAD_POOL_MAX_PENDING_TASK_COUNT` |
 | Thread pool workers | 2..64 | `THREAD_POOL_MIN_WORKER_COUNT` / `THREAD_POOL_MAX_WORKER_COUNT` |
+| Per method calls in flight | 64 (default bound) | `METHOD_QUOTA_DEFAULT_LIMIT` |
 
 ## 4. DoS attack surface and existing mitigations
 
@@ -369,12 +370,24 @@ tree and what it does not cover — so neither half is mistaken for the other:
    `Options::interceptors` while leaving the built-in switch on is refused at
    `start()` with `ALREADY_EXISTS` naming the slot, rather than running two buckets
    that both hold capacity — set the switch off to keep the hand-wired one.
-   The identity quota's three knobs are also the `rate_limiter.identity_*` keys; the
+   A third interceptor, `make_limit_interceptor`, is a capacity bound rather than a
+   rate: it holds a method to a number of calls in flight at once, with a bound per
+   method and a default (`METHOD_QUOTA_DEFAULT_LIMIT`, 64) for the rest, and
+   `Options::use_method_quota` wires it the same way the peer switch wires the peer
+   bucket. It is off by default for the same reason, and it bounds a method's share of
+   the shared pool rather than reserving a worker for anyone: the guarantee that a
+   saturated method leaves another one answerable holds only while the overrides sum
+   below `worker_count`, which is what `service_workers` is for when it does not. A
+   refusal is `RESOURCE_EXHAUSTED` on the server (`OVERLOADED` on the wire) and a
+   single DEBUG line, because a retry hint has nowhere to travel in a native reply
+   frame. The identity quota's three knobs are also the `rate_limiter.identity_*` keys; the
    peer limiter's are constructor options with no config key, and the standalone token
    bucket behind `rate_limiter.rate_per_second` is a third shed, per deployment rather
    than per peer. Refusals are visible: `tinyrpc_rpc_peer_shed_total{reason=…}` splits
    rate from in-flight because the two are fixed differently,
-   `tinyrpc_rpc_identity_shed_total` counts the identity shed, and
+   `tinyrpc_rpc_identity_shed_total` counts the identity shed,
+   `tinyrpc_rpc_method_quota_shed_total{method=…}` counts the calls a spent per method
+   quota turned away, and
    `tinyrpc_rpc_governance_builtin_wired{link=…}` reports whether the runtime wired
    each link, the zero included. What is still missing: nothing throttles `accept()`
    itself, so a SYN flood is answered by the kernel backlog and the connection cap

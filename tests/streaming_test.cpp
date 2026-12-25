@@ -1014,7 +1014,7 @@ TEST_F(RpcStreamTest, LimitLinkHoldsSlotUntilStreamEnds) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ASSERT_TRUE(started->load(std::memory_order_acquire));
-    EXPECT_EQ(limiter->in_flight("Held.Hold"), 1U);
+    EXPECT_EQ(limiter->in_flight("Held/Hold"), 1U);
 
     Expected<RpcChannel::Stream> refused_open = channel.open_stream("Held", "Hold");
     ASSERT_TRUE(refused_open.has_value()) << std::string(tinyrpc::to_string(refused_open.error()));
@@ -1023,13 +1023,13 @@ TEST_F(RpcStreamTest, LimitLinkHoldsSlotUntilStreamEnds) {
     const Expected<bool> refused = refused_stream.recv(answer);
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
-    EXPECT_EQ(limiter->in_flight("Held.Hold"), 1U);
+    EXPECT_EQ(limiter->in_flight("Held/Hold"), 1U);
 
     release->store(true, std::memory_order_release);
     const Expected<bool> first_end = held.recv(answer);
     ASSERT_TRUE(first_end.has_value()) << std::string(tinyrpc::to_string(first_end.error()));
     EXPECT_FALSE(first_end.value());
-    EXPECT_EQ(limiter->in_flight("Held.Hold"), 0U);
+    EXPECT_EQ(limiter->in_flight("Held/Hold"), 0U);
 
     Expected<RpcChannel::Stream> reopened = channel.open_stream("Held", "Hold");
     ASSERT_TRUE(reopened.has_value()) << std::string(tinyrpc::to_string(reopened.error()));
@@ -1037,7 +1037,7 @@ TEST_F(RpcStreamTest, LimitLinkHoldsSlotUntilStreamEnds) {
     const Expected<bool> second_end = second.recv(answer);
     ASSERT_TRUE(second_end.has_value()) << std::string(tinyrpc::to_string(second_end.error()));
     EXPECT_FALSE(second_end.value());
-    EXPECT_EQ(limiter->in_flight("Held.Hold"), 0U);
+    EXPECT_EQ(limiter->in_flight("Held/Hold"), 0U);
 
     reactor.stop();
     loop.join();
@@ -1165,7 +1165,7 @@ public:
 
     RpcServer& server() { return *server_; }
     std::uint16_t port() const { return server_->port(); }
-    unsigned in_flight(const std::string& key = "Parked.Hold") const {
+    unsigned in_flight(const std::string& key = "Parked/Hold") const {
         return limiter_->in_flight(key);
     }
 
@@ -1268,10 +1268,10 @@ TEST_F(RpcStreamTest, SettlesAStreamOnceWhenItsHandlerKeepsRunning) {
     Expected<RpcChannel::Stream> opened = channel.open_stream("Stubborn", "Hold");
     ASSERT_TRUE(opened.has_value()) << std::string(tinyrpc::to_string(opened.error()));
     RpcChannel::Stream stream = std::move(opened.value());
-    ASSERT_TRUE(wait_until([&parked] { return parked.in_flight("Stubborn.Hold") == 1U; }));
+    ASSERT_TRUE(wait_until([&parked] { return parked.in_flight("Stubborn/Hold") == 1U; }));
 
     stream.cancel();
-    EXPECT_TRUE(wait_until([&parked] { return parked.in_flight("Stubborn.Hold") == 0U; }));
+    EXPECT_TRUE(wait_until([&parked] { return parked.in_flight("Stubborn/Hold") == 0U; }));
     // Long enough for the handler to run out its loop and return, which is where the second
     // END would land.
     std::this_thread::sleep_for(std::chrono::milliseconds(100));

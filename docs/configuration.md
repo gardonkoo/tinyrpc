@@ -345,6 +345,59 @@ default to `IDENTITY_LIMIT_RATE_PER_SECOND` (100/s) and
 `tinyrpc_rpc_identity_shed_total` without labels, since an identity is user data
 and does not belong in a series name.
 
+### A capacity quota per method
+
+The identity quota sheds a caller; it says nothing about how much of the worker
+pool one method may take. `ConcurrencyLimiter` bounds that: how many calls one
+service method may hold in flight at once, with a bound per method and a default
+for everything the table does not name.
+
+```cpp
+#include <tinyrpc/tinyrpc.hpp>
+
+tinyrpc::rpc::ConcurrencyLimitOptions quota;
+quota.default_limit = 64;
+quota.limits.emplace(tinyrpc::rpc::method_quota_key("Search", "Query"), 8);
+quota.limits.emplace(tinyrpc::rpc::method_quota_key("Search", "Suggest"), 0);
+
+options.use_method_quota = true;
+options.method_quota = std::move(quota);
+```
+
+The key is `Package.Service/Method` — the slash form `method_quota_key` builds,
+and the string the metrics carry. Setting `use_method_quota` makes `start()` build
+the limiter and register it under the `governance.method_quota` slot;
+`RpcServer::method_quota_limiter()` returns it, so a caller reads a bound with
+`limit_for()`, moves one with `set_limit()` or the default with
+`set_default_limit()` on a running server, and `retry_hint_ms()` reports the
+suggested wait. Hand-wiring `make_limit_interceptor` into `Options::interceptors`
+while the switch is on is refused at `start()` with `ALREADY_EXISTS` naming the
+slot. The default bound is `METHOD_QUOTA_DEFAULT_LIMIT` (64 calls); `0` is not
+"unlimited" but "closed", which is how one method is taken out of service without
+a rebuild.
+
+A refused call is answered `RESOURCE_EXHAUSTED` on the server and reaches the
+caller as `OVERLOADED`: one capacity fact, one wire status, so a client that
+already handles a shed peer handles this. The refusal leaves one DEBUG line naming
+the method, its bound, the calls in flight and the suggested wait
+(`METHOD_QUOTA_RETRY_HINT_MS`, 100 ms by default). The hint stays off the wire — a
+native reply frame has no metadata block and `grpc-*` keys are reserved — so the
+wait is the caller's decision, taken from the line or from `retry_hint_ms()`.
+
+The quota bounds how much of the shared worker pool one method occupies; it does
+not reserve a worker for anyone. A deployment that relies on it to keep a second
+method answerable sets its overrides so their sum stays below `worker_count`, or
+gives that method a pool of its own through `service_workers`: a blocking handler
+in a method whose bound exceeds the pool still starves the others, because nothing
+preempts a handler.
+
+`publish_metrics` reports both halves:
+`tinyrpc_rpc_method_quota_shed_total{method="Package.Service/Method"}` counts the
+calls the quota turned away, and
+`tinyrpc_rpc_governance_builtin_wired{link="governance.method_quota"}` is 1 when
+the server built the link itself. The method name is not user data — it is written
+in the IDL — so unlike an identity it stays a label.
+
 ## Interceptors, retries and deduplication
 
 ```cpp

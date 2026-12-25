@@ -12,6 +12,17 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- A method can be bounded by how many calls it holds in flight at once (#178):
+  `ConcurrencyLimiter` takes a bound per method plus a default for everything the
+  table does not name, keyed by `Package.Service/Method`, and
+  `RpcServer::Options::use_method_quota` wires it under the
+  `governance.method_quota` slot with `method_quota_limiter()` to read or move the
+  bounds while the server runs. A refusal is `RESOURCE_EXHAUSTED` on the server and
+  `OVERLOADED` on the wire, one DEBUG line per shed call, and
+  `tinyrpc_rpc_method_quota_shed_total{method=…}` names the method that was turned
+  away. The bound is a share of the shared worker pool, not a reservation: a method
+  stays answerable while the overrides sum below `worker_count`, which
+  `docs/configuration.md` states and `docs/security.md` §6 records as the gap.
 - A generated stub can answer without copying the request's strings (#186): a `string` or `bytes`
   field annotated `[borrowed = true]` decodes into a `std::string_view` of the payload the frame
   arrived in, so a handler reads those bytes where they lie instead of owning a copy of them. The
@@ -952,6 +963,19 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- A field's message teardown no longer stops the build on gcc 11 (#186). The value storage holds a
+  `std::string` and the nested message it owns in the same bytes, and libstdc++'s string keeps a
+  pointer to its own small buffer there, so the delete inlined from `~unique_ptr()` read as freeing
+  an interior pointer: `-Wfree-nonheap-object` at `-O3` on the one branch that ends an owned
+  message, which is what refused the build on ubuntu-22.04 and centos-stream-9. The teardown now
+  runs in a frame of its own, and the storage keeps the one representation's worth of bytes it is
+  held to.
+- The required-gate check reads `abandoned` the way it reads `cancelled`: a reusable workflow
+  call whose legs were torn down reports the second word, and the gate counted it as a code
+  failure. Both words now send the gate to the jobs API to ask whether any job under it began a
+  step. A leg whose jobs all ended before one did is a pool fact: the gate stays green and the
+  summary names the verdict it still owes. A leg that ran stays red, and an answer that lists no
+  job for the gate stays red too, because an unreadable answer is not an acquittal.
 - The async worker pool keeps its books under the lock that stops it (#173). `submit()` read the
   admission flag and then pushed, so a stop that landed between the two lost the task it had just
   answered for, and the pending count was a separate pass that could wrap when a task was rejected

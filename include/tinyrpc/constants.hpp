@@ -711,6 +711,17 @@ inline constexpr std::size_t IDENTITY_LIMIT_MAX_KEYS = 4096;
 inline constexpr double IDENTITY_LIMIT_RATE_PER_SECOND = 100.0;
 inline constexpr double IDENTITY_LIMIT_BURST = 200.0;
 
+// Calls one method may hold in flight at once when the per method quota is on. Deliberately
+// generous: this sheds a method that climbs while its own callers wait, not one that is merely
+// busy, and a default that refuses early is a default that refuses a deployment doing its job.
+// A deployment that relies on the quota to keep one method from taking every worker sets its
+// overrides so the sum stays below `worker_count`.
+inline constexpr std::size_t METHOD_QUOTA_DEFAULT_LIMIT = 64;
+// How long a refused caller is told to wait, in milliseconds. Advisory only: a native frame
+// carries no reply metadata block, so the number reaches the caller through the debug line
+// and the operator's own dashboards, not through the wire.
+inline constexpr std::uint32_t METHOD_QUOTA_RETRY_HINT_MS = 100;
+
 // ---------------------------------------------------------------------------
 // Message serialization limits
 // ---------------------------------------------------------------------------

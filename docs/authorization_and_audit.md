@@ -8,7 +8,8 @@ loud a peer may be, and what a configuration change actually changes.
 
 - `rpc/interceptor.hpp` had `make_auth_interceptor` (token to `caller.identity`),
   `make_audit_interceptor` with an `AuditSink` callback, `ConcurrencyLimiter` keyed by
-  `service.method`, and the server's interceptor chain. Nothing answered "may this caller
+  the method (now the `Package.Service/Method` form), and the server's interceptor
+  chain. Nothing answered "may this caller
   run this method".
 - The audit link existed but nothing durable consumed it: the only sink anyone wired was a
   test lambda.
