@@ -963,6 +963,12 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- The required-gate check reads `abandoned` the way it reads `cancelled`: a reusable workflow
+  call whose legs were torn down reports the second word, and the gate counted it as a code
+  failure. Both words now send the gate to the jobs API to ask whether any job under it began a
+  step. A leg whose jobs all ended before one did is a pool fact: the gate stays green and the
+  summary names the verdict it still owes. A leg that ran stays red, and an answer that lists no
+  job for the gate stays red too, because an unreadable answer is not an acquittal.
 - The async worker pool keeps its books under the lock that stops it (#173). `submit()` read the
   admission flag and then pushed, so a stop that landed between the two lost the task it had just
   answered for, and the pending count was a separate pass that could wrap when a task was rejected

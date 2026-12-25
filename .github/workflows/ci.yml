@@ -183,17 +183,19 @@ jobs:
           failed=0
           unverified=()
 
-          # `cancelled` is two different events wearing one word: the leg ran and was torn down,
-          # which is a verdict on this change, or the leg never got a runner at all, which is a
-          # fact about the hosted pool and says nothing about the code. `needs.<id>.result` cannot
-          # tell them apart, so ask GitHub which cancelled jobs ever started -- one that was never
-          # assigned carries no `started_at` and no steps.
-          cancelled_jobs() {
+          # A leg that ends without a verdict has two very different causes, and
+          # `needs.<id>.result` spells both `cancelled` or `abandoned`: it ran and was torn
+          # down, which is a verdict on this change, or it never got as far as running a step,
+          # which is a fact about the hosted pool. `abandoned` is what a called workflow reports
+          # when its legs were torn down, so it arrives here as one more word for the same two
+          # events. Ask GitHub which jobs under the gate ever began a step: a job the pool never
+          # placed carries no `started_at`, and a job that never began one carries no steps.
+          unsettled_jobs() {
             local attempt out
             for attempt in 1 2 3; do
               if out=$(gh api \
                   "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
-                  --jq '.jobs[] | select(.conclusion == "cancelled")
+                  --jq '.jobs[] | select(.conclusion == "cancelled" or .conclusion == "abandoned")
                         | "\(.name)\t\(.started_at // "none")\t\(.steps | length)"'); then
                 printf '%s' "${out}"
                 return 0
@@ -204,21 +206,28 @@ jobs:
             return 1
           }
 
-          # True only when every cancelled job under this gate never started. A single job that did
-          # start makes this a real cancellation, and that must stay red.
-          capacity_only() {
+          # What the jobs API says about one gate: `never` when every job under it ended before a
+          # step began, `started` when one of them got as far as running something, and `absent`
+          # when GitHub lists no job for it at all. Only `never` is a pool fact rather than a
+          # verdict, and `absent` is not evidence of anything.
+          gate_state() {
             awk -F'\t' -v gate="$1" '
               index($1, gate " / ") == 1 || $1 == gate {
+                seen = 1
                 if ($2 == "none" || $3 + 0 == 0) never = 1; else started = 1
               }
-              END { exit (never && !started) ? 0 : 1 }
+              END {
+                if (!seen) print "absent"
+                else if (started) print "started"
+                else print "never"
+              }
             ' <<< "$2"
           }
 
           results="${{ needs.changes.result }} ${{ needs.unix.result }} ${{ needs.windows.result }} ${{ needs.cygwin.result }} ${{ needs.quality.result }} ${{ needs.packaging.result }} ${{ needs.benchmark.result }} ${{ needs.soak.result }}"
           job_rows=""
           case " ${results} " in
-            *" cancelled "*) job_rows=$(cancelled_jobs) || job_rows="" ;;
+            *" cancelled "*|*" abandoned "*) job_rows=$(unsettled_jobs) || job_rows="" ;;
           esac
 
           check() {
@@ -226,14 +235,25 @@ jobs:
             echo "${name}: ${result}"
             case "${result}" in
               success|skipped) ;;
-              cancelled)
-                if [ -n "${job_rows}" ] && capacity_only "${job}" "${job_rows}"; then
-                  echo "::warning::${name} was cancelled before a runner started; this run reached no verdict on it"
-                  unverified+=("${name}")
-                else
-                  echo "::error::${name} was cancelled after it started"
-                  failed=1
+              cancelled|abandoned)
+                local state="unknown"
+                if [ -n "${job_rows}" ]; then
+                  state=$(gate_state "${job}" "${job_rows}")
                 fi
+                case "${state}" in
+                  never)
+                    echo "::warning::${name} ended as ${result} before any runner began a step; this run reached no verdict on it"
+                    unverified+=("${name}")
+                    ;;
+                  started)
+                    echo "::error::${name} ended as ${result} after it had started; that is a verdict on this change"
+                    failed=1
+                    ;;
+                  *)
+                    echo "::error::${name} ended as ${result} and GitHub shows no job for it that began a step; re-run once the pool is back rather than reading this as a code failure"
+                    failed=1
+                    ;;
+                esac
                 ;;
               *)
                 echo "::error::${name} gate ended as ${result}"
@@ -260,10 +280,10 @@ jobs:
             {
               echo "### Gates this run did not verify"
               echo
-              echo "Cancelled before a runner was assigned, so they say nothing about this change:"
+              echo "Ended before a runner began a step, so they say nothing about this change:"
               echo
               for gate in "${unverified[@]}"; do
-                echo "- \`${gate}\` -- no runner available"
+                echo "- \`${gate}\` -- no runner began a step"
               done
               echo
               echo "Re-run the workflow once capacity is back; the verdict is still owed."
