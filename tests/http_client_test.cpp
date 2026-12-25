@@ -107,6 +107,34 @@ void write_raw(tinyrpc::NativeSocket fd, std::string_view data) {
     }
 }
 
+// Reads one request head from a peer socket. accept_connection() hands out a non-blocking
+// descriptor, so an empty read is "nothing here yet" rather than the end of the request: wait
+// for readability and read again. A head that never completes comes back short, and the
+// assertion that follows is where that has to show up -- the peer does not guess at it here.
+std::string read_request_head(tinyrpc::NativeSocket fd) {
+    std::string received;
+    char chunk[512];
+    while (received.find("\r\n\r\n") == std::string::npos) {
+        pollfd pending{};
+        pending.fd = fd;
+        pending.events = POLLIN;
+        if (tinyrpc::test::poll(&pending, 1, 1000) <= 0) {
+            return received;
+        }
+        const std::ptrdiff_t got = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
+        if (got > 0) {
+            received.append(chunk, static_cast<std::size_t>(got));
+            continue;
+        }
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        // EOF or a real error: whatever arrived is the head, complete or not.
+        return received;
+    }
+    return received;
+}
+
 // Reactor driven HttpServer with a single /health route.
 class HttpClientHttpServerTest : public ::testing::Test {
 protected:
@@ -431,16 +459,7 @@ TEST(HttpClientTraceTest, WritesTheAmbientTraceParentOnTheRequest) {
     const std::uint16_t port = listen_loopback(listener);
     std::string head;
     auto peer = std::make_unique<RawPeer>(std::move(listener), [&head](tinyrpc::NativeSocket fd) {
-        std::string received;
-        char chunk[512];
-        while (received.find("\r\n\r\n") == std::string::npos) {
-            const std::ptrdiff_t got = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
-            if (got <= 0) {
-                break;
-            }
-            received.append(chunk, static_cast<std::size_t>(got));
-        }
-        head = received;
+        head = read_request_head(fd);
         write_raw(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         tinyrpc::close_native_socket(fd);
     });
@@ -473,16 +492,7 @@ TEST(HttpClientTraceTest, AHeaderTheCallerSetBeatsTheAmbientOne) {
     const std::uint16_t port = listen_loopback(listener);
     std::string head;
     auto peer = std::make_unique<RawPeer>(std::move(listener), [&head](tinyrpc::NativeSocket fd) {
-        std::string received;
-        char chunk[512];
-        while (received.find("\r\n\r\n") == std::string::npos) {
-            const std::ptrdiff_t got = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
-            if (got <= 0) {
-                break;
-            }
-            received.append(chunk, static_cast<std::size_t>(got));
-        }
-        head = received;
+        head = read_request_head(fd);
         write_raw(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         tinyrpc::close_native_socket(fd);
     });
