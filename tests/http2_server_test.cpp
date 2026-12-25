@@ -1870,6 +1870,18 @@ public:
         return tinyrpc::make_ok();
     }
 
+    std::optional<std::size_t> declared_size(BufferView input) const noexcept override {
+        if (input.size() < 4) {
+            return std::nullopt;
+        }
+        const std::string_view bytes = input.as_string_view();
+        return static_cast<std::size_t>(
+            (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[0])) << 24U) |
+            (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[1])) << 16U) |
+            (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[2])) << 8U) |
+            static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[3])));
+    }
+
     std::uint32_t feature() const noexcept override { return 0; }
 };
 

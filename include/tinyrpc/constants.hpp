@@ -229,7 +229,10 @@ inline constexpr std::size_t SERVER_MAX_INFLIGHT_PER_CONNECTION = 64;
 // many calls a peer can keep outstanding, this says what they cost: the count alone
 // admits SERVER_MAX_INFLIGHT_PER_CONNECTION full size frames, which is hundreds of
 // megabytes of pinned payload per connection. A request that would cross this budget
-// waits in the read buffer, exactly like one that arrives at a full count window.
+// waits in the read buffer, exactly like one that arrives at a full count window. For a
+// compressed frame the budget is spent before the frame is inflated: the size the block
+// declares is checked against what is left here, so a peer cannot turn a few KiB of wire
+// into a frame worth more than the room it was charged to.
 inline constexpr std::size_t SERVER_MAX_INFLIGHT_BYTES_PER_CONNECTION = 32U * 1024U * 1024U;
 // Services that may get a worker pool of their own. The cap is small on purpose: a pool is
 // a thread group, and an operator who isolates twelve services has not isolated anything,

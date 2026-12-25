@@ -81,6 +81,17 @@ public:
         return make_ok();
     }
 
+    std::optional<std::size_t> declared_size(BufferView input) const noexcept override {
+        const unsigned long long claimed = ZSTD_getFrameContentSize(input.data(), input.size());
+        // UNKNOWN is a block written by a streaming encoder that chose not to say; ERROR is
+        // not a block at all. Neither can be charged up front, so both fall back to inflating
+        // inside a bound.
+        if (claimed == ZSTD_CONTENTSIZE_ERROR || claimed == ZSTD_CONTENTSIZE_UNKNOWN) {
+            return std::nullopt;
+        }
+        return static_cast<std::size_t>(claimed);
+    }
+
     std::uint32_t feature() const noexcept override { return RPC_FEATURE_ZSTD_COMPRESSION; }
 
 private:

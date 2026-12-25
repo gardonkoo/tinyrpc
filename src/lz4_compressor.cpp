@@ -92,6 +92,18 @@ public:
         return make_ok();
     }
 
+    std::optional<std::size_t> declared_size(BufferView input) const noexcept override {
+        if (input.size() <= RPC_LZ4_SIZE_PREFIX) {
+            return std::nullopt;
+        }
+        const std::uint32_t declared = ::tinyrpc::codec::internal::load_u32_le(input.data());
+        if (declared == 0) {
+            // An empty payload is never compressed, so a zero means the prefix is not ours.
+            return std::nullopt;
+        }
+        return static_cast<std::size_t>(declared);
+    }
+
     std::uint32_t feature() const noexcept override { return RPC_FEATURE_LZ4_COMPRESSION; }
 
 private:

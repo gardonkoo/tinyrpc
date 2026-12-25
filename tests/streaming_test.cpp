@@ -491,6 +491,10 @@ public:
         return inner_->decompress(input, bound, output);
     }
 
+    std::optional<std::size_t> declared_size(BufferView input) const noexcept override {
+        return inner_->declared_size(input);
+    }
+
     std::uint32_t feature() const noexcept override { return inner_->feature(); }
 
     std::size_t squeezed() const { return squeezed_.load(); }

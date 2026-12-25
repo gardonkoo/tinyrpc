@@ -152,6 +152,10 @@ public:
         return inner_->decompress(input, bound, output);
     }
 
+    std::optional<std::size_t> declared_size(BufferView input) const noexcept override {
+        return inner_->declared_size(input);
+    }
+
     std::uint32_t feature() const noexcept override { return inner_->feature(); }
 
     std::size_t compress_calls() const noexcept {
@@ -338,6 +342,21 @@ protected:
     std::shared_ptr<const Compressor> compressor_;
 };
 
+TEST_F(ZstdCompressorTest, DeclaresItsExpandedSizeBeforeInflating) {
+    const std::string plain = repetitive(8192);
+    Buffer request;
+    request.append(plain);
+    Buffer packed;
+    ASSERT_TRUE(compressor_->compress(request.view(), packed).has_value());
+
+    // Read out of the block header, so a receiver can charge its budget without paying for the
+    // allocation first. A header this short is not a block at all.
+    const auto declared = compressor_->declared_size(packed.view());
+    ASSERT_TRUE(declared.has_value());
+    EXPECT_EQ(declared.value(), plain.size());
+    EXPECT_FALSE(compressor_->declared_size(packed.view().subview(0, 3)).has_value());
+}
+
 TEST_F(ZstdCompressorTest, RoundTripsAPayload) {
     const std::string plain = repetitive(64 * 1024);
     Buffer request;
@@ -412,6 +431,21 @@ protected:
 
     std::shared_ptr<const Compressor> compressor_;
 };
+
+TEST_F(GzipCompressorTest, DeclaresItsExpandedSizeFromTheTrailer) {
+    const std::string plain = repetitive(4096);
+    Buffer request;
+    request.append(plain);
+    Buffer packed;
+    ASSERT_TRUE(compressor_->compress(request.view(), packed).has_value());
+
+    // ISIZE sits in the last four bytes of the member, so the claim is readable without
+    // inflating, and zlib still checks it against what it actually produced.
+    const auto declared = compressor_->declared_size(packed.view());
+    ASSERT_TRUE(declared.has_value());
+    EXPECT_EQ(declared.value(), plain.size());
+    EXPECT_FALSE(compressor_->declared_size(packed.view().subview(0, 12)).has_value());
+}
 
 TEST_F(GzipCompressorTest, RoundTripsAPayloadAsARealGzipMember) {
     const std::string plain = repetitive(64 * 1024);
@@ -715,6 +749,19 @@ protected:
 
     std::shared_ptr<const Compressor> compressor_;
 };
+
+TEST_F(Lz4CompressorTest, DeclaresItsExpandedSizeFromThePrefix) {
+    const std::string plain = repetitive(4096);
+    Buffer request;
+    request.append(plain);
+    Buffer packed;
+    ASSERT_TRUE(compressor_->compress(request.view(), packed).has_value());
+
+    const auto declared = compressor_->declared_size(packed.view());
+    ASSERT_TRUE(declared.has_value());
+    EXPECT_EQ(declared.value(), plain.size());
+    EXPECT_FALSE(compressor_->declared_size(packed.view().subview(0, 2)).has_value());
+}
 
 TEST_F(Lz4CompressorTest, RoundTripsAPayloadWithItsSizePrefix) {
     const std::string plain = repetitive(64 * 1024);

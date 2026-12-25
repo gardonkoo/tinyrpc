@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
@@ -40,6 +41,16 @@ public:
     virtual Expected<void> compress(BufferView input, Buffer& output) const = 0;
     virtual Expected<void> decompress(BufferView input, std::size_t bound,
                                       Buffer& output) const = 0;
+
+    // The size the block says it will expand to, read from the block's own header without
+    // inflating anything. Nullopt means the block carries no such declaration, and then the
+    // only way to learn the size is to inflate it under a bound.
+    //
+    // It is a claim, not a fact: a peer writes whatever it likes there. It is still worth
+    // having because decompress() enforces it as a hard bound - an output that does not stop
+    // at the declared size is a MALFORMED_FRAME - so a caller may charge the budget or refuse
+    // the frame on this number before spending the work.
+    virtual std::optional<std::size_t> declared_size(BufferView input) const noexcept = 0;
 
     // The feature bit this implementation stands for, advertised in the PING that
     // opens a connection. One bit per algorithm, so a build that later ships a

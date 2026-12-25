@@ -963,6 +963,17 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- A compressed request is refused on the size its block declares, before it is inflated (#190):
+  `codec::Compressor::declared_size()` reads the claim out of the block header - the zstd frame
+  header, the four byte length lz4 already writes, the gzip trailer's ISIZE - without decoding
+  anything, and `RpcServer` checks it against `SERVER_MAX_INFLIGHT_BYTES_PER_CONNECTION` before
+  it allocates. A request bigger than what is left of the budget is answered `OVERLOADED` with
+  the connection left open, a stream message takes its stream down with `RESOURCE_EXHAUSTED`,
+  and `LIMIT_EXCEEDED` from the decoder now means the budget refused it rather than the peer's
+  framing being unreadable. A peer used to be able to spend 8 MiB of allocation and
+  decompression on the reactor from a few KiB of wire before any budget applied; the expansion
+  can no longer outgrow the room the frame is charged to. Adding the method to
+  `codec::Compressor` is a source break for a backend outside this tree.
 - A field's message teardown no longer stops the build on gcc 11 (#186). The value storage holds a
   `std::string` and the nested message it owns in the same bytes, and libstdc++'s string keeps a
   pointer to its own small buffer there, so the delete inlined from `~unique_ptr()` read as freeing
