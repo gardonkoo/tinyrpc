@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -40,12 +41,25 @@ public:
     void set_string(std::string value);
     void set_bytes(std::string value);
 
+    // Stores the field as a view into bytes somebody else owns, which is what a `borrowed`
+    // field decodes into. Nothing here copies them and nothing here keeps them alive.
+    void set_borrowed_string(std::string_view value) noexcept;
+
     bool as_bool() const noexcept { return bool_value_; }
     std::int64_t as_int64() const noexcept { return int64_value_; }
     std::uint64_t as_uint64() const noexcept { return uint64_value_; }
     double as_double() const noexcept { return double_value_; }
+    // The owning form. A borrowed value reports an empty string here; read it through
+    // as_string_view() when the field may be borrowed.
     const std::string& as_string() const noexcept { return bytes_value_; }
-    std::string& mutable_string() noexcept { return bytes_value_; }
+    // The value, owning or borrowed, as it should be written out.
+    std::string_view as_string_view() const noexcept {
+        return borrowed_ ? borrowed_value_ : std::string_view(bytes_value_);
+    }
+    // True while the value names bytes this object does not own.
+    bool is_borrowed() const noexcept { return borrowed_; }
+    // Materialises a borrowed value into the owning form, so it can be written in place.
+    std::string& mutable_string() noexcept;
 
     std::size_t element_count() const noexcept { return elements_.size(); }
     const FieldValue& element(std::size_t index) const noexcept { return elements_[index]; }
@@ -65,6 +79,8 @@ private:
     std::uint64_t uint64_value_ = 0;
     double double_value_ = 0.0;
     std::string bytes_value_;
+    std::string_view borrowed_value_;
+    bool borrowed_ = false;
     std::vector<FieldValue> elements_;
     std::unique_ptr<DynamicMessage> message_;
 };
@@ -147,6 +163,8 @@ inline FieldValue::FieldValue(const FieldValue& other)
       uint64_value_(other.uint64_value_),
       double_value_(other.double_value_),
       bytes_value_(other.bytes_value_),
+      borrowed_value_(other.borrowed_value_),
+      borrowed_(other.borrowed_),
       elements_(other.elements_) {
     if (other.message_ != nullptr) {
         message_ = std::make_unique<DynamicMessage>(*other.message_);
@@ -163,6 +181,8 @@ inline FieldValue& FieldValue::operator=(const FieldValue& other) {
     uint64_value_ = other.uint64_value_;
     double_value_ = other.double_value_;
     bytes_value_ = other.bytes_value_;
+    borrowed_value_ = other.borrowed_value_;
+    borrowed_ = other.borrowed_;
     elements_ = other.elements_;
     message_ =
         other.message_ != nullptr ? std::make_unique<DynamicMessage>(*other.message_) : nullptr;
@@ -180,6 +200,8 @@ inline void FieldValue::clear() noexcept {
     uint64_value_ = 0;
     double_value_ = 0.0;
     bytes_value_.clear();
+    borrowed_value_ = std::string_view();
+    borrowed_ = false;
     elements_.clear();
     message_.reset();
 }
@@ -206,12 +228,32 @@ inline void FieldValue::set_double(double value) noexcept {
 
 inline void FieldValue::set_string(std::string value) {
     present_ = true;
+    borrowed_value_ = std::string_view();
+    borrowed_ = false;
     bytes_value_ = std::move(value);
 }
 
 inline void FieldValue::set_bytes(std::string value) {
     present_ = true;
+    borrowed_value_ = std::string_view();
+    borrowed_ = false;
     bytes_value_ = std::move(value);
+}
+
+inline void FieldValue::set_borrowed_string(std::string_view value) noexcept {
+    present_ = true;
+    bytes_value_.clear();
+    borrowed_value_ = value;
+    borrowed_ = true;
+}
+
+inline std::string& FieldValue::mutable_string() noexcept {
+    if (borrowed_) {
+        bytes_value_.assign(borrowed_value_.data(), borrowed_value_.size());
+        borrowed_value_ = std::string_view();
+        borrowed_ = false;
+    }
+    return bytes_value_;
 }
 
 inline FieldValue& FieldValue::add_element() {

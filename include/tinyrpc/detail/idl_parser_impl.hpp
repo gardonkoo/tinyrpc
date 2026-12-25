@@ -383,6 +383,8 @@ private:
         std::uint32_t number = 0;
         bool packed = false;
         bool has_packed = false;
+        bool borrowed = false;
+        bool has_borrowed = false;
         bool has_default = false;
         std::string default_value;
         bool is_map = false;
@@ -1447,6 +1449,13 @@ private:
                 }
                 field.packed = packed.value();
                 field.has_packed = true;
+            } else if (name.value() == "borrowed") {
+                Expected<bool> borrowed = read_bool_option_value();
+                if (!borrowed) {
+                    return borrowed.error();
+                }
+                field.borrowed = borrowed.value();
+                field.has_borrowed = true;
             } else if (name.value() == "default") {
                 Expected<std::string> value =
                     consume_option_value(detail::TokenType::COMMA, detail::TokenType::RBRACKET);
@@ -2308,6 +2317,23 @@ private:
                 descriptor.packed = syntax == IdlSyntax::PROTO3 &&
                                     descriptor.label == FieldLabel::REPEATED &&
                                     is_packable(descriptor.type);
+            }
+
+            if (field.has_borrowed && field.borrowed) {
+                // Only a singular string / bytes field can hand its bytes to the caller as a
+                // view. A repeated field would need a vector of views whose storage outlives
+                // the call, and a scalar has nothing to borrow.
+                if (descriptor.type != FieldType::STRING && descriptor.type != FieldType::BYTES) {
+                    return ErrorCode::IDL_SYNTAX_ERROR;
+                }
+                if (descriptor.label == FieldLabel::REPEATED) {
+                    return ErrorCode::IDL_SYNTAX_ERROR;
+                }
+                // A declared default would have to live somewhere beyond the borrowed bytes.
+                if (field.has_default) {
+                    return ErrorCode::IDL_SYNTAX_ERROR;
+                }
+                descriptor.borrowed = true;
             }
 
             if (field.has_default) {

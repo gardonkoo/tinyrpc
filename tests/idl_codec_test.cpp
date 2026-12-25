@@ -370,6 +370,56 @@ TEST(IdlCodecTest, LeavesTheBufferAtItsPreviousLengthWhenEncodingFails) {
     EXPECT_EQ(output.view().as_string_view(), std::string_view("already here"));
 }
 
+const MessageDescriptor& borrowed_string_descriptor() {
+    static FieldDescriptor fields[] = {
+        {"text", 1, FieldType::STRING, FieldLabel::REQUIRED, false, nullptr},
+        {"note", 2, FieldType::STRING, FieldLabel::OPTIONAL, false, nullptr},
+    };
+    static const MessageDescriptor descriptor{"BorrowedString", fields, 2};
+    fields[1].borrowed = true;
+    return descriptor;
+}
+
+TEST(IdlCodecTest, DecodesABorrowedFieldWithoutCopyingItsBytes) {
+    Buffer encoded;
+    DynamicMessage source(&borrowed_string_descriptor());
+    source.mutable_field(1)->set_string(std::string("hello"));
+    source.mutable_field(2)->set_string(std::string("note-bytes"));
+    ASSERT_TRUE(encode_message(source, encoded).has_value());
+
+    const std::string bytes(encoded.view().as_string_view());
+    DynamicMessage decoded(&borrowed_string_descriptor());
+    ASSERT_TRUE(decode_message(BufferView{std::string_view(bytes)}, decoded).has_value());
+
+    const FieldValue* note = decoded.find_field(2);
+    ASSERT_NE(note, nullptr);
+    ASSERT_TRUE(note->is_borrowed());
+    EXPECT_EQ(note->as_string_view(), "note-bytes");
+    // The view names the input, not a copy of it: that is what makes a borrowed field free,
+    // and it is also what ends when the input does.
+    const char* begin = bytes.data();
+    EXPECT_GE(note->as_string_view().data(), begin);
+    EXPECT_LE(note->as_string_view().data() + note->as_string_view().size(), begin + bytes.size());
+
+    // An unannotated field keeps its own bytes.
+    const FieldValue* text = decoded.find_field(1);
+    ASSERT_NE(text, nullptr);
+    EXPECT_FALSE(text->is_borrowed());
+    EXPECT_EQ(text->as_string(), "hello");
+
+    // Writing the decoded message back out produces the same bytes.
+    Buffer again;
+    ASSERT_TRUE(encode_message(decoded, again).has_value());
+    EXPECT_EQ(again.view().as_string_view(), bytes);
+
+    // Asking for a mutable value materialises the borrowed bytes first.
+    decoded.mutable_field(2)->set_string(std::string("replacement"));
+    const FieldValue* replaced = decoded.find_field(2);
+    ASSERT_NE(replaced, nullptr);
+    EXPECT_FALSE(replaced->is_borrowed());
+    EXPECT_EQ(replaced->as_string(), "replacement");
+}
+
 TEST(IdlCodecTest, NegativeInt32UsesTenByteVarint) {
     DynamicMessage message(&single_int32_descriptor());
     message.mutable_field(1)->set_int64(-1);
