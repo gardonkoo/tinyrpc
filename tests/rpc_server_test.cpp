@@ -1285,27 +1285,27 @@ TEST_F(RpcServerAsyncTest, LimitLinkHoldsSlotUntilAsyncCallFinishes) {
     const bool was_started = started->load(std::memory_order_acquire);
     EXPECT_TRUE(was_started);
     if (was_started) {
-        EXPECT_EQ(limiter->in_flight("Held.Work"), 1U);
+        EXPECT_EQ(limiter->in_flight("Held/Work"), 1U);
         RpcChannel second_channel("127.0.0.1", server.port(), 2000);
         const auto refused = second_channel.call("Held", "Work", request.view());
         EXPECT_FALSE(refused.has_value());
         if (!refused) {
             EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
         }
-        EXPECT_EQ(limiter->in_flight("Held.Work"), 1U);
+        EXPECT_EQ(limiter->in_flight("Held/Work"), 1U);
     }
 
     release->store(true, std::memory_order_release);
     caller.join();
     ASSERT_TRUE(first_result.has_value()) << std::string(tinyrpc::to_string(first_result.error()));
     EXPECT_EQ(first_result.value().to_string(), "done");
-    EXPECT_EQ(limiter->in_flight("Held.Work"), 0U);
+    EXPECT_EQ(limiter->in_flight("Held/Work"), 0U);
 
     RpcChannel third_channel("127.0.0.1", server.port(), 2000);
     const auto served = third_channel.call("Held", "Work", request.view());
     ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
     EXPECT_EQ(served.value().to_string(), "done");
-    EXPECT_EQ(limiter->in_flight("Held.Work"), 0U);
+    EXPECT_EQ(limiter->in_flight("Held/Work"), 0U);
 
     reactor.stop();
     loop.join();
@@ -1364,7 +1364,7 @@ TEST_F(RpcServerAsyncTest, LimitLinkReleasesSlotOnThrowDeadlineAndCancel) {
     const auto thrown = channel.call("Throw", "Any", request.view());
     ASSERT_FALSE(thrown.has_value());
     EXPECT_EQ(thrown.error(), ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(limiter->in_flight("Throw.Any"), 0U);
+    EXPECT_EQ(limiter->in_flight("Throw/Any"), 0U);
 
     const auto deadline_peer = tinyrpc::connect_tcp("127.0.0.1", server.port());
     ASSERT_TRUE(deadline_peer.has_value());
@@ -1377,13 +1377,13 @@ TEST_F(RpcServerAsyncTest, LimitLinkReleasesSlotOnThrowDeadlineAndCancel) {
     ASSERT_TRUE(read_frame(deadline_peer->get(), deadline_header, deadline_payload));
     EXPECT_EQ(deadline_header.request_id, 502U);
     EXPECT_EQ(deadline_header.status, tinyrpc::codec::RpcStatus::DEADLINE_EXCEEDED);
-    EXPECT_EQ(limiter->in_flight("Slow.Echo"), 0U);
+    EXPECT_EQ(limiter->in_flight("Slow/Echo"), 0U);
     for (int attempt = 0; attempt < 2000 && !slow_finished->load(std::memory_order_acquire);
          ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_TRUE(slow_finished->load(std::memory_order_acquire));
-    EXPECT_EQ(limiter->in_flight("Slow.Echo"), 0U);
+    EXPECT_EQ(limiter->in_flight("Slow/Echo"), 0U);
 
     const auto cancel_peer = tinyrpc::connect_tcp("127.0.0.1", server.port());
     ASSERT_TRUE(cancel_peer.has_value());
@@ -1401,7 +1401,7 @@ TEST_F(RpcServerAsyncTest, LimitLinkReleasesSlotOnThrowDeadlineAndCancel) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ASSERT_TRUE(cancel_started->load(std::memory_order_acquire));
-    EXPECT_EQ(limiter->in_flight("Cancel.Work"), 1U);
+    EXPECT_EQ(limiter->in_flight("Cancel/Work"), 1U);
 
     tinyrpc::codec::FrameHeader cancel_header;
     cancel_header.type = tinyrpc::codec::MessageType::STREAM_CANCEL;
@@ -1419,7 +1419,7 @@ TEST_F(RpcServerAsyncTest, LimitLinkReleasesSlotOnThrowDeadlineAndCancel) {
     }
     EXPECT_TRUE(cancel_finished->load(std::memory_order_acquire));
     EXPECT_TRUE(cancel_seen->load(std::memory_order_acquire));
-    EXPECT_EQ(limiter->in_flight("Cancel.Work"), 0U);
+    EXPECT_EQ(limiter->in_flight("Cancel/Work"), 0U);
 
     reactor.stop();
     loop.join();

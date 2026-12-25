@@ -23,11 +23,13 @@ using tinyrpc::rpc::AuthOptions;
 using tinyrpc::rpc::CallContext;
 using tinyrpc::rpc::caller_identity_of;
 using tinyrpc::rpc::ConcurrencyLimiter;
+using tinyrpc::rpc::ConcurrencyLimitOptions;
 using tinyrpc::rpc::Credential;
 using tinyrpc::rpc::InterceptorChain;
 using tinyrpc::rpc::make_audit_interceptor;
 using tinyrpc::rpc::make_auth_interceptor;
 using tinyrpc::rpc::make_limit_interceptor;
+using tinyrpc::rpc::method_quota_key;
 using tinyrpc::rpc::Next;
 using tinyrpc::rpc::run_completion_hooks;
 
@@ -323,20 +325,20 @@ TEST(InterceptorLimitTest, RefusesAboveTheCapAndReturnsTheSlot) {
     bool ran = false;
     const auto outer = chain.invoke(scope.context, [&] {
         ran = true;
-        EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+        EXPECT_EQ(limiter->in_flight("Echo/Echo"), 1U);
         // A second call to the same method while the first is still inside the chain.
         const auto inner = chain.invoke(scope.context, [] { return answer("inner"); });
         EXPECT_FALSE(inner.has_value());
-        EXPECT_EQ(inner.error(), ErrorCode::OVERLOADED);
-        EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+        EXPECT_EQ(inner.error(), ErrorCode::RESOURCE_EXHAUSTED);
+        EXPECT_EQ(limiter->in_flight("Echo/Echo"), 1U);
         return answer("outer");
     });
     ASSERT_TRUE(outer.has_value());
     EXPECT_TRUE(ran);
-    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
+    EXPECT_EQ(limiter->in_flight("Echo/Echo"), 0U);
 
     // The other method was never touched by the refusal.
-    EXPECT_EQ(limiter->in_flight("Echo.Other"), 0U);
+    EXPECT_EQ(limiter->in_flight("Echo/Other"), 0U);
 }
 
 TEST(InterceptorLimitTest, RefusesEverythingWhenTheCapacityIsZero) {
@@ -350,7 +352,7 @@ TEST(InterceptorLimitTest, RefusesEverythingWhenTheCapacityIsZero) {
         return answer("never");
     });
     ASSERT_FALSE(outcome.has_value());
-    EXPECT_EQ(outcome.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(outcome.error(), ErrorCode::RESOURCE_EXHAUSTED);
     EXPECT_FALSE(tail_ran);
 }
 
@@ -367,30 +369,118 @@ TEST(InterceptorLimitTest, CompletionHookHoldsSlotUntilOutcome) {
     });
     ASSERT_TRUE(admitted.has_value());
     EXPECT_TRUE(tail_ran);
-    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+    EXPECT_EQ(limiter->in_flight("Echo/Echo"), 1U);
 
     Scope second;
     const auto refused = chain.invoke_deferred(second.context, [] { return answer("later"); });
     ASSERT_FALSE(refused.has_value());
-    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
-    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(limiter->in_flight("Echo/Echo"), 1U);
 
     first.context.run_completion(admitted);
-    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
+    EXPECT_EQ(limiter->in_flight("Echo/Echo"), 0U);
 
     Scope third;
     const auto third_admitted =
         chain.invoke_deferred(third.context, [] { return answer("third"); });
     ASSERT_TRUE(third_admitted.has_value());
-    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 1U);
+    EXPECT_EQ(limiter->in_flight("Echo/Echo"), 1U);
     third.context.run_completion(third_admitted);
-    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
+    EXPECT_EQ(limiter->in_flight("Echo/Echo"), 0U);
 
     // A later sync call still releases its slot on return rather than waiting for a hook.
     Scope sync;
     const auto served = chain.invoke(sync.context, [] { return answer("sync"); });
     ASSERT_TRUE(served.has_value());
-    EXPECT_EQ(limiter->in_flight("Echo.Echo"), 0U);
+    EXPECT_EQ(limiter->in_flight("Echo/Echo"), 0U);
+}
+
+// The table is what makes the quota per method rather than per process: a method named in it is
+// held to its own number while everything else falls back to the default.
+TEST(InterceptorLimitTest, AListedMethodGetsItsOwnBoundAndTheRestUseTheDefault) {
+    ConcurrencyLimitOptions options;
+    options.default_limit = 3;
+    options.limits.emplace(method_quota_key("Echo", "Echo"), 1);
+    auto limiter = std::make_shared<ConcurrencyLimiter>(options);
+    InterceptorChain chain;
+    chain.add(make_limit_interceptor(limiter));
+
+    const std::string listed = method_quota_key("Echo", "Echo");
+    const std::string unlisted = method_quota_key("Echo", "Other");
+    EXPECT_EQ(limiter->limit_for(listed), 1U);
+    EXPECT_EQ(limiter->limit_for(unlisted), 3U);
+
+    // One call to the listed method fills it, and its second call is refused.
+    Scope held;
+    const auto admitted = chain.invoke_deferred(held.context, [] { return answer("held"); });
+    ASSERT_TRUE(admitted.has_value());
+    EXPECT_EQ(limiter->in_flight(listed), 1U);
+
+    Scope again;
+    const auto refused = chain.invoke(again.context, [] { return answer("second"); });
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
+
+    // The other method still answers on the default bound while the listed one is full: this is
+    // the pair of facts that makes the quota per method.
+    tinyrpc::codec::FrameMetadata other_metadata;
+    Buffer other_request;
+    CallContext other_context{"Echo", "Other", other_metadata, other_request.view()};
+    const auto elsewhere = chain.invoke(other_context, [] { return answer("elsewhere"); });
+    ASSERT_TRUE(elsewhere.has_value());
+    EXPECT_EQ(limiter->in_flight(unlisted), 0U);
+
+    held.context.run_completion(admitted);
+    EXPECT_EQ(limiter->in_flight(listed), 0U);
+    EXPECT_EQ(limiter->in_flight(unlisted), 0U);
+}
+
+// A zero override closes one method and leaves the rest alone: the shape an operator takes one
+// path out of service with, and the reason zero keeps meaning refuse rather than unlimited.
+TEST(InterceptorLimitTest, AZeroOverrideClosesOneMethodOnly) {
+    ConcurrencyLimitOptions options;
+    options.default_limit = 8;
+    options.limits.emplace(method_quota_key("Echo", "Off"), 0);
+    InterceptorChain chain;
+    chain.add(make_limit_interceptor(std::make_shared<ConcurrencyLimiter>(options)));
+
+    tinyrpc::codec::FrameMetadata closed_metadata;
+    Buffer closed_request;
+    CallContext closed{"Echo", "Off", closed_metadata, closed_request.view()};
+    const auto refused = chain.invoke(closed, [] { return answer("off"); });
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
+
+    Scope open;
+    const auto served = chain.invoke(open.context, [] { return answer("on"); });
+    ASSERT_TRUE(served.has_value());
+}
+
+// A live change lands between calls: raising a bound admits the next call, and lowering one
+// leaves what is already running alone.
+TEST(InterceptorLimitTest, ABoundChangeTakesEffectOnTheNextCall) {
+    ConcurrencyLimitOptions options;
+    options.default_limit = 1;
+    auto limiter = std::make_shared<ConcurrencyLimiter>(options);
+    InterceptorChain chain;
+    chain.add(make_limit_interceptor(limiter));
+
+    Scope held;
+    const auto admitted = chain.invoke_deferred(held.context, [] { return answer("held"); });
+    ASSERT_TRUE(admitted.has_value());
+
+    Scope refused_scope;
+    ASSERT_FALSE(chain.invoke(refused_scope.context, [] { return answer("no"); }).has_value());
+
+    limiter->set_default_limit(2);
+    Scope raised;
+    ASSERT_TRUE(chain.invoke(raised.context, [] { return answer("yes"); }).has_value());
+
+    // Lowering back does not evict the call already inside.
+    limiter->set_default_limit(1);
+    EXPECT_EQ(limiter->in_flight(method_quota_key("Echo", "Echo")), 1U);
+    held.context.run_completion(admitted);
+    EXPECT_EQ(limiter->in_flight(method_quota_key("Echo", "Echo")), 0U);
 }
 
 }  // namespace
