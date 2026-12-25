@@ -434,6 +434,39 @@ message Record {
     EXPECT_NE(generated.value().find("std::optional<std::string> name;"), std::string::npos);
 }
 
+TEST(IdlMapOneofTest, AMapEntryThatOmitsItsKeyReadsBackAsTheDefaultKey) {
+    // One entry carrying only value = 42. A peer may leave the key out, and protobuf reads that
+    // as the key type's default, so the entry is kept and its key reads as "" - the message is
+    // not refused for it.
+    const std::uint8_t wire[] = {0x0A, 0x02, 0x10, 42};
+
+    DynamicMessage decoded(&string_int_map_descriptor());
+    const auto result = decode_message(BufferView(wire, sizeof(wire)), decoded);
+    ASSERT_TRUE(result.has_value()) << std::string(tinyrpc::to_string(result.error()));
+
+    ASSERT_EQ(decoded.find_field(1)->element_count(), 1U);
+    const DynamicMessage* entry = decoded.find_field(1)->element(0).message();
+    ASSERT_NE(entry, nullptr);
+    EXPECT_FALSE(entry->find_field(1)->has_value());
+    EXPECT_EQ(entry->find_field(1)->as_string_view(), std::string_view{});
+    EXPECT_EQ(entry->find_field(2)->as_int64(), 42);
+}
+
+TEST(IdlMapOneofTest, AKeylessEntryMergesIntoTheDefaultKey) {
+    // An entry with no key, then one with an explicit "": both name the same key, so the
+    // last-wins rule that governs duplicates applies and the map still holds a single entry.
+    const std::uint8_t wire[] = {0x0A, 0x02, 0x10, 42, 0x0A, 0x04, 0x0A, 0x00, 0x10, 7};
+
+    DynamicMessage decoded(&string_int_map_descriptor());
+    const auto result = decode_message(BufferView(wire, sizeof(wire)), decoded);
+    ASSERT_TRUE(result.has_value()) << std::string(tinyrpc::to_string(result.error()));
+
+    ASSERT_EQ(decoded.find_field(1)->element_count(), 1U);
+    const DynamicMessage* entry = decoded.find_field(1)->element(0).message();
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->find_field(2)->as_int64(), 7);
+}
+
 }  // namespace
 
 // ---- merged from tests/idl_map_oneof_generated_test.cpp ----
@@ -520,6 +553,38 @@ TEST(IdlcFeaturesGeneratedTest, ClientCallsServerDispatcher) {
     EXPECT_FALSE(response->name.has_value());
     ASSERT_EQ(response->names_by_id.size(), 1U);
     EXPECT_EQ(response->names_by_id.at(9), "nine");
+}
+
+TEST(IdlcFeaturesGeneratedTest, AMapEntryThatOmitsItsValueDecodesToADefault) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    // field 3 (metas) carries one entry with a key and no value. protobuf fills the value type's
+    // default, which for map<string, EntryMeta> is an empty EntryMeta; the entry is not dropped
+    // and the message is not refused.
+    const std::uint8_t wire[] = {0x1A, 0x03, 0x0A, 0x01, 'k'};
+
+    FeatureRecord decoded;
+    const auto result =
+        demo::features::decode(tinyrpc::BufferView(wire, sizeof(wire)), schema, decoded);
+    ASSERT_TRUE(result.has_value()) << std::string(tinyrpc::to_string(result.error()));
+    ASSERT_EQ(decoded.metas.size(), 1U);
+    EXPECT_FALSE(decoded.metas.at("k").label.has_value());
+}
+
+TEST(IdlcFeaturesGeneratedTest, AMapEntryThatOmitsItsKeyDecodesToTheDefaultKey) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    // field 1 (string_counts) carries one entry with only a value: the key reads as "".
+    const std::uint8_t wire[] = {0x0A, 0x02, 0x10, 42};
+
+    FeatureRecord decoded;
+    const auto result =
+        demo::features::decode(tinyrpc::BufferView(wire, sizeof(wire)), schema, decoded);
+    ASSERT_TRUE(result.has_value()) << std::string(tinyrpc::to_string(result.error()));
+    ASSERT_EQ(decoded.string_counts.size(), 1U);
+    EXPECT_EQ(decoded.string_counts.at(""), 42);
 }
 
 }  // namespace idl_map_oneof_generated_test

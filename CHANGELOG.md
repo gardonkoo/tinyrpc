@@ -963,6 +963,14 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- A map entry that omits one of its two halves decodes to that half's default (#190): an entry
+  carrying only a key and no value used to reach the generated conversion as a null message and
+  dereference it, which a peer could trigger with a single entry: one entry that carried only
+  its key under a `map<string, EntryMeta>` killed the decoding thread. The value-less entry now
+  reads as a
+  default-constructed nested message, matching how protobuf fills a missing map value, and a
+  keyless entry (which already read as the default key) joins the entry keyed by that default
+  under the last-wins rule. Both are pinned by tests; `docs/codec_spec.md` states the rule.
 - An IDL `import` can no longer leave its tree (#190): the loader joined paths but confined
   nothing, so `../../../../etc/passwd` in a document handed to it came out as `/etc/passwd` and
   was read. `parse_idl_file` now confines every import to the directory of the entry file, and a

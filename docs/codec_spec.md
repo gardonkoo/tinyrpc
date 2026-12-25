@@ -287,6 +287,11 @@ the protobuf map layout:
 - An empty map serializes to nothing. On decode, entries that share a key
   are deduplicated: the later entry on the wire overwrites the earlier one
   (last-wins).
+- An entry may leave either half out, and the missing one reads as its
+  type's default: a keyless entry joins the entry keyed by the default key
+  (so it takes part in last-wins as that key), and a value-less entry of a
+  message-valued map reads as a default-constructed message. Neither drops
+  the entry nor refuses the message.
 - Key types are the scalar integral types and `string`; messages, enums,
   `bytes`, `float` and `double` are rejected by the parser with
   `IDL_INVALID_MAP_KEY_TYPE`.

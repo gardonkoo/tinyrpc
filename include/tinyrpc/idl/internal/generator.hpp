@@ -626,12 +626,17 @@ inline void emit_from_message(std::string& out, const MessageDescriptor& message
                 const std::string key_expr = typed_reader(*key_desc, "(*entry_key)");
                 if (value_desc != nullptr && value_desc->type == FieldType::MESSAGE) {
                     const std::string nested_type = cpp_type_name(value_desc->message_type->name);
+                    // An entry may carry a key and no value, which protobuf reads as the value
+                    // type's default: the nested message stays default-constructed instead of
+                    // the null field being dereferenced.
                     out += "                " + nested_type + " entry_nested;\n";
+                    out += "                if (entry_value->message() != nullptr) {\n";
                     out +=
-                        "                const tinyrpc::Expected<void> converted = "
+                        "                    const tinyrpc::Expected<void> converted = "
                         "from_message(*entry_value->message(), entry_nested, schema);\n";
-                    out += "                if (!converted) {\n";
-                    out += "                    return converted.error();\n";
+                    out += "                    if (!converted) {\n";
+                    out += "                        return converted.error();\n";
+                    out += "                    }\n";
                     out += "                }\n";
                     out += "                " + member + "[" + key_expr +
                            "] = std::move(entry_nested);\n";
