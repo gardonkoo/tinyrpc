@@ -27,6 +27,10 @@ numbers themselves are written down once, in
   appendable and counting a compression that fails.
 
 ### Fixed
+- A TLS capability no longer overstates what this layer does (#190). Both providers report
+  `session_reuse = false`: OpenSSL could resume a session, but nothing here caches one or asks
+  for it, and a capability is a promise the seam can keep -- #191 is the work that makes it
+  true for one backend instead of two answers that disagree.
 - A handshake that outlives its deadline closes the connection instead of waiting for the idle
   sweep (#190). The deadline was a constant written into the record layer's configuration and
   never read again, so a peer that sent a byte of handshake every minute was never idle and
