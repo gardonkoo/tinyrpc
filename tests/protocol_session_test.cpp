@@ -152,6 +152,9 @@ protected:
         offset += method.size();
         std::copy(payload.data(), payload.data() + payload.size(),
                   bytes.begin() + static_cast<std::ptrdiff_t>(offset));
+        ASSERT_TRUE(
+            tinyrpc::codec::seal_frame(tinyrpc::MutableBufferView(bytes.data(), bytes.size()))
+                .has_value());
         ASSERT_EQ(tinyrpc::test::send_bytes(fd, bytes.data(), bytes.size(),
                                             tinyrpc::SEND_NO_SIGNAL_FLAGS),
                   static_cast<ssize_t>(bytes.size()));

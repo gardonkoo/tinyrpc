@@ -101,6 +101,7 @@ public tinyrpc/util/buffer_view.hpp
 public tinyrpc/util/constant_time.hpp
 public tinyrpc/version.hpp
 public tinyrpc/codec/compression.hpp
+internal tinyrpc/codec/internal/crc32.hpp
 internal tinyrpc/codec/internal/endian.hpp
 internal tinyrpc/codec/internal/varint.hpp
 internal tinyrpc/codec/internal/zigzag.hpp

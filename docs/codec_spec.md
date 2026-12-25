@@ -9,7 +9,7 @@ taken from those headers; unmatched values are rejected with the listed
 
 ## 1. Frame header
 
-Every frame starts with a fixed 20-byte header. All multi-byte integers are
+Every frame starts with a fixed 24-byte header. All multi-byte integers are
 serialized **little-endian**.
 
 | Offset | Length | Field | Type / byte order | Meaning |
@@ -21,7 +21,8 @@ serialized **little-endian**.
 | 5 | 1 | `status` | `u8` | Application status carried by response frames, see 1.2. |
 | 6 | 2 | `reserved` | `u16`, LE | Must be zero. |
 | 8 | 8 | `request_id` | `u64`, LE | Client-generated correlation id; echoed back on the response frame. |
-| 16 | 4 | `frame_size` | `u32`, LE | Total frame size in bytes, **including** this 20-byte header. |
+| 16 | 4 | `frame_size` | `u32`, LE | Total frame size in bytes, **including** this header: 24 bytes at minimum. |
+| 20 | 4 | `checksum` | `u32`, LE | CRC-32 of the whole frame, see 1.8. |
 
 ### 1.1 Message types (`type`)
 
@@ -206,6 +207,35 @@ Limits, all per stream unless stated:
   carries none. When it fires the stream is ended with `DEADLINE_EXCEEDED`; a stream does
   not outlive it by staying quiet.
 
+### 1.8 Frame checksum
+
+Every frame carries a CRC-32 of itself in the last four bytes of its header.
+
+- `checksum` (`u32`, LE) sits at offset 20, so the header is 24 bytes and `frame_size`
+  counts all of it: a frame is 24 bytes plus its body.
+- The value is the CRC-32 of the whole frame — polynomial `0xEDB88320`, reflected, initial
+  value `0xFFFFFFFF`, final inversion, the one zlib and gzip use — computed over the header
+  with the four checksum bytes read as zero, followed by the body. Header and body are
+  covered together, so a flipped `request_id`, `status` or `frame_size` is caught as well;
+  a body-only checksum would let those through.
+- A receiver verifies the value before anything else is read out of the frame: after the
+  structural checks of sections 6 and 7 and before the body is parsed. A mismatch is
+  `FRAME_CHECKSUM_MISMATCH` and closes the connection — bytes that arrived wrong are not
+  the same failure as a peer that broke the protocol. The server counts them as
+  `tinyrpc_rpc_frame_checksum_mismatch_total` and logs one line per connection, so a
+  corrupt link is one entry in the log and a number in the metrics.
+- A short read can split the 24-byte header. Decoding then reports `TRUNCATED` and the read
+  path waits for the missing bytes instead of closing the connection.
+- A caller that assembles a frame by hand writes the body and then calls
+  `codec::seal_frame`, which fills the field in; `encode_frame` does the same as it writes,
+  so no caller ever sends a frame with a stale value.
+- Cost, measured on a 302-byte request with `-O2` on g++ 13 (a WSL VM, so a slower box than
+  a bare-metal CI runner): about `+150 ns` per frame on both encode and decode, roughly
+  `0.5 ns` per byte. The CRC is sliced by eight; the byte-at-a-time loop it replaced
+  measured `2 ns` per byte. The check is not optional: one that can be turned off is off in
+  the incident it was added for, and the failure it prevents — a flipped `request_id`
+  completing the wrong caller — is silent.
+
 ## 2. Varint encoding
 
 Unsigned integers are encoded as LEB128 varints (`codec/varint.hpp`):
@@ -326,9 +356,9 @@ A `oneof` groups fields that are mutually exclusive:
 
 | Limit | Value | Constant |
 | --- | --- | --- |
-| Frame header size | 20 bytes | `RPC_FRAME_HEADER_SIZE` |
+| Frame header size | 24 bytes | `RPC_FRAME_HEADER_SIZE` |
 | Maximum total frame size | 8 MiB | `RPC_FRAME_MAX_TOTAL_SIZE` |
-| Maximum payload size | 8 MiB − 20 bytes | `RPC_FRAME_MAX_PAYLOAD_SIZE` |
+| Maximum payload size | 8 MiB − 24 bytes | `RPC_FRAME_MAX_PAYLOAD_SIZE` |
 | Maximum service name length | 128 bytes | `RPC_MAX_SERVICE_NAME_LENGTH` |
 | Maximum method name length | 128 bytes | `RPC_MAX_METHOD_NAME_LENGTH` |
 | Maximum varint length | 10 bytes | `VARINT_MAX_ENCODED_BYTES` |
@@ -360,19 +390,19 @@ A `oneof` groups fields that are mutually exclusive:
 
 ## 6. Header validation checkpoints
 
-`decode_frame_header(BufferView)` parses and validates only the 20-byte
+`decode_frame_header(BufferView)` parses and validates only the 24-byte
 header; the full frame does not need to be buffered yet.
 
 | # | Check | Failure error code |
 | --- | --- | --- |
-| 1 | Fewer than 20 bytes available | `TRUNCATED` |
+| 1 | Fewer than 24 bytes available | `TRUNCATED` |
 | 2 | `magic` != `0x5452` | `MALFORMED_FRAME` |
 | 3 | `version` != 1 | `UNSUPPORTED_VERSION` |
 | 4 | `type` outside 1..7 | `MALFORMED_FRAME` |
-| 5 | Reserved flag bits `0xFE` set | `MALFORMED_FRAME` |
+| 5 | Reserved flag bits `0xF8` set | `MALFORMED_FRAME` |
 | 6 | `status` > 8 (`CANCELLED`) | `MALFORMED_FRAME` |
 | 7 | `reserved` (offset 6) nonzero | `MALFORMED_FRAME` |
-| 8 | `frame_size` < 20 | `MALFORMED_FRAME` |
+| 8 | `frame_size` < 24 | `MALFORMED_FRAME` |
 | 9 | `frame_size` > 8 MiB | `LIMIT_EXCEEDED` |
 
 ## 7. Full-frame validation checkpoints
@@ -383,16 +413,17 @@ passes section 6.
 | # | Check | Failure error code |
 | --- | --- | --- |
 | 1 | `END_STREAM` flag set | `UNSUPPORTED_FRAME_TYPE` |
-| 2 | `STREAM_START` with an empty service or method name | `MALFORMED_FRAME` |
-| 3 | `STREAM_MESSAGE` or `STREAM_END` with a service name, a method name or a metadata block | `MALFORMED_FRAME` |
-| 4 | `STREAM_END` with a non-empty payload | `MALFORMED_FRAME` |
-| 5 | `frame_size` > bytes available in the input | `TRUNCATED` |
-| 6 | Service name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
-| 7 | Method name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
-| 8 | Length prefix larger than remaining body | `TRUNCATED` |
-| 9 | `UNARY_REQUEST` with empty service or method name | `MALFORMED_FRAME` |
-| 10 | `PING` with a non-empty service or method name | `MALFORMED_FRAME` |
-| 11 | Body larger than `RPC_FRAME_MAX_PAYLOAD_SIZE` | `LIMIT_EXCEEDED` |
+| 2 | CRC-32 of the bytes differs from `checksum` | `FRAME_CHECKSUM_MISMATCH` |
+| 3 | `STREAM_START` with an empty service or method name | `MALFORMED_FRAME` |
+| 4 | `STREAM_MESSAGE` or `STREAM_END` with a service name, a method name or a metadata block | `MALFORMED_FRAME` |
+| 5 | `STREAM_END` with a non-empty payload | `MALFORMED_FRAME` |
+| 6 | `frame_size` > bytes available in the input | `TRUNCATED` |
+| 7 | Service name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
+| 8 | Method name length prefix > 128 bytes | `LIMIT_EXCEEDED` |
+| 9 | Length prefix larger than remaining body | `TRUNCATED` |
+| 10 | `UNARY_REQUEST` with empty service or method name | `MALFORMED_FRAME` |
+| 11 | `PING` with a non-empty service or method name | `MALFORMED_FRAME` |
+| 12 | Body larger than `RPC_FRAME_MAX_PAYLOAD_SIZE` | `LIMIT_EXCEEDED` |
 
 ## 8. Encoding preconditions
 

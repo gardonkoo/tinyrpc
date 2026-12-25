@@ -2,6 +2,7 @@
 #define TINYRPC_NET_CONNECTION_HPP
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,14 @@
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc {
+
+// Frames dropped because their CRC-32 did not match, for the metrics snapshot. It lives here
+// rather than in the server because the connection is closed on the spot: nothing above it
+// sees the frame, so a counter only the caller could bump would read zero forever.
+inline std::atomic<std::uint64_t>& frame_checksum_mismatches() noexcept {
+    static std::atomic<std::uint64_t> count{0};
+    return count;
+}
 
 // One accepted TCP connection owned by the reactor thread.
 //
@@ -316,7 +325,7 @@ public:
         }
         const std::size_t start = write_.size();
         const auto encoded =
-            codec::encode_frame_prefix(header, service_name, method_name, payload.size(), write_);
+            codec::encode_frame_prefix(header, service_name, method_name, payload, write_);
         if (!encoded.has_value()) {
             return encoded.error();
         }
@@ -429,6 +438,12 @@ private:
             }
             const auto header = codec::decode_frame_header(in_.view());
             if (!header.has_value()) {
+                // A read can split the header before its checksum has arrived: four bytes short
+                // is a frame still arriving, not a broken peer.
+                if (header.error() == ErrorCode::TRUNCATED) {
+                    note_assembly(true);
+                    return true;
+                }
                 TINYRPC_LOG_WARN("connection id=%llu sent a malformed frame header: %s", id_,
                                  std::string(tinyrpc::to_string(header.error())).c_str());
                 closed_ = true;
@@ -446,6 +461,17 @@ private:
             }
 
             const Expected<codec::Frame> frame = codec::decode_frame(*header, in_.view());
+            if (!frame && frame.error() == ErrorCode::FRAME_CHECKSUM_MISMATCH) {
+                // One line per connection, because the frame closes it: a peer that corrupts
+                // every frame would otherwise fill the log at the request rate.
+                frame_checksum_mismatches().fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_WARN(
+                    "connection id=%llu request id=%llu failed its CRC-32 and the connection is "
+                    "closed",
+                    id_, static_cast<unsigned long long>(header->request_id));
+                closed_ = true;
+                return false;
+            }
             if (!frame) {
                 TINYRPC_LOG_WARN("connection id=%llu sent a malformed frame: %s", id_,
                                  std::string(tinyrpc::to_string(frame.error())).c_str());
@@ -491,9 +517,8 @@ private:
     }
 
     bool assembly_expired() const noexcept {
-        return assembling_ &&
-               std::chrono::steady_clock::now() - assembly_started_ >
-                   std::chrono::milliseconds(CONNECTION_FRAME_ASSEMBLY_TIMEOUT_MS);
+        return assembling_ && std::chrono::steady_clock::now() - assembly_started_ >
+                                  std::chrono::milliseconds(CONNECTION_FRAME_ASSEMBLY_TIMEOUT_MS);
     }
 
     Expected<void> flush_writes() {

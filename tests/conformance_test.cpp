@@ -30,6 +30,7 @@ namespace conformance_test {
 using tinyrpc::Buffer;
 using tinyrpc::BufferView;
 using tinyrpc::ErrorCode;
+using tinyrpc::MutableBufferView;
 using tinyrpc::RPC_FRAME_HEADER_SIZE;
 using tinyrpc::codec::decode_frame;
 using tinyrpc::codec::decode_frame_header;
@@ -47,6 +48,7 @@ using tinyrpc::codec::MessageType;
 using tinyrpc::codec::Negotiation;
 using tinyrpc::codec::ProtocolVersionRange;
 using tinyrpc::codec::RpcStatus;
+using tinyrpc::codec::seal_frame;
 
 // A frame the encoder refuses to write, assembled by hand: the bytes themselves are the
 // contract, so the test builds them instead of asking the encoder to. Every size used
@@ -68,6 +70,8 @@ std::vector<std::uint8_t> hand_built(const FrameHeader& header, std::string_view
     offset += method.size();
     std::copy(payload.data(), payload.data() + payload.size(),
               bytes.begin() + static_cast<std::ptrdiff_t>(offset));
+    // The checksum is the last thing a real sender writes, once the body is in place.
+    EXPECT_TRUE(seal_frame(MutableBufferView(bytes.data(), bytes.size())).has_value());
     return bytes;
 }
 
@@ -107,7 +111,7 @@ TEST(ConformanceTest, HeaderIsTheVersionOneLayout) {
     header.request_id = 0x0102030405060708ULL;
     header.frame_size = 0x11223344U;
 
-    std::array<std::uint8_t, RPC_FRAME_HEADER_SIZE> bytes{};
+    std::array<std::uint8_t, tinyrpc::RPC_FRAME_HEADER_PREFIX_SIZE> bytes{};
     encode_frame_header(header, bytes.data());
 
     // Magic is 0x5452 written little endian, so it reads as "RT" in a hex dump.
@@ -170,12 +174,12 @@ TEST(ConformanceTest, MessageTypesAndStatusesAreTheNumbersOnTheWire) {
 }
 
 TEST(ConformanceTest, FrameSizeIsTheSumOfItsParts) {
-    // 20 header + (1 + 5) service + (1 + 4) method + 3 payload.
-    EXPECT_EQ(frame_total_size(5, 4, 3), 20U + 1U + 5U + 1U + 4U + 3U);
+    // 24 header + (1 + 5) service + (1 + 4) method + 3 payload.
+    EXPECT_EQ(frame_total_size(5, 4, 3), 24U + 1U + 5U + 1U + 4U + 3U);
     // A 130 byte name takes a two byte varint, and that has to be counted too.
-    EXPECT_EQ(frame_total_size(0, 130, 4, 3), 20U + 2U + 130U + 1U + 4U + 3U);
+    EXPECT_EQ(frame_total_size(0, 130, 4, 3), 24U + 2U + 130U + 1U + 4U + 3U);
     // A metadata block is behind its own varint length: 1 + 58 here.
-    EXPECT_EQ(frame_total_size(58, 4, 4, 0), 20U + 1U + 58U + 1U + 4U + 1U + 4U + 0U);
+    EXPECT_EQ(frame_total_size(58, 4, 4, 0), 24U + 1U + 58U + 1U + 4U + 1U + 4U + 0U);
 }
 
 TEST(ConformanceTest, EveryTypeSurvivesEncodeAndDecode) {
@@ -327,7 +331,7 @@ TEST(ConformanceTest, NegotiationCarriesARangeAndFeatureBits) {
 TEST(ConformanceTest, ConstantsAnExternalPeerHasToAgreeOn) {
     EXPECT_EQ(tinyrpc::RPC_FRAME_MAGIC, 0x5452U);
     EXPECT_EQ(tinyrpc::RPC_FRAME_VERSION, 1U);
-    EXPECT_EQ(tinyrpc::RPC_FRAME_HEADER_SIZE, 20U);
+    EXPECT_EQ(tinyrpc::RPC_FRAME_HEADER_SIZE, 24U);
     EXPECT_EQ(tinyrpc::RPC_PROTOCOL_VERSION_MIN, 1U);
     EXPECT_EQ(tinyrpc::RPC_PROTOCOL_VERSION_MAX, 1U);
     EXPECT_EQ(tinyrpc::RPC_PING_PAYLOAD_SIZE, 8U);

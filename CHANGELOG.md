@@ -12,6 +12,16 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- Every frame carries a CRC-32 of itself in its header (#190): `checksum` (`u32`, LE) sits
+  at offset 20, which makes the header 24 bytes instead of 20 and turns a flipped bit
+  anywhere in the frame — `request_id`, `status`, routing or payload — into
+  `FRAME_CHECKSUM_MISMATCH` instead of a request the peer never sent. A receiver verifies
+  the value before it parses the body, counts a mismatch as
+  `tinyrpc_rpc_frame_checksum_mismatch_total` and closes the connection with one log line.
+  A header split across two reads is `TRUNCATED` and waits. `codec::seal_frame` fills the
+  field in for a frame assembled by hand; `encode_frame` writes it as it goes. Cost on a
+  302-byte frame is about `+150 ns` on encode and on decode, documented in
+  `docs/codec_spec.md` §1.8.
 - A method can be bounded by how many calls it holds in flight at once (#178):
   `ConcurrencyLimiter` takes a bound per method plus a default for everything the
   table does not name, keyed by `Package.Service/Method`, and

@@ -701,10 +701,7 @@ private:
             if (incoming_.size() >= RPC_FRAME_HEADER_SIZE) {
                 const Expected<codec::FrameHeader> header =
                     codec::decode_frame_header(incoming_.view());
-                if (!header.has_value()) {
-                    return header.error();
-                }
-                if (incoming_.size() >= header->frame_size) {
+                if (header.has_value() && incoming_.size() >= header->frame_size) {
                     const Expected<codec::Frame> frame =
                         codec::decode_frame(*header, incoming_.view());
                     if (!frame.has_value()) {
@@ -714,6 +711,12 @@ private:
                     incoming_.consume(frame.value().header.frame_size);
                     handed_over = true;
                     return delivered;
+                }
+                // A header that carries a checksum is longer than the fixed part, so a read
+                // can leave it four bytes short: that is a frame still arriving, and the next
+                // read finishes it.
+                if (!header.has_value() && header.error() != ErrorCode::TRUNCATED) {
+                    return header.error();
                 }
             }
             const std::ptrdiff_t received = read_some(chunk, sizeof(chunk));

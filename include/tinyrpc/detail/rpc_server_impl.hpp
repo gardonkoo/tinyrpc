@@ -1509,6 +1509,18 @@ public:
             (void)registry.add_counter("tinyrpc_rpc_stream_window_stalls_total",
                                        "Stream sends that waited for window credit", stalls - seen);
         }
+        // Frames whose CRC-32 did not match the bytes that arrived, so a corrupted link shows
+        // up as a number and not only as a closed connection in the log. Published as a delta
+        // for the same reason as the stalls above.
+        const std::uint64_t mismatched =
+            frame_checksum_mismatches().load(std::memory_order_relaxed);
+        const std::uint64_t reported =
+            published_checksum_mismatches_.exchange(mismatched, std::memory_order_relaxed);
+        if (mismatched != reported) {
+            (void)registry.add_counter("tinyrpc_rpc_frame_checksum_mismatch_total",
+                                       "Frames dropped because their CRC-32 did not match",
+                                       mismatched - reported);
+        }
         // Which placement rule is in force, as a label so a scrape does not have to know that
         // a number stands for a mode. It also answers "why are the divergence counters zero"
         // without reading the source: round robin never compares.
@@ -3897,6 +3909,7 @@ private:
     // thread; the scrape publishes the delta and records it in the second.
     mutable std::atomic<std::uint64_t> window_stalls_{0};
     mutable std::atomic<std::uint64_t> published_window_stalls_{0};
+    mutable std::atomic<std::uint64_t> published_checksum_mismatches_{0};
 
     mutable std::mutex handlers_mutex_;  // writers only
     std::shared_ptr<const ServiceTable> handlers_owner_;

@@ -10,7 +10,7 @@ namespace tinyrpc {
 // ---------------------------------------------------------------------------
 // RPC frame protocol
 //
-// Frame header layout (little endian, fixed 20 bytes):
+// Frame header layout (little endian, 24 bytes):
 //   offset 0  : magic       u16   RPC_FRAME_MAGIC ('T','R')
 //   offset 2  : version     u8    RPC_FRAME_VERSION
 //   offset 3  : type        u8    MessageType
@@ -19,6 +19,8 @@ namespace tinyrpc {
 //   offset 6  : reserved    u16   must be zero
 //   offset 8  : request_id  u64   client generated correlation id
 //   offset 16 : frame_size  u32   total frame size including this header
+//   offset 20 : checksum    u32   CRC-32 of the whole frame, read as zero while it is
+//                                 computed; on every frame
 //
 // Frame body layout, in this order:
 //   [metadata]  varint size + TLV block, present when flags has HAS_METADATA
@@ -28,7 +30,13 @@ namespace tinyrpc {
 // ---------------------------------------------------------------------------
 inline constexpr std::uint16_t RPC_FRAME_MAGIC = 0x5452;  // 'T' | ('R' << 8)
 inline constexpr std::uint8_t RPC_FRAME_VERSION = 1;
-inline constexpr std::size_t RPC_FRAME_HEADER_SIZE = 20;
+// The fixed part of a header: magic through frame_size.
+inline constexpr std::size_t RPC_FRAME_HEADER_PREFIX_SIZE = 20;
+// The CRC-32 that closes every header, over the header and the body together.
+inline constexpr std::size_t RPC_FRAME_CHECKSUM_SIZE = 4;
+// What a header costs on the wire, and where a body starts.
+inline constexpr std::size_t RPC_FRAME_HEADER_SIZE =
+    RPC_FRAME_HEADER_PREFIX_SIZE + RPC_FRAME_CHECKSUM_SIZE;
 inline constexpr std::size_t RPC_FRAME_MAX_TOTAL_SIZE = 8U * 1024U * 1024U;
 inline constexpr std::size_t RPC_FRAME_MAX_PAYLOAD_SIZE =
     RPC_FRAME_MAX_TOTAL_SIZE - RPC_FRAME_HEADER_SIZE;

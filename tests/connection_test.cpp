@@ -903,4 +903,51 @@ TEST_F(ConnectionScriptedTest, KeepsTheQueueOrderWhenAnEarlierFrameIsStillOwed) 
     EXPECT_EQ(written_, expected.to_string());
 }
 
+// Every frame carries its checksum, whatever the peer advertised: the field is part of the
+// header, not an option a negotiation can switch on.
+TEST_F(ConnectionScriptedTest, WritesTheChecksumOnEveryFrame) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    FrameHeader header;
+    header.type = MessageType::UNARY_RESPONSE;
+    header.request_id = 51;
+    const tinyrpc::BufferView body("checksum body");
+    ASSERT_TRUE(connection.send_frame(header, "echo", "say", body).has_value());
+    ASSERT_FALSE(written_.empty());
+    const std::string wire = written_;
+    EXPECT_EQ(wire.size(), tinyrpc::codec::frame_total_size(4, 3, body.size()));
+    const auto parsed =
+        tinyrpc::codec::decode_frame_header(tinyrpc::BufferView(wire.data(), wire.size()));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_NE(parsed->checksum, 0U);
+    // The receiver reads it back out of the bytes that were written, body included.
+    const auto frame =
+        tinyrpc::codec::decode_frame(parsed.value(), tinyrpc::BufferView(wire.data(), wire.size()));
+    ASSERT_TRUE(frame.has_value()) << tinyrpc::to_string(frame.error());
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(frame->payload.data()), frame->payload.size()),
+        "checksum body");
+}
+
+// A corrupted frame closes the connection and is counted: the bytes arrived wrong, which is a
+// different thing from a peer that broke the protocol, and the counter is what makes the
+// difference visible after the connection is gone.
+TEST_F(ConnectionScriptedTest, ClosesOnAFrameWhoseChecksumDoesNotMatch) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    FrameHeader header;
+    header.type = MessageType::UNARY_REQUEST;
+    header.request_id = 71;
+    tinyrpc::Buffer encoded;
+    ASSERT_TRUE(
+        tinyrpc::codec::encode_frame(header, "echo", "say", tinyrpc::BufferView("body"), encoded)
+            .has_value());
+    std::string wire = encoded.to_string();
+    wire.back() = static_cast<char>(wire.back() ^ 0x20);
+    const std::uint64_t before = tinyrpc::frame_checksum_mismatches().load();
+
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(wire.size()), 0, wire});
+    EXPECT_FALSE(connection.handle_read());
+    EXPECT_TRUE(connection.closed());
+    EXPECT_EQ(tinyrpc::frame_checksum_mismatches().load(), before + 1U);
+}
+
 }  // namespace connection_scripted_test

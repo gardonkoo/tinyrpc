@@ -657,6 +657,10 @@ Buffer hand_built_frame(const FrameHeader& header, const std::vector<std::uint8_
         *cursor++ = byte;
     }
     buffer.commit(total);
+    // The bytes are the author's, so the checksum is too: without it the decoder would
+    // refuse the frame as a corrupted one before it ever reads the body.
+    EXPECT_TRUE(
+        tinyrpc::codec::seal_frame(tinyrpc::MutableBufferView(room.data(), total)).has_value());
     return buffer;
 }
 
@@ -690,8 +694,9 @@ TEST(FrameErrorTest, RejectsEveryHeaderFieldTheVersionDoesNotDefine) {
     compressed_flag[4] = static_cast<char>(0x04);
     EXPECT_TRUE(decode_frame_header(BufferView(compressed_flag)).has_value());
 
+    // 0x08 is the frame checksum now, so the lowest reserved bit is 0x10.
     std::string reserved_flag = valid.to_string();
-    reserved_flag[4] = static_cast<char>(0x08);
+    reserved_flag[4] = static_cast<char>(0x10);
     EXPECT_EQ(decode_frame_header(BufferView(reserved_flag)).error(), ErrorCode::MALFORMED_FRAME);
 
     std::string unknown_status = valid.to_string();
@@ -828,7 +833,7 @@ TEST(FrameErrorTest, RejectsWhatTheEncoderCannotExpress) {
         ErrorCode::INVALID_ARGUMENT);
 
     FrameHeader reserved_flags = request_header(8);
-    reserved_flags.flags = 0x08;
+    reserved_flags.flags = 0x10;
     EXPECT_EQ(encode_frame(reserved_flags, BufferView("svc"), BufferView("method"), payload, buffer)
                   .error(),
               ErrorCode::INVALID_ARGUMENT);
@@ -926,7 +931,8 @@ TEST(FrameWireGoldenTest, KeepsTheBareRequestBytesUnchanged) {
         0x00,                                            // OK
         0x00, 0x00,                                      // reserved, must stay zero
         0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // request id 42
-        0x1C, 0x00, 0x00, 0x00,                          // frame size, 28
+        0x20, 0x00, 0x00, 0x00,                          // frame size, 32
+        0x6F, 0xFE, 0xCF, 0x38,                          // checksum of the bytes below
         0x03, 'a',  '.',  'b',                           // service name
         0x01, 'c',                                       // method name
         'h',  'i',                                       // payload
@@ -950,7 +956,8 @@ TEST(FrameWireGoldenTest, KeepsTheMetadataBlockBytesUnchanged) {
         0x00,                                            // OK
         0x00, 0x00,                                      // reserved
         0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // request id 42
-        0x27, 0x00, 0x00, 0x00,                          // frame size, 39
+        0x2B, 0x00, 0x00, 0x00,                          // frame size, 43
+        0x3F, 0x8A, 0x26, 0x4F,                          // checksum of the bytes below
         0x0A,                                            // metadata block size, 10
         0x01, 0x08,                                      // DEADLINE_UNIX_MS, eight bytes
         0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,  // deadline, little endian
@@ -1003,6 +1010,8 @@ TEST(FrameWireGoldenTest, AppliesTheBoundWhileDecodingAWholeFrame) {
     std::vector<std::uint8_t> wire(RPC_FRAME_HEADER_SIZE);
     encode_frame_header(header, wire.data());
     wire.insert(wire.end(), body.begin(), body.end());
+    ASSERT_TRUE(tinyrpc::codec::seal_frame(tinyrpc::MutableBufferView(wire.data(), wire.size()))
+                    .has_value());
 
     const auto parsed_header = decode_frame_header(BufferView(wire.data(), wire.size()));
     ASSERT_TRUE(parsed_header.has_value());
@@ -1050,6 +1059,8 @@ std::vector<std::uint8_t> raw_cancel(std::uint8_t flags, const std::vector<std::
                   wire.begin() + static_cast<std::vector<std::uint8_t>::difference_type>(
                                      RPC_FRAME_HEADER_SIZE));
     }
+    EXPECT_TRUE(tinyrpc::codec::seal_frame(tinyrpc::MutableBufferView(wire.data(), wire.size()))
+                    .has_value());
     return wire;
 }
 
@@ -1256,3 +1267,200 @@ TEST(FrameCredentialTagsTest, SizesTheBlockItWrites) {
 }
 
 }  // namespace frame_credential_tags_test
+
+// The checksum is part of every header: the value covers the header and the body together,
+// so a flipped bit in either part is refused before anything is read out of the frame.
+namespace {
+
+TEST(FrameChecksumTest, RoundTripsAndCoversHeaderAndBody) {
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    header.request_id = 4242;
+    const tinyrpc::BufferView payload("payload bytes");
+    tinyrpc::Buffer encoded;
+    ASSERT_TRUE(tinyrpc::codec::encode_frame(header, "svc", "mth", payload, encoded).has_value());
+    // The header carries the field whether or not the caller asked for anything.
+    EXPECT_EQ(encoded.size(), tinyrpc::codec::frame_total_size(0, 3, 3, payload.size()));
+    EXPECT_EQ(encoded.size(), tinyrpc::RPC_FRAME_HEADER_SIZE + 1U + 3U + 1U + 3U + payload.size());
+
+    const tinyrpc::Expected<tinyrpc::codec::FrameHeader> parsed =
+        tinyrpc::codec::decode_frame_header(encoded.view());
+    ASSERT_TRUE(parsed.has_value()) << tinyrpc::to_string(parsed.error());
+    EXPECT_NE(parsed->checksum, 0U);
+
+    const tinyrpc::Expected<tinyrpc::codec::Frame> frame =
+        tinyrpc::codec::decode_frame(parsed.value(), encoded.view());
+    ASSERT_TRUE(frame.has_value()) << tinyrpc::to_string(frame.error());
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(frame->service_name.data()),
+                          frame->service_name.size()),
+              "svc");
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(frame->method_name.data()),
+                          frame->method_name.size()),
+              "mth");
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(frame->payload.data()), frame->payload.size()),
+        "payload bytes");
+}
+
+TEST(FrameChecksumTest, RefusesAFlippedBitInTheBody) {
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    tinyrpc::Buffer encoded;
+    ASSERT_TRUE(
+        tinyrpc::codec::encode_frame(header, "svc", "mth", tinyrpc::BufferView("body"), encoded)
+            .has_value());
+    const std::string wire = encoded.to_string();
+    std::string corrupted = wire;
+    corrupted.back() = static_cast<char>(corrupted.back() ^ 0x01);
+
+    const tinyrpc::Expected<tinyrpc::codec::FrameHeader> parsed =
+        tinyrpc::codec::decode_frame_header(
+            tinyrpc::BufferView(corrupted.data(), corrupted.size()));
+    ASSERT_TRUE(parsed.has_value());
+    const tinyrpc::Expected<tinyrpc::codec::Frame> frame = tinyrpc::codec::decode_frame(
+        parsed.value(), tinyrpc::BufferView(corrupted.data(), corrupted.size()));
+    ASSERT_FALSE(frame.has_value());
+    EXPECT_EQ(frame.error(), tinyrpc::ErrorCode::FRAME_CHECKSUM_MISMATCH);
+}
+
+// The header is inside the covered range: a corrupted request id is caught as well, which is
+// the case a body-only checksum would miss.
+TEST(FrameChecksumTest, RefusesAFlippedBitInTheHeader) {
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    header.request_id = 9;
+    tinyrpc::Buffer encoded;
+    ASSERT_TRUE(
+        tinyrpc::codec::encode_frame(header, "svc", "mth", tinyrpc::BufferView("body"), encoded)
+            .has_value());
+    std::string corrupted = encoded.to_string();
+    corrupted[8] = static_cast<char>(corrupted[8] ^ 0x40);
+
+    const tinyrpc::Expected<tinyrpc::codec::FrameHeader> parsed =
+        tinyrpc::codec::decode_frame_header(
+            tinyrpc::BufferView(corrupted.data(), corrupted.size()));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->request_id, 9U ^ 0x40U);
+    const tinyrpc::Expected<tinyrpc::codec::Frame> frame = tinyrpc::codec::decode_frame(
+        parsed.value(), tinyrpc::BufferView(corrupted.data(), corrupted.size()));
+    ASSERT_FALSE(frame.has_value());
+    EXPECT_EQ(frame.error(), tinyrpc::ErrorCode::FRAME_CHECKSUM_MISMATCH);
+}
+
+// A read can split the header, so a short one is an unfinished frame and not a malformed
+// one. Deciding otherwise would close a healthy connection once per split header.
+TEST(FrameChecksumTest, AsksForMoreBytesWhenTheHeaderIsSplit) {
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    tinyrpc::Buffer encoded;
+    ASSERT_TRUE(
+        tinyrpc::codec::encode_frame(header, "svc", "mth", tinyrpc::BufferView("body"), encoded)
+            .has_value());
+
+    for (const std::size_t available : {std::size_t{1}, tinyrpc::RPC_FRAME_HEADER_SIZE - 1U}) {
+        const auto split = tinyrpc::codec::decode_frame_header(encoded.view().first(available));
+        ASSERT_FALSE(split.has_value()) << available;
+        EXPECT_EQ(split.error(), tinyrpc::ErrorCode::TRUNCATED) << available;
+    }
+
+    // The whole header is enough to parse it, and then the frame waits for its body.
+    const auto fixed =
+        tinyrpc::codec::decode_frame_header(encoded.view().first(tinyrpc::RPC_FRAME_HEADER_SIZE));
+    ASSERT_TRUE(fixed.has_value());
+    EXPECT_NE(fixed->checksum, 0U);
+    const auto body = tinyrpc::codec::decode_frame(
+        fixed.value(), encoded.view().first(tinyrpc::RPC_FRAME_HEADER_SIZE));
+    ASSERT_FALSE(body.has_value());
+    EXPECT_EQ(body.error(), tinyrpc::ErrorCode::TRUNCATED);
+}
+
+TEST(FrameChecksumTest, RefusesAFrameTooShortToHoldItsOwnHeader) {
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    tinyrpc::Buffer encoded;
+    ASSERT_TRUE(
+        tinyrpc::codec::encode_frame(header, "svc", "mth", tinyrpc::BufferView("body"), encoded)
+            .has_value());
+    // frame_size says 23 bytes: less than the header the decoder always reads.
+    std::string squeezed = encoded.to_string();
+    squeezed[16] = static_cast<char>(tinyrpc::RPC_FRAME_HEADER_SIZE - 1U);
+    squeezed[17] = 0;
+    squeezed[18] = 0;
+    squeezed[19] = 0;
+    const auto parsed =
+        tinyrpc::codec::decode_frame_header(tinyrpc::BufferView(squeezed.data(), squeezed.size()));
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(parsed.error(), tinyrpc::ErrorCode::MALFORMED_FRAME);
+}
+
+// Bits 0x08 and above are nobody's: the mask covers what the protocol does not define.
+TEST(FrameChecksumTest, RefusesTheFlagAboveTheFlagsInUse) {
+    tinyrpc::codec::FrameHeader header;
+    header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    tinyrpc::Buffer encoded;
+    ASSERT_TRUE(
+        tinyrpc::codec::encode_frame(header, "svc", "mth", tinyrpc::BufferView("body"), encoded)
+            .has_value());
+    for (const unsigned char bit : {0x08, 0x10, 0x80}) {
+        std::string corrupted = encoded.to_string();
+        corrupted[4] = static_cast<char>(corrupted[4] | bit);
+        const auto parsed = tinyrpc::codec::decode_frame_header(
+            tinyrpc::BufferView(corrupted.data(), corrupted.size()));
+        ASSERT_FALSE(parsed.has_value()) << static_cast<int>(bit);
+        EXPECT_EQ(parsed.error(), tinyrpc::ErrorCode::MALFORMED_FRAME);
+    }
+}
+
+// A caller that writes the bytes itself seals them once the body is in place, and the result
+// is a frame the decoder takes. Forgetting the step is what a peer would see as a corrupted
+// link, so it is pinned here rather than assumed.
+TEST(FrameChecksumTest, SealsAFrameAssembledByHand) {
+    const tinyrpc::BufferView payload("body");
+    const std::size_t total = tinyrpc::codec::frame_total_size(3, 3, payload.size());
+    std::vector<std::uint8_t> bytes(total, 0);
+    tinyrpc::codec::FrameHeader announced;
+    announced.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+    announced.frame_size = static_cast<std::uint32_t>(total);
+    tinyrpc::codec::encode_frame_header(announced, bytes.data());
+    std::size_t offset = tinyrpc::RPC_FRAME_HEADER_SIZE;
+    bytes[offset++] = 3;
+    std::memcpy(bytes.data() + offset, "svc", 3);
+    offset += 3;
+    bytes[offset++] = 3;
+    std::memcpy(bytes.data() + offset, "mth", 3);
+    offset += 3;
+    std::memcpy(bytes.data() + offset, payload.data(), payload.size());
+
+    const auto unsealed =
+        tinyrpc::codec::decode_frame(tinyrpc::BufferView(bytes.data(), bytes.size()));
+    ASSERT_FALSE(unsealed.has_value());
+    EXPECT_EQ(unsealed.error(), tinyrpc::ErrorCode::FRAME_CHECKSUM_MISMATCH);
+
+    const auto sealed =
+        tinyrpc::codec::seal_frame(tinyrpc::MutableBufferView(bytes.data(), bytes.size()));
+    ASSERT_TRUE(sealed.has_value()) << tinyrpc::to_string(sealed.error());
+    const auto accepted =
+        tinyrpc::codec::decode_frame(tinyrpc::BufferView(bytes.data(), bytes.size()));
+    ASSERT_TRUE(accepted.has_value()) << tinyrpc::to_string(accepted.error());
+    EXPECT_EQ(accepted.value().payload.as_string_view(), "body");
+}
+
+TEST(FrameChecksumTest, RefusesToSealWhatItCannotSeeWhole) {
+    std::vector<std::uint8_t> short_buffer(tinyrpc::RPC_FRAME_HEADER_SIZE - 1U, 0);
+    EXPECT_EQ(tinyrpc::codec::seal_frame(
+                  tinyrpc::MutableBufferView(short_buffer.data(), short_buffer.size()))
+                  .error(),
+              tinyrpc::ErrorCode::TRUNCATED);
+
+    std::vector<std::uint8_t> bytes(tinyrpc::RPC_FRAME_HEADER_SIZE, 0);
+    tinyrpc::codec::FrameHeader header;
+    header.frame_size = static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_HEADER_SIZE);
+    tinyrpc::codec::encode_frame_header(header, bytes.data());
+    header.frame_size = static_cast<std::uint32_t>(tinyrpc::RPC_FRAME_HEADER_SIZE + 4U);
+    tinyrpc::codec::encode_frame_header(header, bytes.data());
+    EXPECT_EQ(
+        tinyrpc::codec::seal_frame(tinyrpc::MutableBufferView(bytes.data(), bytes.size())).error(),
+        tinyrpc::ErrorCode::MALFORMED_FRAME);
+}
+
+}  // namespace

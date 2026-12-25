@@ -75,7 +75,7 @@ element count and string/bytes length limits during encode and decode.
 | Bound | Value | Constant |
 | --- | --- | --- |
 | Maximum total frame size | 8 MiB | `RPC_FRAME_MAX_TOTAL_SIZE` |
-| Maximum payload size | 8 MiB − 20 bytes | `RPC_FRAME_MAX_PAYLOAD_SIZE` |
+| Maximum payload size | 8 MiB − 24 bytes | `RPC_FRAME_MAX_PAYLOAD_SIZE` |
 | Service / method name length | 128 bytes each | `RPC_MAX_SERVICE_NAME_LENGTH` / `RPC_MAX_METHOD_NAME_LENGTH` |
 | Read buffer close threshold | 16 MiB (2 × max frame) | `RPC_FRAME_MAX_TOTAL_SIZE * 2` |
 | Write backlog cap | 8 MiB | `CONNECTION_MAX_WRITE_BACKLOG_SIZE` |

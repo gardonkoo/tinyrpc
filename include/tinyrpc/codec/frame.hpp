@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 
+#include "tinyrpc/codec/internal/crc32.hpp"
 #include "tinyrpc/codec/internal/endian.hpp"
 #include "tinyrpc/codec/internal/varint.hpp"
 #include "tinyrpc/constants.hpp"
@@ -59,7 +60,7 @@ enum class FrameFlags : std::uint8_t {
 };
 
 // Every bit above the three in use. A frame that sets one of them is refused, so a
-// future flag reaches an old peer as an error instead of as a silently ignored field.
+// future flag reaches an older peer as an error instead of as a silently ignored field.
 inline constexpr std::uint8_t RPC_FRAME_RESERVED_FLAGS_MASK = 0xF8;
 
 // Tags of the metadata block. One entry is tag u8, length u8, value[length], with
@@ -355,6 +356,9 @@ struct FrameHeader {
     RpcStatus status = RpcStatus::OK;
     std::uint64_t request_id = 0;
     std::uint32_t frame_size = 0;
+    // The CRC-32 at offset 20, over the header and the body together. Decoded with the rest
+    // of the header, so a verifier does not read those four bytes twice.
+    std::uint32_t checksum = 0;
 };
 
 // A decoded frame; all views point into the buffer passed to decode_frame().
@@ -546,8 +550,9 @@ inline constexpr std::size_t frame_total_size(std::size_t service_name_size,
     return frame_total_size(0, service_name_size, method_name_size, payload_size);
 }
 
-// Serializes header into output; the caller must provide
-// RPC_FRAME_HEADER_SIZE writable bytes.
+// Serializes the fixed part of a header into output; the caller must provide
+// RPC_FRAME_HEADER_PREFIX_SIZE writable bytes. The checksum is not written here: it covers
+// nothing until the body exists.
 inline void encode_frame_header(const FrameHeader& header, std::uint8_t* output) noexcept {
     ::tinyrpc::codec::internal::store_u16_le(output, RPC_FRAME_MAGIC);
     output[2] = RPC_FRAME_VERSION;
@@ -557,6 +562,45 @@ inline void encode_frame_header(const FrameHeader& header, std::uint8_t* output)
     ::tinyrpc::codec::internal::store_u16_le(output + 6, 0);
     ::tinyrpc::codec::internal::store_u64_le(output + 8, header.request_id);
     ::tinyrpc::codec::internal::store_u32_le(output + 16, header.frame_size);
+}
+
+// CRC-32 of a complete frame: the fixed part of the header, the four checksum bytes read as
+// zero, then the rest of the frame in order, so one pass over the bytes is enough.
+inline std::uint32_t frame_crc32(const std::uint8_t* data, std::size_t frame_size) noexcept {
+    const std::uint8_t zeros[RPC_FRAME_CHECKSUM_SIZE] = {};
+    std::uint32_t crc =
+        ::tinyrpc::codec::internal::crc32_update(0U, data, RPC_FRAME_HEADER_PREFIX_SIZE);
+    crc = ::tinyrpc::codec::internal::crc32_update(crc, zeros, RPC_FRAME_CHECKSUM_SIZE);
+    return ::tinyrpc::codec::internal::crc32_update(crc, data + RPC_FRAME_HEADER_SIZE,
+                                                    frame_size - RPC_FRAME_HEADER_SIZE);
+}
+
+// Recomputes the CRC-32 of a frame a caller assembled by hand, in place. The encoder below
+// computes it as it writes; this exists for fixtures and adapters that write a header and a
+// body themselves and still have to produce a frame a peer will accept.
+inline Expected<void> seal_frame(MutableBufferView frame) noexcept {
+    if (frame.size() < RPC_FRAME_HEADER_SIZE) {
+        return ErrorCode::TRUNCATED;
+    }
+    std::uint8_t* data = frame.data();
+    if (::tinyrpc::codec::internal::load_u16_le(data) != RPC_FRAME_MAGIC) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
+    const std::uint32_t frame_size = ::tinyrpc::codec::internal::load_u32_le(data + 16);
+    if (frame_size < RPC_FRAME_HEADER_SIZE || frame_size > frame.size()) {
+        return ErrorCode::MALFORMED_FRAME;
+    }
+    ::tinyrpc::codec::internal::store_u32_le(data + RPC_FRAME_HEADER_PREFIX_SIZE,
+                                             frame_crc32(data, frame_size));
+    return make_ok();
+}
+
+// Compares the CRC-32 a complete frame carries with the one its bytes produce.
+inline Expected<void> verify_frame_checksum(const FrameHeader& header, BufferView input) noexcept {
+    if (frame_crc32(input.data(), header.frame_size) != header.checksum) {
+        return ErrorCode::FRAME_CHECKSUM_MISMATCH;
+    }
+    return make_ok();
 }
 
 // Parses and validates a frame header. The full frame does not need to be
@@ -591,6 +635,11 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
     if (frame_size > RPC_FRAME_MAX_TOTAL_SIZE) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
+    if (input.size() < RPC_FRAME_HEADER_SIZE) {
+        // The fixed part is in hand and the checksum is not. A read can split the header, so
+        // this is a frame that has not arrived yet, not a broken one.
+        return ErrorCode::TRUNCATED;
+    }
 
     FrameHeader header;
     header.type = static_cast<MessageType>(data[3]);
@@ -598,6 +647,7 @@ inline Expected<FrameHeader> decode_frame_header(BufferView input) noexcept {
     header.status = static_cast<RpcStatus>(data[5]);
     header.request_id = ::tinyrpc::codec::internal::load_u64_le(data + 8);
     header.frame_size = frame_size;
+    header.checksum = ::tinyrpc::codec::internal::load_u32_le(data + RPC_FRAME_HEADER_PREFIX_SIZE);
     return header;
 }
 
@@ -622,6 +672,13 @@ inline Expected<Frame> decode_frame(const FrameHeader& header, BufferView input,
     }
     if (header.frame_size > input.size()) {
         return ErrorCode::TRUNCATED;
+    }
+    // Before anything else is read out of these bytes: a corrupted request id, status,
+    // frame_size or payload is refused here rather than turned into a request the peer never
+    // sent. A frame that does not match its own checksum is not routed on.
+    const Expected<void> verified = verify_frame_checksum(header, input);
+    if (!verified) {
+        return verified.error();
     }
 
     BufferView body =
@@ -752,13 +809,15 @@ inline Expected<Frame> decode_frame(BufferView input) noexcept {
 #pragma GCC diagnostic ignored "-Warray-bounds"
 #pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
-// Encodes a frame up to its body: the header, the routing and nothing else. The body is
-// only measured, so a caller that already holds the bytes in a buffer of its own can hand
-// them to the stream next to the prefix instead of copying them behind it first.
+// Encodes a frame up to its body: the header, the routing and nothing else. The body is not
+// written here but the checksum covers it, so a caller that already holds the bytes in a
+// buffer of its own still hands them to the stream next to the prefix instead of copying
+// them behind it first.
 inline Expected<void> encode_frame_prefix(const FrameHeader& header, const FrameMetadata& metadata,
                                           BufferView service_name, BufferView method_name,
-                                          std::size_t payload_size, Buffer& output,
+                                          BufferView payload, Buffer& output,
                                           std::size_t metadata_bound = RPC_METADATA_MAX_SIZE) {
+    const std::size_t payload_size = payload.size();
     // Streaming frames are encodable, under the same shape rules the decoder enforces: a
     // START carries the routing, a MESSAGE carries only the id, and an END carries a status
     // and nothing else. Checked here as well so a sender cannot write a frame its own
@@ -847,6 +906,9 @@ inline Expected<void> encode_frame_prefix(const FrameHeader& header, const Frame
     assert(room.size() == prefix && "writable() must honour the requested size");
     std::uint8_t* cursor = room.data();
     encode_frame_header(encoded_header, cursor);
+    // Cleared before the value is computed over it: writable() hands back whatever the
+    // storage held, and a field cannot cover itself.
+    ::tinyrpc::codec::internal::store_u32_le(cursor + RPC_FRAME_HEADER_PREFIX_SIZE, 0U);
     cursor += RPC_FRAME_HEADER_SIZE;
 
     if (metadata_size != 0) {
@@ -874,6 +936,21 @@ inline Expected<void> encode_frame_prefix(const FrameHeader& header, const Frame
         cursor += method_name.size();
     }
 
+    {
+        // The prefix is written except for the field itself, so the CRC is the fixed
+        // header, the zeroed field, the routing, then the body where the caller holds it.
+        // No copy of the body: the send path keeps handing it to the stream separately.
+        const std::uint8_t zeros[RPC_FRAME_CHECKSUM_SIZE] = {};
+        std::uint32_t crc =
+            ::tinyrpc::codec::internal::crc32_update(0U, room.data(), RPC_FRAME_HEADER_PREFIX_SIZE);
+        crc = ::tinyrpc::codec::internal::crc32_update(crc, zeros, RPC_FRAME_CHECKSUM_SIZE);
+        crc = ::tinyrpc::codec::internal::crc32_update(crc, room.data() + RPC_FRAME_HEADER_SIZE,
+                                                       prefix - RPC_FRAME_HEADER_SIZE);
+        if (payload_size != 0) {
+            crc = ::tinyrpc::codec::internal::crc32_update(crc, payload.data(), payload_size);
+        }
+        ::tinyrpc::codec::internal::store_u32_le(room.data() + RPC_FRAME_HEADER_PREFIX_SIZE, crc);
+    }
     output.commit(prefix);
     return make_ok();
 }
@@ -885,7 +962,7 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
                                    BufferView payload, Buffer& output,
                                    std::size_t metadata_bound = RPC_METADATA_MAX_SIZE) {
     const Expected<void> prefixed = encode_frame_prefix(header, metadata, service_name, method_name,
-                                                        payload.size(), output, metadata_bound);
+                                                        payload, output, metadata_bound);
     if (!prefixed.has_value()) {
         return prefixed.error();
     }
@@ -896,13 +973,12 @@ inline Expected<void> encode_frame(const FrameHeader& header, const FrameMetadat
 // Prefix only, without a metadata block: a header that asks for one is rejected rather
 // than silently cleared, so a caller that meant to send a deadline cannot lose it.
 inline Expected<void> encode_frame_prefix(const FrameHeader& header, BufferView service_name,
-                                          BufferView method_name, std::size_t payload_size,
+                                          BufferView method_name, BufferView payload,
                                           Buffer& output) {
     if (has_metadata_flag(header)) {
         return ErrorCode::INVALID_ARGUMENT;
     }
-    return encode_frame_prefix(header, FrameMetadata{}, service_name, method_name, payload_size,
-                               output);
+    return encode_frame_prefix(header, FrameMetadata{}, service_name, method_name, payload, output);
 }
 
 // Encodes a frame without a metadata block. Rejects the HAS_METADATA flag rather
