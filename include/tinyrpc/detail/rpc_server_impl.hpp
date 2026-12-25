@@ -1321,7 +1321,12 @@ public:
             if (endpoint.reactor == nullptr) {
                 continue;
             }
-            threads_.emplace_back([reactor = endpoint.reactor] { (void)reactor->run(); });
+            threads_.emplace_back([reactor = endpoint.reactor] {
+                // This thread dispatches IO for its lifetime, so it announces that a full log
+                // queue must not park it. A caller driving reactor.run() itself does the same.
+                ::tinyrpc::log::detail::set_thread_must_not_block(true);
+                (void)reactor->run();
+            });
         }
     }
 

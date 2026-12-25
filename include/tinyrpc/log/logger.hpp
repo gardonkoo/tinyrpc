@@ -79,6 +79,23 @@ inline void format_timestamp(std::chrono::system_clock::time_point now, char* bu
                   static_cast<int>(milliseconds));
 }
 
+// True on a thread that must never wait for the log writer - a reactor dispatching IO, where
+// one slow disk would stall every connection that thread serves.
+//
+// The flag is the log layer's own and the network layer publishes it, so log/ keeps no
+// dependency on net/: a thread announces that it cannot block, instead of the logger asking
+// who the caller is.
+inline bool& thread_must_not_block_flag() noexcept {
+    static thread_local bool flag = false;
+    return flag;
+}
+
+inline bool thread_must_not_block() noexcept { return thread_must_not_block_flag(); }
+
+inline void set_thread_must_not_block(bool value) noexcept {
+    thread_must_not_block_flag() = value;
+}
+
 }  // namespace detail
 
 // Queue used by the logger; also exercised directly by the unit tests.
@@ -260,6 +277,13 @@ private:
         }
 
         while (!queue_.try_push(std::move(record))) {
+            if (detail::thread_must_not_block()) {
+                // Refuse rather than wait: the caller is a reactor, and parking it until the
+                // writer catches up turns a full disk into a stalled event loop. The drop is
+                // counted, so a flood shows up in dropped_count() instead of vanishing.
+                dropped_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             std::unique_lock<std::mutex> lock(wait_mutex_);
             space_cv_.wait_for(lock, std::chrono::milliseconds(LOG_FLUSH_INTERVAL_MS), [this] {
                 return !running_.load(std::memory_order_acquire) ||
