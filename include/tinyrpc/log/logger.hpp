@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <ctime>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -19,6 +20,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/log/rotating_file_sink.hpp"
 #include "tinyrpc/util/internal/mpsc_queue.hpp"
 
 namespace tinyrpc::log {
@@ -90,7 +92,9 @@ inline bool& thread_must_not_block_flag() noexcept {
     return flag;
 }
 
-inline bool thread_must_not_block() noexcept { return thread_must_not_block_flag(); }
+inline bool thread_must_not_block() noexcept {
+    return thread_must_not_block_flag();
+}
 
 inline void set_thread_must_not_block(bool value) noexcept {
     thread_must_not_block_flag() = value;
@@ -165,36 +169,22 @@ public:
     }
 
     // Redirects output to path (append). Returns an error when the file cannot
-    // be opened; the previous sink stays active in that case.
-    Expected<void> set_file(const std::string& path) {
-        std::FILE* file = std::fopen(path.c_str(), "ab");
-        if (file == nullptr) {
+    // be opened; the previous sink stays active in that case. The history beside
+    // the file is the sink's business, and `policy` is how a caller says how much
+    // of it to keep.
+    Expected<void> set_file(const std::string& path, LogFilePolicy policy = {}) {
+        auto sink = std::make_unique<RotatingFileSink>(path, policy);
+        if (!sink->open().has_value()) {
             return ErrorCode::LOG_SINK_OPEN_FAILED;
         }
-        // In append mode ftell() can report 0 before the first write on some
-        // runtimes (UCRT); seek to the end so an existing file keeps its size.
-        if (std::fseek(file, 0, SEEK_END) != 0) {
-            std::fclose(file);
-            return ErrorCode::LOG_SINK_OPEN_FAILED;
-        }
-        const long size = std::ftell(file);
-        {
-            std::lock_guard<std::mutex> lock(write_mutex_);
-            close_owned_sink_locked();
-            sink_ = file;
-            owns_sink_ = true;
-            file_path_ = path;
-            bytes_written_ = size > 0 ? static_cast<std::size_t>(size) : 0;
-        }
+        std::lock_guard<std::mutex> lock(write_mutex_);
+        file_sink_ = std::move(sink);
         return make_ok();
     }
 
     void set_console() noexcept {
         std::lock_guard<std::mutex> lock(write_mutex_);
-        close_owned_sink_locked();
-        sink_ = stderr;
-        owns_sink_ = false;
-        file_path_.clear();
+        file_sink_.reset();
     }
 
     void log(Level level, const char* file, int line, std::string_view message) {
@@ -366,58 +356,32 @@ private:
     }
 
     void write_locked(const char* data, std::size_t size) {
-        if (sink_ == nullptr) {
+        if (file_sink_ != nullptr) {
+            // The sink rotates on a batch boundary and counts what it could not
+            // write; a record it refuses is a dropped record, never a stalled
+            // caller.
+            if (!file_sink_->write(std::string_view(data, size))) {
+                dropped_.fetch_add(1, std::memory_order_relaxed);
+            }
             return;
         }
-        if (owns_sink_ && bytes_written_ + size > LOG_MAX_FILE_SIZE) {
-            rotate_locked();
+        if (console_ == nullptr) {
+            return;
         }
-        const std::size_t written = std::fwrite(data, 1, size, sink_);
+        const std::size_t written = std::fwrite(data, 1, size, console_);
         if (written != size) {
             dropped_.fetch_add(1, std::memory_order_relaxed);
         }
-        bytes_written_ += written;
-    }
-
-    void rotate_locked() {
-        if (!owns_sink_ || file_path_.empty()) {
-            return;
-        }
-        std::fflush(sink_);
-        std::fclose(sink_);
-        sink_ = nullptr;
-        owns_sink_ = false;
-
-        const std::string backup = file_path_ + ".1";
-        std::remove(backup.c_str());
-        std::rename(file_path_.c_str(), backup.c_str());
-
-        std::FILE* file = std::fopen(file_path_.c_str(), "ab");
-        if (file == nullptr) {
-            sink_ = stderr;
-            bytes_written_ = 0;
-            return;
-        }
-        sink_ = file;
-        owns_sink_ = true;
-        bytes_written_ = 0;
     }
 
     void flush_sink() {
         std::lock_guard<std::mutex> lock(write_mutex_);
-        if (sink_ != nullptr) {
-            std::fflush(sink_);
+        if (file_sink_ != nullptr) {
+            file_sink_->flush();
         }
-    }
-
-    void close_owned_sink_locked() {
-        if (sink_ != nullptr && owns_sink_) {
-            std::fflush(sink_);
-            std::fclose(sink_);
+        if (console_ != nullptr) {
+            std::fflush(console_);
         }
-        sink_ = nullptr;
-        owns_sink_ = false;
-        bytes_written_ = 0;
     }
 
     LogQueue queue_;
@@ -437,10 +401,10 @@ private:
     std::condition_variable flush_cv_;
 
     std::mutex write_mutex_;
-    std::FILE* sink_ = stderr;
-    bool owns_sink_ = false;
-    std::string file_path_;
-    std::size_t bytes_written_ = 0;
+    // The console is never owned and never rotates, so it stays a plain stream; the
+    // file sink owns its own history and outlives a rotation.
+    std::FILE* console_ = stderr;
+    std::unique_ptr<RotatingFileSink> file_sink_;
 };
 
 // Process wide logger. Intentionally never destroyed: worker threads and static

@@ -41,6 +41,7 @@ add_executable(tinyrpc_tests
     idl_import_test.cpp
     idl_generator_test.cpp
     idl_stream_test.cpp
+    log_rotating_file_test.cpp
     log_test.cpp
     log_edge_test.cpp
     interval_log_gate_test.cpp

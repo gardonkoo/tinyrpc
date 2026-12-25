@@ -44,6 +44,14 @@ public:
         if (file_ == nullptr) {
             return false;
         }
+        // In append mode ftell() can report 0 before the first write on some runtimes
+        // (UCRT), so seek to the end: a count that started at zero would rotate an
+        // existing file early, and the count is what the caller's policy decides on.
+        if (std::fseek(file_, 0, SEEK_END) != 0) {
+            std::fclose(file_);
+            file_ = nullptr;
+            return false;
+        }
         const long position = std::ftell(file_);
         bytes_ = position > 0 ? static_cast<std::size_t>(position) : 0;
         return true;
@@ -136,6 +144,21 @@ inline void shift_numbered_history(std::string_view path, std::uint32_t files) {
     std::remove(numbered_path(path, files - 1).c_str());
     for (std::uint32_t index = files - 1; index > 1; --index) {
         std::rename(numbered_path(path, index - 1).c_str(), numbered_path(path, index).c_str());
+    }
+}
+
+// Caps a numbered history at `files`: whatever sits at `.files` and above is removed. That is
+// what an operator lowering the count leaves behind, and what a rotation from then on never
+// reaches, because a rotation only ever looks below `.files`. Removal stops at the first number
+// that is not there, so the cost is the tail that exists rather than a directory scan; the probe
+// limit only bounds a directory somebody else filled with our names.
+inline void drop_numbered_tail(std::string_view path, std::uint32_t files) {
+    constexpr std::uint32_t PROBE_LIMIT = 64;
+    const std::uint32_t first = files == 0 ? 1 : files;
+    for (std::uint32_t index = first; index < first + PROBE_LIMIT; ++index) {
+        if (std::remove(numbered_path(path, index).c_str()) != 0) {
+            return;
+        }
     }
 }
 
