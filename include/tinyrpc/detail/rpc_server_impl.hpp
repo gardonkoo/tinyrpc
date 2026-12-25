@@ -3240,7 +3240,7 @@ private:
             }
             // Fills one slot of the per connection window. The decode loop stops
             // reading once it is full; the answering completion reopens it.
-            connection.note_request_started();
+            connection.note_request_started(frame.header.request_id, frame.payload.size());
             return true;
         }
 
@@ -3451,10 +3451,10 @@ private:
             if (defer_window_release && reactor != nullptr) {
                 // Safe to pump now: the posted task runs after the decode loop
                 // finishes consuming the frame that triggered the retirement.
-                reactor->post([manager, connection_id]() {
+                reactor->post([manager, connection_id, request_id]() {
                     if (const std::shared_ptr<ConnectionManager> owner = manager.lock();
                         owner != nullptr) {
-                        owner->finish_request(connection_id);
+                        owner->finish_request(connection_id, request_id);
                     }
                 });
             }
@@ -3630,7 +3630,7 @@ private:
             // Silent retirement returns the connection's request-window slot here:
             // there is no response frame whose send path would do it.
             if (const std::shared_ptr<ConnectionManager> owner = manager.lock(); owner != nullptr) {
-                owner->finish_request(connection_id);
+                owner->finish_request(connection_id, request_id);
             }
         }
     }

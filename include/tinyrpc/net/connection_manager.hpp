@@ -236,7 +236,7 @@ public:
         // that was posted to the reactor, with its own buffer — so it is written from there.
         const Expected<void> sent =
             connection.send_frame_scattered(header, service_name, method_name, payload);
-        if (connection.finish_request() && !connection.closed()) {
+        if (connection.finish_request(header.request_id) && !connection.closed()) {
             (void)connection.pump_frames();
         }
         return sent;
@@ -246,13 +246,13 @@ public:
     // frame: a caller cancel or a server shutdown. Reactor thread only. When the
     // window was full, frames already buffered are pumped here, because no new
     // readiness edge reports them.
-    void finish_request(std::uint64_t id) {
+    void finish_request(std::uint64_t id, std::uint64_t request_id) {
         const auto iterator = connections_.find(id);
         if (iterator == connections_.end()) {
             return;
         }
         Connection& connection = *iterator->second;
-        if (connection.finish_request() && !connection.closed()) {
+        if (connection.finish_request(request_id) && !connection.closed()) {
             (void)connection.pump_frames();
         }
     }

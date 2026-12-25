@@ -298,7 +298,7 @@ TEST(ConnectionTest, SuspendsReadsWhenTheInflightWindowIsFull) {
             }
             // Stands in for an async dispatch: the request stays outstanding until
             // the test answers it through the manager.
-            connection.note_request_started();
+            connection.note_request_started(frame.header.request_id, frame.payload.size());
             connection_id.store(connection.id());
             handled.fetch_add(1);
             return true;
@@ -696,8 +696,8 @@ TEST_F(ConnectionScriptedTest, WaitsWhenTheTransportStillOwesBytes) {
 TEST_F(ConnectionScriptedTest, SuspendsReadsWhenTheWindowIsFull) {
     std::size_t noted = 0;
     tinyrpc::Connection& connection =
-        make_connection([&noted](tinyrpc::Connection& current, const Frame&) {
-            current.note_request_started();
+        make_connection([&noted](tinyrpc::Connection& current, const Frame& frame) {
+            current.note_request_started(frame.header.request_id, 0);
             ++noted;
             return true;
         });
@@ -711,14 +711,14 @@ TEST_F(ConnectionScriptedTest, SuspendsReadsWhenTheWindowIsFull) {
     EXPECT_FALSE(connection.closed());
     EXPECT_EQ(noted, tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION);
 
-    EXPECT_TRUE(connection.finish_request());
+    EXPECT_TRUE(connection.finish_request(1));
     EXPECT_FALSE(connection.closed());
 }
 
 TEST_F(ConnectionScriptedTest, ClosesWhenReadsCannotBeSuspended) {
     tinyrpc::Connection& connection =
-        make_connection([](tinyrpc::Connection& current, const Frame&) {
-            current.note_request_started();
+        make_connection([](tinyrpc::Connection& current, const Frame& frame) {
+            current.note_request_started(frame.header.request_id, 0);
             return true;
         });
     ASSERT_TRUE(reactor_.remove(socket_.get()).has_value());
@@ -735,7 +735,7 @@ TEST_F(ConnectionScriptedTest, ClosesWhenReadsCannotBeSuspended) {
 TEST_F(ConnectionScriptedTest, SkipsReadingWhileTheWindowIsFull) {
     tinyrpc::Connection& connection = make_connection(echo_handler());
     for (std::size_t i = 0; i < tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION; ++i) {
-        connection.note_request_started();
+        connection.note_request_started(static_cast<std::uint64_t>(i) + 1, 0);
     }
     reads_.push_back(ReadStep{0, 0, {}});
 
@@ -746,7 +746,7 @@ TEST_F(ConnectionScriptedTest, SkipsReadingWhileTheWindowIsFull) {
 
 TEST_F(ConnectionScriptedTest, IgnoresAnAnswerForNothingInFlight) {
     tinyrpc::Connection& connection = make_connection(echo_handler());
-    EXPECT_FALSE(connection.finish_request());
+    EXPECT_FALSE(connection.finish_request(7));
     EXPECT_FALSE(connection.closed());
 }
 

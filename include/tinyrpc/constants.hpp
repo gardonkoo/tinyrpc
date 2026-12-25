@@ -225,6 +225,12 @@ inline constexpr std::uint32_t SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS = 120;
 // instead of being rejected or queued without bound. Synchronous handlers never
 // occupy a slot.
 inline constexpr std::size_t SERVER_MAX_INFLIGHT_PER_CONNECTION = 64;
+// Payload bytes those requests may hold at the same time. The count above says how
+// many calls a peer can keep outstanding, this says what they cost: the count alone
+// admits SERVER_MAX_INFLIGHT_PER_CONNECTION full size frames, which is hundreds of
+// megabytes of pinned payload per connection. A request that would cross this budget
+// waits in the read buffer, exactly like one that arrives at a full count window.
+inline constexpr std::size_t SERVER_MAX_INFLIGHT_BYTES_PER_CONNECTION = 32U * 1024U * 1024U;
 // Services that may get a worker pool of their own. The cap is small on purpose: a pool is
 // a thread group, and an operator who isolates twelve services has not isolated anything,
 // they have built twelve queues with twelve chances to be starved.
@@ -255,6 +261,12 @@ inline constexpr std::uintptr_t IOCP_INTERNAL_COMPLETION_KEY = 0;
 inline constexpr std::size_t CONNECTION_READ_BUFFER_SIZE = 64U * 1024U;
 inline constexpr std::size_t CONNECTION_MAX_WRITE_BACKLOG_SIZE = 8U * 1024U * 1024U;
 inline constexpr std::uint32_t CONNECTION_IDLE_SWEEP_INTERVAL_MS = 1000;
+// How long the bytes of one frame may sit in the read buffer without completing it.
+// The idle timeout measures quiet time, so a peer that trickles the bytes of a single
+// frame in small pieces stays "active" for ever while the buffer it makes us hold grows
+// to the frame limit. This deadline measures the frame, and it is checked on every read
+// event, which a trickling peer produces by definition.
+inline constexpr std::uint32_t CONNECTION_FRAME_ASSEMBLY_TIMEOUT_MS = 10000U;
 
 // ---------------------------------------------------------------------------
 // Buffer growth

@@ -4,9 +4,11 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "tinyrpc/codec/frame.hpp"
@@ -78,6 +80,12 @@ public:
     Connection& operator=(const Connection&) = delete;
 
     bool handle_read() override {
+        if (assembly_expired()) {
+            TINYRPC_LOG_WARN("connection id=%llu held a partial frame for more than %u ms", id_,
+                             CONNECTION_FRAME_ASSEMBLY_TIMEOUT_MS);
+            closed_ = true;
+            return false;
+        }
         if (!request_window_open()) {
             // The window is still full: leave the bytes in the kernel instead of
             // reading work we would only have to queue. finish_request() re-arms
@@ -207,27 +215,45 @@ public:
     // Reactor thread, set by the PING answer.
     void set_negotiated_version(std::uint16_t version) noexcept { negotiated_version_ = version; }
 
-    // Requests handed to an async handler and not answered yet. The window is
-    // per connection so one peer cannot queue unbounded work: when it is full,
-    // reading stops and the rest of the burst stays in the read buffer until an
-    // answer frees a slot.
-    std::size_t outstanding_requests() const noexcept { return outstanding_requests_; }
+    // Requests handed to an async handler and not answered yet, keyed by the request id
+    // the answer will carry, together with the payload bytes each one holds. The window is
+    // per connection so one peer cannot queue unbounded work: when it is full, reading stops
+    // and the rest of the burst stays in the read buffer until an answer frees a slot.
+    //
+    // Keyed by id rather than a plain counter because an answer has to close the slot of the
+    // request it answers. With one counter, a stream frame answered from a worker closed
+    // whatever slot happened to be open: the unary request still running lost its capacity
+    // and the connection kept admitting work it had no room for.
+    std::size_t outstanding_requests() const noexcept { return pending_requests_.size(); }
+
+    // Payload bytes held by those requests. Bounded on its own because a count window is not
+    // a byte bound: the count admits frames of any legal size.
+    std::size_t outstanding_bytes() const noexcept { return pending_bytes_; }
 
     bool request_window_open() const noexcept {
-        return outstanding_requests_ < SERVER_MAX_INFLIGHT_PER_CONNECTION;
+        return pending_requests_.size() < SERVER_MAX_INFLIGHT_PER_CONNECTION &&
+               pending_bytes_ < SERVER_MAX_INFLIGHT_BYTES_PER_CONNECTION;
     }
 
     // Reactor thread, called by the dispatcher right after a frame is handed off.
-    void note_request_started() noexcept { ++outstanding_requests_; }
+    void note_request_started(std::uint64_t request_id, std::size_t payload_bytes) noexcept {
+        const auto inserted = pending_requests_.emplace(request_id, payload_bytes);
+        if (inserted.second) {
+            pending_bytes_ += payload_bytes;
+        }
+    }
 
-    // Reactor thread, called when an answer closed a slot. Returns true when
-    // reading was re-armed, in which case the caller must pump the frames that
-    // were already decoded into the read buffer: no readiness edge reports those.
-    bool finish_request() noexcept {
-        if (outstanding_requests_ == 0) {
+    // Reactor thread, called when the answer of `request_id` closed its slot. Returns true
+    // when reading was re-armed, in which case the caller must pump the frames that were
+    // already decoded into the read buffer: no readiness edge reports those. An id that
+    // never held a slot is a no-op, which is what a stream frame's answer is.
+    bool finish_request(std::uint64_t request_id) noexcept {
+        const auto found = pending_requests_.find(request_id);
+        if (found == pending_requests_.end()) {
             return false;
         }
-        --outstanding_requests_;
+        pending_bytes_ -= found->second;
+        pending_requests_.erase(found);
         if (!read_interest_) {
             if (!set_read_interest(true).has_value()) {
                 closed_ = true;
@@ -375,12 +401,17 @@ public:
         transport_.reset();
         in_.clear();
         write_.clear();
+        pending_requests_.clear();
+        pending_bytes_ = 0;
+        assembling_ = false;
     }
 
 private:
     bool decode_frames() {
         for (;;) {
             if (in_.size() < RPC_FRAME_HEADER_SIZE) {
+                // Nothing buffered is idle, a short header is a frame in progress.
+                note_assembly(in_.size() != 0);
                 return true;
             }
             const auto header = codec::decode_frame_header(in_.view());
@@ -397,6 +428,7 @@ private:
                 return false;
             }
             if (in_.size() < header->frame_size) {
+                note_assembly(true);
                 return true;
             }
 
@@ -419,6 +451,9 @@ private:
             // socket, so the peer is pushed back by TCP instead of filling our
             // queue. finish_request() re-arms reading and drains the rest.
             if (!request_window_open()) {
+                // The buffered frame is complete, it is only waiting for a slot: that is
+                // the window's business, not an unfinished frame.
+                note_assembly(false);
                 if (!set_read_interest(false).has_value()) {
                     closed_ = true;
                     return false;
@@ -426,6 +461,26 @@ private:
                 return true;
             }
         }
+    }
+
+    // A frame is under assembly while bytes sit in the read buffer that do not yet form
+    // one. The clock starts on the first such byte and stops when the buffer drains, so the
+    // deadline measures one frame rather than the peer's trickle.
+    void note_assembly(bool awaiting) noexcept {
+        if (!awaiting) {
+            assembling_ = false;
+            return;
+        }
+        if (!assembling_) {
+            assembling_ = true;
+            assembly_started_ = std::chrono::steady_clock::now();
+        }
+    }
+
+    bool assembly_expired() const noexcept {
+        return assembling_ &&
+               std::chrono::steady_clock::now() - assembly_started_ >
+                   std::chrono::milliseconds(CONNECTION_FRAME_ASSEMBLY_TIMEOUT_MS);
     }
 
     Expected<void> flush_writes() {
@@ -522,7 +577,11 @@ private:
     bool write_interest_ = false;
     bool read_interest_ = true;
     bool closed_ = false;
-    std::size_t outstanding_requests_ = 0;
+    std::unordered_map<std::uint64_t, std::size_t> pending_requests_;
+    std::size_t pending_bytes_ = 0;
+    // Whether a frame is half assembled, and when its first byte arrived.
+    bool assembling_ = false;
+    std::chrono::steady_clock::time_point assembly_started_{};
     // Non-zero while handle_read() is decoding a burst; send_frame() then
     // queues instead of flushing so the burst costs one send, not N.
     std::uint32_t batch_depth_ = 0;
