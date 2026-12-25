@@ -55,6 +55,16 @@ public:
         response.count = request.count;
         return response;
     }
+
+    Expected<demo::borrowed::OwnedRequest> EchoOwned(
+        const demo::borrowed::OwnedRequest& request) override {
+        demo::borrowed::OwnedRequest response;
+        response.text = request.text;
+        response.note = request.note;
+        response.blob = request.blob;
+        response.count = request.count;
+        return response;
+    }
 };
 
 std::string load_idl() {
