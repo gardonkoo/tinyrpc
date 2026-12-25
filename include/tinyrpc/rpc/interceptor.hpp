@@ -20,6 +20,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/rpc/peer_metadata.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -483,12 +484,16 @@ public:
         const auto it = in_flight_.find(owned);
         if (it == in_flight_.end()) {
             if (limit == 0) {
+                // A closed method is refused before it ever holds a slot, and counted like any
+                // other refusal: an operator who closed it wants to see the calls it turned away.
+                ++rejected_[owned];
                 return false;
             }
             in_flight_.emplace(owned, 1);
             return true;
         }
         if (it->second >= limit) {
+            ++rejected_[owned];
             return false;
         }
         ++it->second;
@@ -547,6 +552,41 @@ public:
         return options_.retry_hint_ms;
     }
 
+    // Publishes the refusals each method has taken, so a shed is attributable instead of only
+    // visible as a lower request rate. Same shape as the peer and identity sheds: the counts
+    // here are absolute and a registry takes deltas, so the last published value per method is
+    // kept and two scrapes in a row report the same total rather than doubling it.
+    //
+    // One label, `method`, carrying the key the operator configured. Splitting it back into a
+    // service and a method would be guessing where the service name ends for a service whose
+    // own name contains the separator, and the quota's unit is the key: the same string a
+    // ConcurrencyLimitOptions table is written in.
+    //
+    // The table is not trimmed here. It only gains a key that was refused, so its size is
+    // bounded by the methods the server routes, and a registry that is full refuses the series
+    // instead of growing.
+    void publish_metrics(metrics::Registry& registry) {
+        std::map<std::string, std::uint64_t> pending;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& entry : rejected_) {
+                const auto published = published_rejected_.find(entry.first);
+                const std::uint64_t seen =
+                    published == published_rejected_.end() ? 0 : published->second;
+                if (entry.second <= seen) {
+                    continue;
+                }
+                pending.emplace(entry.first, entry.second - seen);
+                published_rejected_[entry.first] = entry.second;
+            }
+        }
+        for (const auto& entry : pending) {
+            (void)registry.add_counter("tinyrpc_rpc_method_quota_shed_total",
+                                       "Calls refused by the per method quota",
+                                       {{"method", entry.first}}, entry.second);
+        }
+    }
+
 private:
     std::size_t limit_for_locked(const std::string& key) const {
         const auto it = options_.limits.find(key);
@@ -556,6 +596,11 @@ private:
     mutable std::mutex mutex_;
     ConcurrencyLimitOptions options_;
     std::unordered_map<std::string, std::size_t> in_flight_;
+    // Refusals per key, and what has already reached the registry, so a scrape reports the
+    // difference. Both are guarded by the same mutex as the live count: a refusal and a scrape
+    // that disagreed about which happened first would report a total nobody could reproduce.
+    std::map<std::string, std::uint64_t> rejected_;
+    std::map<std::string, std::uint64_t> published_rejected_;
 };
 
 // The slot the server's own per method quota fills. Named so the server can tell a caller who

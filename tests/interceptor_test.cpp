@@ -11,6 +11,7 @@
 #include "tinyrpc/codec/frame.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/util/buffer.hpp"
 
 namespace {
@@ -481,6 +482,39 @@ TEST(InterceptorLimitTest, ABoundChangeTakesEffectOnTheNextCall) {
     EXPECT_EQ(limiter->in_flight(method_quota_key("Echo", "Echo")), 1U);
     held.context.run_completion(admitted);
     EXPECT_EQ(limiter->in_flight(method_quota_key("Echo", "Echo")), 0U);
+}
+
+// A refusal is attributable: the scrape names the method it turned away, and a second scrape
+// with no new refusals adds nothing.
+TEST(InterceptorLimitTest, PublishNamesTheMethodThatWasRefused) {
+    ConcurrencyLimitOptions options;
+    options.default_limit = 1;
+    auto limiter = std::make_shared<ConcurrencyLimiter>(options);
+    InterceptorChain chain;
+    chain.add(make_limit_interceptor(limiter));
+
+    tinyrpc::metrics::Registry registry;
+    limiter->publish_metrics(registry);
+    EXPECT_TRUE(registry.render().empty()) << "nothing refused yet, so nothing to report";
+
+    Scope held;
+    const auto admitted = chain.invoke_deferred(held.context, [] { return answer("held"); });
+    ASSERT_TRUE(admitted.has_value());
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        Scope refused;
+        ASSERT_FALSE(chain.invoke(refused.context, [] { return answer("no"); }).has_value());
+    }
+
+    limiter->publish_metrics(registry);
+    const std::string once = registry.render();
+    EXPECT_NE(once.find("tinyrpc_rpc_method_quota_shed_total{method=\"Echo/Echo\"} 2"),
+              std::string::npos)
+        << once;
+
+    limiter->publish_metrics(registry);
+    EXPECT_EQ(registry.render(), once);
+
+    held.context.run_completion(admitted);
 }
 
 }  // namespace
