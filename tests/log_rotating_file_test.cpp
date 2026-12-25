@@ -1,15 +1,28 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+// std::size_t is the type this file counts bytes and lines in; <cstdio> happens to declare it too,
+// which is what makes the include gate offer to drop this line. It stays: <cstdio> is here for
+// remove(), not to lend this file its size type.
+#include <cstddef>  // IWYU pragma: keep
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 
+#include "tinyrpc/codec/compression.hpp"
+#include "tinyrpc/error_code.hpp"
+#include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/log/rotating_file_sink.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 
 namespace {
 
@@ -18,6 +31,73 @@ using tinyrpc::log::Level;
 using tinyrpc::log::LogFilePolicy;
 using tinyrpc::log::RotatingFileSink;
 using tinyrpc::util::internal::numbered_path;
+
+// A codec whose suffix is the assertion: it reverses its input, which is enough for a case to
+// tell that the bytes really went through it, and names what it writes ".rev". Choosing a codec
+// that is not one of the shipped backends is the point -- a sink that compresses generations has
+// no business depending on zlib to prove it.
+class ReversingCompressor final : public tinyrpc::codec::Compressor {
+public:
+    tinyrpc::Expected<void> compress(tinyrpc::BufferView input,
+                                     tinyrpc::Buffer& output) const override {
+        if (input.empty()) {
+            return tinyrpc::ErrorCode::INVALID_ARGUMENT;
+        }
+        compress_calls_.fetch_add(1, std::memory_order_relaxed);
+        std::string reversed(input.as_string_view().rbegin(), input.as_string_view().rend());
+        output.clear();
+        output.append(tinyrpc::BufferView(std::string_view(reversed)));
+        return tinyrpc::make_ok();
+    }
+
+    tinyrpc::Expected<void> decompress(tinyrpc::BufferView input, std::size_t bound,
+                                       tinyrpc::Buffer& output) const override {
+        if (input.size() > bound) {
+            return tinyrpc::ErrorCode::LIMIT_EXCEEDED;
+        }
+        std::string reversed(input.as_string_view().rbegin(), input.as_string_view().rend());
+        output.clear();
+        output.append(tinyrpc::BufferView(std::string_view(reversed)));
+        return tinyrpc::make_ok();
+    }
+
+    std::optional<std::size_t> declared_size(tinyrpc::BufferView input) const noexcept override {
+        return input.size();
+    }
+
+    std::uint32_t feature() const noexcept override { return 0; }
+
+    std::string_view suffix() const noexcept override { return ".rev"; }
+
+    std::size_t compress_calls() const noexcept {
+        return compress_calls_.load(std::memory_order_relaxed);
+    }
+
+private:
+    mutable std::atomic<std::size_t> compress_calls_{0};
+};
+
+// A codec that refuses everything, which is what a bad build, a full temp directory or a bug in a
+// real backend looks like from the sink's side.
+class RefusingCompressor final : public tinyrpc::codec::Compressor {
+public:
+    tinyrpc::Expected<void> compress(tinyrpc::BufferView, tinyrpc::Buffer&) const override {
+        return tinyrpc::ErrorCode::INVALID_ARGUMENT;
+    }
+
+    tinyrpc::Expected<void> decompress(tinyrpc::BufferView, std::size_t,
+                                       tinyrpc::Buffer&) const override {
+        return tinyrpc::ErrorCode::INVALID_ARGUMENT;
+    }
+
+    std::optional<std::size_t> declared_size(tinyrpc::BufferView) const noexcept override {
+        return std::nullopt;
+    }
+
+    std::uint32_t feature() const noexcept override { return 0; }
+
+    std::string_view suffix() const noexcept override { return ".bad"; }
+};
 
 std::string temp_path(const char* name) {
     return ::testing::TempDir() + "tinyrpc_log_" + name;
@@ -287,6 +367,80 @@ TEST(LogRotatingFileSinkTest, TheLoggerSweepsTheAgeLimitOnRequest) {
     EXPECT_NE(read_all(numbered_path(path, 1)).find("swept"), std::string::npos);
     remove_if_present(numbered_path(path, 1));
     remove_if_present(path);
+}
+
+// Compression is a property of the generation, not of the writer: the live file stays plain and
+// appendable, and a generation is compressed once, after the roll put its bytes on disk.
+TEST(LogRotatingFileSinkTest, CompressesAGenerationAsItRotates) {
+    const std::string path = temp_path("compressed.log");
+    remove_if_present(path);
+    for (std::uint32_t index = 1; index <= 3; ++index) {
+        remove_if_present(numbered_path(path, index));
+        remove_if_present(numbered_path(path, index, ".rev"));
+    }
+
+    const auto codec = std::make_shared<ReversingCompressor>();
+    RotatingFileSink sink(path, LogFilePolicy{8, 3, std::chrono::seconds{0}, codec});
+    ASSERT_TRUE(sink.open().has_value());
+    ASSERT_TRUE(sink.write("12345"));
+    ASSERT_TRUE(sink.write("1234"));
+    EXPECT_EQ(sink.rotations(), 1U);
+    EXPECT_EQ(sink.compressed(), 1U);
+    EXPECT_EQ(sink.compression_failures(), 0U);
+    EXPECT_EQ(codec->compress_calls(), 1U);
+    // The plain name the roll produced is gone, and the generation says what it is.
+    EXPECT_EQ(read_all(numbered_path(path, 1)), "");
+    EXPECT_EQ(read_all(numbered_path(path, 1, ".rev")), "54321");
+
+    // The next rotation shifts by the same names, so a second generation lands beside the first.
+    ASSERT_TRUE(sink.write("12345678"));
+    EXPECT_EQ(sink.rotations(), 2U);
+    EXPECT_EQ(read_all(numbered_path(path, 1, ".rev")), "4321");
+    EXPECT_EQ(read_all(numbered_path(path, 2, ".rev")), "54321");
+}
+
+// A generation that cannot be compressed is still a generation: the plain bytes stay where the
+// roll put them and the failure is counted, so a codec's problem never costs a line.
+TEST(LogRotatingFileSinkTest, AFailedCompressionKeepsTheGenerationPlain) {
+    const std::string path = temp_path("compress_fail.log");
+    remove_if_present(path);
+    remove_if_present(numbered_path(path, 1));
+    remove_if_present(numbered_path(path, 1, ".bad"));
+
+    RotatingFileSink sink(
+        path, LogFilePolicy{8, 3, std::chrono::seconds{0}, std::make_shared<RefusingCompressor>()});
+    ASSERT_TRUE(sink.open().has_value());
+    ASSERT_TRUE(sink.write("12345"));
+    ASSERT_TRUE(sink.write("1234"));
+    EXPECT_EQ(sink.rotations(), 1U);
+    EXPECT_EQ(sink.compressed(), 0U);
+    EXPECT_EQ(sink.compression_failures(), 1U);
+    EXPECT_EQ(read_all(numbered_path(path, 1)), "12345");
+    EXPECT_EQ(read_all(numbered_path(path, 1, ".bad")), "");
+}
+
+// The count bound applies to the compressed names too, which is the pair a rotation has to get
+// right: the shift, the roll and the prune all have to agree on the suffix.
+TEST(LogRotatingFileSinkTest, CompressedHistoryIsPrunedByCount) {
+    const std::string path = temp_path("compress_trim.log");
+    remove_if_present(path);
+    for (std::uint32_t index = 1; index <= 3; ++index) {
+        remove_if_present(numbered_path(path, index));
+        remove_if_present(numbered_path(path, index, ".rev"));
+    }
+
+    RotatingFileSink sink(path, LogFilePolicy{8, 2, std::chrono::seconds{0},
+                                              std::make_shared<ReversingCompressor>()});
+    ASSERT_TRUE(sink.open().has_value());
+    ASSERT_TRUE(sink.write("12345"));
+    for (int round = 0; round < 6; ++round) {
+        ASSERT_TRUE(sink.write("1234"));
+    }
+    EXPECT_EQ(sink.rotations(), 3U);
+    EXPECT_EQ(sink.compressed(), 3U);
+    EXPECT_FALSE(read_all(numbered_path(path, 1, ".rev")).empty());
+    EXPECT_EQ(read_all(numbered_path(path, 2, ".rev")), "");
+    EXPECT_EQ(read_all(numbered_path(path, 2)), "");
 }
 
 }  // namespace

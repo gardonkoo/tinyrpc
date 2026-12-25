@@ -57,6 +57,12 @@ public:
     // second one can offer both.
     virtual std::uint32_t feature() const noexcept = 0;
 
+    // The suffix a file holding one of this codec's blocks should carry, dot included (".gz").
+    // The frame path never needs it -- a wire block carries its algorithm in the frame header --
+    // but anything that writes a block to disk does, and a reader that finds ".gz" on a log
+    // generation should be able to trust it.
+    virtual std::string_view suffix() const noexcept = 0;
+
 protected:
     Compressor() = default;
 };

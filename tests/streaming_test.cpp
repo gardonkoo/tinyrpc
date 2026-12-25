@@ -497,6 +497,8 @@ public:
 
     std::uint32_t feature() const noexcept override { return inner_->feature(); }
 
+    std::string_view suffix() const noexcept override { return inner_->suffix(); }
+
     std::size_t squeezed() const { return squeezed_.load(); }
     std::size_t expanded() const { return expanded_.load(); }
 

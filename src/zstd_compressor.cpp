@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 
 #include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -93,6 +94,8 @@ public:
     }
 
     std::uint32_t feature() const noexcept override { return RPC_FEATURE_ZSTD_COMPRESSION; }
+
+    std::string_view suffix() const noexcept override { return ".zst"; }
 
 private:
     static int clamp_level(int level) noexcept {

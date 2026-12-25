@@ -1883,6 +1883,8 @@ public:
     }
 
     std::uint32_t feature() const noexcept override { return 0; }
+
+    std::string_view suffix() const noexcept override { return ".xor"; }
 };
 
 // The same endpoint with one payload encoding attached, which is what a deployment behind

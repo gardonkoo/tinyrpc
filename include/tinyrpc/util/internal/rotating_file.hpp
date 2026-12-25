@@ -125,11 +125,15 @@ private:
     std::size_t bytes_ = 0;
 };
 
-// Where generation `index` of a numbered history lives: `<path>.<index>`.
-inline std::string numbered_path(std::string_view path, std::uint32_t index) {
+// Where generation `index` of a numbered history lives: `<path>.<index><suffix>`. The suffix is
+// the one the content carries -- a compressed generation says so in its name -- and it is empty
+// for a history written in the clear, which is the audit trail and the log's default.
+inline std::string numbered_path(std::string_view path, std::uint32_t index,
+                                 std::string_view suffix = {}) {
     std::string out(path);
     out.push_back('.');
     out += std::to_string(index);
+    out.append(suffix);
     return out;
 }
 
@@ -137,13 +141,15 @@ inline std::string numbered_path(std::string_view path, std::uint32_t index) {
 // removed and everything older than `.1` moves up by one. The live path is not touched, so the
 // caller rolls it into `.1` afterwards -- which is the order that never leaves a hole where the
 // live file used to be.
-inline void shift_numbered_history(std::string_view path, std::uint32_t files) {
+inline void shift_numbered_history(std::string_view path, std::uint32_t files,
+                                   std::string_view suffix = {}) {
     if (files <= 1) {
         return;
     }
-    std::remove(numbered_path(path, files - 1).c_str());
+    std::remove(numbered_path(path, files - 1, suffix).c_str());
     for (std::uint32_t index = files - 1; index > 1; --index) {
-        std::rename(numbered_path(path, index - 1).c_str(), numbered_path(path, index).c_str());
+        std::rename(numbered_path(path, index - 1, suffix).c_str(),
+                    numbered_path(path, index, suffix).c_str());
     }
 }
 
@@ -152,11 +158,12 @@ inline void shift_numbered_history(std::string_view path, std::uint32_t files) {
 // reaches, because a rotation only ever looks below `.files`. Removal stops at the first number
 // that is not there, so the cost is the tail that exists rather than a directory scan; the probe
 // limit only bounds a directory somebody else filled with our names.
-inline void drop_numbered_tail(std::string_view path, std::uint32_t files) {
+inline void drop_numbered_tail(std::string_view path, std::uint32_t files,
+                               std::string_view suffix = {}) {
     constexpr std::uint32_t PROBE_LIMIT = 64;
     const std::uint32_t first = files == 0 ? 1 : files;
     for (std::uint32_t index = first; index < first + PROBE_LIMIT; ++index) {
-        if (std::remove(numbered_path(path, index).c_str()) != 0) {
+        if (std::remove(numbered_path(path, index, suffix).c_str()) != 0) {
             return;
         }
     }

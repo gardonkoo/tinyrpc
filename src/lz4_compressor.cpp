@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string_view>
 
 #include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/codec/internal/endian.hpp"
@@ -105,6 +106,8 @@ public:
     }
 
     std::uint32_t feature() const noexcept override { return RPC_FEATURE_LZ4_COMPRESSION; }
+
+    std::string_view suffix() const noexcept override { return ".lz4"; }
 
 private:
     static int clamp_level(int level) noexcept {

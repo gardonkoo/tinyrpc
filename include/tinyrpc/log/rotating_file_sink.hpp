@@ -5,25 +5,38 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/internal/rotating_file.hpp"
 
 namespace tinyrpc::log {
 
-// How much history a log file keeps: one file's size, and how many files there are.
+// How a log file's history is kept: how big one file may get, how many there are, how old a
+// generation may be, and whether generations are compressed.
 //
-// Counted rather than aged on purpose. A sink inside a header only library owns no timer, so
-// `max_age` would only be checked when the next rotation happens -- which the count bound
-// already covers -- and it would look like a promise nothing keeps. Compression is the same
-// argument from the other side: a diagnostic writer is the process least able to afford CPU
-// for it, and the deployer already has a logrotate that can gzip and age out by date.
+// Every one of these is decided at a rotation, on the thread that writes the log, so none of
+// them needs a timer of its own and none of them runs on a caller or a reactor. Age is the one
+// that needs help from outside: a quiet service may not rotate for days, so AsyncLogger's write
+// loop -- which already wakes on a flush interval -- asks the sink to check ages on the way past.
 struct LogFilePolicy {
+    LogFilePolicy() = default;
+
+    // The short form, so that a caller naming the first two or three bounds does not have to
+    // spell out the rest. Members keep their defaults for anything left out.
+    LogFilePolicy(std::size_t bytes, std::uint32_t files, std::chrono::seconds age = {},
+                  std::shared_ptr<const codec::Compressor> codec = {})
+        : max_bytes(bytes), max_files(files), max_age(age), compressor(std::move(codec)) {}
+
     // The size the live file may reach: a batch that would push it past this rotates first, so
     // a file overshoots by at most one batch. A batch larger than this is still written whole
     // into a fresh file rather than rotating once per record.
@@ -36,6 +49,15 @@ struct LogFilePolicy {
     // the same file, and the same history, until the process ended. Zero keeps generations by
     // count alone.
     std::chrono::seconds max_age{0};
+    // When set, a generation is compressed as it rotates: the plain file the roll just produced
+    // is read back, run through this codec and written beside it under the codec's suffix, and
+    // only then is the plain one removed. Null, the default, keeps generations in the clear.
+    //
+    // This costs the whole generation in memory once per rotation, which `max_bytes` bounds, and
+    // it runs on the thread that writes the log, never on a caller or a reactor. The codec is the
+    // same one the frame path uses, so a build without a compression backend simply leaves this
+    // null instead of carrying a second implementation.
+    std::shared_ptr<const codec::Compressor> compressor;
 };
 
 // The file a diagnostic log writes to, with numbered generations beside it.
@@ -57,7 +79,7 @@ struct LogFilePolicy {
 class RotatingFileSink {
 public:
     explicit RotatingFileSink(std::string path, LogFilePolicy policy = {})
-        : path_(std::move(path)), policy_(policy), live_(path_) {
+        : path_(std::move(path)), policy_(std::move(policy)), live_(path_) {
         if (policy_.max_bytes == 0) {
             policy_.max_bytes = 1;
         }
@@ -122,6 +144,12 @@ public:
 
     std::uint32_t rotations() const noexcept { return rotations_; }
 
+    // Generations this sink compressed, and rotations where compressing one failed. A failed
+    // compression leaves the plain generation in place, so it costs disk and not a line.
+    std::uint32_t compressed() const noexcept { return compressed_; }
+
+    std::uint32_t compression_failures() const noexcept { return compression_failures_; }
+
     // Rotates the live file and drops generations older than `max_age`, both judged by the file's
     // own last write. A no-op when `max_age` is zero. AsyncLogger calls this on every wake that
     // had nothing to write, so a quiet log still moves at the granularity of the flush interval;
@@ -138,22 +166,80 @@ public:
     }
 
 private:
+    // The suffix a generation carries: the codec's when one is configured, empty otherwise. It is
+    // constant for the life of the sink, so a shift and a prune always agree on what the names are.
+    std::string_view generation_suffix() const noexcept {
+        return policy_.compressor != nullptr ? policy_.compressor->suffix() : std::string_view{};
+    }
+
     void rotate() {
         ++rotations_;
+        const std::string_view suffix = generation_suffix();
         if (policy_.max_files <= 1) {
             (void)live_.roll_to(std::string_view{});
             trim_history();
             return;
         }
-        util::internal::shift_numbered_history(path_, policy_.max_files);
-        (void)live_.roll_to(util::internal::numbered_path(path_, 1));
+        util::internal::shift_numbered_history(path_, policy_.max_files, suffix);
+        // The roll produces the plain file first, because that is what the live handle becomes;
+        // compressing it is a step after the bytes are safely on disk, and if it fails they stay
+        // there.
+        const std::string plain = util::internal::numbered_path(path_, 1);
+        (void)live_.roll_to(plain);
+        if (!suffix.empty()) {
+            compress_generation(plain, plain + std::string(suffix));
+        }
         trim_history();
+    }
+
+    void compress_generation(const std::string& plain, const std::string& compressed) {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(plain, error);
+        if (error || size == 0) {
+            // Nothing on disk, or nothing in it: an empty generation is not worth a codec call,
+            // and the contract refuses an empty input anyway.
+            return;
+        }
+        std::string raw(size, '\0');
+        {
+            std::ifstream in(plain, std::ios::binary);
+            if (!in.read(&raw[0], static_cast<std::streamsize>(size))) {
+                ++compression_failures_;
+                return;
+            }
+        }
+        Buffer block;
+        if (!policy_.compressor->compress(BufferView(std::string_view(raw)), block).has_value()) {
+            ++compression_failures_;
+            return;
+        }
+        {
+            std::ofstream out(compressed, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(block.view().data()),
+                      static_cast<std::streamsize>(block.view().size()));
+            if (!out) {
+                ++compression_failures_;
+                std::filesystem::remove(compressed, error);
+                return;
+            }
+        }
+        ++compressed_;
+        // Only now, with the compressed block on disk, is the plain generation redundant.
+        std::filesystem::remove(plain, error);
     }
 
     // Drops the generations above the count this policy keeps. They are what an operator
     // lowering `max_files` leaves behind, and a rotation only ever reaches below `max_files`,
     // so without this they would stay on disk for good.
-    void trim_history() { util::internal::drop_numbered_tail(path_, policy_.max_files); }
+    void trim_history() {
+        util::internal::drop_numbered_tail(path_, policy_.max_files, generation_suffix());
+        if (!generation_suffix().empty()) {
+            // A history written before this policy started compressing is plain, and a rotation
+            // from now on only reaches the compressed names. One probe drops the plain tail, and
+            // it costs a single failing remove() when there is none.
+            util::internal::drop_numbered_tail(path_, policy_.max_files, std::string_view{});
+        }
+    }
 
     bool file_older_than(const std::string& file, std::filesystem::file_time_type now) const {
         std::error_code error;
@@ -171,7 +257,8 @@ private:
     // younger still. A hole stops it too, which keeps the answer on the conservative side.
     void prune_aged(std::filesystem::file_time_type now) {
         for (std::uint32_t index = policy_.max_files - 1; index > 0; --index) {
-            const std::string generation = util::internal::numbered_path(path_, index);
+            const std::string generation =
+                util::internal::numbered_path(path_, index, generation_suffix());
             if (!file_older_than(generation, now) || std::remove(generation.c_str()) != 0) {
                 return;
             }
@@ -183,6 +270,8 @@ private:
     util::internal::LiveFile live_;
     std::uint64_t dropped_ = 0;
     std::uint32_t rotations_ = 0;
+    std::uint32_t compressed_ = 0;
+    std::uint32_t compression_failures_ = 0;
 };
 
 }  // namespace tinyrpc::log

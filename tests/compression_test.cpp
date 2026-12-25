@@ -161,6 +161,8 @@ public:
 
     std::uint32_t feature() const noexcept override { return inner_->feature(); }
 
+    std::string_view suffix() const noexcept override { return inner_->suffix(); }
+
     std::size_t compress_calls() const noexcept {
         return compress_calls_.load(std::memory_order_relaxed);
     }
@@ -346,6 +348,8 @@ protected:
 };
 
 TEST_F(ZstdCompressorTest, DeclaresItsExpandedSizeBeforeInflating) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     const std::string plain = repetitive(8192);
     Buffer request;
     request.append(plain);
@@ -358,6 +362,7 @@ TEST_F(ZstdCompressorTest, DeclaresItsExpandedSizeBeforeInflating) {
     ASSERT_TRUE(declared.has_value());
     EXPECT_EQ(declared.value(), plain.size());
     EXPECT_FALSE(compressor_->declared_size(packed.view().subview(0, 3)).has_value());
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 TEST_F(ZstdCompressorTest, RoundTripsAPayload) {
@@ -436,6 +441,8 @@ protected:
 };
 
 TEST_F(GzipCompressorTest, DeclaresItsExpandedSizeFromTheTrailer) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     const std::string plain = repetitive(4096);
     Buffer request;
     request.append(plain);
@@ -448,6 +455,7 @@ TEST_F(GzipCompressorTest, DeclaresItsExpandedSizeFromTheTrailer) {
     ASSERT_TRUE(declared.has_value());
     EXPECT_EQ(declared.value(), plain.size());
     EXPECT_FALSE(compressor_->declared_size(packed.view().subview(0, 12)).has_value());
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 TEST_F(GzipCompressorTest, RoundTripsAPayloadAsARealGzipMember) {
@@ -754,6 +762,8 @@ protected:
 };
 
 TEST_F(Lz4CompressorTest, DeclaresItsExpandedSizeFromThePrefix) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     const std::string plain = repetitive(4096);
     Buffer request;
     request.append(plain);
@@ -764,6 +774,7 @@ TEST_F(Lz4CompressorTest, DeclaresItsExpandedSizeFromThePrefix) {
     ASSERT_TRUE(declared.has_value());
     EXPECT_EQ(declared.value(), plain.size());
     EXPECT_FALSE(compressor_->declared_size(packed.view().subview(0, 2)).has_value());
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 TEST_F(Lz4CompressorTest, RoundTripsAPayloadWithItsSizePrefix) {
