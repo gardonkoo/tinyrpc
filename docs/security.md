@@ -135,6 +135,7 @@ disagrees with `Host` or for browser evidence without the custom header.
 | Logger message length | 1024 bytes | `LOG_MAX_MESSAGE_LENGTH` |
 | Logger batch flush | 256 records | `LOG_BATCH_FLUSH_COUNT` |
 | Logger file max size | 64 MiB | `LOG_MAX_FILE_SIZE` |
+| Logger file history | 4 files, live one included | `LOG_MAX_FILES` |
 | Timer wheel slots | 512 | `TIMER_WHEEL_SLOT_COUNT` |
 | Timer wheel tick | 100 ms | `TIMER_WHEEL_TICK_MS` |
 | Thread pool pending tasks | 65536 | `THREAD_POOL_MAX_PENDING_TASK_COUNT` |

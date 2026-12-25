@@ -86,8 +86,18 @@ consume.
 | Key | Type | Default | Range / notes | Component |
 | --- | --- | --- | --- | --- |
 | `level` | string | `info` (`Level::INFO`) | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `off` | `AsyncLogger::set_level` |
-| `file` | string | none (stderr sink) | Append path; opening fails with `LOG_SINK_OPEN_FAILED` and the previous sink stays active | `AsyncLogger::set_file` |
+| `file` | string | none (stderr sink) | Append path; opening fails with `LOG_SINK_OPEN_FAILED` and the previous sink stays active. The file keeps a numbered history beside it, `.1`..`.max_files-1` | `AsyncLogger::set_file` |
 | `console` | bool | `false` | `true` writes to stderr; `false` follows the file sink choice | `AsyncLogger::set_console` |
+
+How much history a file keeps is a code-level policy rather than a key, because it is a bound
+on what a process can cost the disk and the process should not be able to raise it by reading
+its own configuration: `LogFilePolicy` defaults to `LOG_MAX_FILE_SIZE` per file and
+`LOG_MAX_FILES` files in total, the live one included. A rotation happens on a batch boundary
+and never cuts a line, a generation that cannot be moved costs the answer to one write, and a
+write that cannot land is counted in `AsyncLogger::dropped_count()`. There is no age-based
+retention and no compression: a sink inside a header-only library has no timer to sweep by, and
+the process writing diagnostics is the last one that should spend CPU on gzip -- the deployment
+already has a logrotate that does both.
 
 ### 2.4 Client section `[client]`
 

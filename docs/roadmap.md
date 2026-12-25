@@ -34,7 +34,8 @@ being listed here.
   lock-free queue with per-slot sequence numbers, one writer thread draining
   batches, producer-side formatting (`YYYY-MM-DD HH:MM:SS.mmm [LEVEL] tid=...
   file:line message`), atomic hot-swappable level, file sink with size based
-  rotation or stderr, blocking back pressure when the queue is full, `flush()`
+  numbered history (`LOG_MAX_FILES` generations, rotated on a batch boundary) or stderr,
+  blocking back pressure when the queue is full, `flush()`
   barrier, and a synchronous fallback outside the running window.
   `TINYRPC_LOG_DISABLE` compiles every macro to a no-op.
 - Reusable bounded MPSC queue (`include/tinyrpc/util/internal/mpsc_queue.hpp`): per-slot

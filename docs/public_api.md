@@ -65,7 +65,7 @@ level building block.
 | Discovery | `registry/registry.hpp` | Service registry and discovery subscription contract |
 | IDL | `idl/schema.hpp`, `idl/descriptor.hpp`, `idl/parser.hpp`, `idl/loader.hpp`, `idl/binary_codec.hpp`, `idl/dynamic_message.hpp`, `idl/message_stream.hpp`, `idl/field_type.hpp` | Schema model, parsing/loading, descriptor-driven encoding and streaming |
 | Observability | `metrics/registry.hpp`, `metrics/exemplar.hpp`, `metrics/otlp_pusher.hpp`, `trace/span.hpp`, `trace/sampler.hpp`, `trace/exporter.hpp`, `trace/batch_exporter.hpp`, `trace/otlp_exporter.hpp`, `trace/config.hpp`, `audit/audit_log.hpp` | Metrics, tracing pipeline and audit records/sinks |
-| Runtime utilities | `config/ini.hpp`, `config/json.hpp`, `log/logger.hpp`, `concurrency/thread_pool.hpp`, `timer/timer_wheel.hpp`, `util/buffer.hpp`, `util/buffer_view.hpp`, `util/fd_guard.hpp` | Configuration, logging, pools, timers, buffers and RAII helpers |
+| Runtime utilities | `config/ini.hpp`, `config/json.hpp`, `log/logger.hpp`, `log/rotating_file_sink.hpp`, `concurrency/thread_pool.hpp`, `timer/timer_wheel.hpp`, `util/buffer.hpp`, `util/buffer_view.hpp`, `util/fd_guard.hpp` | Configuration, logging, pools, timers, buffers and RAII helpers |
 
 TLS support is fixed to the two bundled adapters: OpenSSL and mbedTLS. With
 `TINYRPC_ENABLE_TLS=ON` (the default) both adapters are built and linked, and runtime

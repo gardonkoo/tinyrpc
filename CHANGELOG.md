@@ -11,6 +11,18 @@ numbers themselves are written down once, in
 
 ## [Unreleased]
 
+### Changed
+- A log file keeps a numbered history instead of one generation it always overwrote (#190).
+  `log::RotatingFileSink` rotates on a batch boundary -- so a line is never cut in half and a
+  batch larger than `max_bytes` still lands whole -- moves the live file to `.1` and shifts
+  `.1`..`.max_files-1` through the primitive the audit trail uses, drops what an operator who
+  lowers `max_files` left above the count, and counts a write it could not land in
+  `AsyncLogger::dropped_count()` instead of retrying it. `LogFilePolicy` carries `max_bytes`
+  (`LOG_MAX_FILE_SIZE`) and `max_files` (`LOG_MAX_FILES`); `AsyncLogger::set_file` takes one
+  and keeps its old signature through the default. No age-based retention and no compression:
+  a sink in a header-only library owns no timer, and the logrotate that ages files out is
+  already the right place to gzip them.
+
 ### Added
 - The W3C pair is on every hop that crosses this implementation's boundary (#190): a gRPC
   caller's `traceparent` is read out of the HTTP/2 header block by the bridge and becomes the
