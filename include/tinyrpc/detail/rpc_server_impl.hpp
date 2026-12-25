@@ -505,7 +505,7 @@ private:
     Callback callback_;
 };
 
-class RpcServerCore {
+class RpcServerCore : public std::enable_shared_from_this<RpcServerCore> {
 public:
     using Clock = RpcServer::Clock;
     using Handler = RpcServer::Handler;
@@ -860,15 +860,18 @@ public:
         state->method.assign(method);
         state->transport = std::move(transport);
         state->started = Clock::now();
-        state->settle = [this,
+        // The stream can end after stop() gave up on its pool, so the settlement reaches the
+        // core weakly: a core that is gone means there is nothing left to settle against.
+        state->settle = [weak_core = weak_from_this(),
                          weak_state = std::weak_ptr<ServerStream::State>(state)](ErrorCode error) {
+            const std::shared_ptr<RpcServerCore> core = weak_core.lock();
             const std::shared_ptr<ServerStream::State> active = weak_state.lock();
-            if (active == nullptr) {
+            if (core == nullptr || active == nullptr) {
                 return;
             }
             // No counters and no connection to forget: a stream this server did not accept is
             // not part of any endpoint's stream accounting.
-            settle_stream(active, error, nullptr);
+            core->settle_stream(active, error, nullptr);
         };
         if (const auto identity = call.attributes.find(std::string(kCallerIdentityAttribute));
             identity != call.attributes.end()) {
@@ -2352,13 +2355,14 @@ private:
         state->started = Clock::now();
         // Every exit shares one settlement, so the timer, the hooks, the metrics and
         // the registry entry are each accounted once however the stream ends.
-        state->settle = [this, counters_ptr = &counters,
+        state->settle = [weak_core = weak_from_this(), counters_ptr = &counters,
                          weak_state = std::weak_ptr<ServerStream::State>(state)](ErrorCode error) {
+            const std::shared_ptr<RpcServerCore> core = weak_core.lock();
             const std::shared_ptr<ServerStream::State> active = weak_state.lock();
-            if (active == nullptr) {
+            if (core == nullptr || active == nullptr) {
                 return;
             }
-            settle_stream(active, error, counters_ptr);
+            core->settle_stream(active, error, counters_ptr);
         };
         // Both facts belong to the connection and are read here once, because the stream's
         // sender runs on a worker thread that must not touch the connection.
@@ -2429,13 +2433,14 @@ private:
         // stream instead.
         auto deadline_timer = std::make_shared<std::uint64_t>(0);
         *deadline_timer = endpoint.manager->schedule_timer(
-            delay_ms,
-            [this, deadline_timer, weak_state = std::weak_ptr<ServerStream::State>(state)]() {
+            delay_ms, [weak_core = weak_from_this(), deadline_timer,
+                       weak_state = std::weak_ptr<ServerStream::State>(state)]() {
                 // The wheel has already consumed this handle, so clear it: the
                 // settlement that follows must not cancel a fired id.
                 *deadline_timer = 0;
+                const std::shared_ptr<RpcServerCore> core = weak_core.lock();
                 const std::shared_ptr<ServerStream::State> active = weak_state.lock();
-                if (active == nullptr) {
+                if (core == nullptr || active == nullptr) {
                     return;
                 }
                 {
@@ -2444,8 +2449,8 @@ private:
                         return;
                     }
                 }
-                (void)drop_stream(active->connection_id, active->request_id,
-                                  ErrorCode::DEADLINE_EXCEEDED);
+                (void)core->drop_stream(active->connection_id, active->request_id,
+                                        ErrorCode::DEADLINE_EXCEEDED);
             });
         state->deadline_timer = deadline_timer;
         dispatch_stream(state, entry->stream_handler);
@@ -3409,56 +3414,64 @@ private:
         // or the metrics registry. Captures are per-POD plus a weak reference to
         // the manager, which keeps a completion that arrives after stop() from
         // reaching a destroyed manager.
-        state->complete = [this, counters = endpoint.counters.get(),
+        state->complete = [weak_core = weak_from_this(), counters = endpoint.counters.get(),
                            manager = std::weak_ptr<ConnectionManager>(endpoint.manager),
                            manager_key, reactor = endpoint.reactor, connection_id,
                            request_id = state->request_id, service = state->service,
                            method = state->method, dispatched, timed, queue_micros, deadline_timer,
                            trace_fields, span, peer_features](Expected<Buffer>&& result) {
-            reactor->post([this, counters, manager, manager_key, connection_id, request_id, service,
+            // A handler can return after stop() gave up on its pool. The core is reached
+            // weakly, so a completion that arrives then drops its result instead of writing
+            // through a server that no longer exists.
+            const std::shared_ptr<RpcServerCore> core = weak_core.lock();
+            if (core == nullptr) {
+                return;
+            }
+            reactor->post([core, counters, manager, manager_key, connection_id, request_id, service,
                            method, dispatched, timed, queue_micros, deadline_timer, trace_fields,
                            span, peer_features, result = std::move(result)]() mutable {
                 // The request is answering, so its deadline no longer applies.
-                cancel_async_timer(manager, deadline_timer);
-                complete_async(counters, manager, manager_key, connection_id, request_id, service,
-                               method, std::move(result), dispatched, timed,
-                               queue_micros->load(std::memory_order_relaxed), trace_fields, span,
-                               peer_features, true, false);
+                core->cancel_async_timer(manager, deadline_timer);
+                core->complete_async(counters, manager, manager_key, connection_id, request_id,
+                                     service, method, std::move(result), dispatched, timed,
+                                     queue_micros->load(std::memory_order_relaxed), trace_fields,
+                                     span, peer_features, true, false);
             });
         };
 
         // Settlement for a call retired by cancel, connection close or shutdown:
         // cancel the timer, run hooks once, and account silently without a frame.
-        auto finish_retired = [this, weak_state = std::weak_ptr<RequestContext::State>(state),
-                               counters = endpoint.counters.get(),
-                               manager = std::weak_ptr<ConnectionManager>(endpoint.manager),
-                               manager_key, reactor = endpoint.reactor, connection_id,
-                               request_id = state->request_id, service = state->service,
-                               method = state->method, dispatched, timed, queue_micros,
-                               deadline_timer, trace_fields, span,
-                               peer_features](ErrorCode error, bool defer_window_release) {
-            const std::shared_ptr<RequestContext::State> active = weak_state.lock();
-            if (active == nullptr) {
-                return;
-            }
-            cancel_async_timer(manager, deadline_timer);
-            Expected<Buffer> outcome(error);
-            run_completion_hooks(std::move(active->completion_hooks), outcome);
-            complete_async(counters, manager, manager_key, connection_id, request_id, service,
-                           method, std::move(outcome), dispatched, timed,
-                           queue_micros->load(std::memory_order_relaxed), trace_fields, span,
-                           peer_features, false, defer_window_release);
-            if (defer_window_release && reactor != nullptr) {
-                // Safe to pump now: the posted task runs after the decode loop
-                // finishes consuming the frame that triggered the retirement.
-                reactor->post([manager, connection_id, request_id]() {
-                    if (const std::shared_ptr<ConnectionManager> owner = manager.lock();
-                        owner != nullptr) {
-                        owner->finish_request(connection_id, request_id);
-                    }
-                });
-            }
-        };
+        auto finish_retired =
+            [weak_core = weak_from_this(), weak_state = std::weak_ptr<RequestContext::State>(state),
+             counters = endpoint.counters.get(),
+             manager = std::weak_ptr<ConnectionManager>(endpoint.manager), manager_key,
+             reactor = endpoint.reactor, connection_id, request_id = state->request_id,
+             service = state->service, method = state->method, dispatched, timed, queue_micros,
+             deadline_timer, trace_fields, span,
+             peer_features](ErrorCode error, bool defer_window_release) {
+                const std::shared_ptr<RpcServerCore> core = weak_core.lock();
+                const std::shared_ptr<RequestContext::State> active = weak_state.lock();
+                if (core == nullptr || active == nullptr) {
+                    return;
+                }
+                core->cancel_async_timer(manager, deadline_timer);
+                Expected<Buffer> outcome(error);
+                run_completion_hooks(std::move(active->completion_hooks), outcome);
+                core->complete_async(counters, manager, manager_key, connection_id, request_id,
+                                     service, method, std::move(outcome), dispatched, timed,
+                                     queue_micros->load(std::memory_order_relaxed), trace_fields,
+                                     span, peer_features, false, defer_window_release);
+                if (defer_window_release && reactor != nullptr) {
+                    // Safe to pump now: the posted task runs after the decode loop
+                    // finishes consuming the frame that triggered the retirement.
+                    reactor->post([manager, connection_id, request_id]() {
+                        if (const std::shared_ptr<ConnectionManager> owner = manager.lock();
+                            owner != nullptr) {
+                            owner->finish_request(connection_id, request_id);
+                        }
+                    });
+                }
+            };
         state->finish_retired = finish_retired;
         state->retire = [weak_state = std::weak_ptr<RequestContext::State>(state),
                          finish_retired](ErrorCode error) {
@@ -3870,12 +3883,12 @@ TINYRPC_CORE_INLINE RpcServer::Options server_only_connections(
 TINYRPC_CORE_INLINE RpcServer::RpcServer(Reactor& reactor, ConnectionManager::Options options)
     : RpcServer(reactor, detail::server_only_connections(std::move(options))) {}
 TINYRPC_CORE_INLINE RpcServer::RpcServer(Reactor& reactor, Options options)
-    : core_(std::make_unique<detail::RpcServerCore>(reactor, std::move(options))) {}
+    : core_(std::make_shared<detail::RpcServerCore>(reactor, std::move(options))) {}
 TINYRPC_CORE_INLINE RpcServer::RpcServer(std::size_t reactor_count,
                                          ConnectionManager::Options options)
     : RpcServer(reactor_count, detail::server_only_connections(std::move(options))) {}
 TINYRPC_CORE_INLINE RpcServer::RpcServer(std::size_t reactor_count, Options options)
-    : core_(std::make_unique<detail::RpcServerCore>(reactor_count, std::move(options))) {}
+    : core_(std::make_shared<detail::RpcServerCore>(reactor_count, std::move(options))) {}
 TINYRPC_CORE_INLINE RpcServer::~RpcServer() {
     if (core_ != nullptr) {
         core_->stop();

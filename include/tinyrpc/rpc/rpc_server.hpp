@@ -389,7 +389,9 @@ public:
     std::uint64_t accept_divergences() const noexcept;
 
 private:
-    std::unique_ptr<detail::RpcServerCore> core_;
+    // Shared, not unique: work a handler still owes after stop() reaches the core
+    // through a weak reference, and has to find either a live core or nothing at all.
+    std::shared_ptr<detail::RpcServerCore> core_;
 };
 
 }  // namespace tinyrpc::rpc
