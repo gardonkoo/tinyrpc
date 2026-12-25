@@ -963,6 +963,12 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- The IDL generator no longer dereferences a message type that is not there (#190): three sites
+  spelled out `message_type->name` - a plain `MESSAGE` field in `to_message` as well as in
+  `from_message`, and a map's message value in both directions - so a `Schema` assembled or edited
+  by hand crashed `idlc` instead of reporting the problem. The parser cannot produce one, since
+  `resolve_type` answers `IDL_UNKNOWN_TYPE` first. The emitters now check every field once, before
+  anything is written, and return `IDL_UNKNOWN_TYPE`.
 - A map entry that omits one of its two halves decodes to that half's default (#190): an entry
   carrying only a key and no value used to reach the generated conversion as a null message and
   dereference it, which a peer could trigger with a single entry: one entry that carried only

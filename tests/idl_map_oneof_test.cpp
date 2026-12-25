@@ -434,6 +434,80 @@ message Record {
     EXPECT_NE(generated.value().find("std::optional<std::string> name;"), std::string::npos);
 }
 
+const MessageDescriptor& dangling_message_field_descriptor() {
+    static const FieldDescriptor fields[] = {
+        {"child",
+         1,
+         FieldType::MESSAGE,
+         FieldLabel::OPTIONAL,
+         false,
+         nullptr,
+         nullptr,
+         FieldType::INT32,
+         FieldType::INT32,
+         {}},
+    };
+    static const MessageDescriptor descriptor{"DanglingChild", fields, 1};
+    return descriptor;
+}
+
+const MessageDescriptor& dangling_map_value_descriptor() {
+    static const FieldDescriptor entry_fields[] = {
+        {"key",
+         1,
+         FieldType::STRING,
+         FieldLabel::OPTIONAL,
+         false,
+         nullptr,
+         nullptr,
+         FieldType::STRING,
+         FieldType::INT32,
+         {}},
+        {"value",
+         2,
+         FieldType::MESSAGE,
+         FieldLabel::OPTIONAL,
+         false,
+         nullptr,
+         nullptr,
+         FieldType::STRING,
+         FieldType::INT32,
+         {}},
+    };
+    static const MessageDescriptor entry{"DanglingMapValueEntry", entry_fields, 2};
+    static const FieldDescriptor fields[] = {
+        {"items",
+         1,
+         FieldType::MAP,
+         FieldLabel::OPTIONAL,
+         false,
+         &entry,
+         nullptr,
+         FieldType::STRING,
+         FieldType::INT32,
+         {}},
+    };
+    static const MessageDescriptor descriptor{"DanglingMapValue", fields, 1};
+    return descriptor;
+}
+
+TEST(IdlMapOneofTest, GeneratorRefusesTypesItCannotName) {
+    // A MESSAGE field and a map's message value both have to name a descriptor; the emitters
+    // spell the type out, so one that does not is refused before anything is written.
+    EXPECT_EQ(::tinyrpc::idl::internal::detail::validate_message_types(
+                  dangling_message_field_descriptor())
+                  .error(),
+              ErrorCode::IDL_UNKNOWN_TYPE);
+    EXPECT_EQ(
+        ::tinyrpc::idl::internal::detail::validate_message_types(dangling_map_value_descriptor())
+            .error(),
+        ErrorCode::IDL_UNKNOWN_TYPE);
+    // A schema the parser produced always resolves its types, so it passes.
+    EXPECT_TRUE(
+        ::tinyrpc::idl::internal::detail::validate_message_types(string_int_map_descriptor())
+            .has_value());
+}
+
 TEST(IdlMapOneofTest, AMapEntryThatOmitsItsKeyReadsBackAsTheDefaultKey) {
     // One entry carrying only value = 42. A peer may leave the key out, and protobuf reads that
     // as the key type's default, so the entry is kept and its key reads as "" - the message is

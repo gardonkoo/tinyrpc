@@ -24,7 +24,12 @@ build/gcc/release/tools/idlc/idlc \
 ```
 
 `--output` holds the message types; the service headers include it (by default
-the base name of `--output`, or an explicit `--include`). The client header
+the base name of `--output`, or an explicit `--include`). The generator spells out
+the type of every message field, so a `Schema` that reaches it with a `MESSAGE`
+field - or a map whose value is a message - naming no descriptor is refused with
+`IDL_UNKNOWN_TYPE` before anything is written. The parser never produces such a
+schema, since `resolve_type` answers `IDL_UNKNOWN_TYPE` first; this guards a
+`Schema` assembled or edited by hand. The client header
 declares `<Service>Client` with one typed method per `rpc`, taking a
 `Call(service, method, request) -> Expected<Buffer>` callback so the transport
 stays outside the generated code. The server header declares the abstract
