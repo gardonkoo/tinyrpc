@@ -32,6 +32,7 @@
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
+#include "tinyrpc/trace/context.hpp"
 #include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/trace/span.hpp"
@@ -399,6 +400,12 @@ private:
     codec::TraceId call_trace_id() const {
         if (trace_id_.has_value()) {
             return *trace_id_;
+        }
+        // The call this thread is inside decides the trace, so a hop that continues one
+        // started elsewhere does not start a second trace beside it. An id set on the
+        // channel wins over it: a caller that named one has said what it wants.
+        if (const trace::TraceParent* parent = trace::current_parent(); parent != nullptr) {
+            return parent->trace_id;
         }
         return tracing() ? trace::new_trace_id() : codec::TraceId{};
     }
@@ -1142,14 +1149,16 @@ private:
     }
 
     // Inactive unless an exporter is attached, and inactive when the sampler drops
-    // the trace. The ids are minted by the caller either way, because the server's
-    // span is derived from them.
+    // the trace. The ids are minted by the caller either way, because they are what the next
+    // hop derives its own span and its parent link from.
     trace::Span begin_span(const codec::TraceId& trace_id, std::uint64_t span_id) const {
         if (exporter_ == nullptr) {
             return trace::Span{};
         }
         const bool sampled = sampler_ == nullptr ? true : sampler_->should_sample(trace_id);
-        return trace::Span(trace_id, span_id, sampled);
+        // The call this one continues is the parent, when this thread is inside a context of
+        // the same trace; a call that starts a trace has none.
+        return trace::Span(trace_id, span_id, trace::parent_span_for(trace_id), sampled);
     }
 
     // The client side of one hop. Recorded with the same ids the server will use, so

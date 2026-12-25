@@ -2000,7 +2000,11 @@ TEST(RpcServerTraceTest, ExportsASampledSpanForAServedRequest) {
     const std::vector<tinyrpc::trace::SpanRecord> spans = exporter->snapshot();
     ASSERT_EQ(spans.size(), 1U);
     EXPECT_EQ(spans[0].trace_id, trace_id);
-    EXPECT_EQ(spans[0].span_id, 0x55U);
+    // The caller's span id is the parent of this one, not this one: one hop is two spans
+    // joined by a parent link. The server's own id is minted, so two hops cannot collide.
+    EXPECT_EQ(spans[0].parent_span_id, 0x55U);
+    EXPECT_NE(spans[0].span_id, 0x55U);
+    EXPECT_NE(spans[0].span_id, 0U);
     EXPECT_EQ(spans[0].service, "Echo");
     EXPECT_EQ(spans[0].method, "Echo");
     EXPECT_EQ(spans[0].status, tinyrpc::codec::RpcStatus::OK);
@@ -2185,7 +2189,10 @@ TEST(RpcChannelTraceTest, RecordsBothSidesOfOneHop) {
     ASSERT_EQ(server_side.size(), 1U);
     EXPECT_EQ(server_side[0].kind, tinyrpc::trace::SpanKind::SERVER);
     EXPECT_EQ(server_side[0].trace_id, client[0].trace_id);
-    EXPECT_EQ(server_side[0].span_id, client[0].span_id);
+    // Same hop, two spans: the client's span is the parent of the server's, and the server
+    // mints an id of its own rather than borrowing the caller's.
+    EXPECT_EQ(server_side[0].parent_span_id, client[0].span_id);
+    EXPECT_NE(server_side[0].span_id, client[0].span_id);
 
     server.stop();
 }

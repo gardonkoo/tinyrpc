@@ -731,9 +731,19 @@ public:
         if (entry->handler == nullptr && entry->in_place_handler == nullptr) {
             return ErrorCode::NOT_SUPPORTED;
         }
+        // The ids this call runs under, on the metadata the chain and the handler read: an
+        // in-process call has no frame to carry them, and the pair a caller of another
+        // implementation sent arrived as headers the transport turned into this metadata. The
+        // shape is the framed one -- the caller's span is this one's parent and the id is
+        // minted here -- so one collector draws both transports as the same two-span hop.
+        const trace::Span span = begin_span(metadata);
+        if (span.active()) {
+            metadata.trace_id = span.trace_id();
+            metadata.span_id = span.span_id();
+        }
         CallContext call(service, method, metadata, request, headers.peer, headers.reply);
         Buffer in_place;
-        return except_guard(
+        Expected<Buffer> answered = except_guard(
             [&]() {
                 return interceptors_.invoke(call, [&]() -> Expected<Buffer> {
                     if (entry->in_place_handler != nullptr && entry->handler == nullptr) {
@@ -753,6 +763,12 @@ public:
                                   service.data(), static_cast<int>(method.size()), method.data(),
                                   what != nullptr ? what : "unknown exception");
             });
+        // Exported where the answer exists, because there is no later completion on this path:
+        // a call that failed carries the status it failed with, so the hop is not recorded as
+        // a success the caller never saw.
+        export_span(span, service, method,
+                    answered ? codec::RpcStatus::OK : codec::to_rpc_status(answered.error()));
+        return answered;
     }
 
     // The same call, answering into a buffer the caller keeps. Two shapes reach here, and both
@@ -3818,23 +3834,24 @@ private:
         return true;
     }
 
-    // Starts the span of one request: the ids the peer sent, or fresh ones when it
-    // sent none, and then the sampler's verdict. Inactive when no exporter is
-    // attached, which is the whole of the switch: an inactive span costs one branch
-    // and no clock read.
+    // Starts the span of one request: the trace the peer named or a fresh one, a span id of
+    // this hop's own, the peer's span id as its parent, and then the sampler's verdict.
+    // Inactive when no exporter is attached, which is the whole of the switch: an inactive
+    // span costs one branch and no clock read.
     trace::Span begin_span(const codec::FrameMetadata& metadata) {
         if (options_.exporter == nullptr) {
             return trace::Span{};
         }
         const codec::TraceId trace_id =
             metadata.trace_id.has_value() ? *metadata.trace_id : trace::new_trace_id();
-        // A peer that sent a trace id but no span id gets one: the span is still one
-        // hop, and a hop with no id cannot be placed in the trace.
-        const std::uint64_t span_id =
-            metadata.span_id.has_value() ? *metadata.span_id : trace::new_span_id();
+        // The peer's span id is the parent of this one rather than this one: one hop is two
+        // spans joined by a parent link, which is what a collector draws and what OTLP
+        // exports. A peer that sent no span id leaves the parent at zero, which is a root.
+        const std::uint64_t parent_span_id = metadata.span_id.value_or(0);
+        const std::uint64_t span_id = trace::new_span_id();
         const bool sampled =
             options_.sampler == nullptr ? true : options_.sampler->should_sample(trace_id);
-        return trace::Span(trace_id, span_id, sampled);
+        return trace::Span(trace_id, span_id, parent_span_id, sampled);
     }
 
     // Hands one finished span to the exporter, if the sampler kept it. Called on the

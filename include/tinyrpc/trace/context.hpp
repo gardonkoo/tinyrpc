@@ -21,6 +21,16 @@ inline const TraceParent* current_parent() noexcept {
     return detail::scoped_parent;
 }
 
+// The span that made the call this thread is inside, when that context belongs to the
+// trace named here. Zero otherwise, which is what a root span's parent is.
+inline std::uint64_t parent_span_for(const codec::TraceId& trace_id) noexcept {
+    const TraceParent* parent = detail::scoped_parent;
+    if (parent == nullptr || parent->trace_id != trace_id) {
+        return 0;
+    }
+    return parent->span_id;
+}
+
 // Makes `parent` the ambient context for as long as the scope lives, restoring whatever was
 // there before it. Borrowed, not copied: the parent has to outlive the scope, which is why
 // the usual statement is `ScopedTraceParent scope{context};` at the top of the handler that

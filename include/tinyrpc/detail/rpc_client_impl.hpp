@@ -32,6 +32,7 @@
 #include "tinyrpc/rpc/connection_pool.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
 #include "tinyrpc/rpc/rpc_client.hpp"
+#include "tinyrpc/trace/context.hpp"
 #include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/trace/span.hpp"
@@ -666,7 +667,9 @@ private:
         }
         const bool sampled =
             pipeline->sampler == nullptr ? true : pipeline->sampler->should_sample(trace_id);
-        return trace::Span(trace_id, span_id, sampled);
+        // Same rule as the channel: the context this thread is inside is the parent of the
+        // attempt, and a call that starts a trace has none.
+        return trace::Span(trace_id, span_id, trace::parent_span_for(trace_id), sampled);
     }
 
     // One attempt as the facade saw it. Recorded whatever the outcome was, including

@@ -12,6 +12,14 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- The W3C pair is on every hop that crosses this implementation's boundary (#190): a gRPC
+  caller's `traceparent` is read out of the HTTP/2 header block by the bridge and becomes the
+  ids of the call it makes, an HTTP/1 request written by `HttpClient` carries the context the
+  calling thread is inside, and `GrpcCallOptions::trace_parent` names one explicitly. The pair
+  is consumed rather than passed on as a peer header, so a handler continues the trace by
+  scoping the context it was given, and the exported span names the caller's span as its
+  parent — `parentSpanId` in the OTLP encoding — which is the link a collector draws the tree
+  from.
 - A hop can join a trace it did not start, in the form other implementations read (#190):
   `trace::parse_traceparent` / `format_traceparent` speak W3C Trace Context,
   `inject_traceparent` / `extract_traceparent` put the pair on and off a header list (a
@@ -1240,6 +1248,14 @@ numbers themselves are written down once, in
   reopens registration), and the join itself is bounded by
   `ThreadPool::stop_for(THREAD_POOL_STOP_GRACE_MS)`: a pool that does not come back is
   reported and kept alive rather than joined, because its detached threads still point at it.
+
+### Changed
+- A request this server serves mints its own span id and records the caller's as its parent
+  (#190), instead of both sides of one hop sharing the caller's id. The equality a collector
+  used to see between client and server becomes a parent link, which is the shape a W3C trace
+  has, so `server.parent_span_id == client.span_id` and the two ids differ. The in-process
+  entry — what the gRPC bridge hands a call to — exported no span at all before: it now starts
+  one from the ids the transport delivered and exports it with the status the call returned.
 
 ## [0.9.0] - 2026-12-14
 

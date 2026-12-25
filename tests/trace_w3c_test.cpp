@@ -9,6 +9,17 @@
 
 #include "tinyrpc/http2/internal/hpack.hpp"
 
+#include "tinyrpc/expected.hpp"
+#include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/rpc/grpc_bridge.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
+#include "tinyrpc/rpc/rpc_server.hpp"
+#include "tinyrpc/util/buffer.hpp"
+#include "tinyrpc/util/buffer_view.hpp"
+
+#include "collecting_exporter.hpp"
+
 namespace {
 
 using tinyrpc::codec::TraceId;
@@ -41,15 +52,20 @@ TEST(TraceParentTest, SpellsTheValueTheWayTheSpecificationDoes) {
 }
 
 TEST(TraceParentTest, RoundTripsItsOwnFormat) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     const TraceParent original = sample_parent();
     const auto parsed = parse_traceparent(format_traceparent(original));
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->trace_id, original.trace_id);
     EXPECT_EQ(parsed->span_id, original.span_id);
     EXPECT_EQ(parsed->sampled, original.sampled);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 TEST(TraceParentTest, ReadsTheSampledFlagFromBitZeroOnly) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     std::string text = SAMPLE_TEXT;
     text.replace(53, 2, "00");
     auto parsed = parse_traceparent(text);
@@ -61,6 +77,7 @@ TEST(TraceParentTest, ReadsTheSampledFlagFromBitZeroOnly) {
     parsed = parse_traceparent(text);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_TRUE(parsed->sampled);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 TEST(TraceParentTest, RefusesEveryShapeTheSpecificationRefuses) {
@@ -95,6 +112,8 @@ TEST(TraceParentTest, RefusesEveryShapeTheSpecificationRefuses) {
 }
 
 TEST(TraceParentTest, AcceptsAFutureVersionOnItsFirstFourFields) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     // A receiver that does not know version 01 still joins the trace on the fields it does
     // know, which is the whole reason the version sits in front.
     const std::string text = "01-0a0b0c0d0e0f10111213141516171819-0102030405060708-01-future";
@@ -102,9 +121,12 @@ TEST(TraceParentTest, AcceptsAFutureVersionOnItsFirstFourFields) {
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->span_id, 0x0102030405060708ULL);
     EXPECT_TRUE(parsed->sampled);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 TEST(TraceParentTest, InjectsIntoAnHttp1HeaderList) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     std::vector<std::pair<std::string, std::string>> headers{{"x-other", "value"}};
     EXPECT_TRUE(inject_traceparent(headers, sample_parent()));
     ASSERT_EQ(headers.size(), 2U);
@@ -114,9 +136,12 @@ TEST(TraceParentTest, InjectsIntoAnHttp1HeaderList) {
     const auto parsed = extract_traceparent(headers);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->span_id, 0x0102030405060708ULL);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 TEST(TraceParentTest, InjectsIntoAnHttp2HeaderBlock) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     std::vector<tinyrpc::http2::HeaderField> headers;
     headers.push_back({":method", "POST"});
     EXPECT_TRUE(inject_traceparent(headers, sample_parent()));
@@ -126,6 +151,7 @@ TEST(TraceParentTest, InjectsIntoAnHttp2HeaderBlock) {
     const auto parsed = extract_traceparent(headers);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->trace_id, sample_parent().trace_id);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 TEST(TraceParentTest, FindsTheHeaderWhateverCaseThePeerWrote) {
@@ -160,6 +186,8 @@ TEST(TraceParentTest, RefusesToInjectAParentWithoutIds) {
 }
 
 TEST(TraceParentTest, CarriesTracestateVerbatim) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     TraceParent parent = sample_parent();
     parent.tracestate = "vendor=value,other=fresh";
     std::vector<std::pair<std::string, std::string>> headers;
@@ -173,6 +201,7 @@ TEST(TraceParentTest, CarriesTracestateVerbatim) {
     const auto parsed = extract_traceparent(headers);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->tracestate, "vendor=value,other=fresh");
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 TEST(TraceParentTest, DropsATracestateItCannotPutOnTheWire) {
@@ -225,6 +254,94 @@ TEST(TraceContextScopeTest, MakesTheParentAmbientAndRestoresWhatWasThere) {
         EXPECT_EQ(current_parent()->span_id, outer.span_id);
     }
     EXPECT_EQ(current_parent(), nullptr);
+}
+
+// A caller from another implementation sends no binary metadata block, so the pair in the
+// headers is the only place its trace exists. The endpoint has to read it there and hand the
+// ids on as the call's own, or a gateway in front of this server erases every trace that
+// crosses it.
+TEST(TraceParentBridgeTest, AdoptsTheCallersTraceAndParent) {
+    tinyrpc::DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    auto spans = std::make_shared<tinyrpc::testing::CollectingExporter>();
+    tinyrpc::rpc::RpcServer::Options options;
+    options.exporter = spans;
+    options.sampler = std::make_shared<tinyrpc::trace::AlwaysOnSampler>();
+    tinyrpc::rpc::RpcServer rpc(reactor, options);
+
+    TraceId seen_trace{};
+    std::uint64_t seen_span = 0;
+    bool saw_pair_as_metadata = false;
+    ASSERT_TRUE(
+        rpc.register_service(
+               "tracetest.Hop",
+               [&seen_trace, &seen_span, &saw_pair_as_metadata](
+                   std::string_view, tinyrpc::BufferView) -> tinyrpc::Expected<tinyrpc::Buffer> {
+                   const tinyrpc::rpc::CallContext* call = tinyrpc::rpc::current_call();
+                   if (call != nullptr) {
+                       seen_trace = call->metadata.trace_id.value_or(TraceId{});
+                       seen_span = call->metadata.span_id.value_or(0);
+                       saw_pair_as_metadata = !call->peer_metadata().get("traceparent").empty();
+                   }
+                   return tinyrpc::Buffer{};
+               })
+            .has_value());
+
+    tinyrpc::rpc::GrpcBridge bridge(rpc);
+    tinyrpc::http2::GrpcRequest request;
+    request.path = "/tracetest.Hop/Once";
+    request.message = "ping";
+    const TraceParent parent = sample_parent();
+    request.metadata.push_back(
+        tinyrpc::http2::HeaderField{"traceparent", format_traceparent(parent)});
+
+    const tinyrpc::http2::GrpcReply reply = bridge.call(request);
+    ASSERT_EQ(reply.status, tinyrpc::http2::GrpcStatus::Ok);
+
+    ASSERT_TRUE(spans->wait_for_count(1));
+    const std::vector<tinyrpc::trace::SpanRecord> records = spans->snapshot();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].trace_id, parent.trace_id);
+    // The caller's span is the parent of this hop's span, and its own id is minted here.
+    EXPECT_EQ(records[0].parent_span_id, parent.span_id);
+    EXPECT_NE(records[0].span_id, parent.span_id);
+    // What the handler read is what was exported, so a handler that forwards the call
+    // forwards the ids the record names.
+    EXPECT_EQ(records[0].span_id, seen_span);
+    EXPECT_EQ(seen_trace, parent.trace_id);
+    // The pair is consumed by the endpoint rather than exposed as a peer header: it is a
+    // transport fact the call context already carries.
+    EXPECT_FALSE(saw_pair_as_metadata);
+}
+
+TEST(TraceParentBridgeTest, ServesTheCallUnderAFreshTraceWhenTheHeaderMakesNoSense) {
+    tinyrpc::DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    auto spans = std::make_shared<tinyrpc::testing::CollectingExporter>();
+    tinyrpc::rpc::RpcServer::Options options;
+    options.exporter = spans;
+    options.sampler = std::make_shared<tinyrpc::trace::AlwaysOnSampler>();
+    tinyrpc::rpc::RpcServer rpc(reactor, options);
+    ASSERT_TRUE(rpc.register_service("tracetest.Hop",
+                                     [](std::string_view,
+                                        tinyrpc::BufferView) -> tinyrpc::Expected<tinyrpc::Buffer> {
+                                         return tinyrpc::Buffer{};
+                                     })
+                    .has_value());
+
+    tinyrpc::rpc::GrpcBridge bridge(rpc);
+    tinyrpc::http2::GrpcRequest request;
+    request.path = "/tracetest.Hop/Once";
+    request.message = "ping";
+    request.metadata.push_back(tinyrpc::http2::HeaderField{"traceparent", "not-a-trace-parent"});
+
+    // A header that does not parse costs the trace and not the call.
+    EXPECT_EQ(bridge.call(request).status, tinyrpc::http2::GrpcStatus::Ok);
+    ASSERT_TRUE(spans->wait_for_count(1));
+    const std::vector<tinyrpc::trace::SpanRecord> records = spans->snapshot();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_NE(records[0].trace_id, TraceId{});
+    EXPECT_EQ(records[0].parent_span_id, 0U) << "nothing called this hop, so it is a root";
 }
 
 }  // namespace

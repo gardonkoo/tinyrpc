@@ -14,6 +14,7 @@
 #include "tinyrpc/http2/grpc.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/rpc/peer_metadata.hpp"
+#include "tinyrpc/trace/context.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
 namespace tinyrpc::rpc {
@@ -85,6 +86,10 @@ struct GrpcCallOptions {
     std::uint32_t timeout_ms = 0;
     const PeerMetadata* metadata = nullptr;
     std::string_view auth_token;
+    // The context this call continues, rendered as `traceparent`. Left null, the ambient
+    // context of the calling thread is used -- which is what makes a hop inside a handler
+    // carry the trace without every call site naming it.
+    const trace::TraceParent* trace_parent = nullptr;
 };
 
 class GrpcClient {
@@ -122,6 +127,13 @@ public:
         if (!options.auth_token.empty()) {
             headers.push_back(
                 http2::HeaderField{"authorization", "Bearer " + std::string(options.auth_token)});
+        }
+        // A caller's own metadata is written first, so an explicit `traceparent` in it wins:
+        // the injection below is what the call would carry if nobody said otherwise.
+        const trace::TraceParent* parent =
+            options.trace_parent != nullptr ? options.trace_parent : trace::current_parent();
+        if (parent != nullptr) {
+            trace::inject_traceparent(headers, *parent);
         }
         Expected<http2::CallResult> answered =
             client_.unary(path, request, options.timeout_ms, headers);

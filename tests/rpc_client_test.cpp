@@ -408,7 +408,7 @@ TEST(RpcClientTraceTest, SendsItsIdsSoTheBackendRecordsTheSameHop) {
     const std::vector<tinyrpc::trace::SpanRecord> server_record = server_spans->snapshot();
     ASSERT_EQ(server_record.size(), 1U);
     EXPECT_EQ(server_record[0].trace_id, trace_id);
-    EXPECT_EQ(server_record[0].span_id, client_record[0].span_id);
+    EXPECT_EQ(server_record[0].parent_span_id, client_record[0].span_id);
     EXPECT_EQ(server_record[0].kind, tinyrpc::trace::SpanKind::SERVER);
 }
 
