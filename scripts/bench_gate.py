@@ -99,6 +99,12 @@ TIME_UNIT_SCALE = {"ns": 1.0, "us": 1e3, "ms": 1e6, "s": 1e9}
 # entry here, and a rate is not. Throughput reads the other way round from a duration.
 JUDGED_METRICS = ("cpu_time_ns", "real_time_ns", "items_per_second")
 HIGHER_IS_BETTER = ("items_per_second",)
+
+# Counters that describe what the code did rather than how fast the host is: how many
+# allocations one reply costs, how many payload bytes a case moved. They are recorded in the
+# baseline and printed beside it, so a change in one is visible in the report, and they are
+# never judged: a count is a property of the path, not a measurement of the runner.
+RECORDED_COUNTERS = ("allocs_per_reply", "payload_bytes")
 DEFAULT_TOLERANCE_PERCENT = 25.0
 
 DEFAULT_BASELINE = "bench/baseline.json"
@@ -119,13 +125,27 @@ def numbers_of(entry: dict[str, Any]) -> dict[str, float]:
             value = entry.get(name)
             if isinstance(value, (int, float)):
                 metrics[f"{name}_ns"] = float(value) * scale
-    for name in ("items_per_second", "bytes_per_second", "qps"):
+    for name in ("items_per_second", "bytes_per_second", "qps", *RECORDED_COUNTERS):
         value = entry.get(name)
         if isinstance(value, dict):
             value = value.get("value")
         if isinstance(value, (int, float)):
             metrics[name] = float(value)
     return metrics
+
+
+def allocation_table(report: dict[str, dict[str, float]]) -> str | None:
+    """The counters beside the times, because a reply path is judged by what it allocated.
+
+    Kept as its own table rather than another column: most benchmarks here have no such counter,
+    and a column of blanks would make the table look like it failed to measure something.
+    """
+    lines = ["| Benchmark | Allocations per reply |", "| --- | --- |"]
+    for name in sorted(report):
+        value = report[name].get("allocs_per_reply")
+        if isinstance(value, (int, float)):
+            lines.append(f"| `{name}` | {value:.3f} |")
+    return "\n".join(lines) if len(lines) > 2 else None
 
 
 def qps_of(metrics: dict[str, float]) -> float | None:
@@ -253,11 +273,19 @@ def command_run(args: argparse.Namespace) -> int:
         lines.append(f"| `{name}` | {cpu_text} | {real_text} | {qps_text} |")
     table = "\n".join(lines)
     print(table)
+    allocations = allocation_table(report)
+    if allocations is not None:
+        print()
+        print(allocations)
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as handle:
             handle.write("\n### Benchmark\n\n")
             handle.write(table)
             handle.write("\n")
+            if allocations is not None:
+                handle.write("\n### Allocations\n\n")
+                handle.write(allocations)
+                handle.write("\n")
     print(f"\nbench_gate: {len(report)} benchmarks recorded in {args.report}")
     return 0
 

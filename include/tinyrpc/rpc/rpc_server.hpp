@@ -274,6 +274,18 @@ public:
                                   BufferView request, codec::FrameMetadata metadata = {},
                                   CallHeaders headers = {});
 
+    // The same call, with the reply written into a buffer the caller keeps instead of one
+    // allocated per call. A caller that answers many requests in a row hands the same buffer
+    // back each time: it is cleared before the handler runs and keeps its capacity, so the
+    // steady state allocates nothing. When neither the registration nor the chain can answer
+    // in place -- a by-value handler, or a link that replaces the payload -- the reply is
+    // produced as a value and appended, which still leaves `out` holding one capacity for the
+    // whole run. Because the reply lands in the caller's buffer, it is a view of that buffer
+    // and stays valid until the next call.
+    Expected<void> invoke_unary_into(std::string_view service, std::string_view method,
+                                     BufferView request, Buffer& out,
+                                     codec::FrameMetadata metadata = {}, CallHeaders headers = {});
+
     // Runs one streaming call over a stream the transport provides, through the same
     // registration table, interceptor chain, completion hooks and one-settlement rule a stream
     // that arrived on this server's own connections takes. The returned verdict is admission:

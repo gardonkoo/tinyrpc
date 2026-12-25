@@ -12,6 +12,14 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- A local call can answer into a buffer the caller keeps (#175): `RpcServer::invoke_unary_into`
+  writes the reply into a `Buffer&` instead of returning one, which is the shape
+  `register_in_place_service` already gave a connection. A steady stream of replies then allocates
+  nothing once the first one has grown the buffer, which is what a gateway looping over calls
+  wants. The benchmark counts it instead of assuming it — a 64-byte echo costs two allocations per
+  reply returned by value and none written in place — and `bench/baseline.json` keeps both cases so
+  a regression shows up as a number rather than as a review argument. `docs/rpc_usage.md` says
+  which shape to choose and what each one forbids.
 - HTTP bodies can carry a content coding (#174), which until now nothing produced or negotiated:
   `HttpResponse::compressible` is a handler's statement that its bytes are worth compressing,
   `HttpServer::Options::content_coding` is the one coding a listener produces (name, injected

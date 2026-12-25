@@ -1,5 +1,5 @@
-#The samples are documentation that compiles: each one reads the ini file beside it and
-#serves or asks for one request, so a key that stops being read fails here instead of in a
+#The samples are documentation that compiles: the TLS ones read the ini file beside them and
+#serve or ask for one request, so a key that stops being read fails here instead of in a
 #reader's deployment .Nothing here is installed or exported.
 
 #Refused here rather than left to the linker: `make_assembly` -- what turns the ini file into
@@ -31,3 +31,7 @@ endfunction()
 
 tinyrpc_add_example(tinyrpc_example_tls_server tls_server.cpp)
 tinyrpc_add_example(tinyrpc_example_tls_client tls_client.cpp)
+#The handler contract, with no ini and no socket: the two reply shapes of one echo, and what each
+#does with its buffer. It links what every sample links because a build with examples on already
+#has TLS on; nothing here reads a `[tls]` section.
+tinyrpc_add_example(tinyrpc_example_in_place_echo in_place_echo.cpp)

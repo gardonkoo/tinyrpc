@@ -489,6 +489,50 @@ instead of once per request; `send_reply` takes a view, so the storage is not
 handed away. With an interceptor chain the buffer belongs to the chain instead,
 because a link may replace the payload that reaches the peer.
 
+A local call takes the same answer from its caller: `invoke_unary_into` writes the
+reply into a buffer the caller keeps, so a gateway that fans calls out hands the
+same one back each time and only the first reply grows it.
+
+What the two shapes cost, counted at the allocator rather than read off the code
+(`bm_local_echo_allocations_*`, 64-byte echo, server side, transport out of the
+picture):
+
+| Shape | Allocations per reply | Cost per call |
+| --- | --- | --- |
+| `Handler` returning `Buffer`, read through `invoke_unary` | 2 | 107 ns |
+| `InPlaceHandler`, read through `invoke_unary_into` | 0 | 62 ns |
+
+Two allocations and not one: a `Buffer` reaching storage for the first time
+allocates the storage control block and the bytes separately. Both are
+per-request when the reply is returned by value, and both are per-buffer when the
+reply is written in place. The absolute times belong to the machine that recorded
+`bench/baseline.json`; the allocation counts do not move, and both cases are in
+the gate, so the current pair is always in the benchmark report.
+
+Which to choose:
+
+| Situation | Reach for |
+| --- | --- |
+| The reply is built once and handed back; call rate is modest | `Handler`. Nothing to keep, nothing to clear |
+| The server answers a steady stream: a connection, a gateway loop | `InPlaceHandler` / `invoke_unary_into` |
+| A link in the chain may replace the payload | Either. An in-place handler then writes into a buffer the chain owns, so what is saved is the hand-off, not the allocation |
+| The service is generated from an IDL | `register_in_place_with`, but see below: the stub still builds request and response messages, so the reply buffer is not what remains |
+
+Two rules come with the in-place shape. The reply is a view of the buffer, so it is
+valid until the next call rather than until the caller is done with it. And a
+handler that fails after writing part of a reply leaves nothing behind: the buffer
+is cleared before the handler runs and again if it fails, so a caller that ignores
+an error cannot send those bytes under the next request's id.
+
+The IDL stub still decodes the request into a message and builds the response as
+one, so an echo written as a generated service allocates per request whatever the
+reply path does (#186 holds the borrowing decode that would remove it). The counts
+above are about the reply, not about a generated service.
+
+`examples/in_place_echo.cpp` registers both shapes of the same echo and answers two
+calls through each, so the buffer a reply lives in can be watched rather than
+imagined.
+
 #### Which payloads travel compressed
 
 The frame bit is the wire contract; whether to ask for one is a separate decision, and
