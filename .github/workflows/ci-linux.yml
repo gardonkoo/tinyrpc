@@ -157,7 +157,7 @@ jobs:
         uses: ./.github/actions/setup
         with:
           packages: g++ cmake make util-linux
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: tools/grpc_interop/client/go.mod
           cache: false
