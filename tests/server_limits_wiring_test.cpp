@@ -4,6 +4,8 @@
 // traffic that the configured bucket should shed is actually shed.
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -34,7 +36,11 @@ using tinyrpc::Expected;
 using tinyrpc::governance::IdentityLimitOptions;
 using tinyrpc::governance::PeerLimitOptions;
 using tinyrpc::governance::PeerRateLimiter;
+using tinyrpc::rpc::ConcurrencyLimiter;
+using tinyrpc::rpc::ConcurrencyLimitOptions;
+using tinyrpc::rpc::make_limit_interceptor;
 using tinyrpc::rpc::make_peer_limit_interceptor;
+using tinyrpc::rpc::method_quota_key;
 using tinyrpc::rpc::RpcChannel;
 using tinyrpc::rpc::RpcServer;
 
@@ -228,16 +234,26 @@ TEST(ServerLimitsWiringTest, TheWiredGaugeTellsOffFromIdle) {
                                 "limit\"} 0"),
               std::string::npos)
         << quiet_scrape;
+    // ... and so is the per method quota, which is off unless it is asked for.
+    EXPECT_NE(quiet_scrape.find("tinyrpc_rpc_governance_builtin_wired{link=\"governance.method_"
+                                "quota\"} 0"),
+              std::string::npos)
+        << quiet_scrape;
 
     tinyrpc::metrics::Registry wired_registry;
     RpcServer::Options wired;
     wired.use_peer_limit = true;
+    wired.use_method_quota = true;
     WiredServer shedder(std::move(wired));
     ASSERT_TRUE(shedder.listen());
     shedder.set_metrics(&wired_registry);
     shedder.publish_metrics(wired_registry);
     EXPECT_NE(wired_registry.render().find("tinyrpc_rpc_governance_builtin_wired{link=\"governance."
                                            "peer_limit\"} 1"),
+              std::string::npos)
+        << wired_registry.render();
+    EXPECT_NE(wired_registry.render().find("tinyrpc_rpc_governance_builtin_wired{link=\"governance."
+                                           "method_quota\"} 1"),
               std::string::npos)
         << wired_registry.render();
 }
@@ -265,6 +281,224 @@ TEST(ServerLimitsWiringTest, AHandWiredPeerLimitAndTheDefaultWiringAreRefusedAtS
     const Expected<void> started = server.start("127.0.0.1", 0);
     ASSERT_FALSE(started.has_value());
     EXPECT_EQ(started.error(), ErrorCode::ALREADY_EXISTS);
+}
+
+TEST(ServerLimitsWiringTest, AHandWiredMethodQuotaAndTheDefaultWiringAreRefusedAtStart) {
+    // The same refusal the peer slot gets, for the same reason: two quotas would each see half
+    // the calls and shed at twice the intended rate.
+    auto limiter = std::make_shared<ConcurrencyLimiter>(2);
+    RpcServer::Options options;
+    options.use_method_quota = true;
+    options.interceptors.add(make_limit_interceptor(limiter));
+
+    DefaultReactor reactor;
+    ASSERT_TRUE(reactor.open().has_value());
+    RpcServer server(reactor, std::move(options));
+    ASSERT_TRUE(server
+                    .register_service("Echo",
+                                      [](std::string_view, BufferView) -> Expected<Buffer> {
+                                          Buffer response;
+                                          response.append(std::string_view("ok"));
+                                          return response;
+                                      })
+                    .has_value());
+
+    const Expected<void> started = server.start("127.0.0.1", 0);
+    ASSERT_FALSE(started.has_value());
+    EXPECT_EQ(started.error(), ErrorCode::ALREADY_EXISTS);
+}
+
+// A server whose "Held"/"Hold" handler blocks until the flag is set, so a second call to that
+// method can be measured while the first is still inside it, and whose "Echo"/"Echo" answers
+// immediately. Torn down in the one order that works: the loop stops before the server does.
+class BlockingQuotaServer {
+public:
+    explicit BlockingQuotaServer(RpcServer::Options options)
+        : server_(reactor_, std::move(options)),
+          started_(std::make_shared<std::atomic<bool>>(false)),
+          release_(std::make_shared<std::atomic<bool>>(false)) {}
+
+    ~BlockingQuotaServer() {
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        server_.stop();
+    }
+
+    BlockingQuotaServer(const BlockingQuotaServer&) = delete;
+    BlockingQuotaServer& operator=(const BlockingQuotaServer&) = delete;
+
+    bool listen() {
+        if (!reactor_.open().has_value()) {
+            return false;
+        }
+        const auto started = started_;
+        const auto release = release_;
+        if (!server_
+                 .register_async_service(
+                     "Held",
+                     [started, release](RpcServer::RequestContext context, Buffer) {
+                         started->store(true, std::memory_order_release);
+                         while (!release->load(std::memory_order_acquire)) {
+                             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                         }
+                         Buffer response;
+                         response.append(std::string_view("held"));
+                         context.reply(std::move(response));
+                     })
+                 .has_value()) {
+            return false;
+        }
+        if (!server_
+                 .register_service("Echo",
+                                   [](std::string_view, BufferView request) -> Expected<Buffer> {
+                                       Buffer response;
+                                       response.append(request);
+                                       return response;
+                                   })
+                 .has_value()) {
+            return false;
+        }
+        if (!server_.start("127.0.0.1", 0).has_value()) {
+            return false;
+        }
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+        return true;
+    }
+
+    std::uint16_t port() const { return server_.port(); }
+    std::shared_ptr<ConcurrencyLimiter> limiter() const { return server_.method_quota_limiter(); }
+    void publish_metrics(tinyrpc::metrics::Registry& registry) const {
+        server_.publish_metrics(registry);
+    }
+
+    // Waits for the blocking handler to be inside the call, so what follows is measured while
+    // that slot is genuinely held rather than racing the dispatch.
+    bool wait_started() {
+        for (int attempt = 0; attempt < 5000; ++attempt) {
+            if (started_->load(std::memory_order_acquire)) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+
+    void release() { release_->store(true, std::memory_order_release); }
+
+private:
+    DefaultReactor reactor_;
+    RpcServer server_;
+    std::thread loop_;
+    std::shared_ptr<std::atomic<bool>> started_;
+    std::shared_ptr<std::atomic<bool>> release_;
+};
+
+// The pair of facts the quota exists for: the method that is full is refused, and a different
+// method answers in the same breath. Both run on the same async pool, so a handler blocked
+// inside the saturated method is exactly the caller that used to starve the other one.
+TEST(ServerLimitsWiringTest, AFullMethodIsShedWhileAnotherMethodStillAnswers) {
+    RpcServer::Options options;
+    options.worker_count = 2;
+    options.use_method_quota = true;
+    options.method_quota.default_limit = 4;
+    options.method_quota.limits.emplace(method_quota_key("Held", "Hold"), 1);
+
+    BlockingQuotaServer server(std::move(options));
+    ASSERT_TRUE(server.listen());
+    ASSERT_NE(server.limiter(), nullptr) << "the standard options must wire the quota";
+
+    Buffer request;
+    request.append(std::string_view("ping"));
+    RpcChannel held_channel("127.0.0.1", server.port(), 3000);
+    Expected<Buffer> held_result = ErrorCode::INTERNAL_ERROR;
+    std::thread caller([&] { held_result = held_channel.call("Held", "Hold", request.view()); });
+    ASSERT_TRUE(server.wait_started());
+
+    RpcChannel second_channel("127.0.0.1", server.port(), 2000);
+    const Expected<Buffer> refused = second_channel.call("Held", "Hold", request.view());
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED)
+        << "the client only ever sees the status both capacity codes map to";
+
+    // The other method is not paying for the saturated one.
+    RpcChannel echo_channel("127.0.0.1", server.port(), 2000);
+    const Expected<Buffer> served = echo_channel.call("Echo", "Echo", request.view());
+    ASSERT_TRUE(served.has_value());
+    EXPECT_EQ(served.value().view().as_string_view(), std::string_view("ping"));
+
+    server.release();
+    caller.join();
+    ASSERT_TRUE(held_result.has_value());
+    EXPECT_EQ(server.limiter()->in_flight(method_quota_key("Held", "Hold")), 0U)
+        << "the slot comes back when the handler finishes";
+}
+
+// A method the table does not name is held to the default, and one it names to its own number:
+// both are readable off the wired limiter, and the default is what a call is actually refused by.
+TEST(ServerLimitsWiringTest, AnUnlistedMethodIsHeldToTheDefaultBound) {
+    RpcServer::Options options;
+    options.worker_count = 2;
+    options.use_method_quota = true;
+    options.method_quota.default_limit = 1;
+    options.method_quota.limits.emplace(method_quota_key("Echo", "Echo"), 4);
+
+    BlockingQuotaServer server(std::move(options));
+    ASSERT_TRUE(server.listen());
+    ASSERT_NE(server.limiter(), nullptr);
+    EXPECT_EQ(server.limiter()->limit_for(method_quota_key("Held", "Hold")), 1U);
+    EXPECT_EQ(server.limiter()->limit_for(method_quota_key("Echo", "Echo")), 4U);
+
+    Buffer request;
+    request.append(std::string_view("ping"));
+    RpcChannel held_channel("127.0.0.1", server.port(), 3000);
+    Expected<Buffer> held_result = ErrorCode::INTERNAL_ERROR;
+    std::thread caller([&] { held_result = held_channel.call("Held", "Hold", request.view()); });
+    ASSERT_TRUE(server.wait_started());
+
+    // The unlisted method is full at one call, which is the default, not the listed four.
+    RpcChannel second_channel("127.0.0.1", server.port(), 2000);
+    const Expected<Buffer> refused = second_channel.call("Held", "Hold", request.view());
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+
+    server.release();
+    caller.join();
+    ASSERT_TRUE(held_result.has_value());
+}
+
+// The refusal is attributable from a scrape: the counter names the method that was turned away.
+TEST(ServerLimitsWiringTest, AShedMethodShowsUpInTheScrape) {
+    tinyrpc::metrics::Registry registry;
+    RpcServer::Options options;
+    options.worker_count = 2;
+    options.use_method_quota = true;
+    options.method_quota.default_limit = 1;
+
+    BlockingQuotaServer server(std::move(options));
+    ASSERT_TRUE(server.listen());
+    server.publish_metrics(registry);
+
+    Buffer request;
+    request.append(std::string_view("ping"));
+    RpcChannel held_channel("127.0.0.1", server.port(), 3000);
+    Expected<Buffer> held_result = ErrorCode::INTERNAL_ERROR;
+    std::thread caller([&] { held_result = held_channel.call("Held", "Hold", request.view()); });
+    ASSERT_TRUE(server.wait_started());
+
+    RpcChannel second_channel("127.0.0.1", server.port(), 2000);
+    ASSERT_FALSE(second_channel.call("Held", "Hold", request.view()).has_value());
+
+    server.publish_metrics(registry);
+    const std::string rendered = registry.render();
+    EXPECT_NE(rendered.find("tinyrpc_rpc_method_quota_shed_total{method=\"Held/Hold\"} 1"),
+              std::string::npos)
+        << rendered;
+
+    server.release();
+    caller.join();
+    ASSERT_TRUE(held_result.has_value());
 }
 
 // How many times needle appears in text.

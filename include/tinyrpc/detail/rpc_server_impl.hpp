@@ -962,11 +962,18 @@ public:
             "tinyrpc_rpc_governance_builtin_wired",
             "Whether the server wired this governance link itself (0 means off or caller owned)",
             {{"link", rpc::IDENTITY_LIMIT_LINK_NAME}}, identity_limiter_ != nullptr ? 1.0 : 0.0);
+        (void)registry.set_gauge(
+            "tinyrpc_rpc_governance_builtin_wired",
+            "Whether the server wired this governance link itself (0 means off or caller owned)",
+            {{"link", rpc::METHOD_QUOTA_LINK_NAME}}, method_quota_ != nullptr ? 1.0 : 0.0);
         if (peer_limiter_ != nullptr) {
             peer_limiter_->publish_metrics(registry);
         }
         if (identity_limiter_ != nullptr) {
             identity_limiter_->publish_metrics(registry);
+        }
+        if (method_quota_ != nullptr) {
+            method_quota_->publish_metrics(registry);
         }
     }
 
@@ -1040,6 +1047,12 @@ public:
             identity_limiter_ =
                 std::make_shared<governance::IdentityRateLimiter>(options_.identity_limit);
             if (!add_governed_link(make_identity_limit_interceptor(identity_limiter_))) {
+                return false;
+            }
+        }
+        if (options_.use_method_quota) {
+            method_quota_ = std::make_shared<ConcurrencyLimiter>(options_.method_quota);
+            if (!add_governed_link(make_limit_interceptor(method_quota_))) {
                 return false;
             }
         }
@@ -1394,6 +1407,10 @@ public:
 
     std::shared_ptr<governance::IdentityRateLimiter> identity_limiter() const noexcept {
         return identity_limiter_;
+    }
+
+    std::shared_ptr<ConcurrencyLimiter> method_quota_limiter() const noexcept {
+        return method_quota_;
     }
 
     std::size_t service_count() const noexcept {
@@ -3829,6 +3846,7 @@ private:
     // a scrape tells "not wired" from "wired and idle".
     std::shared_ptr<governance::PeerRateLimiter> peer_limiter_;
     std::shared_ptr<governance::IdentityRateLimiter> identity_limiter_;
+    std::shared_ptr<ConcurrencyLimiter> method_quota_;
     // One gate per repeating diagnostic, so a window rolls up the subject it names rather than
     // whatever happened to be nearby. Members rather than locals because the window must outlive
     // the request: it ends when the server does, and the destructor reports the tail.
@@ -3978,6 +3996,10 @@ TINYRPC_CORE_INLINE std::shared_ptr<governance::PeerRateLimiter> RpcServer::peer
 TINYRPC_CORE_INLINE std::shared_ptr<governance::IdentityRateLimiter> RpcServer::identity_limiter()
     const noexcept {
     return core_->identity_limiter();
+}
+TINYRPC_CORE_INLINE std::shared_ptr<ConcurrencyLimiter> RpcServer::method_quota_limiter()
+    const noexcept {
+    return core_->method_quota_limiter();
 }
 TINYRPC_CORE_INLINE ConnectionManager* RpcServer::connections() noexcept {
     return core_->connections();
