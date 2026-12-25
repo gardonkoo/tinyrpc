@@ -107,6 +107,10 @@ protobuf-reserved `19000..19999` range are rejected, enum aliases require
 `option allow_alias = true;`, and proto3 enums must start with a zero value.
 The IDL error codes now run through `IDL_INVALID_ENUM_VALUE` (151).
 
+One option is not only tolerated but acted on: `[borrowed = true]` on a `string` or
+`bytes` field decodes it into a view of the request bytes instead of a copy of them.
+What that buys and what it forbids is in *Answering without a copy* below.
+
 ### Retiring fields: `reserved`
 
 A field number or name that has been deleted from a message cannot be reused:
@@ -516,7 +520,7 @@ Which to choose:
 | The reply is built once and handed back; call rate is modest | `Handler`. Nothing to keep, nothing to clear |
 | The server answers a steady stream: a connection, a gateway loop | `InPlaceHandler` / `invoke_unary_into` |
 | A link in the chain may replace the payload | Either. An in-place handler then writes into a buffer the chain owns, so what is saved is the hand-off, not the allocation |
-| The service is generated from an IDL | `register_in_place_with`, but see below: the stub still builds request and response messages, so the reply buffer is not what remains |
+| The service is generated from an IDL | `register_in_place_with`, and annotate the fields a handler only reads with `[borrowed = true]`: the reply buffer is then not the only thing that stops costing an allocation |
 
 Two rules come with the in-place shape. The reply is a view of the buffer, so it is
 valid until the next call rather than until the caller is done with it. And a
@@ -524,14 +528,61 @@ handler that fails after writing part of a reply leaves nothing behind: the buff
 is cleared before the handler runs and again if it fails, so a caller that ignores
 an error cannot send those bytes under the next request's id.
 
-The IDL stub still decodes the request into a message and builds the response as
-one, so an echo written as a generated service allocates per request whatever the
-reply path does (#186 holds the borrowing decode that would remove it). The counts
-above are about the reply, not about a generated service.
+The IDL stub decodes the request into a message and builds the response as one, so a
+generated service has more to allocate than the reply buffer. It is counted the same
+way (`bm_idl_reply_allocations_*`): a 64-byte echo that owns both of its string fields
+costs eight allocations per reply, and four when the field it passes through is
+annotated `[borrowed = true]`. See *Answering without a copy* below.
 
 `examples/in_place_echo.cpp` registers both shapes of the same echo and answers two
 calls through each, so the buffer a reply lives in can be watched rather than
 imagined.
+
+#### Answering without a copy: a borrowed field
+
+A `string` or `bytes` field annotated `[borrowed = true]` decodes into a view of the
+request bytes instead of a copy of them, so a handler reads what the frame already
+holds:
+
+```idl
+message EchoRequest {
+    required string text = 1;
+    optional string note = 2 [borrowed = true];
+}
+
+service EchoService {
+    rpc Echo(EchoRequest) returns (EchoRequest);
+}
+```
+
+The generated struct carries `std::optional<std::string_view>` for `note` where `text`
+is a `std::string`, and the stub fills it with the bytes it decoded rather than with a
+copy. The option is refused where it cannot mean anything: on a `repeated` field, on
+any type but `string` or `bytes`, and beside `[default = ...]` (`IDL_SYNTAX_ERROR`).
+
+The view is a view of the request. It is valid while the payload it points into is
+alive, which for a generated service is the length of the call: a handler that keeps
+the view past its answer, or returns a message that still points into the request,
+holds bytes nobody owns any more. A reply is encoded before the request is released,
+so returning the view as part of the reply is what is safe; handing it to another
+thread, or to a callback that outlives the call, is not. Writing to the field
+materializes a copy first, so code that mutates what it received behaves the same
+whether the field is annotated or not.
+
+What the annotation is worth, measured on the same echo with a 64-byte `text` and a
+64-byte `note` (`bm_idl_reply_allocations_*`):
+
+| One generated echo, same reply size | Allocations per reply |
+| --- | --- |
+| The note owned | 8 |
+| The note annotated `[borrowed = true]` | 4 |
+
+Without the option the note is copied out of the frame into the handler's struct and
+copied again into the message that becomes the reply; with it, the field is decoded
+and encoded where it lies. Annotate the fields a handler passes straight through: a
+token it echoes, an id or a name it only reads. Leave it off for a field the handler
+stores, rewrites or concatenates — the first write copies anyway, so the annotation
+would only move the cost.
 
 #### Which payloads travel compressed
 

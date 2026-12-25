@@ -12,6 +12,15 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- A generated stub can answer without copying the request's strings (#186): a `string` or `bytes`
+  field annotated `[borrowed = true]` decodes into a `std::string_view` of the payload the frame
+  arrived in, so a handler reads those bytes where they lie instead of owning a copy of them. The
+  option is refused where it cannot mean anything — on a repeated field, on any type but `string`
+  or `bytes`, and beside `[default = ...]` — and a field that is written to materializes a copy
+  first, so code that mutates what it received sees no difference. The view lives as long as the
+  request payload, which for a generated service is the length of the call; `docs/rpc_usage.md`
+  says what that rules out and what it saves: on the same 64-byte echo a reply drops from eight
+  allocations to four, counted by `bm_idl_reply_allocations_owned` and `_borrowed`.
 - A local call can answer into a buffer the caller keeps (#175): `RpcServer::invoke_unary_into`
   writes the reply into a `Buffer&` instead of returning one, which is the shape
   `register_in_place_service` already gave a connection. A steady stream of replies then allocates
@@ -712,6 +721,14 @@ numbers themselves are written down once, in
   INI layer has no section whitelist.
 
 ### Changed
+- `encode_message` writes into the buffer it is given instead of encoding into a temporary and
+  appending that (#186). The contract on failure changed with it: the output is restored to the
+  length it had before the call rather than left untouched, which a new test pins, and a caller
+  that only looks at the return value sees no difference.
+- A `DynamicMessage` keeps its field table inline (#186): the first `MESSAGE_INLINE_FIELDS` (8)
+  values live inside the object and the rest move to a block grown only when a message actually
+  reaches that many fields, so building a message no longer allocates its field table. The trade
+  is one KiB of address space per message, and `MESSAGE_INLINE_FIELDS` is the knob.
 - Packaging proves the fully enabled feature combination instead of all eight (#183). Each of the
   four chains -- Conan and vcpkg, on Linux and on Windows -- had an eight-entry matrix, so one
   library was built thirty-two times per packaging run, twice over: `TINYRPC_DEPS_USE_SYSTEM`
