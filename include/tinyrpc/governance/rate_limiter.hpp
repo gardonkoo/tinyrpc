@@ -25,7 +25,7 @@ public:
     TokenBucketRateLimiter& operator=(const TokenBucketRateLimiter&) = delete;
 
     // Consumes tokens from the bucket. Returns false when the caller should be
-    // rejected (mapped to OVERLOADED by the RPC layer).
+    // rejected (mapped to RESOURCE_EXHAUSTED by the RPC layer).
     bool try_acquire(std::uint64_t now_ms, double tokens = 1.0) {
         if (tokens <= 0.0) {
             return true;

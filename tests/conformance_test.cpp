@@ -167,10 +167,11 @@ TEST(ConformanceTest, MessageTypesAndStatusesAreTheNumbersOnTheWire) {
     EXPECT_EQ(static_cast<int>(RpcStatus::CANCELLED), 8);
     EXPECT_EQ(static_cast<int>(RpcStatus::UNAUTHENTICATED), 9);
     EXPECT_EQ(static_cast<int>(RpcStatus::PERMISSION_DENIED), 10);
+    EXPECT_EQ(static_cast<int>(RpcStatus::RESOURCE_EXHAUSTED), 11);
 
     EXPECT_TRUE(is_known_rpc_status(0));
-    EXPECT_TRUE(is_known_rpc_status(10));
-    EXPECT_FALSE(is_known_rpc_status(11));
+    EXPECT_TRUE(is_known_rpc_status(11));
+    EXPECT_FALSE(is_known_rpc_status(12));
 }
 
 TEST(ConformanceTest, FrameSizeIsTheSumOfItsParts) {

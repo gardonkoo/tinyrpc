@@ -616,7 +616,7 @@ constexpr StatusPair kStatusTable[] = {
     {ErrorCode::DEADLINE_EXCEEDED, RpcStatus::DEADLINE_EXCEEDED},
     {ErrorCode::CONNECTION_TIMEOUT, RpcStatus::DEADLINE_EXCEEDED},
     {ErrorCode::OVERLOADED, RpcStatus::OVERLOADED},
-    {ErrorCode::RESOURCE_EXHAUSTED, RpcStatus::OVERLOADED},
+    {ErrorCode::RESOURCE_EXHAUSTED, RpcStatus::RESOURCE_EXHAUSTED},
     {ErrorCode::RPC_CANCELLED, RpcStatus::CANCELLED},
     {ErrorCode::UNAUTHENTICATED, RpcStatus::UNAUTHENTICATED},
     {ErrorCode::INVALID_ARGUMENT, RpcStatus::INVALID_REQUEST},

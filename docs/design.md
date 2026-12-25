@@ -163,8 +163,8 @@ event loops:
 - `RpcServer` routes async services through a pool it owns
   (`RpcServer::Options::worker_count`, see 2.3.1). The pool is sized
   `min_workers == max_workers == worker_count`, so a burst waits in the bounded
-  queue and is then rejected with `OVERLOADED` instead of growing the thread
-  count behind the operator's back. With `worker_count == 0`, the default, no
+  queue and is then rejected with `RESOURCE_EXHAUSTED` instead of growing the
+  thread count behind the operator's back. With `worker_count == 0`, the default, no
   pool exists and every handler runs on the reactor thread.
 
 #### 2.3.1 Async handler path

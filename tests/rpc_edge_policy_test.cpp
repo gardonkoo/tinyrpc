@@ -204,8 +204,9 @@ TEST_F(RpcEdgePolicyTest, AnswersTheRequestPastTheConnectionRateAndKeepsTheConne
 
     const auto refused = one.call("Echo", "Echo", request.view());
     ASSERT_FALSE(refused.has_value());
-    // OVERLOADED is what this protocol says for "not now", and what the peer is told either way.
-    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+    // RESOURCE_EXHAUSTED is what this protocol says for a spent budget: the peer can tell it
+    // from a server that is going away, which is still answered with OVERLOADED.
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
     EXPECT_EQ(policy_->rejected_requests(), 1U);
     // The refused request never reached a handler, and the connection it arrived on is still
     // there: a peer over its share is not a peer to hang up on.

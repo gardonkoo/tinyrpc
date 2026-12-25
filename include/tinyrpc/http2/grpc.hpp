@@ -99,8 +99,9 @@ inline std::string_view grpc_status_name(GrpcStatus status) noexcept {
 }
 
 // The status a caller sees for one of our failures. The two vocabularies overlap where it
-// matters: a caller that got RESOURCE_EXHAUSTED back retries with backoff, exactly as it
-// would for OVERLOADED on the native protocol.
+// matters: a caller that got RESOURCE_EXHAUSTED back retries against the same peer with backoff,
+// which is what the native protocol says with its own RESOURCE_EXHAUSTED, while UNAVAILABLE --
+// the status this table answers a spend breaker with -- is the one that means another peer.
 inline GrpcStatus grpc_status_from_error(ErrorCode error) noexcept {
     switch (error) {
         case ErrorCode::OK:

@@ -311,6 +311,12 @@ enum class RpcStatus : std::uint8_t {
     // is the right shape: it cannot name the refusal, but it does not mistake it for a
     // success either.
     PERMISSION_DENIED = 10,
+    // A budget ran out, as opposed to the process being busy. The two are worth telling apart
+    // because a caller does different things with them: a spent budget says try the same peer
+    // later with less, while OVERLOADED says this peer is the wrong one to be talking to right
+    // now. Everything that refuses on a count -- a peer's connections, a connection's requests,
+    // a method's capacity, a connection's in-flight bytes, a worker queue -- answers this.
+    RESOURCE_EXHAUSTED = 11,
 };
 
 // Maps a local error to the status a peer is told. Lives here rather than in the
@@ -329,8 +335,9 @@ inline constexpr RpcStatus to_rpc_status(ErrorCode error) noexcept {
         case ErrorCode::CONNECTION_TIMEOUT:
             return RpcStatus::DEADLINE_EXCEEDED;
         case ErrorCode::OVERLOADED:
-        case ErrorCode::RESOURCE_EXHAUSTED:
             return RpcStatus::OVERLOADED;
+        case ErrorCode::RESOURCE_EXHAUSTED:
+            return RpcStatus::RESOURCE_EXHAUSTED;
         case ErrorCode::RPC_CANCELLED:
             return RpcStatus::CANCELLED;
         case ErrorCode::UNAUTHENTICATED:
@@ -429,7 +436,7 @@ inline constexpr bool is_known_message_type(std::uint8_t raw) noexcept {
 }
 
 inline constexpr bool is_known_rpc_status(std::uint8_t raw) noexcept {
-    return raw <= static_cast<std::uint8_t>(RpcStatus::PERMISSION_DENIED);
+    return raw <= static_cast<std::uint8_t>(RpcStatus::RESOURCE_EXHAUSTED);
 }
 
 // Protocol version range exchanged in a PING frame. Both directions use the same

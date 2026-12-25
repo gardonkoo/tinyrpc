@@ -56,6 +56,17 @@ either a call running off the reactor or a stream waiting in a handler.
 | 6 | `INTERNAL_ERROR` |
 | 7 | `NOT_SUPPORTED` |
 | 8 | `CANCELLED` |
+| 9 | `UNAUTHENTICATED` |
+| 10 | `PERMISSION_DENIED` |
+| 11 | `RESOURCE_EXHAUSTED` |
+
+`OVERLOADED` and `RESOURCE_EXHAUSTED` are the two ways a peer is told "not now", and the
+distinction is the one a caller acts on: `RESOURCE_EXHAUSTED` says a budget was spent -- a
+peer's connections, a connection's requests or in-flight bytes, a method's capacity, a
+worker queue, a stream's open count or backlog -- so asking the same peer again later with
+less is the right move; `OVERLOADED` says the process itself is busy or going away, which a
+draining server answers, so a different peer is the right move. Both are worth retrying, and
+a status above `RESOURCE_EXHAUSTED` is refused as unknown rather than read as one of these.
 
 ### 1.3 Frame body
 
@@ -196,12 +207,13 @@ A stream is one request id used for every frame of it:
 Limits, all per stream unless stated:
 
 - `RPC_STREAM_MAX_PER_CONNECTION` (32) open streams per connection. A START beyond it is
-  answered with `STREAM_END` and status `OVERLOADED`.
+  answered with `STREAM_END` and status `RESOURCE_EXHAUSTED`.
 - `RPC_STREAM_MAX_TOTAL_BYTES` (8 MiB) of payload in both directions together. Going over
   ends the stream with `RESOURCE_EXHAUSTED`.
 - `RPC_STREAM_BUFFERED_MESSAGES` (64) messages a receiver buffers for a reader that has
   not consumed them. This is this revision's whole backpressure: a reader this far behind
-  has its stream cancelled with `OVERLOADED` instead of the queue growing without a bound.
+  has its stream cancelled with `RESOURCE_EXHAUSTED` instead of the queue growing without a
+  bound.
   Credit based flow control, where a reader advertises the room it has, is a later change.
 - `RPC_STREAM_DEFAULT_DEADLINE_MS` (30 s) is the stream's deadline when the START frame
   carries none. When it fires the stream is ended with `DEADLINE_EXCEEDED`; a stream does

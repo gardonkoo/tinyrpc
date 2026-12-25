@@ -12,6 +12,19 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- A spent budget is its own wire status (#190). `codec::RpcStatus` grows
+  `RESOURCE_EXHAUSTED = 11`, and `to_rpc_status` stops folding `ErrorCode::RESOURCE_EXHAUSTED`
+  into `OVERLOADED`: every count-based refusal -- a shed peer or identity, a spent method quota,
+  a connection past its request share, a frame over its in-flight byte budget, a stream past
+  `RPC_STREAM_MAX_PER_CONNECTION` or past its buffered-message backlog, a full worker queue --
+  now says `RESOURCE_EXHAUSTED`, while `OVERLOADED` is left to mean the process is busy or
+  draining. A caller can finally tell "try again with less" from "try another peer" off the
+  status instead of off the server's log. Both statuses stay retryable, so
+  `make_retry_interceptor` behaves as it did; the per-status metric gains a
+  `status="resource_exhausted"` series and the metric slot table is sized off the last
+  enumerator so the next status cannot be counted nowhere. The gRPC mapping needed no change --
+  `ErrorCode::RESOURCE_EXHAUSTED` already answered `ResourceExhausted` there, which is what made
+  the native protocol the outlier.
 - The bounded tables that pick a victim by least recent use pick it in constant time (#190).
   `PeerRateLimiter`, `IdentityRateLimiter` and `EdgePolicy` each kept a `std::map` and walked it
   under their own lock for every key past the ceiling, so a peer that rotated keys made that walk

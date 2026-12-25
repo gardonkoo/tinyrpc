@@ -615,8 +615,8 @@ inline constexpr char METHOD_QUOTA_LINK_NAME[] = "governance.method_quota";
 // capacity another method's callers need.
 //
 // RESOURCE_EXHAUSTED rather than OVERLOADED because that is what the peer and identity sheds
-// answer and what the caller can act on; the wire status both map to is OVERLOADED, so the
-// distinction is the server's own bookkeeping, not a promise to a client.
+// answer and what the caller can act on, and because it is what the wire carries: a peer tells
+// "a budget is spent" from "this process is busy" by the status alone.
 inline InterceptorLink make_limit_interceptor(std::shared_ptr<ConcurrencyLimiter> limiter) {
     Interceptor link = [limiter = std::move(limiter)](CallContext& context,
                                                       const Next& next) -> Expected<Buffer> {

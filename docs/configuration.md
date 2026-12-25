@@ -302,7 +302,7 @@ if (!breaker.allow(now_ms)) {
 
 tinyrpc::governance::TokenBucketRateLimiter limiter(1000.0, 2000.0);
 if (!limiter.try_acquire(now_ms)) {
-    // OVERLOADED
+    // RESOURCE_EXHAUSTED
 }
 ```
 
@@ -372,11 +372,11 @@ It answers three questions:
   that cannot be stated in the protocol being refused.
 - **How fast one connection asks.** `requests_per_second` and `request_burst`
   bound the requests one connection may start. The one over the line is
-  answered `OVERLOADED` — the status this protocol says for "not now", the same
-  one a full in-flight window sends — and the connection stays up: arriving
-  while the caller's own earlier requests are still running is not a fault in
-  its framing, and closing the socket would take the pipelined work on it down
-  with the one request that was over.
+  answered `RESOURCE_EXHAUSTED` — the status this protocol says when a budget is
+  spent, the same one every other count-based refusal sends — and the connection
+  stays up: arriving while the caller's own earlier requests are still running
+  is not a fault in its framing, and closing the socket would take the pipelined
+  work on it down with the one request that was over.
 - **Whether a connection that started a frame is still sending it.**
   `min_read_rate_bytes_per_second` over `read_progress_grace_ms` is the average
   a connection must keep after its first byte. One that falls behind is closed
@@ -444,9 +444,10 @@ slot. The default bound is `METHOD_QUOTA_DEFAULT_LIMIT` (64 calls); `0` is not
 "unlimited" but "closed", which is how one method is taken out of service without
 a rebuild.
 
-A refused call is answered `RESOURCE_EXHAUSTED` on the server and reaches the
-caller as `OVERLOADED`: one capacity fact, one wire status, so a client that
-already handles a shed peer handles this. The refusal leaves one DEBUG line naming
+A refused call is answered `RESOURCE_EXHAUSTED`, on the server and on the wire:
+one capacity fact, one status, so a client reads a spent method quota the same
+way it reads a spent peer bucket, and a client that already retries a shed peer
+retries this without a change -- `make_retry_interceptor` repeats it. The refusal leaves one DEBUG line naming
 the method, its bound, the calls in flight and the suggested wait
 (`METHOD_QUOTA_RETRY_HINT_MS`, 100 ms by default). The hint stays off the wire — a
 native reply frame has no metadata block and `grpc-*` keys are reserved — so the
@@ -488,8 +489,9 @@ the outcome afterwards. Links run in the order they were added, so the first one
 outermost; the handler never sees the chain's copy of the metadata, which is what keeps a
 credential out of a service that would log it.
 
-`make_retry_interceptor` repeats only `OVERLOADED`, `CONNECTION_CLOSED` and
-`CONNECTION_TIMEOUT`, only up to `RetryPolicy::max_attempts`, and only for a call that
+`make_retry_interceptor` repeats only `OVERLOADED`, `RESOURCE_EXHAUSTED`,
+`CONNECTION_CLOSED` and `CONNECTION_TIMEOUT`, only up to `RetryPolicy::max_attempts`, and
+only for a call that
 carries an idempotency key or was marked repeatable with `make_idempotent_marker()`.
 The backoff is full jitter over `50 ms x 2^n` capped at 500 ms, and both the jitter and the
 sleep are injectable through `RetryHooks` so a test asserts the schedule instead of

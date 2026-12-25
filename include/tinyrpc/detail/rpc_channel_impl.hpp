@@ -1227,6 +1227,8 @@ private:
                 return ErrorCode::UNAUTHENTICATED;
             case codec::RpcStatus::PERMISSION_DENIED:
                 return ErrorCode::PERMISSION_DENIED;
+            case codec::RpcStatus::RESOURCE_EXHAUSTED:
+                return ErrorCode::RESOURCE_EXHAUSTED;
         }
         return ErrorCode::INTERNAL_ERROR;
     }

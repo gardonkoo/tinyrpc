@@ -133,8 +133,8 @@ being listed here.
 - Handler dispatch pools (`include/tinyrpc/rpc/rpc_server.hpp`): async handlers
   run on a pool of exactly `worker_count` threads; a service named in
   `service_workers` gets a pool of its own, so one slow service cannot crowd the
-  others; a full queue answers `OVERLOADED` instead of growing the thread count
-  behind the operator's back; a per-connection in-flight window turns a burst
+  others; a full queue answers `RESOURCE_EXHAUSTED` instead of growing the thread
+  count behind the operator's back; a per-connection in-flight window turns a burst
   into TCP backpressure; and a request that expires while it waits or runs is
   answered `DEADLINE_EXCEEDED`, with the answer its handler eventually produces
   dropped.

@@ -290,6 +290,7 @@ TEST(RetryTest, LeavesDeadlineExceededAlone) {
     EXPECT_FALSE(tinyrpc::rpc::is_retryable(ErrorCode::DEADLINE_EXCEEDED));
     EXPECT_FALSE(tinyrpc::rpc::is_retryable(ErrorCode::UNAUTHENTICATED));
     EXPECT_TRUE(tinyrpc::rpc::is_retryable(ErrorCode::OVERLOADED));
+    EXPECT_TRUE(tinyrpc::rpc::is_retryable(ErrorCode::RESOURCE_EXHAUSTED));
     EXPECT_TRUE(tinyrpc::rpc::is_retryable(ErrorCode::CONNECTION_CLOSED));
     EXPECT_TRUE(tinyrpc::rpc::is_retryable(ErrorCode::CONNECTION_TIMEOUT));
     EXPECT_EQ(policy.max_attempts, 3U);

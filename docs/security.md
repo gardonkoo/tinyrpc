@@ -379,9 +379,8 @@ tree and what it does not cover — so neither half is mistaken for the other:
    the shared pool rather than reserving a worker for anyone: the guarantee that a
    saturated method leaves another one answerable holds only while the overrides sum
    below `worker_count`, which is what `service_workers` is for when it does not. A
-   refusal is `RESOURCE_EXHAUSTED` on the server (`OVERLOADED` on the wire) and a
-   single DEBUG line, because a retry hint has nowhere to travel in a native reply
-   frame. The identity quota's three knobs are also the `rate_limiter.identity_*` keys; the
+   refusal is `RESOURCE_EXHAUSTED`, on the server and on the wire, plus a single DEBUG
+   line, because a retry hint has nowhere to travel in a native reply frame. The identity quota's three knobs are also the `rate_limiter.identity_*` keys; the
    peer limiter's are constructor options with no config key, and the standalone token
    bucket behind `rate_limiter.rate_per_second` is a third shed, per deployment rather
    than per peer. Refusals are visible: `tinyrpc_rpc_peer_shed_total{reason=…}` splits

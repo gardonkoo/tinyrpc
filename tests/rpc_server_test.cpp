@@ -521,7 +521,7 @@ TEST_F(RpcServerAsyncTest, RejectedTaskCancelsDeadlineAndRepliesOverloadedOnce) 
     std::string payload;
     ASSERT_TRUE(read_frame(second->get(), header, payload));
     EXPECT_EQ(header.request_id, kRejectedRequestId);
-    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OVERLOADED);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::RESOURCE_EXHAUSTED);
     EXPECT_EQ(server.failure_count(), 1U);
 
     // Past the deadline that was armed before the refusal: a leaked timer would
@@ -1290,7 +1290,7 @@ TEST_F(RpcServerAsyncTest, LimitLinkHoldsSlotUntilAsyncCallFinishes) {
         const auto refused = second_channel.call("Held", "Work", request.view());
         EXPECT_FALSE(refused.has_value());
         if (!refused) {
-            EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+            EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
         }
         EXPECT_EQ(limiter->in_flight("Held/Work"), 1U);
     }
@@ -2499,6 +2499,9 @@ Expected<Buffer> outcome_for(std::string_view method) {
     if (method == "exhausted") {
         return ErrorCode::RESOURCE_EXHAUSTED;
     }
+    if (method == "overloaded") {
+        return ErrorCode::OVERLOADED;
+    }
     if (method == "unsupported") {
         return ErrorCode::NOT_SUPPORTED;
     }
@@ -2562,8 +2565,10 @@ TEST_F(RpcStatusMatrixTest, RoundTripsEveryApplicationStatus) {
     // INVALID_REQUEST on the wire is reported as INVALID_ARGUMENT locally.
     EXPECT_EQ(call("invalid"), ErrorCode::INVALID_ARGUMENT);
     EXPECT_EQ(call("deadline"), ErrorCode::DEADLINE_EXCEEDED);
-    // RESOURCE_EXHAUSTED and OVERLOADED share the OVERLOADED status.
-    EXPECT_EQ(call("exhausted"), ErrorCode::OVERLOADED);
+    // A spent budget and a busy peer keep their own statuses end to end, which is what lets a
+    // caller tell "ask again" from "ask somewhere else".
+    EXPECT_EQ(call("exhausted"), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(call("overloaded"), ErrorCode::OVERLOADED);
     EXPECT_EQ(call("unsupported"), ErrorCode::NOT_SUPPORTED);
     EXPECT_EQ(call("cancelled"), ErrorCode::RPC_CANCELLED);
     // Anything without a dedicated status collapses into INTERNAL_ERROR.
@@ -2583,15 +2588,17 @@ TEST_F(RpcStatusMatrixTest, LabelsEveryStatusInTheMetricsRegistry) {
     EXPECT_EQ(call("ok"), ErrorCode::OK);
     EXPECT_EQ(call("invalid"), ErrorCode::INVALID_ARGUMENT);
     EXPECT_EQ(call("deadline"), ErrorCode::DEADLINE_EXCEEDED);
-    EXPECT_EQ(call("exhausted"), ErrorCode::OVERLOADED);
+    EXPECT_EQ(call("exhausted"), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(call("overloaded"), ErrorCode::OVERLOADED);
     EXPECT_EQ(call("unsupported"), ErrorCode::NOT_SUPPORTED);
     EXPECT_EQ(call("cancelled"), ErrorCode::RPC_CANCELLED);
     EXPECT_EQ(call("broken"), ErrorCode::INTERNAL_ERROR);
 
     const std::string endpoint = "127.0.0.1:" + std::to_string(server_.port());
     const std::string rendered = registry_.render();
-    for (const std::string_view label : {"ok", "invalid_request", "deadline_exceeded", "overloaded",
-                                         "not_supported", "cancelled", "internal_error"}) {
+    for (const std::string_view label :
+         {"ok", "invalid_request", "deadline_exceeded", "overloaded", "resource_exhausted",
+          "not_supported", "cancelled", "internal_error"}) {
         const std::string series = "tinyrpc_rpc_status_total{endpoint=\"" + endpoint +
                                    "\",status=\"" + std::string(label) + "\"}";
         EXPECT_NE(rendered.find(series), std::string::npos) << series;
@@ -2814,7 +2821,7 @@ TEST(RpcServerInterceptorTest, RefusesACallTheLimitLinkHasNoCapacityFor) {
     request.append(std::string_view("ping"));
     const auto refused = channel.call("Echo", "Echo", request.view());
     ASSERT_FALSE(refused.has_value());
-    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
 
     reactor.stop();
     loop.join();
@@ -2886,7 +2893,7 @@ TEST(RpcServerInterceptorTest, PeerLimitHoldsConnectionSlotUntilCallFinishes) {
     send_request(802);
     ASSERT_TRUE(read_frame(peer->get(), incoming, header, payload));
     EXPECT_EQ(header.request_id, 802U);
-    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::OVERLOADED);
+    EXPECT_EQ(header.status, tinyrpc::codec::RpcStatus::RESOURCE_EXHAUSTED);
 
     release->store(true, std::memory_order_release);
     ASSERT_TRUE(read_frame(peer->get(), incoming, header, payload));

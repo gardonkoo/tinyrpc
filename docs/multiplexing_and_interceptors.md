@@ -356,7 +356,8 @@ Both are links, both need one decision that is easy to get wrong:
 
 - **Retry** (`RpcClientOptions` grows a policy): default 3 attempts, exponential backoff
   50 ms × 2 with full jitter capped at 500 ms, and it retries **only** `OVERLOADED`,
-  `CONNECTION_CLOSED` and `CONNECTION_TIMEOUT`, and **only** when the call is declared
+  `RESOURCE_EXHAUSTED`, `CONNECTION_CLOSED` and `CONNECTION_TIMEOUT`, and **only** when the
+  call is declared
   idempotent or carries an idempotency key. Retrying `DEADLINE_EXCEEDED` is pointless —
   the budget is already spent — and retrying a non-idempotent call turns one failure into
   two effects.

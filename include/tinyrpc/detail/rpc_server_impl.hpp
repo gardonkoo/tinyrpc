@@ -958,7 +958,7 @@ public:
         if (!queued) {
             TINYRPC_LOG_WARN("worker pool rejected stream %s.%s", state->service.c_str(),
                              state->method.c_str());
-            const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+            const Expected<Buffer> refused(ErrorCode::RESOURCE_EXHAUSTED);
             std::vector<CompletionHook> hooks;
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
@@ -966,7 +966,7 @@ public:
                 state->settled = true;
             }
             run_completion_hooks(std::move(hooks), refused);
-            return ErrorCode::OVERLOADED;
+            return ErrorCode::RESOURCE_EXHAUSTED;
         }
         return make_ok();
     }
@@ -1719,7 +1719,11 @@ private:
         // per method split lives on MethodHandles, the same way unary latency does.
         MetricSeries* streams = nullptr;
         MetricSeries* stream_latency = nullptr;
-        std::array<MetricSeries*, static_cast<std::size_t>(codec::RpcStatus::PERMISSION_DENIED) + 1>
+        // One slot per status, sized off the last enumerator: a status added above it without
+        // widening this would be counted nowhere, which is a gap nobody notices until a series
+        // is missing from a scrape.
+        std::array<MetricSeries*,
+                   static_cast<std::size_t>(codec::RpcStatus::RESOURCE_EXHAUSTED) + 1>
             status{};
         std::vector<MethodHandles> methods;
     };
@@ -2061,6 +2065,8 @@ private:
                 return "unauthenticated";
             case codec::RpcStatus::PERMISSION_DENIED:
                 return "permission_denied";
+            case codec::RpcStatus::RESOURCE_EXHAUSTED:
+                return "resource_exhausted";
         }
         return "unknown";
     }
@@ -2475,11 +2481,12 @@ private:
             }
             case StreamRegistration::over_limit: {
                 note_failure(counters);
-                const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+                const Expected<Buffer> refused(ErrorCode::RESOURCE_EXHAUSTED);
                 run_completion_hooks(call.take_completion_hooks(), refused);
                 TINYRPC_LOG_WARN("connection id=%llu is at its stream limit of %zu",
                                  connection.id(), RPC_STREAM_MAX_PER_CONNECTION);
-                return send_stream_end(connection, request_id, codec::RpcStatus::OVERLOADED);
+                return send_stream_end(connection, request_id,
+                                       codec::RpcStatus::RESOURCE_EXHAUSTED);
             }
             case StreamRegistration::closed: {
                 // The server started shutting down while this START was being admitted. The
@@ -2576,7 +2583,8 @@ private:
                 TINYRPC_LOG_WARN("stream id=%llu is more than %zu messages behind",
                                  frame.header.request_id, RPC_STREAM_BUFFERED_MESSAGES);
             }
-            (void)drop_stream(connection.id(), frame.header.request_id, ErrorCode::OVERLOADED);
+            (void)drop_stream(connection.id(), frame.header.request_id,
+                              ErrorCode::RESOURCE_EXHAUSTED);
             return true;
         }
         state->ready.notify_one();
@@ -2900,7 +2908,7 @@ private:
         });
         if (!queued) {
             TINYRPC_LOG_WARN("worker pool rejected stream id=%llu", request_id);
-            (void)drop_stream(connection_id, request_id, ErrorCode::OVERLOADED);
+            (void)drop_stream(connection_id, request_id, ErrorCode::RESOURCE_EXHAUSTED);
         }
     }
 
@@ -3167,9 +3175,9 @@ private:
         note_failure(*endpoint.counters);
         const trace::Span span = begin_span(encoded.metadata);
         export_span(span, encoded.service_name.as_string_view(),
-                    encoded.method_name.as_string_view(), codec::RpcStatus::OVERLOADED);
-        return send_reply(connection, endpoint, encoded, codec::RpcStatus::OVERLOADED, BufferView{},
-                          false, 0.0, span);
+                    encoded.method_name.as_string_view(), codec::RpcStatus::RESOURCE_EXHAUSTED);
+        return send_reply(connection, endpoint, encoded, codec::RpcStatus::RESOURCE_EXHAUSTED,
+                          BufferView{}, false, 0.0, span);
     }
 
     bool handle_frame(Connection& connection, const codec::Frame& encoded, Endpoint& endpoint) {
@@ -3299,10 +3307,9 @@ private:
         // requests are still running is not a fault in the framing, and dropping the socket would
         // take the pipelined work on it down with the one request that was over the line.
         //
-        // The status is the one this protocol already uses for "not now" -- the same OVERLOADED
-        // a full in-flight window sends, which is what `to_rpc_status` maps the local
-        // RESOURCE_EXHAUSTED to. What tells an operator which of the two refusals happened is the
-        // log line and the policy's own rejected_requests counter.
+        // The status names the budget, not the process: RESOURCE_EXHAUSTED is what every refusal
+        // by a count answers, so a caller can tell "my share is spent" from "this peer is busy or
+        // going away" -- the second is what the draining check below still says with OVERLOADED.
         if (const std::shared_ptr<net::AdmissionAccounting>& admission = connection.admission();
             admission != nullptr && !admission->admit_request()) {
             note_failure(counters);
@@ -3311,8 +3318,8 @@ private:
                                  static_cast<unsigned long long>(connection.id()));
             }
             export_span(span, frame.service_name.as_string_view(),
-                        frame.method_name.as_string_view(), codec::RpcStatus::OVERLOADED);
-            return send_reply(connection, endpoint, frame, codec::RpcStatus::OVERLOADED,
+                        frame.method_name.as_string_view(), codec::RpcStatus::RESOURCE_EXHAUSTED);
+            return send_reply(connection, endpoint, frame, codec::RpcStatus::RESOURCE_EXHAUSTED,
                               BufferView{}, false, 0.0, span);
         }
 
@@ -3406,9 +3413,12 @@ private:
                                 connection.peer_features(), span, payload_source,
                                 call.take_completion_hooks())) {
                 // The queue is full. The request never reached a handler, so the
-                // caller is told so right away instead of waiting for the pool.
+                // caller is told so right away instead of waiting for the pool. A spent
+                // worker queue is a spent budget like any other, so it is answered with
+                // RESOURCE_EXHAUSTED rather than OVERLOADED: nothing is wrong with this peer
+                // beyond having asked at the wrong moment.
                 note_failure(counters);
-                return send_reply(connection, endpoint, frame, codec::RpcStatus::OVERLOADED,
+                return send_reply(connection, endpoint, frame, codec::RpcStatus::RESOURCE_EXHAUSTED,
                                   BufferView{}, false, 0.0, span);
             }
             // Fills one slot of the per connection window. The decode loop stops
@@ -3678,22 +3688,22 @@ private:
         // request that is running but not yet findable.
         note_inflight(manager_key, connection_id, state->request_id, state);
 
-        // A task that never enters the pool is refused here: the gate closes, the
-        // armed timer is cancelled, hooks observe OVERLOADED and the inflight
-        // entry disappears. The caller still sends the single OVERLOADED frame.
-        auto refuse_dispatch = [&]() {
+        // A task that never enters the pool is refused here: the gate closes, the armed
+        // timer is cancelled, hooks observe the same error the frame will carry, and the
+        // inflight entry disappears. The caller still sends the single frame for it.
+        auto refuse_dispatch = [&](ErrorCode error) {
             const bool claimed = !state->replied.exchange(true, std::memory_order_acq_rel);
             cancel_async_timer(state->manager, deadline_timer);
             drop_inflight(manager_key, connection_id, state->request_id);
             if (claimed) {
-                const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+                const Expected<Buffer> refused(error);
                 run_completion_hooks(std::move(state->completion_hooks), refused);
             }
         };
 
         const std::shared_ptr<ThreadPool> pool = pool_for(state->service);
         if (pool == nullptr) {
-            refuse_dispatch();
+            refuse_dispatch(ErrorCode::OVERLOADED);
             return false;
         }
         const Expected<void> queued =
@@ -3717,7 +3727,7 @@ private:
                              [&]() { RequestContext(state).reply(ErrorCode::INTERNAL_ERROR); });
             });
         if (!queued) {
-            refuse_dispatch();
+            refuse_dispatch(ErrorCode::RESOURCE_EXHAUSTED);
             TINYRPC_LOG_WARN("worker pool rejected request id=%llu: %s%s", frame.header.request_id,
                              std::string(tinyrpc::to_string(queued.error())).c_str(),
                              trace_fields.c_str());

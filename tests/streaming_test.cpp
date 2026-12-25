@@ -1028,7 +1028,7 @@ TEST_F(RpcStreamTest, LimitLinkHoldsSlotUntilStreamEnds) {
     Buffer answer;
     const Expected<bool> refused = refused_stream.recv(answer);
     ASSERT_FALSE(refused.has_value());
-    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
     EXPECT_EQ(limiter->in_flight("Held/Hold"), 1U);
 
     release->store(true, std::memory_order_release);

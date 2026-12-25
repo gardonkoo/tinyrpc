@@ -477,7 +477,7 @@ and a later `reply()` writes nothing instead of a second frame. See
 
 The pool is sized exactly to `worker_count` (`min_workers == max_workers`); its
 queue capacity and idle timeout come from `Options::workers`
-(`ThreadPool::Options`). A full queue answers `OVERLOADED` instead of blocking
+(`ThreadPool::Options`). A full queue answers `RESOURCE_EXHAUSTED` instead of blocking
 the reactor, and `register_async_service` on a server built without workers is
 refused with `INVALID_ARGUMENT` rather than silently running on the reactor
 thread. `shutdown()` drains in-flight async requests just like synchronous ones;
@@ -493,7 +493,7 @@ because of the window; synchronous handlers do not take slots at all.
 #### A service with a pool of its own
 
 One pool means one queue: a slow service that fills it answers everyone else with
-`OVERLOADED`. A service can be given its own pool instead:
+`RESOURCE_EXHAUSTED`. A service can be given its own pool instead:
 
 ```cpp
 tinyrpc::rpc::RpcServer::Options options;
@@ -696,7 +696,7 @@ answer:
 | --- | --- | --- | --- |
 | the handler answers | one reply | one reply | one `STREAM_END` |
 | admission or interceptor refusal | one reply, that status | one reply, that status | one `STREAM_END`, that status |
-| worker queue or pool refusal | — (runs inline) | one `OVERLOADED` reply | one `STREAM_END` `OVERLOADED` |
+| worker queue or pool refusal | — (runs inline) | one `RESOURCE_EXHAUSTED` reply | one `STREAM_END` `RESOURCE_EXHAUSTED` |
 | caller cancel (`STREAM_CANCEL`) | — (a cancel names a stream) | — | one `STREAM_END` `CANCELLED` |
 | peer close | no frame | no frame | no frame |
 | `shutdown(grace)` timeout | not tracked, so not retired; the reactor pool closes after the grace | retired as `RPC_CANCELLED`, no frame | one `STREAM_END` `RPC_CANCELLED` |
