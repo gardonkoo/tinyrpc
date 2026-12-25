@@ -3,14 +3,15 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/util/internal/lru_key_table.hpp"
 
 namespace tinyrpc::governance {
 
@@ -53,15 +54,15 @@ public:
             return true;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        auto iterator = buckets_.find(key);
-        if (iterator == buckets_.end()) {
+        auto stored = buckets_.find(key);
+        if (!stored.has_value()) {
             if (buckets_.size() >= options_.max_keys) {
                 evict_lru_locked();
             }
-            iterator = buckets_.try_emplace(key, options_.rate_per_second, options_.burst).first;
+            stored = buckets_.insert(key, options_.rate_per_second, options_.burst);
         }
-        iterator->second.last_used_ms = now_ms;
-        if (!iterator->second.limiter.try_acquire(now_ms)) {
+        buckets_.touch(*stored);
+        if (!(*stored)->value.limiter.try_acquire(now_ms)) {
             ++rejected_;
             return false;
         }
@@ -87,9 +88,7 @@ public:
         }
         std::lock_guard<std::mutex> lock(mutex_);
         options_.rate_per_second = rate;
-        for (auto& entry : buckets_) {
-            entry.second.limiter.set_rate_per_second(rate);
-        }
+        buckets_.for_each([rate](auto& entry) { entry.value.limiter.set_rate_per_second(rate); });
     }
 
     void set_burst_capacity(double burst) {
@@ -98,9 +97,7 @@ public:
         }
         std::lock_guard<std::mutex> lock(mutex_);
         options_.burst = burst;
-        for (auto& entry : buckets_) {
-            entry.second.limiter.set_burst_capacity(burst);
-        }
+        buckets_.for_each([burst](auto& entry) { entry.value.limiter.set_burst_capacity(burst); });
     }
 
     // Lowering the ceiling evicts the least recently used buckets down to the new size:
@@ -142,7 +139,6 @@ private:
     struct Bucket {
         Bucket(double rate, double burst) : limiter(rate, burst) {}
         TokenBucketRateLimiter limiter;
-        std::uint64_t last_used_ms = 0;
     };
 
     static IdentityLimitOptions normalize(IdentityLimitOptions options) {
@@ -152,21 +148,19 @@ private:
         return options;
     }
 
+    // One pop, not a walk: the table keeps recency order, so the coldest identity is the tail
+    // of a list. An identity is whatever the peer's credential resolved to, so the table can be
+    // filled by rotating it, and the walk used to happen with the lock every call needs held.
     void evict_lru_locked() {
-        auto oldest = buckets_.begin();
-        for (auto iterator = buckets_.begin(); iterator != buckets_.end(); ++iterator) {
-            if (iterator->second.last_used_ms < oldest->second.last_used_ms) {
-                oldest = iterator;
-            }
-        }
-        if (oldest != buckets_.end()) {
-            buckets_.erase(oldest);
+        const auto oldest = buckets_.coldest();
+        if (oldest.has_value()) {
+            buckets_.erase(*oldest);
         }
     }
 
     mutable std::mutex mutex_;
     IdentityLimitOptions options_;
-    std::map<std::string, Bucket> buckets_;
+    util::internal::LruKeyTable<Bucket> buckets_;
     std::uint64_t rejected_ = 0;
     std::uint64_t published_rejected_ = 0;
 };
