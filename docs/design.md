@@ -439,6 +439,17 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   happens exactly once because every exit shares one settlement — the handler, the
   deadline timer, a cancel, a peer close and a shutdown retirement cannot each
   produce a record.
+- One hop is two spans joined by a parent link, not one id shared by both ends: a
+  served request mints its own span id and records the caller's as its parent,
+  which is the shape a collector draws and what `parentSpanId` in the OTLP encoding
+  names. A call that never crossed a socket -- the gRPC bridge handing a request to
+  the server in process -- starts and ends its span in that entry, so both
+  transports produce the same pair of spans for the same hop.
+- A hop that started somewhere else joins through W3C `traceparent`
+  (`trace/w3c.hpp`): the pair is read out of the HTTP/2 header block or written
+  onto an outbound request from the context the calling thread is inside. The
+  native frame keeps its binary ids, so a peer that speaks only those is unaffected,
+  and a process that speaks both describes one trace either way.
 - Sampling is a function of the trace id alone (`trace::Sampler`), never of
   arrival order or of a per process counter: every hop sees the same id, so a
   deterministic sampler makes a whole trace sampled or dropped without a sampling

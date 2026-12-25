@@ -382,6 +382,45 @@ server.register_async_service("Relay", [&upstream](RpcServer::RequestContext ctx
 `child_metadata()` keeps the trace id and replaces the span id, which is what
 makes the second hop a child of the first instead of a new trace.
 
+### Carrying a trace across implementations
+
+The native frame carries the ids in binary form, and only a peer built from
+these headers reads them. A gateway, a proxy or a service written against another
+library joins a trace through W3C Trace Context instead, so both non-native
+transports read and write that pair:
+
+```cpp
+tinyrpc::trace::TraceParent parent;
+if (const auto received = tinyrpc::trace::parse_traceparent(value);
+    received.has_value()) {
+    parent = *received;                        // trace id, span id, sampled flag
+}
+tinyrpc::trace::ScopedTraceParent scope{parent};   // ambient for this thread
+client.set_trace_context(parent.trace_id, /*span_id=*/0);  // or name it per call
+```
+
+- `trace::parse_traceparent` / `trace::format_traceparent` speak the header, and
+  `inject_traceparent` / `extract_traceparent` move the pair on and off any header
+  list. A value that does not parse -- a version of `ff`, a width that is not 55,
+  an id of all zeros, uppercase hex, a separator out of place -- is ignored rather
+  than refused: a malformed tracing header costs the trace and never the call.
+- A gRPC request that arrives with `traceparent` is served under that trace. The
+  bridge consumes the pair (a handler does not see it as a peer header),
+  `CallContext::metadata()` carries the trace id and this hop's own span id, and
+  the exported span names the caller's span as its parent: one hop is two spans
+  joined by a link, not one id shared by both ends.
+- A client puts the context it is inside on the next hop without being told.
+  `HttpClient` writes `traceparent` (and `tracestate`) on the requests it builds,
+  and `rpc::GrpcClient` does the same for a gRPC call;
+  `rpc::GrpcCallOptions::trace_parent` names one explicitly for a caller that is
+  not inside a scope. A header the caller set wins over the ambient one, because
+  two `traceparent` values on one request are a context a receiver is entitled to
+  discard.
+- `tracestate` rides along verbatim and is never interpreted; it is dropped when it
+  exceeds 512 bytes or carries a control character.
+- The native path is unchanged: a peer that speaks only the binary ids keeps
+  working, and both forms describe one trace when a process speaks both.
+
 A PING never enters the request path: it allocates no worker task, takes no
 in-flight slot, is not counted in `tinyrpc_rpc_requests_total` and does not
 appear in the latency histograms. `RpcChannel::negotiated_version()` returns the
