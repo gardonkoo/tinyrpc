@@ -725,10 +725,17 @@ numbers themselves are written down once, in
   appending that (#186). The contract on failure changed with it: the output is restored to the
   length it had before the call rather than left untouched, which a new test pins, and a caller
   that only looks at the return value sees no difference.
+- A `FieldValue` keeps one representation in one piece of storage (#186): the three scalar
+  widths share eight bytes because the descriptor already says which one a field means, and the
+  owning string, the borrowed view, the elements of a repeated field and the nested message take
+  the place of each other instead of each owning a member. A value drops from 120 bytes to 40 and
+  `sizeof(DynamicMessage)` from 1024 to 384, so the inline table no longer costs a KiB of address
+  space per message; a test pins both bounds. The accessors read a `kind` byte first, which is
+  what a value that can hold one of five things has to do.
 - A `DynamicMessage` keeps its field table inline (#186): the first `MESSAGE_INLINE_FIELDS` (8)
   values live inside the object and the rest move to a block grown only when a message actually
   reaches that many fields, so building a message no longer allocates its field table. The trade
-  is one KiB of address space per message, and `MESSAGE_INLINE_FIELDS` is the knob.
+  is the object's size instead of a heap block, and `MESSAGE_INLINE_FIELDS` is the knob.
 - Packaging proves the fully enabled feature combination instead of all eight (#183). Each of the
   four chains -- Conan and vcpkg, on Linux and on Windows -- had an eight-entry matrix, so one
   library was built thirty-two times per packaging run, twice over: `TINYRPC_DEPS_USE_SYSTEM`

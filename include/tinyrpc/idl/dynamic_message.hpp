@@ -4,7 +4,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -47,44 +49,97 @@ public:
     // field decodes into. Nothing here copies them and nothing here keeps them alive.
     void set_borrowed_string(std::string_view value) noexcept;
 
-    bool as_bool() const noexcept { return bool_value_; }
-    std::int64_t as_int64() const noexcept { return int64_value_; }
-    std::uint64_t as_uint64() const noexcept { return uint64_value_; }
-    double as_double() const noexcept { return double_value_; }
+    bool as_bool() const noexcept { return kind_ == Kind::scalar && storage_.uint64_value != 0; }
+    std::int64_t as_int64() const noexcept {
+        return kind_ == Kind::scalar ? storage_.int64_value : 0;
+    }
+    std::uint64_t as_uint64() const noexcept {
+        return kind_ == Kind::scalar ? storage_.uint64_value : 0;
+    }
+    double as_double() const noexcept {
+        return kind_ == Kind::scalar ? storage_.double_value : 0.0;
+    }
     // The owning form. A borrowed value reports an empty string here; read it through
     // as_string_view() when the field may be borrowed.
-    const std::string& as_string() const noexcept { return bytes_value_; }
+    const std::string& as_string() const noexcept {
+        return kind_ == Kind::string ? storage_.bytes_value : empty_string();
+    }
     // The value, owning or borrowed, as it should be written out.
     std::string_view as_string_view() const noexcept {
-        return borrowed_ ? borrowed_value_ : std::string_view(bytes_value_);
+        switch (kind_) {
+            case Kind::string:
+                return storage_.bytes_value;
+            case Kind::borrowed:
+                return storage_.borrowed_value;
+            case Kind::scalar:
+            case Kind::elements:
+            case Kind::message:
+            case Kind::none:
+                break;
+        }
+        return std::string_view();
     }
     // True while the value names bytes this object does not own.
-    bool is_borrowed() const noexcept { return borrowed_; }
+    bool is_borrowed() const noexcept { return kind_ == Kind::borrowed; }
     // Materialises a borrowed value into the owning form, so it can be written in place.
     std::string& mutable_string() noexcept;
 
-    std::size_t element_count() const noexcept { return elements_.size(); }
-    const FieldValue& element(std::size_t index) const noexcept { return elements_[index]; }
-    FieldValue& element(std::size_t index) noexcept { return elements_[index]; }
+    std::size_t element_count() const noexcept {
+        return kind_ == Kind::elements ? storage_.elements.size() : 0;
+    }
+    const FieldValue& element(std::size_t index) const noexcept {
+        return kind_ == Kind::elements ? storage_.elements[index] : absent_value();
+    }
+    FieldValue& element(std::size_t index) noexcept { return storage_.elements[index]; }
     FieldValue& add_element();
     void add_element(FieldValue element);
 
     DynamicMessage& mutable_message(const MessageDescriptor* descriptor);
     void set_message(std::unique_ptr<DynamicMessage> message);
-    DynamicMessage* message() noexcept { return message_.get(); }
-    const DynamicMessage* message() const noexcept { return message_.get(); }
+    DynamicMessage* message() noexcept {
+        return kind_ == Kind::message ? storage_.message.get() : nullptr;
+    }
+    const DynamicMessage* message() const noexcept {
+        return kind_ == Kind::message ? storage_.message.get() : nullptr;
+    }
 
 private:
+    // One representation at a time, in one piece of storage. The three scalar widths share
+    // eight bytes because the descriptor already says which one a field means, and everything
+    // else a value can hold takes the same space as the largest of them. `kind_` says which
+    // member is alive, so every transition ends the previous one first.
+    enum class Kind : std::uint8_t { none, scalar, string, borrowed, elements, message };
+
+    union Storage {
+        std::uint64_t uint64_value;
+        std::int64_t int64_value;
+        double double_value;
+        std::string bytes_value;
+        std::string_view borrowed_value;
+        std::vector<FieldValue> elements;
+        std::unique_ptr<DynamicMessage> message;
+
+        // No member is alive yet, so the bytes are cleared rather than one member
+        // initialized: a member that is placed here later then starts from a state the
+        // optimiser can follow, instead of from bytes only one width had written.
+        Storage() noexcept { std::memset(static_cast<void*>(this), 0, sizeof(Storage)); }
+        ~Storage() {}
+    };
+
+    static const std::string& empty_string() noexcept;
+    static const FieldValue& absent_value() noexcept;
+
+    // Ends the live representation without releasing its storage: what a cleared value means.
+    void clear_representation() noexcept;
+    // Ends the live representation and releases what it held.
+    void destroy_representation() noexcept;
+    // Builds this object from a destroyed state; the caller sets present_ beforehand.
+    void copy_representation(const FieldValue& other);
+    void move_representation(FieldValue& other) noexcept;
+
+    Storage storage_;
+    Kind kind_ = Kind::none;
     bool present_ = false;
-    bool bool_value_ = false;
-    std::int64_t int64_value_ = 0;
-    std::uint64_t uint64_value_ = 0;
-    double double_value_ = 0.0;
-    std::string bytes_value_;
-    std::string_view borrowed_value_;
-    bool borrowed_ = false;
-    std::vector<FieldValue> elements_;
-    std::unique_ptr<DynamicMessage> message_;
 };
 
 // Descriptor driven message instance. Values are stored in descriptor field
@@ -191,130 +246,281 @@ private:
 // type is complete.
 // ---------------------------------------------------------------------------
 
-inline FieldValue::~FieldValue() = default;
+inline const std::string& FieldValue::empty_string() noexcept {
+    static const std::string empty;
+    return empty;
+}
 
-inline FieldValue::FieldValue(const FieldValue& other)
-    : present_(other.present_),
-      bool_value_(other.bool_value_),
-      int64_value_(other.int64_value_),
-      uint64_value_(other.uint64_value_),
-      double_value_(other.double_value_),
-      bytes_value_(other.bytes_value_),
-      borrowed_value_(other.borrowed_value_),
-      borrowed_(other.borrowed_),
-      elements_(other.elements_) {
-    if (other.message_ != nullptr) {
-        message_ = std::make_unique<DynamicMessage>(*other.message_);
+inline const FieldValue& FieldValue::absent_value() noexcept {
+    static const FieldValue empty;
+    return empty;
+}
+
+inline void FieldValue::clear_representation() noexcept {
+    switch (kind_) {
+        case Kind::string:
+            storage_.bytes_value.clear();
+            break;
+        case Kind::elements:
+            storage_.elements.clear();
+            break;
+        case Kind::message:
+            storage_.message.reset();
+            break;
+        case Kind::borrowed:
+            storage_.borrowed_value = std::string_view();
+            break;
+        case Kind::scalar:
+            storage_.uint64_value = 0;
+            break;
+        case Kind::none:
+            break;
     }
+    present_ = false;
+}
+
+inline void FieldValue::destroy_representation() noexcept {
+    switch (kind_) {
+        case Kind::string:
+            std::destroy_at(std::addressof(storage_.bytes_value));
+            break;
+        case Kind::elements:
+            std::destroy_at(std::addressof(storage_.elements));
+            break;
+        case Kind::message:
+            std::destroy_at(std::addressof(storage_.message));
+            break;
+        case Kind::scalar:
+        case Kind::borrowed:
+        case Kind::none:
+            break;
+    }
+    kind_ = Kind::none;
+    present_ = false;
+}
+
+inline void FieldValue::copy_representation(const FieldValue& other) {
+    switch (other.kind_) {
+        case Kind::scalar:
+            storage_.uint64_value = other.storage_.uint64_value;
+            kind_ = Kind::scalar;
+            break;
+        case Kind::borrowed:
+            ::new (static_cast<void*>(std::addressof(storage_.borrowed_value)))
+                std::string_view(other.storage_.borrowed_value);
+            kind_ = Kind::borrowed;
+            break;
+        case Kind::string:
+            ::new (static_cast<void*>(std::addressof(storage_.bytes_value)))
+                std::string(other.storage_.bytes_value);
+            kind_ = Kind::string;
+            break;
+        case Kind::elements:
+            ::new (static_cast<void*>(std::addressof(storage_.elements)))
+                std::vector<FieldValue>(other.storage_.elements);
+            kind_ = Kind::elements;
+            break;
+        case Kind::message:
+            ::new (static_cast<void*>(std::addressof(storage_.message)))
+                std::unique_ptr<DynamicMessage>(
+                    other.storage_.message != nullptr
+                        ? std::make_unique<DynamicMessage>(*other.storage_.message)
+                        : nullptr);
+            kind_ = Kind::message;
+            break;
+        case Kind::none:
+            break;
+    }
+}
+
+inline void FieldValue::move_representation(FieldValue& other) noexcept {
+    switch (other.kind_) {
+        case Kind::scalar:
+            storage_.uint64_value = other.storage_.uint64_value;
+            kind_ = Kind::scalar;
+            break;
+        case Kind::borrowed:
+            ::new (static_cast<void*>(std::addressof(storage_.borrowed_value)))
+                std::string_view(other.storage_.borrowed_value);
+            kind_ = Kind::borrowed;
+            break;
+        case Kind::string:
+            ::new (static_cast<void*>(std::addressof(storage_.bytes_value)))
+                std::string(std::move(other.storage_.bytes_value));
+            kind_ = Kind::string;
+            break;
+        case Kind::elements:
+            ::new (static_cast<void*>(std::addressof(storage_.elements)))
+                std::vector<FieldValue>(std::move(other.storage_.elements));
+            kind_ = Kind::elements;
+            break;
+        case Kind::message:
+            ::new (static_cast<void*>(std::addressof(storage_.message)))
+                std::unique_ptr<DynamicMessage>(std::move(other.storage_.message));
+            kind_ = Kind::message;
+            break;
+        case Kind::none:
+            break;
+    }
+}
+
+inline FieldValue::~FieldValue() {
+    destroy_representation();
+}
+
+inline FieldValue::FieldValue(const FieldValue& other) : present_(other.present_) {
+    copy_representation(other);
 }
 
 inline FieldValue& FieldValue::operator=(const FieldValue& other) {
     if (this == &other) {
         return *this;
     }
+    destroy_representation();
     present_ = other.present_;
-    bool_value_ = other.bool_value_;
-    int64_value_ = other.int64_value_;
-    uint64_value_ = other.uint64_value_;
-    double_value_ = other.double_value_;
-    bytes_value_ = other.bytes_value_;
-    borrowed_value_ = other.borrowed_value_;
-    borrowed_ = other.borrowed_;
-    elements_ = other.elements_;
-    message_ =
-        other.message_ != nullptr ? std::make_unique<DynamicMessage>(*other.message_) : nullptr;
+    copy_representation(other);
     return *this;
 }
 
-inline FieldValue::FieldValue(FieldValue&& other) noexcept = default;
+inline FieldValue::FieldValue(FieldValue&& other) noexcept : present_(other.present_) {
+    move_representation(other);
+    other.destroy_representation();
+}
 
-inline FieldValue& FieldValue::operator=(FieldValue&& other) noexcept = default;
+inline FieldValue& FieldValue::operator=(FieldValue&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    destroy_representation();
+    present_ = other.present_;
+    move_representation(other);
+    other.destroy_representation();
+    return *this;
+}
 
 inline void FieldValue::clear() noexcept {
-    present_ = false;
-    bool_value_ = false;
-    int64_value_ = 0;
-    uint64_value_ = 0;
-    double_value_ = 0.0;
-    bytes_value_.clear();
-    borrowed_value_ = std::string_view();
-    borrowed_ = false;
-    elements_.clear();
-    message_.reset();
+    clear_representation();
 }
 
 inline void FieldValue::set_bool(bool value) noexcept {
+    if (kind_ != Kind::scalar) {
+        destroy_representation();
+        kind_ = Kind::scalar;
+    }
+    storage_.uint64_value = value ? 1U : 0U;
     present_ = true;
-    bool_value_ = value;
 }
 
 inline void FieldValue::set_int64(std::int64_t value) noexcept {
+    if (kind_ != Kind::scalar) {
+        destroy_representation();
+        kind_ = Kind::scalar;
+    }
+    storage_.int64_value = value;
     present_ = true;
-    int64_value_ = value;
 }
 
 inline void FieldValue::set_uint64(std::uint64_t value) noexcept {
+    if (kind_ != Kind::scalar) {
+        destroy_representation();
+        kind_ = Kind::scalar;
+    }
+    storage_.uint64_value = value;
     present_ = true;
-    uint64_value_ = value;
 }
 
 inline void FieldValue::set_double(double value) noexcept {
+    if (kind_ != Kind::scalar) {
+        destroy_representation();
+        kind_ = Kind::scalar;
+    }
+    storage_.double_value = value;
     present_ = true;
-    double_value_ = value;
 }
 
 inline void FieldValue::set_string(std::string value) {
+    if (kind_ == Kind::string) {
+        storage_.bytes_value = std::move(value);
+        present_ = true;
+        return;
+    }
+    destroy_representation();
+    ::new (static_cast<void*>(std::addressof(storage_.bytes_value))) std::string(std::move(value));
+    kind_ = Kind::string;
     present_ = true;
-    borrowed_value_ = std::string_view();
-    borrowed_ = false;
-    bytes_value_ = std::move(value);
 }
 
 inline void FieldValue::set_bytes(std::string value) {
-    present_ = true;
-    borrowed_value_ = std::string_view();
-    borrowed_ = false;
-    bytes_value_ = std::move(value);
+    set_string(std::move(value));
 }
 
 inline void FieldValue::set_borrowed_string(std::string_view value) noexcept {
+    destroy_representation();
+    ::new (static_cast<void*>(std::addressof(storage_.borrowed_value))) std::string_view(value);
+    kind_ = Kind::borrowed;
     present_ = true;
-    bytes_value_.clear();
-    borrowed_value_ = value;
-    borrowed_ = true;
 }
 
 inline std::string& FieldValue::mutable_string() noexcept {
-    if (borrowed_) {
-        bytes_value_.assign(borrowed_value_.data(), borrowed_value_.size());
-        borrowed_value_ = std::string_view();
-        borrowed_ = false;
+    if (kind_ == Kind::string) {
+        return storage_.bytes_value;
     }
-    return bytes_value_;
+    std::string materialized;
+    if (kind_ == Kind::borrowed) {
+        materialized.assign(storage_.borrowed_value.data(), storage_.borrowed_value.size());
+    }
+    destroy_representation();
+    ::new (static_cast<void*>(std::addressof(storage_.bytes_value)))
+        std::string(std::move(materialized));
+    kind_ = Kind::string;
+    present_ = true;
+    return storage_.bytes_value;
 }
 
 inline FieldValue& FieldValue::add_element() {
+    if (kind_ != Kind::elements) {
+        destroy_representation();
+        ::new (static_cast<void*>(std::addressof(storage_.elements))) std::vector<FieldValue>();
+        kind_ = Kind::elements;
+    }
     present_ = true;
-    elements_.emplace_back();
-    return elements_.back();
+    storage_.elements.emplace_back();
+    return storage_.elements.back();
 }
 
 inline void FieldValue::add_element(FieldValue element) {
+    if (kind_ != Kind::elements) {
+        destroy_representation();
+        ::new (static_cast<void*>(std::addressof(storage_.elements))) std::vector<FieldValue>();
+        kind_ = Kind::elements;
+    }
     present_ = true;
-    elements_.push_back(std::move(element));
+    storage_.elements.push_back(std::move(element));
 }
 
 inline DynamicMessage& FieldValue::mutable_message(const MessageDescriptor* descriptor) {
-    if (message_ == nullptr || message_->descriptor() != descriptor) {
-        message_ = std::make_unique<DynamicMessage>(descriptor);
+    if (kind_ != Kind::message) {
+        destroy_representation();
+        ::new (static_cast<void*>(std::addressof(storage_.message)))
+            std::unique_ptr<DynamicMessage>();
+        kind_ = Kind::message;
+    }
+    if (storage_.message == nullptr || storage_.message->descriptor() != descriptor) {
+        storage_.message = std::make_unique<DynamicMessage>(descriptor);
     }
     present_ = true;
-    return *message_;
+    return *storage_.message;
 }
 
 inline void FieldValue::set_message(std::unique_ptr<DynamicMessage> message) {
+    if (kind_ != Kind::message) {
+        destroy_representation();
+        ::new (static_cast<void*>(std::addressof(storage_.message)))
+            std::unique_ptr<DynamicMessage>();
+        kind_ = Kind::message;
+    }
     present_ = message != nullptr;
-    message_ = std::move(message);
+    storage_.message = std::move(message);
 }
 
 }  // namespace tinyrpc::idl

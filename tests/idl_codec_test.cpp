@@ -30,6 +30,13 @@ using tinyrpc::idl::FieldType;
 using tinyrpc::idl::FieldValue;
 using tinyrpc::idl::MessageDescriptor;
 
+// One field value lives in the space of one: its representations are exclusive, so they share a
+// union instead of each owning a member. The bound is what CI's standard libraries produce — 40
+// bytes where std::string is 32, 32 where it is 24 — so anything larger means a member was added
+// beside the union rather than inside it.
+static_assert(sizeof(FieldValue) <= 40, "a field value grew past one representation's worth");
+static_assert(sizeof(DynamicMessage) <= 384, "the inline field table grew with it");
+
 const MessageDescriptor& nested_descriptor() {
     static const FieldDescriptor fields[] = {
         {"name", 1, FieldType::STRING, FieldLabel::REQUIRED, false, nullptr},
@@ -350,6 +357,36 @@ TEST(IdlCodecTest, RejectsOutOfRangeEncodeValues) {
     const auto result = encode_message(message, encoded);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+}
+
+TEST(IdlCodecTest, KeepsOneRepresentationWhenAValueChangesShape) {
+    FieldValue value;
+    value.set_string(std::string(64, 'x'));
+    EXPECT_EQ(value.as_string_view().size(), 64U);
+
+    // A repeated field takes the place of the string rather than sitting beside it, which is
+    // what makes one representation's worth of storage enough.
+    value.add_element().set_int64(7);
+    EXPECT_EQ(value.element_count(), 1U);
+    EXPECT_TRUE(value.as_string_view().empty());
+
+    value.set_borrowed_string(std::string_view("view"));
+    EXPECT_TRUE(value.is_borrowed());
+    EXPECT_TRUE(value.as_string().empty());
+
+    FieldValue copied(value);
+    EXPECT_EQ(copied.as_string_view(), "view");
+    FieldValue moved(std::move(copied));
+    EXPECT_EQ(moved.as_string_view(), "view");
+
+    moved.mutable_string().append("-materialised");
+    EXPECT_FALSE(moved.is_borrowed());
+    EXPECT_EQ(moved.as_string_view(), "view-materialised");
+
+    moved.clear();
+    EXPECT_FALSE(moved.has_value());
+    EXPECT_EQ(moved.element_count(), 0U);
+    EXPECT_TRUE(moved.as_string_view().empty());
 }
 
 TEST(IdlCodecTest, LeavesTheBufferAtItsPreviousLengthWhenEncodingFails) {
