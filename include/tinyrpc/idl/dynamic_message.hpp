@@ -1,6 +1,7 @@
 #ifndef TINYRPC_IDL_DYNAMIC_MESSAGE_HPP
 #define TINYRPC_IDL_DYNAMIC_MESSAGE_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -9,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "tinyrpc/constants.hpp"
 #include "tinyrpc/idl/descriptor.hpp"
 
 namespace tinyrpc::idl {
@@ -87,27 +89,31 @@ private:
 
 // Descriptor driven message instance. Values are stored in descriptor field
 // order, so a field number lookup is a linear scan of the descriptor only.
+//
+// The first MESSAGE_INLINE_FIELDS slots live inside the object: a request is built once per
+// call and should not pay a heap allocation for its handful of fields. A message that
+// declares more fields allocates one block for the slots past that point.
 class DynamicMessage {
 public:
     DynamicMessage() = default;
 
     explicit DynamicMessage(const MessageDescriptor* descriptor)
         : descriptor_(descriptor),
-          values_(descriptor == nullptr ? std::size_t{0} : descriptor->field_count) {}
+          field_count_(descriptor == nullptr ? std::size_t{0} : descriptor->field_count) {}
 
     const MessageDescriptor* descriptor() const noexcept { return descriptor_; }
 
-    std::size_t field_count() const noexcept { return values_.size(); }
+    std::size_t field_count() const noexcept { return field_count_; }
 
-    FieldValue& field_at(std::size_t index) noexcept { return values_[index]; }
-    const FieldValue& field_at(std::size_t index) const noexcept { return values_[index]; }
+    FieldValue& field_at(std::size_t index) noexcept { return slot(index); }
+    const FieldValue& field_at(std::size_t index) const noexcept { return slot(index); }
 
     FieldValue* mutable_field(std::uint32_t number) noexcept {
         const FieldDescriptor* descriptor = lookup(number);
         if (descriptor == nullptr) {
             return nullptr;
         }
-        return &values_[static_cast<std::size_t>(descriptor - descriptor_->fields)];
+        return &slot(static_cast<std::size_t>(descriptor - descriptor_->fields));
     }
 
     const FieldValue* find_field(std::uint32_t number) const noexcept {
@@ -115,7 +121,7 @@ public:
         if (descriptor == nullptr) {
             return nullptr;
         }
-        return &values_[static_cast<std::size_t>(descriptor - descriptor_->fields)];
+        return &slot(static_cast<std::size_t>(descriptor - descriptor_->fields));
     }
 
     bool has_field(std::uint32_t number) const noexcept {
@@ -124,7 +130,10 @@ public:
     }
 
     void clear() noexcept {
-        for (FieldValue& value : values_) {
+        for (FieldValue& value : inline_fields_) {
+            value.clear();
+        }
+        for (FieldValue& value : overflow_fields_) {
             value.clear();
         }
         unknown_fields_.clear();
@@ -144,8 +153,36 @@ private:
         return descriptor_->find_field(number);
     }
 
+    // The block past the inline slots is built on the first field that needs it, so a wide
+    // message that only touches its first few fields costs nothing extra.
+    FieldValue& slot(std::size_t index) {
+        if (index < MESSAGE_INLINE_FIELDS) {
+            return inline_fields_[index];
+        }
+        if (overflow_fields_.size() <= index - MESSAGE_INLINE_FIELDS) {
+            overflow_fields_.resize(field_count_ - MESSAGE_INLINE_FIELDS);
+        }
+        return overflow_fields_[index - MESSAGE_INLINE_FIELDS];
+    }
+
+    const FieldValue& slot(std::size_t index) const noexcept {
+        if (index < MESSAGE_INLINE_FIELDS) {
+            return inline_fields_[index];
+        }
+        const std::size_t offset = index - MESSAGE_INLINE_FIELDS;
+        return offset < overflow_fields_.size() ? overflow_fields_[offset] : absent_field();
+    }
+
+    // Stands in for a slot the message never built: it is empty, and nobody may write to it.
+    static const FieldValue& absent_field() noexcept {
+        static const FieldValue empty;
+        return empty;
+    }
+
     const MessageDescriptor* descriptor_ = nullptr;
-    std::vector<FieldValue> values_;
+    std::size_t field_count_ = 0;
+    std::array<FieldValue, MESSAGE_INLINE_FIELDS> inline_fields_{};
+    std::vector<FieldValue> overflow_fields_;
     std::vector<std::string> unknown_fields_;
 };
 

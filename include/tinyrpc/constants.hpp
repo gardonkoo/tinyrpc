@@ -723,6 +723,10 @@ inline constexpr std::size_t MESSAGE_MAX_NESTING_DEPTH = 16;
 inline constexpr std::size_t MESSAGE_MAX_REPEATED_ELEMENTS = 65536;
 inline constexpr std::size_t MESSAGE_MAX_MAP_ENTRIES = 65536;
 inline constexpr std::size_t MESSAGE_MAX_STRING_BYTES = 1U << 20;
+// Field slots a DynamicMessage keeps inside itself, so a message that declares at most this
+// many fields is built without touching the heap. A wider message allocates one block for the
+// slots past this point and keeps the first ones inline.
+inline constexpr std::size_t MESSAGE_INLINE_FIELDS = 8;
 
 // ---------------------------------------------------------------------------
 // IDL parsing limits
