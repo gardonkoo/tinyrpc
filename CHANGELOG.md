@@ -963,6 +963,13 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- A field's message teardown no longer stops the build on gcc 11 (#186). The value storage holds a
+  `std::string` and the nested message it owns in the same bytes, and libstdc++'s string keeps a
+  pointer to its own small buffer there, so the delete inlined from `~unique_ptr()` read as freeing
+  an interior pointer: `-Wfree-nonheap-object` at `-O3` on the one branch that ends an owned
+  message, which is what refused the build on ubuntu-22.04 and centos-stream-9. The teardown now
+  runs in a frame of its own, and the storage keeps the one representation's worth of bytes it is
+  held to.
 - The required-gate check reads `abandoned` the way it reads `cancelled`: a reusable workflow
   call whose legs were torn down reports the second word, and the gate counted it as a code
   failure. Both words now send the gate to the jobs API to ask whether any job under it began a

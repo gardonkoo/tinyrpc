@@ -133,6 +133,8 @@ private:
     void clear_representation() noexcept;
     // Ends the live representation and releases what it held.
     void destroy_representation() noexcept;
+    // Ends the nested message a field owns. See the definition for why this is a call.
+    static void release_message(std::unique_ptr<DynamicMessage>& slot) noexcept;
     // Builds this object from a destroyed state; the caller sets present_ beforehand.
     void copy_representation(const FieldValue& other);
     void move_representation(FieldValue& other) noexcept;
@@ -288,7 +290,7 @@ inline void FieldValue::destroy_representation() noexcept {
             std::destroy_at(std::addressof(storage_.elements));
             break;
         case Kind::message:
-            std::destroy_at(std::addressof(storage_.message));
+            release_message(storage_.message);
             break;
         case Kind::scalar:
         case Kind::borrowed:
@@ -297,6 +299,20 @@ inline void FieldValue::destroy_representation() noexcept {
     }
     kind_ = Kind::none;
     present_ = false;
+}
+
+// Deliberately a call rather than an inline destroy. The value storage holds a std::string in the
+// same bytes, and a string keeps a pointer to its own small buffer there, so a delete folded into
+// that store reads as freeing an interior pointer: gcc 11 reports -Wfree-nonheap-object for a block
+// that did come from new, at -O3 and only on that branch. Keeping the teardown in its own frame
+// settles the question for every compiler (gcc 10, gcc 11, gcc 13 and clang 18 all build the same
+// code clean); moving the pointer out of the storage instead would push FieldValue past the one
+// representation's worth of bytes it is held to.
+#if defined(__GNUC__)
+[[gnu::noinline]]
+#endif
+inline void FieldValue::release_message(std::unique_ptr<DynamicMessage>& slot) noexcept {
+    slot.reset();
 }
 
 inline void FieldValue::copy_representation(const FieldValue& other) {
