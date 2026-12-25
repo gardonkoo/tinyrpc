@@ -98,6 +98,7 @@ public tinyrpc/trace/span.hpp
 public tinyrpc/util/base64.hpp
 public tinyrpc/util/buffer.hpp
 public tinyrpc/util/buffer_view.hpp
+public tinyrpc/util/constant_time.hpp
 public tinyrpc/version.hpp
 public tinyrpc/codec/compression.hpp
 internal tinyrpc/codec/internal/endian.hpp

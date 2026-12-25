@@ -99,6 +99,7 @@
 #include "tinyrpc/util/base64.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/util/constant_time.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 #include "tinyrpc/version.hpp"
 

@@ -38,6 +38,7 @@
 #include "tinyrpc/net/tls/reloader.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
+#include "tinyrpc/util/constant_time.hpp"
 #include "tinyrpc/version.hpp"
 
 namespace tinyrpc::http {
@@ -687,18 +688,10 @@ private:
         return ip.size() >= 4 && ip.substr(0, 4) == "127.";
     }
 
-    // Compares without an early exit so the position of the first wrong byte does
-    // not decide how long the comparison runs. The length still leaks, which is
-    // fine: token length is a deployment constant, not a secret.
+    // The one implementation lives in util/constant_time.hpp, so the admin plane and the
+    // call interceptor cannot drift into two different notions of "equal in constant time".
     static bool constant_time_equal(std::string_view left, std::string_view right) noexcept {
-        if (left.size() != right.size()) {
-            return false;
-        }
-        unsigned char difference = 0;
-        for (std::size_t index = 0; index < left.size(); ++index) {
-            difference |= static_cast<unsigned char>(left[index] ^ right[index]);
-        }
-        return difference == 0;
+        return ::tinyrpc::constant_time_equal(left, right);
     }
 
     // The clock the buckets are charged against. Monotonic, because a wall clock that steps

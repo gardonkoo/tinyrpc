@@ -24,6 +24,7 @@
 #include "tinyrpc/rpc/peer_metadata.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/util/constant_time.hpp"
 
 namespace tinyrpc::rpc {
 
@@ -391,10 +392,10 @@ inline Interceptor make_auth_interceptor(AuthOptions options) {
             return ErrorCode::UNAUTHENTICATED;
         }
         for (const Credential& credential : *credentials) {
-            // Length first, so the comparison is a byte compare of equal length rather
-            // than a scan that depends on the secret's prefix.
-            if (credential.token.size() == token->size() &&
-                std::memcmp(credential.token.data(), token->data(), token->size()) == 0) {
+            // Every credential is compared in constant time: memcmp() stops at the first
+            // differing byte, which hands an attacker the length of the matching prefix one
+            // measurement at a time.
+            if (tinyrpc::constant_time_equal(credential.token, *token)) {
                 context.attributes[kCallerIdentityAttribute] = credential.identity;
                 return next();
             }
