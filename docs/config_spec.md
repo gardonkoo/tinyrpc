@@ -94,10 +94,20 @@ on what a process can cost the disk and the process should not be able to raise 
 its own configuration: `LogFilePolicy` defaults to `LOG_MAX_FILE_SIZE` per file and
 `LOG_MAX_FILES` files in total, the live one included. A rotation happens on a batch boundary
 and never cuts a line, a generation that cannot be moved costs the answer to one write, and a
-write that cannot land is counted in `AsyncLogger::dropped_count()`. There is no age-based
-retention and no compression: a sink inside a header-only library has no timer to sweep by, and
-the process writing diagnostics is the last one that should spend CPU on gzip -- the deployment
-already has a logrotate that does both.
+write that cannot land is counted in `AsyncLogger::dropped_count()`.
+
+Two further bounds are off by default and belong to the same object, because all four are
+decided at a rotation on the thread that writes the log. `max_age` drops a generation older
+than it and rotates a live file that old even when it is nowhere near full, judged by the file's
+own last write -- so a service writing a line a day still gets a history instead of the same
+file forever. A rotation is the only moment the sink can act, and a quiet log reaches none, so
+`AsyncLogger` asks for the age check on every wake that found nothing to write, which is the
+flush interval it already wakes on. `compressor` names a `codec::Compressor` and compresses each
+generation as it rotates: the roll produces the plain file, the codec's block is written beside
+it under the codec's suffix (`.gz` for gzip), and only then is the plain one removed. The live
+file stays plain and appendable, a generation that cannot be compressed stays where the roll put
+it, and both outcomes are counted -- `RotatingFileSink::compressed()` and
+`compression_failures()`.
 
 ### 2.4 Client section `[client]`
 

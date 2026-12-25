@@ -18,10 +18,13 @@ numbers themselves are written down once, in
   `.1`..`.max_files-1` through the primitive the audit trail uses, drops what an operator who
   lowers `max_files` left above the count, and counts a write it could not land in
   `AsyncLogger::dropped_count()` instead of retrying it. `LogFilePolicy` carries `max_bytes`
-  (`LOG_MAX_FILE_SIZE`) and `max_files` (`LOG_MAX_FILES`); `AsyncLogger::set_file` takes one
-  and keeps its old signature through the default. No age-based retention and no compression:
-  a sink in a header-only library owns no timer, and the logrotate that ages files out is
-  already the right place to gzip them.
+  (`LOG_MAX_FILE_SIZE`), `max_files` (`LOG_MAX_FILES`), `max_age` (zero, off) and `compressor`
+  (null, off); `AsyncLogger::set_file` takes one and keeps its old signature through the
+  default. Age is the file's own last write, swept by the write loop on the wakes it already
+  takes to flush, so a quiet service's history moves without a timer of its own. A codec
+  compresses each generation as it rotates and names the file after the suffix the codec
+  reports -- `codec::Compressor::suffix()` is new for that -- leaving the live file plain and
+  appendable and counting a compression that fails.
 
 ### Added
 - The W3C pair is on every hop that crosses this implementation's boundary (#190): a gRPC

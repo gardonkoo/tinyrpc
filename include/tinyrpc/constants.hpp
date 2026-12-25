@@ -572,8 +572,8 @@ inline constexpr std::size_t LOG_BATCH_FLUSH_COUNT = 256;
 inline constexpr std::uint32_t LOG_FLUSH_INTERVAL_MS = 200;
 // One log file, live or rotated: the batch that would push the live file past this rotates
 // first, so a file overshoots by at most one batch. The history beside it is counted rather
-// than aged -- a sink with no timer cannot honour an age -- so what a log can cost on disk is
-// this times LOG_MAX_FILES.
+// than aged unless a caller sets `LogFilePolicy::max_age`, so what a log costs on disk by
+// default is this times LOG_MAX_FILES -- compressed generations are the same bytes, smaller.
 inline constexpr std::size_t LOG_MAX_FILE_SIZE = 64U * 1024U * 1024U;
 inline constexpr std::uint32_t LOG_MAX_FILES = 4;
 // How long one aggregated diagnostic line covers. A refused call or a dropped stream is
