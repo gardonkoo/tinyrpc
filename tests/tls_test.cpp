@@ -256,20 +256,47 @@ Handshake run_handshake(tinyrpc::tls::Context& server_context,
     constexpr auto HANDSHAKE_TIMEOUT = std::chrono::seconds(5);
     const auto deadline = std::chrono::steady_clock::now() + HANDSHAKE_TIMEOUT;
     Handshake state;
+
+    // Everything down to the first handshake() is fixture plumbing, and it used to answer with the
+    // default state on any failure -- which the case below reads as "these two peers will not
+    // agree". A macOS run reported exactly that while nothing had been refused, so each step now
+    // names itself if it is the one that failed.
     const auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
     if (!listener.has_value()) {
+        ADD_FAILURE() << "the fixture could not listen: "
+                      << std::string(tinyrpc::to_string(listener.error()));
         return state;
     }
     const auto port = tinyrpc::bound_port(listener->get());
     if (!port.has_value()) {
+        ADD_FAILURE() << "the fixture could not read the port it bound";
         return state;
     }
     auto dialed = tinyrpc::connect_tcp("127.0.0.1", port.value());
     if (!dialed.has_value()) {
+        ADD_FAILURE() << "the fixture could not dial its own listener: "
+                      << std::string(tinyrpc::to_string(dialed.error()));
+        return state;
+    }
+    // The one step of the plumbing with a timing of its own: a dial that reported success is
+    // established, but BSD hands that connection to the listener on its own schedule, so accept()
+    // can find an empty queue on a machine where connect() has already returned. Having a
+    // connection to accept is what the wait is for, so it is one wait against the case's own
+    // budget and then one accept -- not a retry loop that hides which of the two gave up.
+    constexpr int LISTENER_WAIT_MS =
+        static_cast<int>(std::chrono::milliseconds(HANDSHAKE_TIMEOUT).count());
+    const int listener_ready =
+        tinyrpc::wait_socket_ready(listener->get(), true, false, LISTENER_WAIT_MS);
+    if (listener_ready <= 0) {
+        ADD_FAILURE() << (listener_ready == 0
+                              ? "the fixture's own dial never reached its listener"
+                              : "the fixture could not watch its listener for a connection");
         return state;
     }
     auto accepted = tinyrpc::accept_connection(listener->get());
     if (!accepted.has_value()) {
+        ADD_FAILURE() << "the listener reported a connection but accepted none: "
+                      << std::string(tinyrpc::to_string(accepted.error()));
         return state;
     }
 
@@ -277,6 +304,10 @@ Handshake run_handshake(tinyrpc::tls::Context& server_context,
         server_context.create(std::move(accepted.value()));
     std::unique_ptr<tinyrpc::tls::Session> client =
         client_context.create(std::move(dialed.value()));
+    if (!server || !client) {
+        ADD_FAILURE() << "the fixture could not start a session on the pair it built";
+        return state;
+    }
 
     while (std::chrono::steady_clock::now() < deadline) {
         for (tinyrpc::tls::Session* session : {server.get(), client.get()}) {
