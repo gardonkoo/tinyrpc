@@ -352,6 +352,24 @@ TEST(IdlCodecTest, RejectsOutOfRangeEncodeValues) {
     EXPECT_EQ(result.error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
 }
 
+TEST(IdlCodecTest, LeavesTheBufferAtItsPreviousLengthWhenEncodingFails) {
+    DynamicMessage message(&all_types_descriptor());
+    message.mutable_field(1)->set_bool(true);
+    message.mutable_field(2)->set_int64(static_cast<std::int64_t>(INT32_MAX) + 1);
+
+    Buffer output;
+    output.append(std::string_view("already here"));
+    const std::size_t before = output.size();
+
+    // The bad value sits behind a good field, so the encoder has already written bytes by the
+    // time it refuses: those bytes must not survive the failure.
+    const tinyrpc::Expected<void> encoded = encode_message(message, output);
+    ASSERT_FALSE(encoded.has_value());
+    EXPECT_EQ(encoded.error(), ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH);
+    EXPECT_EQ(output.size(), before);
+    EXPECT_EQ(output.view().as_string_view(), std::string_view("already here"));
+}
+
 TEST(IdlCodecTest, NegativeInt32UsesTenByteVarint) {
     DynamicMessage message(&single_int32_descriptor());
     message.mutable_field(1)->set_int64(-1);

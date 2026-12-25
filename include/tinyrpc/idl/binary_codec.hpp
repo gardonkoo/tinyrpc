@@ -1039,20 +1039,25 @@ inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& 
 
 }  // namespace detail
 
-// Encodes a message to output. The message is validated first (required fields
-// and value ranges), and output is only touched on success.
+// Encodes a message onto the end of output. The message is validated first (required
+// fields), and a failure part way through the fields leaves output exactly as long as it was
+// found: a caller that reuses one buffer across calls never has to throw away a half written
+// message, and never has to hand in a buffer it has not cleared itself.
 inline Expected<void> encode_message(const DynamicMessage& message, Buffer& output) {
     const Expected<void> validated = detail::validate_required_internal(message, 0);
     if (!validated) {
         return validated.error();
     }
 
-    Buffer encoded;
-    const Expected<void> result = detail::encode_message_internal(message, encoded, 0);
+    // Written straight into output rather than into a buffer of its own. The copy cost one
+    // allocation per growth step plus a full pass over the encoded bytes, and the savepoint
+    // below buys back the only thing it was paying for.
+    const std::size_t savepoint = output.size();
+    const Expected<void> result = detail::encode_message_internal(message, output, 0);
     if (!result) {
+        output.resize(savepoint);
         return result.error();
     }
-    output.append(encoded.view());
     return make_ok();
 }
 
