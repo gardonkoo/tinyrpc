@@ -345,6 +345,74 @@ default to `IDENTITY_LIMIT_RATE_PER_SECOND` (100/s) and
 `tinyrpc_rpc_identity_shed_total` without labels, since an identity is user data
 and does not belong in a series name.
 
+### A share per caller socket
+
+The two limiters above answer per call, and a call only exists once a frame has
+been parsed. `governance::EdgePolicy` answers the questions that come before
+that, at the accept and read points every protocol shares:
+
+```cpp
+#include <tinyrpc/tinyrpc.hpp>
+
+tinyrpc::governance::EdgePolicyOptions edge;
+edge.max_connections_per_peer = 8;
+edge.requests_per_second = 200.0;
+edge.request_burst = 400.0;
+
+auto policy = std::make_shared<tinyrpc::governance::EdgePolicy>(edge);
+options.edge_policy = policy;  // every HTTP listener takes the same object
+```
+
+It answers three questions:
+
+- **How many sockets one caller holds.** `max_connections_per_peer` counts
+  connections per aggregated peer — a /24 or a /64, the key `peer_key` builds —
+  and a socket over the share is refused at accept, before a transport exists
+  for it. The peer reads EOF rather than an answer, which is the one refusal
+  that cannot be stated in the protocol being refused.
+- **How fast one connection asks.** `requests_per_second` and `request_burst`
+  bound the requests one connection may start. The one over the line is
+  answered `OVERLOADED` — the status this protocol says for "not now", the same
+  one a full in-flight window sends — and the connection stays up: arriving
+  while the caller's own earlier requests are still running is not a fault in
+  its framing, and closing the socket would take the pipelined work on it down
+  with the one request that was over.
+- **Whether a connection that started a frame is still sending it.**
+  `min_read_rate_bytes_per_second` over `read_progress_grace_ms` is the average
+  a connection must keep after its first byte. One that falls behind is closed
+  the way an unfinished frame already is: no answer mid-frame, and the frame it
+  was in the middle of is never handed on. `0` disables the budget, which is
+  the default because a peer on a slow link may still be worth serving.
+
+The window restarts only when a transfer really begins — nothing buffered and
+nothing outstanding — so a peer trickling one large frame cannot reset its own
+budget by reading slowly.
+
+The table is bounded by `max_keys` and evicts the coldest peer in constant
+time. A peer that still holds an open socket is pinned out of reach, because
+forgetting its open count would let a caller over its share buy itself back by
+making the table wrap around; the table therefore sits above `max_keys` while
+every peer in it is connected, which is the price of not losing a count.
+
+`set_enabled(false)` stops the refusals without dropping the connections
+already counted, and `rejected_connections()`, `rejected_requests()` and
+`slow_clients_closed()` report what each of the three answers turned away.
+
+One policy object serves every accept point — HTTP/1, HTTP/2, the mux and the
+native listener — so a deployment installs one and gets one answer. On the
+native side it reaches the connection manager through
+`RpcServer::Options::edge_policy`; setting `connections.admission_factory` by
+hand as well is refused at construction with `ALREADY_EXISTS`, since two
+factories would answer the same question with two unrelated verdicts. The
+charge a socket takes lives in its connection and is returned when that
+connection ends, on every path, including the ones that never finish a
+handshake.
+
+The policy bounds sockets and bytes; it does not decide which calls run. The
+peer, identity and method limiters above do that, and a deployment usually
+wants the edge policy in front of them: a socket refused at accept costs no
+parse, no bucket and no log line.
+
 ### A capacity quota per method
 
 The identity quota sheds a caller; it says nothing about how much of the worker

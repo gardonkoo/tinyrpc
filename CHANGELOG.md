@@ -12,6 +12,14 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- The bounded tables that pick a victim by least recent use pick it in constant time (#190).
+  `PeerRateLimiter`, `IdentityRateLimiter` and `EdgePolicy` each kept a `std::map` and walked it
+  under their own lock for every key past the ceiling, so a peer that rotated keys made that walk
+  -- not the insertion -- the cost of filling the table. They now keep the recency order in a list
+  a lookup already points into (`util::internal::LruKeyTable`): a key that is used again moves to
+  the front, and the coldest entry is the tail. A peer that still holds an open socket is pinned
+  out of reach, so the edge policy's table can sit above `max_keys` while every peer in it is
+  connected -- which is what it already did, now without the walk.
 - A JSON string is text in both directions (#190). The configuration parser rejects a string
   whose bytes are not valid UTF-8 and one that holds a NUL, escaped or literal: a truncated
   sequence reaches consumers that index it or hand it to a syscall, and a NUL truncates the value
@@ -56,6 +64,18 @@ numbers themselves are written down once, in
   is refused rather than read through a struct whose fields moved.
 
 ### Added
+- The native listener answers to the same edge policy as the HTTP ones (#190).
+  `RpcServer::Options::edge_policy` hands the policy to the connection manager, which asks it
+  about each accepted socket before a transport is built: a peer over its connection share is
+  refused there and reads EOF, and the charge that socket took is held by the connection and
+  given back when it ends. A request over the connection's rate is answered `OVERLOADED` -- the
+  status a full in-flight window already sends, and what `to_rpc_status` maps the local
+  `RESOURCE_EXHAUSTED` to -- and the connection stays up, and a connection that falls behind its
+  read budget is closed mid-frame without the frame it was sending being handed on.
+  `rpc::EdgeAdmission` is the adapter that lets a connection ask in bytes what the policy answers
+  about the connection it admitted. Off by default, and a `connections.admission_factory`
+  installed by hand next to a policy is refused with `ALREADY_EXISTS` rather than silently
+  disagreeing with it.
 - The W3C pair is on every hop that crosses this implementation's boundary (#190): a gRPC
   caller's `traceparent` is read out of the HTTP/2 header block by the bridge and becomes the
   ids of the call it makes, an HTTP/1 request written by `HttpClient` carries the context the
