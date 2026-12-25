@@ -4,9 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #include "tinyrpc/codec/internal/endian.hpp"
 #include "tinyrpc/codec/internal/varint.hpp"
@@ -90,13 +93,28 @@ inline std::int64_t bit_cast_int64(std::uint64_t raw) noexcept {
     return value;
 }
 
+// Where each key of one map field already sits, so a repeated key costs one hash lookup
+// instead of a scan of every entry decoded so far. Without it a peer that sends
+// MESSAGE_MAX_MAP_ENTRIES entries with distinct keys makes decoding quadratic: 65536
+// entries against a linear upsert is 2^31 key comparisons for one 8 MiB frame.
+//
+// The bucket holds positions, and a hit is confirmed with map_key_equal, so the index can
+// only ever narrow the search - the last-wins semantics still come from the same comparison
+// the linear path uses, and a hash collision costs one extra comparison, not a wrong answer.
+struct MapFieldIndex {
+    std::unordered_map<std::size_t, std::vector<std::size_t>> by_key;
+};
+
+using MapIndexScratch = std::unordered_map<std::uint32_t, MapFieldIndex>;
+
 Expected<void> encode_message_internal(const DynamicMessage& message, Buffer& output,
                                        std::size_t depth);
 Expected<void> validate_required_internal(const DynamicMessage& message, std::size_t depth);
 Expected<void> decode_message_internal(BufferView input, DynamicMessage& message,
                                        std::size_t depth);
 Expected<void> decode_fields_internal(BufferView& remaining, DynamicMessage& message,
-                                      std::size_t depth, std::uint32_t group_end_number);
+                                      std::size_t depth, std::uint32_t group_end_number,
+                                      MapIndexScratch* map_index = nullptr);
 
 // Compares two map key values according to the key scalar type.
 inline bool map_key_equal(const FieldValue& left, const FieldValue& right,
@@ -124,6 +142,37 @@ inline bool map_key_equal(const FieldValue& left, const FieldValue& right,
     }
 }
 
+// Hash of a map key, using the same type split as map_key_equal. False means the key type
+// is not one this index can digest, and the caller falls back to the linear scan.
+inline bool map_key_digest(const FieldValue& value, FieldType key_type,
+                           std::size_t& digest) noexcept {
+    switch (key_type) {
+        case FieldType::BOOL:
+            digest = std::hash<std::uint64_t>{}(value.as_bool() ? 1U : 0U);
+            return true;
+        case FieldType::INT32:
+        case FieldType::INT64:
+        case FieldType::SINT32:
+        case FieldType::SINT64:
+        case FieldType::SFIXED32:
+        case FieldType::SFIXED64:
+        case FieldType::ENUM:
+            digest = std::hash<std::uint64_t>{}(static_cast<std::uint64_t>(value.as_int64()));
+            return true;
+        case FieldType::UINT32:
+        case FieldType::UINT64:
+        case FieldType::FIXED32:
+        case FieldType::FIXED64:
+            digest = std::hash<std::uint64_t>{}(value.as_uint64());
+            return true;
+        case FieldType::STRING:
+            digest = std::hash<std::string_view>{}(value.as_string_view());
+            return true;
+        default:
+            return false;
+    }
+}
+
 inline const FieldValue* entry_key(const DynamicMessage& entry) noexcept {
     if (entry.descriptor() == nullptr) {
         return nullptr;
@@ -135,11 +184,41 @@ inline const FieldValue* entry_key(const DynamicMessage& entry) noexcept {
 // same key. Wire duplicates therefore resolve to last-wins, matching the
 // protobuf map semantic.
 inline Expected<void> upsert_map_entry(FieldValue& map_value, const FieldDescriptor& field,
-                                       std::unique_ptr<DynamicMessage> entry) {
+                                       std::unique_ptr<DynamicMessage> entry,
+                                       MapIndexScratch* map_index = nullptr) {
     const FieldValue* incoming_key = entry_key(*entry);
     if (incoming_key == nullptr) {
         return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
     }
+    std::size_t digest = 0;
+    MapFieldIndex* field_index = nullptr;
+    if (map_index != nullptr && map_key_digest(*incoming_key, field.key_type, digest)) {
+        field_index = &(*map_index)[field.number];
+    }
+    if (field_index != nullptr) {
+        std::vector<std::size_t>& bucket = field_index->by_key[digest];
+        for (const std::size_t candidate : bucket) {
+            const DynamicMessage* existing = map_value.element(candidate).message();
+            if (existing == nullptr) {
+                return ErrorCode::MESSAGE_VALUE_TYPE_MISMATCH;
+            }
+            const FieldValue* existing_key = entry_key(*existing);
+            if (existing_key != nullptr &&
+                map_key_equal(*existing_key, *incoming_key, field.key_type)) {
+                map_value.element(candidate).set_message(std::move(entry));
+                return make_ok();
+            }
+        }
+        if (map_value.element_count() >= MESSAGE_MAX_MAP_ENTRIES) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        const std::size_t position = map_value.element_count();
+        map_value.add_element().set_message(std::move(entry));
+        bucket.push_back(position);
+        return make_ok();
+    }
+    // No index (a legacy group body, or a key type the digest cannot represent): the scan is
+    // the correctness reference the indexed path is checked against.
     for (std::size_t index = 0; index < map_value.element_count(); ++index) {
         const DynamicMessage* existing = map_value.element(index).message();
         if (existing == nullptr) {
@@ -859,7 +938,8 @@ inline Expected<void> read_value(const FieldDescriptor& field, BufferView& input
 }
 
 inline Expected<void> decode_fields_internal(BufferView& remaining, DynamicMessage& message,
-                                             std::size_t depth, std::uint32_t group_end_number) {
+                                             std::size_t depth, std::uint32_t group_end_number,
+                                             MapIndexScratch* map_index) {
     if (depth > MESSAGE_MAX_NESTING_DEPTH) {
         return ErrorCode::LIMIT_EXCEEDED;
     }
@@ -942,7 +1022,8 @@ inline Expected<void> decode_fields_internal(BufferView& remaining, DynamicMessa
             if (!decoded) {
                 return decoded.error();
             }
-            const Expected<void> upsert = upsert_map_entry(*target, *field, std::move(nested));
+            const Expected<void> upsert =
+                upsert_map_entry(*target, *field, std::move(nested), map_index);
             if (!upsert) {
                 return upsert.error();
             }
@@ -1041,7 +1122,11 @@ inline Expected<void> decode_fields_internal(BufferView& remaining, DynamicMessa
 inline Expected<void> decode_message_internal(BufferView input, DynamicMessage& message,
                                               std::size_t depth) {
     BufferView remaining = input;
-    return decode_fields_internal(remaining, message, depth, 0);
+    // Element positions are positions in this message's map fields, so the scratch cannot be
+    // shared with a nested decode. An empty scratch allocates nothing, so a message without
+    // maps pays one empty container and no heap traffic.
+    MapIndexScratch map_index;
+    return decode_fields_internal(remaining, message, depth, 0, &map_index);
 }
 
 }  // namespace detail
