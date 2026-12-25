@@ -151,6 +151,7 @@ internal tinyrpc/util/internal/blocking.hpp
 public tinyrpc/util/fd_guard.hpp
 internal tinyrpc/util/internal/json_text.hpp
 internal tinyrpc/util/internal/mpsc_queue.hpp
+internal tinyrpc/util/internal/lru_key_table.hpp
 internal tinyrpc/util/internal/rotating_file.hpp
 internal tinyrpc/util/internal/utf8.hpp
 internal tinyrpc/util/detail/no_init_allocator.hpp

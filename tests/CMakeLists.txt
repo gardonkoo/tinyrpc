@@ -32,6 +32,7 @@ add_executable(tinyrpc_tests
     buffer_test.cpp
     base64_test.cpp
     constant_time_test.cpp
+    lru_key_table_test.cpp
     varint_test.cpp
     frame_test.cpp
     idl_codec_test.cpp
