@@ -39,6 +39,7 @@
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/util/constant_time.hpp"
+#include "tinyrpc/util/internal/json_text.hpp"
 #include "tinyrpc/version.hpp"
 
 namespace tinyrpc::http {
@@ -1151,31 +1152,14 @@ private:
         return {};
     }
 
+    // One escaper for the whole library. This used to be a second copy that handled five
+    // escapes and passed every other control byte through, which is how a reply carrying 0x08 or
+    // 0x1f -- an echoed key, a value read back -- came out as a document no JSON parser accepts.
+    // The signature stays because the call sites build strings rather than streams.
     static std::string json_escape(std::string_view text) {
         std::string output;
-        output.reserve(text.size() + 2);
-        for (const char character : text) {
-            switch (character) {
-                case '"':
-                    output += "\\\"";
-                    break;
-                case '\\':
-                    output += "\\\\";
-                    break;
-                case '\n':
-                    output += "\\n";
-                    break;
-                case '\r':
-                    output += "\\r";
-                    break;
-                case '\t':
-                    output += "\\t";
-                    break;
-                default:
-                    output += character;
-                    break;
-            }
-        }
+        output.reserve(text.size());
+        util::internal::json_text::append_escaped(output, text);
         return output;
     }
 

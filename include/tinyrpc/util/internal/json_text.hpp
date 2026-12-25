@@ -1,49 +1,70 @@
 #ifndef TINYRPC_UTIL_JSON_TEXT_HPP
 #define TINYRPC_UTIL_JSON_TEXT_HPP
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include <string_view>
 
+#include "tinyrpc/util/internal/utf8.hpp"
+
 namespace tinyrpc::util::internal::json_text {
 
-// Appends `text` with the escapes JSON requires, and nothing else.
+// Appends `text` so that it can sit between quotes in a JSON document.
 //
-// The encoders that need this — the OTLP trace exporter and the OTLP metric exporter — both
-// build their bodies by hand rather than through a DOM, so this is the one place where a
-// string from the application (a service name, a label value, a method name) meets the wire
-// format. Control bytes below 0x20 are the only ones that cannot appear literally, and they
-// are escaped numerically, which keeps the output valid regardless of what the caller passed.
+// The encoders that need this — the OTLP trace exporter, the OTLP metric exporter and the admin
+// server's own replies — build their bodies by hand rather than through a DOM, so this is the
+// one place where a string from the application (a service name, a label value, a method name,
+// a configuration value read back) meets the wire format. Two kinds of byte cannot appear
+// literally, and both are handled here rather than by each caller:
+//
+// - A byte below 0x20 has a short form for the five that occur in practice and a numeric one
+//   (`\u00XX`) for the rest, `\b` and `\f` included. Passing one through — which the admin
+//   server used to do — produces a document no parser will read.
+// - A byte that is not part of a well formed UTF-8 sequence becomes U+FFFD. Replacing instead of
+//   rejecting keeps the rest of the answer readable, which is what a diagnostic surface needs: a
+//   peer identity or a label value that arrived corrupt is worth seeing, and the marker says
+//   which byte was. A valid sequence is copied whole, never byte by byte.
 inline void append_escaped(std::string& out, std::string_view text) {
     char escape[8];
-    for (const char raw : text) {
+    std::size_t index = 0;
+    while (index < text.size()) {
+        const char raw = text[index];
         const auto byte = static_cast<unsigned char>(raw);
-        switch (raw) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                if (byte < 0x20) {
+        if (byte < 0x20U || raw == '"' || raw == '\\') {
+            switch (raw) {
+                case '"':
+                    out += "\\\"";
+                    break;
+                case '\\':
+                    out += "\\\\";
+                    break;
+                case '\n':
+                    out += "\\n";
+                    break;
+                case '\r':
+                    out += "\\r";
+                    break;
+                case '\t':
+                    out += "\\t";
+                    break;
+                default:
                     std::snprintf(escape, sizeof(escape), "\\u%04x", byte);
                     out += escape;
-                } else {
-                    out += raw;
-                }
-                break;
+                    break;
+            }
+            ++index;
+            continue;
         }
+        const std::size_t length = utf8::sequence_length(text, index);
+        if (length == 0) {
+            out += "\\ufffd";
+            ++index;
+            continue;
+        }
+        out.append(text.data() + index, length);
+        index += length;
     }
 }
 

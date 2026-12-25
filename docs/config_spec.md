@@ -269,6 +269,17 @@ request is rejected with `400` and nothing is applied. On success the
 snapshot is replaced, the version is bumped and the change callback receives
 the new `(version, snapshot)`.
 
+The body is text, not a byte bag, in both directions. A string in a POST body
+must be valid UTF-8 and must not contain a NUL, escaped or literal: a fragment
+of a character is something no consumer of a key or a value can act on, and a
+NUL truncates the value for anything that still treats a string as a C string.
+Both are rejected as `CONFIG_PARSE_ERROR`. What this server writes back -- the
+snapshot from `GET /admin/config`, an echoed key in an error, a value in a
+refusal -- escapes every control byte and replaces a byte that is not part of a
+valid sequence with U+FFFD, so the answer is always a document a parser will
+read. The replacement is lossy by design: a corrupt peer identity or label
+value is worth seeing, and the marker says which byte was.
+
 ### 3.1 Hot-updatable keys
 
 | Key | Type | Allowed values / range | Component |

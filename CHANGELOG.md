@@ -12,6 +12,10 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- A JSON string is text in both directions (#190). The configuration parser rejects a string
+  whose bytes are not valid UTF-8 and one that holds a NUL, escaped or literal: a truncated
+  sequence reaches consumers that index it or hand it to a syscall, and a NUL truncates the value
+  for anything that treats a string as a C string. Both answer `CONFIG_PARSE_ERROR`.
 - A log file keeps a numbered history instead of one generation it always overwrote (#190).
   `log::RotatingFileSink` rotates on a batch boundary -- so a line is never cut in half and a
   batch larger than `max_bytes` still lands whole -- moves the live file to `.1` and shifts
@@ -27,6 +31,12 @@ numbers themselves are written down once, in
   appendable and counting a compression that fails.
 
 ### Fixed
+- A reply is a JSON document whatever the value inside it (#190). The admin server kept its own
+  escaper that handled `"`, `\\`, `\n`, `\r` and `\t` and passed every other control byte
+  through, so an echoed key or a read-back value holding `0x08` or `0x1f` produced a body no
+  parser accepts. It now delegates to `util::internal::json_text::append_escaped`, which escapes
+  every byte below `0x20` and writes U+FFFD for a byte that is not part of a valid UTF-8
+  sequence; valid sequences are copied whole.
 - A TLS capability no longer overstates what this layer does (#190). Both providers report
   `session_reuse = false`: OpenSSL could resume a session, but nothing here caches one or asks
   for it, and a capability is a promise the seam can keep -- #191 is the work that makes it
