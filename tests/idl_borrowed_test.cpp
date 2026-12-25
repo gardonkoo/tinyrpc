@@ -124,4 +124,78 @@ TEST(IdlcBorrowedTest, AnswersThroughTheInPlaceDispatcher) {
     EXPECT_FALSE(response.blob.has_value());
 }
 
+// A borrowed value names the request buffer itself. The next case relies on that: if the view
+// had been a copy, nothing below would break when the buffer is reused.
+TEST(IdlcBorrowedTest, BorrowsFromTheRequestBufferAndNotACopy) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    BorrowedRequest request;
+    request.text = "ping";
+    request.note = std::string_view("borrowed-note");
+
+    Buffer payload;
+    ASSERT_TRUE(demo::borrowed::encode(request, schema, payload).has_value());
+
+    BorrowedRequest decoded;
+    ASSERT_TRUE(demo::borrowed::decode(payload.view(), schema, decoded).has_value());
+    const std::string_view borrowed = value_of(decoded.note);
+    EXPECT_EQ(borrowed, "borrowed-note");
+
+    const auto* begin = payload.view().data();
+    const auto* end = begin + payload.view().size();
+    const auto* note = reinterpret_cast<const std::uint8_t*>(borrowed.data());
+    EXPECT_GE(note, begin);
+    EXPECT_LE(note + borrowed.size(), end);
+}
+
+TEST(IdlcBorrowedTest, KeepsTheReplyIndependentOfTheRequestBuffer) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    BorrowedServiceImpl service;
+    demo::borrowed::BorrowedServiceDispatcher dispatcher(service, schema);
+
+    BorrowedRequest request;
+    request.text = "ping";
+    request.note = std::string_view("borrowed-note");
+
+    Buffer payload;
+    ASSERT_TRUE(demo::borrowed::encode(request, schema, payload).has_value());
+
+    Buffer out;
+    ASSERT_TRUE(dispatcher.dispatch_into("Echo", payload.view(), out).has_value());
+
+    // The caller takes its buffer back and writes something else into it: the reply has to
+    // still say what the handler answered, because the answer was encoded before this point.
+    payload.clear();
+    const std::string overwrite("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    payload.append(tinyrpc::BufferView{std::string_view(overwrite)});
+
+    BorrowedRequest response;
+    ASSERT_TRUE(demo::borrowed::decode(out.view(), schema, response).has_value());
+    EXPECT_EQ(response.text, "ping");
+    EXPECT_EQ(value_of(response.note), "borrowed-note");
+}
+
+TEST(IdlcBorrowedTest, KeepsAnUnannotatedFieldWhenTheRequestBufferIsGone) {
+    tinyrpc::idl::Schema schema;
+    ASSERT_TRUE(tinyrpc::idl::parse_idl(load_idl(), schema).has_value());
+
+    BorrowedRequest request;
+    request.text = "owned-text";
+
+    Buffer payload;
+    ASSERT_TRUE(demo::borrowed::encode(request, schema, payload).has_value());
+
+    BorrowedRequest decoded;
+    ASSERT_TRUE(demo::borrowed::decode(payload.view(), schema, decoded).has_value());
+    payload.clear();
+    const std::string overwrite("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy");
+    payload.append(tinyrpc::BufferView{std::string_view(overwrite)});
+
+    // No option, no view: this member owns its bytes and survives whatever the buffer does.
+    EXPECT_EQ(decoded.text, "owned-text");
+}
+
 }  // namespace
