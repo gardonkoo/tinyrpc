@@ -963,6 +963,11 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- A peer that pipelines frames no longer has its connection closed for it (#190): `Connection`
+  decoded only once the socket ran dry, so one burst had to fit in the read buffer, and the bound
+  it enforced - twice `RPC_FRAME_MAX_TOTAL_SIZE` - is what two legal frames back to back reach.
+  The buffer is now decoded at the bound, and a full in-flight window leaves the surplus bytes in
+  the kernel instead of reading them into a buffer nothing may consume.
 - A compressed request is refused on the size its block declares, before it is inflated (#190):
   `codec::Compressor::declared_size()` reads the claim out of the block header - the zstd frame
   header, the four byte length lz4 already writes, the gzip trailer's ISIZE - without decoding

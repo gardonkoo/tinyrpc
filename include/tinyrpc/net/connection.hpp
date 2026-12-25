@@ -105,9 +105,22 @@ public:
                 in_.commit(static_cast<std::size_t>(received.bytes));
                 last_active_ = std::chrono::steady_clock::now();
                 if (in_.size() > RPC_FRAME_MAX_TOTAL_SIZE * 2) {
-                    TINYRPC_LOG_WARN("connection id=%llu exceeded the read buffer bound", id_);
-                    closed_ = true;
-                    return false;
+                    // Reaching the bound is not a fault on the peer's side: this loop only
+                    // decodes once the socket runs dry, so two legal frames back to back, or
+                    // one burst of small ones, are enough to fill it. Decode what has already
+                    // arrived and complain only if that bought no room.
+                    if (!pump_frames()) {
+                        return false;
+                    }
+                    if (!request_window_open()) {
+                        // Nothing more may be queued, so the bytes stay in the kernel.
+                        return true;
+                    }
+                    if (in_.size() > RPC_FRAME_MAX_TOTAL_SIZE * 2) {
+                        TINYRPC_LOG_WARN("connection id=%llu exceeded the read buffer bound", id_);
+                        closed_ = true;
+                        return false;
+                    }
                 }
                 continue;
             }
