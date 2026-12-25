@@ -12,6 +12,16 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- A hop can join a trace it did not start, in the form other implementations read (#190):
+  `trace::parse_traceparent` / `format_traceparent` speak W3C Trace Context,
+  `inject_traceparent` / `extract_traceparent` put the pair on and off a header list (a
+  `std::pair` list for HTTP/1, an `http2::HeaderField` block for HTTP/2), and
+  `TraceParent::tracestate` rides along verbatim. Every refusal in the specification -- a
+  version of `ff`, a width that is not 55, an id of all zeros, uppercase hex, a separator
+  out of place, a version 0 value with anything after its flags -- is a `nullopt` rather
+  than an error, so a malformed tracing header costs the trace and not the call. A
+  `trace::ScopedTraceParent` makes a received context ambient for the thread that serves
+  it, which is what lets an outbound hop carry it without being handed anything.
 - Every frame carries a CRC-32 of itself in its header (#190): `checksum` (`u32`, LE) sits
   at offset 20, which makes the header 24 bytes instead of 20 and turns a flipped bit
   anywhere in the frame — `request_id`, `status`, routing or payload — into

@@ -57,6 +57,7 @@ add_executable(tinyrpc_tests
     batch_exporter_test.cpp
     otlp_exporter_test.cpp
     trace_config_test.cpp
+    trace_w3c_test.cpp
     trace_config_bounds_test.cpp
     trace_exporter_label_test.cpp
     ini_test.cpp
