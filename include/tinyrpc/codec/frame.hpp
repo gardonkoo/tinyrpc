@@ -23,9 +23,11 @@ namespace tinyrpc::codec {
 
 // Message type discriminator carried in the frame header.
 //
-// v1 only produces and consumes UNARY_REQUEST / UNARY_RESPONSE. The streaming
-// values are reserved so that v2 can add server streaming, client streaming and
-// bidirectional streaming without changing the wire format.
+// UNARY_REQUEST / UNARY_RESPONSE carry the unary calls. STREAM_START, STREAM_MESSAGE,
+// STREAM_END and STREAM_CANCEL drive the streaming operations, and STREAM_WINDOW_UPDATE
+// carries their credit: a peer that never advertised RPC_FEATURE_STREAM_WINDOW never sees
+// one, and a unary only peer sees none of the streaming types. PING is the opening frame
+// that settles the version and the feature bits.
 enum class MessageType : std::uint8_t {
     UNARY_REQUEST = 1,
     UNARY_RESPONSE = 2,
