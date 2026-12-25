@@ -1,8 +1,10 @@
 #ifndef TINYRPC_LOG_ROTATING_FILE_SINK_HPP
 #define TINYRPC_LOG_ROTATING_FILE_SINK_HPP
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,6 +30,12 @@ struct LogFilePolicy {
     std::size_t max_bytes = LOG_MAX_FILE_SIZE;
     // The live file plus its numbered history, `.1 .. .max_files-1`. One keeps no history.
     std::uint32_t max_files = LOG_MAX_FILES;
+    // A generation older than this is dropped, and a live file that old is rotated even when it
+    // is nowhere near `max_bytes`. That second half is what makes a quiet service's history move
+    // at all: a service writing a line a day never fills a page, so a size bound alone would keep
+    // the same file, and the same history, until the process ended. Zero keeps generations by
+    // count alone.
+    std::chrono::seconds max_age{0};
 };
 
 // The file a diagnostic log writes to, with numbered generations beside it.
@@ -39,6 +47,10 @@ struct LogFilePolicy {
 // generation that could not be moved costs the log the answer to that one write and nothing
 // else -- the bytes are still in the live file, which is the difference between a diagnostic
 // that lost a rotation and an audit trail that lost evidence.
+//
+// Ages are the files' own last write, read back from the filesystem. That stamp is what a
+// logrotate rule means by "daily", and it needs no injected clock here: a caller holding a clock
+// can set a file's time instead, which is exactly what the tests do.
 //
 // Not thread safe: the caller is the single write path and already serializes (AsyncLogger
 // holds its write mutex across write()).
@@ -110,6 +122,21 @@ public:
 
     std::uint32_t rotations() const noexcept { return rotations_; }
 
+    // Rotates the live file and drops generations older than `max_age`, both judged by the file's
+    // own last write. A no-op when `max_age` is zero. AsyncLogger calls this on every wake that
+    // had nothing to write, so a quiet log still moves at the granularity of the flush interval;
+    // a caller using the sink directly calls it when it likes.
+    void maybe_age() {
+        if (policy_.max_age.count() <= 0) {
+            return;
+        }
+        const auto now = std::filesystem::file_time_type::clock::now();
+        if (live_.is_open() && live_.bytes() != 0 && file_older_than(path_, now)) {
+            rotate();
+        }
+        prune_aged(now);
+    }
+
 private:
     void rotate() {
         ++rotations_;
@@ -127,6 +154,29 @@ private:
     // lowering `max_files` leaves behind, and a rotation only ever reaches below `max_files`,
     // so without this they would stay on disk for good.
     void trim_history() { util::internal::drop_numbered_tail(path_, policy_.max_files); }
+
+    bool file_older_than(const std::string& file, std::filesystem::file_time_type now) const {
+        std::error_code error;
+        const auto stamp = std::filesystem::last_write_time(file, error);
+        if (error) {
+            // Not there, or not readable. It cannot be shown to be old, and dropping a file on
+            // the strength of a failed stat is the one thing a log must not do.
+            return false;
+        }
+        return now - stamp >= policy_.max_age;
+    }
+
+    // Generations run newest to oldest as the index grows, so age pruning only has to walk up
+    // from the oldest: the first generation that is young stops it, because everything below is
+    // younger still. A hole stops it too, which keeps the answer on the conservative side.
+    void prune_aged(std::filesystem::file_time_type now) {
+        for (std::uint32_t index = policy_.max_files - 1; index > 0; --index) {
+            const std::string generation = util::internal::numbered_path(path_, index);
+            if (!file_older_than(generation, now) || std::remove(generation.c_str()) != 0) {
+                return;
+            }
+        }
+    }
 
     std::string path_;
     LogFilePolicy policy_;

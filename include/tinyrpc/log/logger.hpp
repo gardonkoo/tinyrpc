@@ -258,6 +258,17 @@ public:
         return dropped_.load(std::memory_order_relaxed);
     }
 
+    // Sweeps the file sink's age limits now: rotates the live file when it is older than the
+    // policy allows and drops the generations that are. The writer loop does this on every wake
+    // that had nothing to write, so a quiet log moves its history by itself; a caller that wants
+    // the sweep at a moment of its choosing asks for it here.
+    void maybe_age() {
+        std::lock_guard<std::mutex> lock(write_mutex_);
+        if (file_sink_ != nullptr) {
+            file_sink_->maybe_age();
+        }
+    }
+
 private:
     void emit(std::string&& record) {
         if (!running_.load(std::memory_order_acquire)) {
@@ -323,6 +334,9 @@ private:
             if (queue_size_.load(std::memory_order_relaxed) == 0) {
                 lock.unlock();
                 flush_sink();
+                // The one moment a log has no work: everything queued is written, so this is
+                // where a file that is old rather than full gets moved.
+                maybe_age();
                 lock.lock();
             }
         }

@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -33,6 +35,15 @@ std::string read_all(const std::string& path) {
 void write_all(const std::string& path, const std::string& text) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out << text;
+}
+
+// A file's own last write is what the age policy reads, so moving that stamp back is how a test
+// makes a file old -- no clock seam in the sink, and nothing here waits for real time to pass.
+void age_file(const std::string& path, std::chrono::seconds age) {
+    std::error_code error;
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - age,
+                                     error);
+    ASSERT_FALSE(error) << path;
 }
 
 std::size_t count_lines(const std::string& text) {
@@ -199,6 +210,82 @@ TEST(LogRotatingFileSinkTest, LosesNoLineWhenTheLoggerRotatesThroughIt) {
     for (std::uint32_t index = 1; index <= 128; ++index) {
         remove_if_present(numbered_path(path, index));
     }
+    remove_if_present(path);
+}
+
+// A quiet service is the case a size bound cannot serve: nothing is written, so nothing grows,
+// and the history would sit where it is until the process ends.
+TEST(LogRotatingFileSinkTest, RotatesALiveFileOlderThanThePolicyAllows) {
+    const std::string path = temp_path("age_live.log");
+    remove_if_present(path);
+    remove_if_present(numbered_path(path, 1));
+
+    RotatingFileSink sink(path, LogFilePolicy{1U << 20U, 3, std::chrono::seconds{60}});
+    ASSERT_TRUE(sink.open().has_value());
+    ASSERT_TRUE(sink.write("quiet"));
+    EXPECT_EQ(sink.rotations(), 0U);
+
+    age_file(path, std::chrono::seconds{120});
+    sink.maybe_age();
+    EXPECT_EQ(sink.rotations(), 1U);
+    EXPECT_EQ(read_all(numbered_path(path, 1)), "quiet");
+    EXPECT_EQ(read_all(path), "");
+}
+
+TEST(LogRotatingFileSinkTest, DoesNothingWhenNoAgeLimitIsSet) {
+    const std::string path = temp_path("age_off.log");
+    remove_if_present(path);
+
+    RotatingFileSink sink(path, LogFilePolicy{1U << 20U, 3, std::chrono::seconds{0}});
+    ASSERT_TRUE(sink.open().has_value());
+    ASSERT_TRUE(sink.write("kept"));
+    age_file(path, std::chrono::seconds{7200});
+    sink.maybe_age();
+    EXPECT_EQ(sink.rotations(), 0U);
+    EXPECT_EQ(read_all(path), "kept");
+}
+
+TEST(LogRotatingFileSinkTest, DropsTheGenerationsOlderThanThePolicyAllows) {
+    const std::string path = temp_path("age_prune.log");
+    for (std::uint32_t index = 1; index <= 3; ++index) {
+        remove_if_present(numbered_path(path, index));
+    }
+    remove_if_present(path);
+    write_all(numbered_path(path, 1), "young");
+    write_all(numbered_path(path, 2), "old");
+    write_all(numbered_path(path, 3), "older");
+    age_file(numbered_path(path, 2), std::chrono::seconds{120});
+    age_file(numbered_path(path, 3), std::chrono::seconds{240});
+
+    RotatingFileSink sink(path, LogFilePolicy{1U << 20U, 4, std::chrono::seconds{60}});
+    ASSERT_TRUE(sink.open().has_value());
+    // The count bound keeps all three; only the age of the two oldest is what drops them, and the
+    // walk stops at the first generation that is still young.
+    sink.maybe_age();
+    EXPECT_EQ(read_all(numbered_path(path, 1)), "young");
+    EXPECT_EQ(read_all(numbered_path(path, 2)), "");
+    EXPECT_EQ(read_all(numbered_path(path, 3)), "");
+}
+
+TEST(LogRotatingFileSinkTest, TheLoggerSweepsTheAgeLimitOnRequest) {
+    const std::string path = temp_path("age_logger.log");
+    remove_if_present(path);
+    remove_if_present(numbered_path(path, 1));
+
+    AsyncLogger logger(256);
+    ASSERT_TRUE(
+        logger.set_file(path, LogFilePolicy{1U << 20U, 3, std::chrono::seconds{60}}).has_value());
+    ASSERT_TRUE(logger.start().has_value());
+    logger.log(Level::INFO, __FILE__, __LINE__, "swept");
+    logger.flush();
+
+    age_file(path, std::chrono::seconds{120});
+    logger.maybe_age();
+    logger.stop();
+
+    EXPECT_EQ(logger.dropped_count(), 0U);
+    EXPECT_NE(read_all(numbered_path(path, 1)).find("swept"), std::string::npos);
+    remove_if_present(numbered_path(path, 1));
     remove_if_present(path);
 }
 
