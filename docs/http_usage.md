@@ -504,8 +504,8 @@ share one assembly, and a reload through any copy of it reaches all of them: one
 handed to five servers and three clients is one configuration, not eight.
 
 What a reload may change is everything a new handshake can use: certificate chain, private key,
-trust, `require_client_certificate`, `verify_peer`, `verify_hostname`, `min_version`, `alpn`,
-`handshake_timeout_ms` and `server_name`. What it refuses with `INVALID_ARGUMENT` is `enabled`,
+trust, `require_client_certificate`, `verify_peer`, `verify_hostname`, `min_version`, `alpn`
+and `server_name`. What it refuses with `INVALID_ARGUMENT` is `enabled`,
 `provider` and `role`. Turning the record layer on for new connections while the old ones run in
 the clear, restarting under a provider the previous one did not use, or changing which side of the
 handshake this is, each leaves the process in a state no configuration file describes; those take a

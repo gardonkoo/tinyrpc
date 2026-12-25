@@ -26,6 +26,21 @@ numbers themselves are written down once, in
   reports -- `codec::Compressor::suffix()` is new for that -- leaving the live file plain and
   appendable and counting a compression that fails.
 
+### Fixed
+- A handshake that outlives its deadline closes the connection instead of waiting for the idle
+  sweep (#190). The deadline was a constant written into the record layer's configuration and
+  never read again, so a peer that sent a byte of handshake every minute was never idle and
+  never productive: it held a connection, a descriptor and whatever the record layer had
+  allocated for as long as it liked. `ConnectionManager` now arms the deadline when it accepts
+  a connection whose transport is not handing plaintext over yet, closes that connection when
+  it elapses if it still is not, and counts the close in `handshake_timeout_closed_count()`.
+  `ConnectionManager::Options::handshake_timeout_ms` carries the value
+  (`CONNECTION_HANDSHAKE_TIMEOUT_MS`, 10 s, `0` disables), and it is armed once, so nothing the
+  peer sends moves it. Removed: `RPC_TLS_HANDSHAKE_TIMEOUT_MS`,
+  `tls::Options::handshake_timeout_ms`, and the provider ABI slot it was copied into -- neither
+  backend read it. The provider ABI is version 3, and a provider built against version 1 or 2
+  is refused rather than read through a struct whose fields moved.
+
 ### Added
 - The W3C pair is on every hop that crosses this implementation's boundary (#190): a gRPC
   caller's `traceparent` is read out of the HTTP/2 header block by the bridge and becomes the

@@ -213,6 +213,13 @@ public:
 
     std::chrono::steady_clock::time_point last_active() const noexcept { return last_active_; }
 
+    // Whether the byte stream hands plaintext over yet. False while a record layer is still
+    // handshaking, which is what the manager's pre handshake deadline is about; a plain
+    // transport is ready the moment it is built, so nothing is armed for it.
+    bool plaintext_ready() const noexcept {
+        return transport_ == nullptr || transport_->plaintext_ready();
+    }
+
     std::uint64_t frames_received() const noexcept { return frames_received_; }
 
     std::uint64_t frames_sent() const noexcept { return frames_sent_; }

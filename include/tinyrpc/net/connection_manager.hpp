@@ -55,6 +55,12 @@ public:
         // buffer, the write backlog and the reactor stay exactly as they are. The
         // factory owns the descriptor it is handed.
         std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory{};
+
+        // How long an accepted connection may go without producing plaintext before it is
+        // closed. Zero disables the deadline. It is armed once, at accept, from a clock
+        // rather than from a read, so a peer that trickles handshake bytes -- and is
+        // therefore never idle -- cannot hold the connection open for ever.
+        std::uint32_t handshake_timeout_ms = CONNECTION_HANDSHAKE_TIMEOUT_MS;
     };
 
     ConnectionManager(Reactor& reactor, Connection::FrameHandler handler)
@@ -174,10 +180,11 @@ public:
             return added.error();
         }
         ++next_id_;
-        connections_.emplace(id, std::move(connection));
+        const auto inserted = connections_.emplace(id, std::move(connection));
         live_.fetch_add(1, std::memory_order_relaxed);
         accepted_.fetch_add(1, std::memory_order_relaxed);
         schedule_idle(id);
+        schedule_handshake_deadline(id, *inserted.first->second);
         TINYRPC_LOG_DEBUG("accepted connection id=%llu, live=%zu", id, connections_.size());
         return make_ok();
     }
@@ -206,6 +213,13 @@ public:
 
     std::uint64_t rejected_count() const noexcept {
         return rejected_.load(std::memory_order_relaxed);
+    }
+
+    // Connections closed because their record layer never came up. An operator reads this
+    // next to idle_closed_count(): both mean the peer went quiet, but this one went quiet
+    // mid handshake, which is what a port scan looks like from here.
+    std::uint64_t handshake_timeout_closed_count() const noexcept {
+        return handshake_timeout_closed_.load(std::memory_order_relaxed);
     }
 
     std::uint64_t idle_closed_count() const noexcept {
@@ -328,6 +342,30 @@ private:
         wheel_.schedule(options_.idle_timeout_ms, [this, id] { on_idle_deadline(id); });
     }
 
+    // Arms the one deadline a connection gets before its record layer exists. A transport
+    // that already hands plaintext over -- every plain connection, and a factory that
+    // finished its work before returning -- needs no entry on the wheel at all.
+    void schedule_handshake_deadline(std::uint64_t id, const Connection& connection) {
+        if (options_.handshake_timeout_ms == 0 || connection.plaintext_ready()) {
+            return;
+        }
+        wheel_.schedule(options_.handshake_timeout_ms, [this, id] { on_handshake_deadline(id); });
+    }
+
+    // Runs at the deadline armed when the connection was accepted. One that came up in the
+    // meantime is left alone; one that did not is a peer holding half a handshake, and it is
+    // closed here instead of at the idle sweep it would otherwise survive.
+    void on_handshake_deadline(std::uint64_t id) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end() || iterator->second->plaintext_ready()) {
+            return;
+        }
+        handshake_timeout_closed_.fetch_add(1, std::memory_order_relaxed);
+        TINYRPC_LOG_INFO("connection id=%llu closed: no plaintext %u ms after accept", id,
+                         options_.handshake_timeout_ms);
+        erase_connection(iterator);
+    }
+
     // Runs when a connection's idle deadline elapses. The deadline is lazy: an
     // active connection is simply rescheduled for the remaining time.
     void on_idle_deadline(std::uint64_t id) {
@@ -431,6 +469,7 @@ private:
     std::atomic<std::uint64_t> accepted_{0};
     std::atomic<std::uint64_t> rejected_{0};
     std::atomic<std::uint64_t> idle_closed_{0};
+    std::atomic<std::uint64_t> handshake_timeout_closed_{0};
 };
 
 }  // namespace tinyrpc

@@ -238,8 +238,11 @@ Notes:
   `tinyrpc_tls_reload_total{trigger,result}` (`ok`, `failed`, or `off` for a target with no
   material); the previous engine stays in place, so a truncated certificate is a warning rather
   than an outage.
-- `handshake_timeout_ms` has no key yet (`RPC_TLS_HANDSHAKE_TIMEOUT_MS` is the
-  only value); it stays on `Options` for callers that build the struct directly.
+- The handshake deadline is deliberately not a key in this section, because it does not
+  describe the material: it bounds a connection that has not produced plaintext yet, whatever
+  the record layer is. `ConnectionManager::Options::handshake_timeout_ms` carries it
+  (`CONNECTION_HANDSHAKE_TIMEOUT_MS`, 10 s, `0` disables), armed once when the connection is
+  accepted and never refreshed, so a peer that trickles handshake bytes cannot outlive it.
 
 ### 2.7 HTTP server keep-alive (programmatic interface only)
 

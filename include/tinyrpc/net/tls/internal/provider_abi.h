@@ -29,11 +29,14 @@ extern "C" {
 /*
  * ABI version. Version 2 appended `verify_hostname` to the configuration struct; the field
  * sits past everything a version 1 provider reads, so such a provider still works and simply
- * keeps comparing names. The registry refuses a descriptor newer than it understands rather
- * than reading it through a different layout.
+ * keeps comparing names. Version 3 removed `handshake_timeout_ms`, a slot neither backend
+ * ever read: the deadline belongs to the connection layer that owns the socket, not to a
+ * record layer. Removing a field from the middle moves every field after it, so a provider
+ * built against version 1 or 2 is refused rather than read through a layout its struct does
+ * not have.
  */
-#define TINYRPC_TLS_ABI_VERSION 2u
-#define TINYRPC_TLS_ABI_VERSION_MIN 1u
+#define TINYRPC_TLS_ABI_VERSION 3u
+#define TINYRPC_TLS_ABI_VERSION_MIN 3u
 
 /* Roles and protocol floors as integers, so the ABI does not inherit an enum layout. */
 #define TINYRPC_TLS_ROLE_SERVER 0
@@ -70,7 +73,6 @@ typedef struct tinyrpc_tls_config_v1 {
     /* NULL terminated, most wanted first. */
     const char* const* alpn;
     const char* server_name;
-    unsigned int handshake_timeout_ms;
     /*
      * Whether a verifying client also compares `server_name` against the certificate.
      * Appended in ABI 2; a provider built against ABI 1 never reads it and keeps comparing

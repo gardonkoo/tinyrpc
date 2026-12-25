@@ -189,12 +189,6 @@ inline constexpr std::size_t RPC_LZ4_SIZE_PREFIX = 4;
 // ---------------------------------------------------------------------------
 // TLS
 // ---------------------------------------------------------------------------
-// A handshake that has not finished by this deadline is abandoned and the connection is
-// dropped: an unauthenticated peer that can hold a worker by sending half a ClientHello is
-// a denial of service with a friendly name. It is generous because the client may be
-// behind a slow link, and short enough that a scan of the port costs the scanner more than
-// it costs us.
-inline constexpr std::uint32_t RPC_TLS_HANDSHAKE_TIMEOUT_MS = 10'000;
 // One plaintext record this layer asks the backend to produce. The value is the read
 // buffer the connection already uses, so a record never has to be re-chunked on the way in;
 // TLS 1.3 allows up to 16 KiB of plaintext per record, which is what 16384 means here.
@@ -278,6 +272,14 @@ inline constexpr std::uint32_t CONNECTION_IDLE_SWEEP_INTERVAL_MS = 1000;
 // to the frame limit. This deadline measures the frame, and it is checked on every read
 // event, which a trickling peer produces by definition.
 inline constexpr std::uint32_t CONNECTION_FRAME_ASSEMBLY_TIMEOUT_MS = 10000U;
+// How long an accepted connection may go without producing plaintext. A record layer that
+// has not finished its handshake is the one state where a peer holds a connection open
+// while the idle timeout sees activity: every byte of a half written ClientHello refreshes
+// it, and a peer that sends one byte a minute is never idle and never productive. The
+// deadline is armed once, at accept, and nothing the peer sends moves it; it is generous
+// because the client may be behind a slow link, and short enough that a scan of the port
+// costs the scanner more than it costs us.
+inline constexpr std::uint32_t CONNECTION_HANDSHAKE_TIMEOUT_MS = 10'000U;
 
 // ---------------------------------------------------------------------------
 // Buffer growth

@@ -280,6 +280,67 @@ TEST(ConnectionTest, EvictsIdleConnections) {
     EXPECT_EQ(server.manager.idle_closed_count(), 1U);
 }
 
+// A record layer that has not finished its handshake defeats the idle deadline: every byte
+// of a half written ClientHello refreshes it, so a peer that sends a byte a minute is never
+// idle. The pre handshake deadline is armed once, at accept, and nothing the peer sends moves
+// it.
+TEST(ConnectionTest, ClosesAHandshakeThatOutlivesItsDeadline) {
+    tinyrpc::ConnectionManager::Options options;
+    // Long enough that only the handshake deadline can explain a close.
+    options.idle_timeout_ms = 60'000;
+    options.tick_ms = 10;
+    options.handshake_timeout_ms = 60;
+    options.transport_factory = [](tinyrpc::FdGuard socket) -> std::unique_ptr<tinyrpc::Transport> {
+        auto transport = std::make_unique<tinyrpc::test::ScriptedTransport>();
+        transport->set_fd(socket.release());
+        transport->set_plaintext_ready(false);
+        return transport;
+    };
+    ServerHarness server(options);
+    ASSERT_TRUE(server.reactor.open().has_value());
+    ASSERT_TRUE(server.manager.start("127.0.0.1", 0).has_value());
+    server.run();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(wait_for([&server] { return server.manager.connection_count() == 1; },
+                         std::chrono::seconds(2)));
+
+    EXPECT_TRUE(wait_for([&server] { return server.manager.connection_count() == 0; },
+                         std::chrono::seconds(3)));
+    EXPECT_EQ(server.manager.handshake_timeout_closed_count(), 1U);
+    EXPECT_EQ(server.manager.idle_closed_count(), 0U);
+}
+
+// A plain connection hands plaintext over the moment it is built, so the deadline is never
+// armed for it: the same short value costs a healthy peer nothing.
+TEST(ConnectionTest, LeavesAReadyTransportAlone) {
+    tinyrpc::ConnectionManager::Options options;
+    options.idle_timeout_ms = 60'000;
+    options.tick_ms = 10;
+    options.handshake_timeout_ms = 20;
+    ServerHarness server(options);
+    ASSERT_TRUE(server.reactor.open().has_value());
+    ASSERT_TRUE(server.manager.start("127.0.0.1", 0).has_value());
+    server.run();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(wait_for([&server] { return server.manager.connection_count() == 1; },
+                         std::chrono::seconds(2)));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    tinyrpc::Buffer request = encode_request(11, "still-here");
+    ASSERT_TRUE(send_all(client->get(), request.view()));
+    ReceivedFrame reply;
+    ASSERT_TRUE(receive_frame(client->get(), reply));
+    EXPECT_EQ(reply.header.request_id, 11U);
+    EXPECT_EQ(reply.payload, "still-here");
+    EXPECT_EQ(server.manager.handshake_timeout_closed_count(), 0U);
+    EXPECT_EQ(server.manager.connection_count(), 1U);
+}
+
 // A handler that keeps requests outstanding fills the per connection window. At
 // the cap the connection stops reading: the peer is pushed back by TCP instead
 // of queueing unbounded work, and one answer at a time releases one slot and one
