@@ -963,6 +963,15 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- An IDL `import` can no longer leave its tree (#190): the loader joined paths but confined
+  nothing, so `../../../../etc/passwd` in a document handed to it came out as `/etc/passwd` and
+  was read. `parse_idl_file` now confines every import to the directory of the entry file, and a
+  request that climbs out of it - or that starts at the filesystem root - is
+  `IDL_IMPORT_FAILED`. A tree wider than one directory states its root with the new
+  `LoaderOptions::import_root`, which `idlc` takes as `--import-root`, and the boundary is also
+  available on its own as `resolve_import_path_within`. This changes behaviour: a schema that
+  reached a sibling directory through `../` fails under the default root until the caller names
+  the wider one. The check is textual, so a symlink below the root is still followed.
 - The per endpoint in-flight counter moves by an atomic read-modify-write (#190): the three
   sites that write it - dispatch, the async completion and the inline reply - used a store of a
   load, which only holds while one thread writes. Nothing about today's behaviour changes (they

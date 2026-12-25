@@ -170,6 +170,16 @@ many files reach it (a diamond is not a duplicate), a cycle is
 declare different packages are `IDL_DUPLICATE_SYMBOL`. The size of one document
 is capped by `IDL_MAX_SOURCE_SIZE`, the tree by `IDL_MAX_IMPORT_COUNT`.
 
+An import may not leave its tree. `parse_idl_file(path, schema)` confines every
+import to the directory of `path`, so a document can split itself up but cannot
+name `/etc/passwd` or `../outside.idl`: both are `IDL_IMPORT_FAILED`, and so is
+any request that starts at the filesystem root. A tree wider than one directory
+states its root with `LoaderOptions::import_root` (from `idlc`, `--import-root`),
+and every import has to resolve below it. The root is a boundary, not a sandbox:
+anything below it is readable by every document in the tree, and a symlink is
+followed like any other path, so hand the loader a directory whose contents the
+document is allowed to see.
+
 ## IDL map and oneof
 
 ### `map<K, V>`

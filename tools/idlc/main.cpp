@@ -19,12 +19,14 @@ void print_usage(std::ostream& stream) {
     stream << "usage: idlc --input <file.idl> [--output <messages.hpp>]\n"
               "            [--client-output <client.hpp>] [--server-output <server.hpp>]\n"
               "            [--include <messages.hpp>] [--namespace <ns>]\n"
-              "            [--guard <macro>]\n"
+              "            [--guard <macro>] [--import-root <dir>]\n"
               "  --output         message structs, enums and codecs\n"
               "  --client-output  client stubs for every service\n"
               "  --server-output  server interface and dispatcher for every service\n"
               "  --include        message header included by the service headers\n"
               "                   (defaults to the base name of --output)\n"
+              "  --import-root    only directory an import may resolve inside\n"
+              "                   (defaults to --input's directory)\n"
               "  import \"x.idl\"; directives are resolved relative to --input's directory.\n";
 }
 
@@ -74,6 +76,7 @@ int main(int argc, char** argv) {
     std::string include_name;
     std::string namespace_name;
     std::string guard;
+    std::string import_root;
 
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument(argv[index]);
@@ -109,6 +112,10 @@ int main(int argc, char** argv) {
             guard = argv[++index];
             continue;
         }
+        if (argument == "--import-root" && index + 1 < argc) {
+            import_root = argv[++index];
+            continue;
+        }
         std::cerr << "idlc: unknown or incomplete argument: " << argument << '\n';
         print_usage(std::cerr);
         return EXIT_USAGE_ERROR;
@@ -129,9 +136,13 @@ int main(int argc, char** argv) {
     }
 
     tinyrpc::idl::Schema schema;
+    tinyrpc::idl::LoaderOptions loader_options;
+    loader_options.import_root = import_root;
     // Reads the root document and everything it imports, so a schema split across files
-    // reaches the generator as one type set.
-    const tinyrpc::Expected<void> parsed = tinyrpc::idl::parse_idl_file(input_path, schema);
+    // reaches the generator as one type set. Every import has to resolve below the root, so a
+    // document passed in from elsewhere cannot pull in a file the caller never named.
+    const tinyrpc::Expected<void> parsed =
+        tinyrpc::idl::parse_idl_file(input_path, schema, loader_options);
     if (!parsed) {
         std::cerr << "idlc: " << input_path << ": " << tinyrpc::to_string(parsed.error()) << '\n';
         return EXIT_FAILURE_STATE;
