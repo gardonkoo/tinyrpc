@@ -12,6 +12,19 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- The HTTP/2 client drives a call as the four verbs gRPC names, and says which thread drives it
+  (#190). `http2::Client` already carried several streams, but a caller could only use them one
+  message at a time and only through `unary`: `StreamHandle` sent, ended and cancelled a stream and
+  had no way to read one, so the streamed surface was write-only and every read went through the
+  one-shot call. A handle now reads its own answer (`StreamHandle::recv`); `unary` is those four
+  verbs in one line -- open, write, end, read -- and `rpc::GrpcClient` grew the same shape, with
+  `start` handing back a `GrpcStream` that `send`s, `finish`es, `recv`s and `cancel`s, and
+  `call_path` driving it. Two consequences are worth naming. The deadline is now always written as
+  `grpc-timeout` and spent locally as the same number: a caller-managed stream used to omit the
+  header and keep its deadline to itself, which left the peer working towards a moment this client
+  had already stopped waiting at. And an answer carrying more than one message is `NOT_SUPPORTED`
+  rather than silently truncated to its first. The connection is still one thread's -- nothing here
+  adds a lock -- and `docs/grpc_interop.md` now says so where a caller will read it.
 - The gRPC message prefix's flag is judged as the two-valued field it is (#190). Both halves read
   any non-zero byte as "compressed" -- the client at the reply (`http2/client.hpp`) and the shared
   `parse_grpc_prefix` the server reads requests with -- so a peer that wrote 2 got its bytes sent

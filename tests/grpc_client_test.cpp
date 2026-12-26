@@ -260,4 +260,31 @@ TEST(GrpcStatusMappingTest, FoldsTheStatusesWithNoCodeOfTheirOwn) {
     }
 }
 
+// The facade's streamed shape against the real server: open, send, finish, read. A unary call goes
+// through exactly these four, so a caller that writes its body itself is not on a second path with
+// its own decoding, its own deadline or its own idea of when a stream is done.
+TEST_F(GrpcClientTest, DrivesACallThroughTheStreamedVerbs) {
+    Client transport;
+    Connect(transport);
+    GrpcClient client(transport);
+
+    auto started = client.start("/echo/Echo");
+    ASSERT_TRUE(started.has_value()) << tinyrpc::rpc::to_string(started.error());
+    tinyrpc::rpc::GrpcStream stream = std::move(started.value());
+    EXPECT_NE(stream.id(), 0U);
+    EXPECT_TRUE(static_cast<bool>(stream));
+
+    EXPECT_FALSE(stream.send(BufferView(std::string_view("ping"))).has_value());
+    EXPECT_FALSE(stream.finish().has_value());
+    const auto answered = stream.recv();
+    ASSERT_TRUE(answered.has_value()) << tinyrpc::rpc::to_string(answered.error());
+    EXPECT_EQ(answered.value().message, "echo:ping");
+    EXPECT_EQ(server_->request_count(), 1U);
+
+    // Read once, and the stream is spent: a second read is a local error rather than a wait.
+    const auto again = stream.recv();
+    ASSERT_FALSE(again.has_value());
+    EXPECT_EQ(again.error().code, ErrorCode::INVALID_ARGUMENT);
+}
+
 }  // namespace

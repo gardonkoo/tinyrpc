@@ -1259,4 +1259,129 @@ TEST(Http2ClientWireTest, ReturnsConnectionCreditForABodyItThrowsAway) {
     EXPECT_EQ(server.connection_credit(), 4U);
 }
 
+// The read side of the streamed verbs. A handle waits for the answer and decodes it exactly the way
+// a unary call does -- the framing, the coding and the status are not a caller's to reassemble --
+// and the stream leaves the table with it, so the handle is spent afterwards.
+TEST(Http2ClientWireTest, ReadsTheAnswerThroughTheStreamHandle) {
+    tinyrpc::http2::internal::HpackEncoder encoder;
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
+    frames.push_back(
+        frame_bytes(FrameType::Data, 0, 1,
+                    tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("answered")))));
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1,
+                                 encoder.encode({{"grpc-status", "0"}})));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    auto opened = client.open_stream("/echo/Echo");
+    ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
+    const std::uint32_t stream_id = opened.value().id();
+    const auto framed = client.encode_request_message(BufferView(std::string_view("ask")));
+    ASSERT_TRUE(framed.has_value()) << tinyrpc::to_string(framed.error());
+    ASSERT_TRUE(opened.value().send(BufferView(framed.value())).has_value());
+    ASSERT_TRUE(opened.value().finish().has_value());
+
+    const auto answered = opened.value().recv();
+    ASSERT_TRUE(answered.has_value()) << tinyrpc::to_string(answered.error());
+    EXPECT_EQ(answered.value().status, GrpcStatus::Ok);
+    EXPECT_EQ(answered.value().message, "answered");
+
+    const std::optional<ScriptedServer::Body> body = server.wait_for_body(stream_id, 2000);
+    ASSERT_TRUE(body.has_value()) << "the request never reached the peer";
+    // The framed message, and the empty frame that says the body is over: what the payload bytes
+    // are counted without is the prefix the caller never wrote.
+    EXPECT_EQ(body->frames, 2);
+    EXPECT_EQ(body->bytes, static_cast<std::size_t>(tinyrpc::http2::GRPC_PREFIX_SIZE) + 3U);
+    EXPECT_TRUE(body->ended);
+
+    const auto again = opened.value().recv();
+    ASSERT_FALSE(again.has_value()) << "the answer took the stream out of the table";
+    EXPECT_EQ(again.error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
+}
+
+// One message is the shape an answer has here. A peer that sends two is told so: handing back the
+// first and dropping the rest would be a truncation the caller could not see.
+TEST(Http2ClientWireTest, RefusesAnAnswerThatCarriesTwoMessages) {
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
+    std::string payload =
+        tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("first")));
+    payload += tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("second")));
+    frames.push_back(frame_bytes(FrameType::Data, FLAG_END_STREAM, 1, payload));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    const auto answered = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_FALSE(answered.has_value()) << "an answer of two messages was read as one";
+    EXPECT_EQ(answered.error(), tinyrpc::ErrorCode::NOT_SUPPORTED);
+}
+
+// Two answers on one connection arriving as one interleaved run of frames: a whole block for one
+// stream, DATA for another, then the first stream's trailers. Each stream's answer is assembled
+// from its own frames and neither is confused for the other's.
+TEST(Http2ClientWireTest, AnswersTwoStreamsWhoseFramesInterleave) {
+    tinyrpc::http2::internal::HpackEncoder encoder;
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
+    frames.push_back(
+        frame_bytes(FrameType::Data, FLAG_END_STREAM, 3,
+                    tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("three")))));
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1,
+                                 encoder.encode({{"grpc-status", "0"}})));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    auto first = client.open_stream("/echo/One");
+    ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
+    auto second = client.open_stream("/echo/Two");
+    ASSERT_TRUE(second.has_value()) << tinyrpc::to_string(second.error());
+    EXPECT_EQ(first.value().id() + 2U, second.value().id());
+
+    // The first stream's answer is a head and trailers with no message between them, and the second
+    // stream's is one message with no trailers: read in that order off the same connection.
+    const auto one = first.value().recv();
+    ASSERT_TRUE(one.has_value()) << tinyrpc::to_string(one.error());
+    EXPECT_EQ(one.value().status, GrpcStatus::Ok);
+    EXPECT_TRUE(one.value().message.empty());
+    const auto three = second.value().recv();
+    ASSERT_TRUE(three.has_value()) << tinyrpc::to_string(three.error());
+    EXPECT_EQ(three.value().status, GrpcStatus::Ok);
+    EXPECT_EQ(three.value().message, "three");
+}
+
+// A header block is not interrupted -- RFC 9113 section 6.2 lets nothing but CONTINUATION between
+// HEADERS and END_HEADERS, on any stream -- so a peer that puts another stream's DATA inside one is
+// a connection error rather than a block stitched together across a stream that had its own frames
+// to carry.
+TEST(Http2ClientWireTest, RefusesAFrameThatInterruptsAHeaderBlock) {
+    const std::string head = response_head_block();
+    const std::size_t split = head.size() / 2;
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, 0, 1, head.substr(0, split)));
+    frames.push_back(
+        frame_bytes(FrameType::Data, FLAG_END_STREAM, 3,
+                    tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("three")))));
+    frames.push_back(frame_bytes(FrameType::Continuation, FLAG_END_HEADERS, 1, head.substr(split)));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    auto first = client.open_stream("/echo/One");
+    ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
+    auto second = client.open_stream("/echo/Two");
+    ASSERT_TRUE(second.has_value()) << tinyrpc::to_string(second.error());
+
+    const auto one = first.value().recv();
+    ASSERT_FALSE(one.has_value()) << "a frame was read inside a header block";
+    EXPECT_EQ(one.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
+}
+
 }  // namespace

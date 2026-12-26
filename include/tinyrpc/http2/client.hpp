@@ -42,7 +42,7 @@
 
 namespace tinyrpc::http2 {
 
-// A gRPC client: one connection, one call at a time, blocking with a deadline.
+// A gRPC client: one connection carrying many streams, driven by one thread.
 //
 // The shape is the one a caller who wants to reach a gRPC service from C++ needs, not a
 // general purpose HTTP/2 stack. What it does implement is everything a real server will
@@ -52,10 +52,23 @@ namespace tinyrpc::http2 {
 // it is consumed), the trailers that carry `grpc-status`, a response header block split across
 // CONTINUATION frames, DATA padding, and the percent encoding of `grpc-message`.
 //
-// What it deliberately leaves out: multiplexing several calls on one connection (the calls are
-// sequential, which is what makes the flow control above tractable), server push (a client
-// that advertised ENABLE_PUSH=0 cannot be sent any), and streaming RPCs. A second connection is
-// what concurrency costs, and a caller who needs it keeps a pool of these.
+// A stream is opened, written, ended, cancelled and read as separate verbs, so a request may go
+// out in as many pieces as its caller has and the answer may be read when the caller wants it.
+// Several streams are in flight at once -- that is what the stream table, the per-stream windows
+// and the per-stream resets are for -- and GOAWAY drains the connection rather than ending it, so
+// the answers the peer promised still arrive.
+//
+// What it does not do is decide which thread drives that. There is no lock in here: every verb
+// reads and writes this one connection, so one thread at a time has to be inside it. The contract
+// is a single driver -- one thread per connection, or a pool that lends a connection to one caller
+// at a time, which is what rpc::RpcClient does. Two threads inside the same Client is a data race,
+// not a queue, and the way to run more calls than one connection can carry is more connections.
+// Passing a connection between threads is fine as long as the pool's handover is the
+// happens-before edge between them.
+//
+// What it deliberately leaves out: server push (a client that advertised ENABLE_PUSH=0 cannot be
+// sent any), and the extension frames this tree has no use for (PRIORITY hints are read and
+// dropped, which is what the protocol asks of them).
 
 // One reply-compression algorithm this client accepts: the name a peer sees in
 // `grpc-accept-encoding`, and the decompressor behind it. A name here is a promise this client
@@ -155,6 +168,19 @@ public:
                 return ErrorCode::INVALID_ARGUMENT;
             }
             return client_->send_stream_end(stream_id_, trailers);
+        }
+
+        // Waits for the answer, reading this connection until the stream is complete. The stream
+        // leaves the table with it, so nothing is left for the handle to abandon afterwards.
+        Expected<CallResult> recv() {
+            if (client_ == nullptr) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            Client* const client = client_;
+            const std::uint32_t stream_id = stream_id_;
+            client_ = nullptr;
+            stream_id_ = 0;
+            return client->receive_stream(stream_id);
         }
 
         // Tells the peer to stop and takes the stream out of the table here: an answer already on
@@ -298,24 +324,22 @@ public:
     // means the one the connection was configured with, and either way it is what `grpc-timeout`
     // tells the peer -- a deadline the far end can stop working towards.
     //
-    // `extra_headers` is the caller's own metadata, which the native protocol carries inside the
-    // frame and this one has to spell out: names must already be lowercase, because HTTP/2 says
-    // so and this function does not fold them for you. Two kinds are dropped here rather than
-    // sent -- a pseudo header, which is the transport's to decide, and a name this function
-    // wrote itself, because a second `grpc-timeout` is a request no endpoint can read and the
-    // one that counts is the deadline this call was given.
+    // The four verbs a caller with a stream of its own drives, in one line: open, write, end,
+    // read. There is no second path through this client for a call that happens to fit in one
+    // message.
     Expected<CallResult> unary(std::string_view path, BufferView message,
                                std::uint32_t timeout_ms = 0,
                                const std::vector<HeaderField>& extra_headers = {}) {
         if (transport_ == nullptr || !peer_ready_) {
             return ErrorCode::CONNECTION_CLOSED;
         }
-        if (message.size() > options_.max_message_size) {
-            return ErrorCode::LIMIT_EXCEEDED;
+        // Framed before a stream is spent on it: a message this client will not send is not a
+        // reason to open one and write its head.
+        const Expected<std::string> framed = encode_request_message(message);
+        if (!framed) {
+            return framed.error();
         }
-        const std::uint32_t budget_ms = timeout_ms == 0 ? options_.request_timeout_ms : timeout_ms;
-        const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget_ms);
-        const auto opened = start_stream(request_headers(path, extra_headers, budget_ms), deadline);
+        Expected<StreamHandle> opened = open_stream(path, extra_headers, timeout_ms);
         if (!opened) {
             // A ceiling the peer set, a head too large for its frame size, a stream that is
             // already gone: each is this call's failure and none of them leaves a partly written
@@ -325,33 +349,14 @@ public:
             }
             return opened.error();
         }
-        // The record comes before the request, not after it: the pump finds a stream by its id,
-        // and a frame that arrives while the request is still being written has to land in the
-        // record that is waiting for it.
-        const std::uint32_t stream_id = opened.value();
-        // Compressed before it is framed, so the five byte prefix carries the flag the peer reads
-        // before it decides how to decode. A payload the compressor refuses is a local failure and
-        // never reaches the wire.
-        //
-        // An empty message is sent as it is, not compressed: gRPC allows a request whose message is
-        // zero bytes, every compressor in this tree refuses an empty input, and a block carrying
-        // nothing but the coding's own header can only grow it. The prefix flag, not the header,
-        // is what a peer reads per message, so an uncompressed empty message under a
-        // `grpc-encoding` this client did advertise is exactly the case that flag exists for.
-        Buffer squeezed;
-        BufferView payload = message;
-        bool compressed = false;
-        if (options_.request_compressor != nullptr && !options_.request_encoding.empty() &&
-            !message.empty()) {
-            const Expected<void> squeezed_ok =
-                options_.request_compressor->compress(message, squeezed);
-            if (!squeezed_ok) {
-                return squeezed_ok.error();
-            }
-            payload = squeezed.view();
-            compressed = true;
+        StreamHandle stream = std::move(opened.value());
+        const std::uint32_t stream_id = stream.id();
+        const Stream* record = find_stream(stream_id);
+        if (record == nullptr) {
+            return ErrorCode::INVALID_ARGUMENT;
         }
-        const Expected<void> body = send_body(stream_id, payload, deadline, compressed);
+        const Expected<void> body =
+            write_data(stream_id, BufferView(framed.value()), record->deadline, true);
         if (!body) {
             // The same split as above: a stream the peer reset while the body was going out is
             // this call's answer having been decided, not a reason to take the connection away
@@ -361,14 +366,24 @@ public:
             }
             return body.error();
         }
+        return stream.recv();
+    }
+
+    // Waits for one stream's answer, reading this connection until it is complete, and decodes it.
+    // The record leaves the table here, which is also what closes the stream: an id below
+    // `next_stream_id_` with no record is one this client is finished with.
+    Expected<CallResult> receive_stream(std::uint32_t stream_id) {
+        const Stream* record = find_stream(stream_id);
+        if (record == nullptr) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        const Clock::time_point deadline = record->deadline;
         const Expected<void> received =
             read_until([this, stream_id]() { return stream_done(stream_id); }, deadline);
         if (!received) {
             close();
             return received.error();
         }
-        // The record leaves the table here, which is also what closes the stream: an id below
-        // `next_stream_id_` with no record is one this client is finished with.
         Stream answer = take_stream(stream_id);
         if (answer.send_error != ErrorCode::OK) {
             return answer.send_error;
@@ -389,6 +404,11 @@ public:
         }
         if (answer.body.size() < GRPC_PREFIX_SIZE + length.value()) {
             return ErrorCode::GRPC_INVALID_MESSAGE;
+        }
+        if (answer.body.size() != GRPC_PREFIX_SIZE + length.value()) {
+            // The peer's answer carries more than one message. One is the shape this client reads,
+            // and returning the first with the rest dropped would be a truncation nobody could see.
+            return ErrorCode::NOT_SUPPORTED;
         }
         if (!::tinyrpc::http2::valid_grpc_flag(static_cast<std::uint8_t>(answer.body[0]))) {
             // 0 and 1 are the only two values the prefix defines. A third one is a malformed
@@ -429,16 +449,52 @@ public:
     // answer -- comes with the streaming paths; what is fixed here is who owns the id and when
     // opening is refused.
     Expected<StreamHandle> open_stream(std::string_view path,
-                                       const std::vector<HeaderField>& extra_headers = {}) {
-        const Clock::time_point deadline =
-            Clock::now() + std::chrono::milliseconds(options_.request_timeout_ms);
-        // No `grpc-timeout`: a stream's lifetime is its caller's, not one call's.
-        const auto opened = start_stream(request_headers(path, extra_headers, 0), deadline);
+                                       const std::vector<HeaderField>& extra_headers = {},
+                                       std::uint32_t timeout_ms = 0) {
+        // A budget of zero means the one this connection was configured with. Either way it is
+        // written as the header the peer reads *and* spent as the local deadline, so the two
+        // numbers are never different and the far end never works towards a moment this client has
+        // already stopped waiting at.
+        const std::uint32_t budget_ms = timeout_ms == 0 ? options_.request_timeout_ms : timeout_ms;
+        const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget_ms);
+        const auto opened = start_stream(request_headers(path, extra_headers, budget_ms), deadline);
         if (!opened) {
             return opened.error();
         }
         return StreamHandle(this, opened.value());
     }
+
+    // One gRPC message as it goes on the wire: the five byte prefix and the bytes it counts. This
+    // is the verb a caller filling a stream by hand needs between `StreamHandle::send` and its own
+    // payload -- the frames are this client's business, not the caller's.
+    //
+    // Compressed before it is framed, so the prefix carries the flag the peer reads before it
+    // decides how to decode. A payload the compressor refuses is a local failure and never reaches
+    // the wire.
+    //
+    // An empty message is sent as it is, not compressed: gRPC allows a request whose message is
+    // zero bytes, every compressor in this tree refuses an empty input, and a block carrying
+    // nothing but the coding's own header can only grow it. The prefix flag, not the header,
+    // is what a peer reads per message, so an uncompressed empty message under a `grpc-encoding`
+    // this client did advertise is exactly the case that flag exists for.
+    Expected<std::string> encode_request_message(BufferView message) {
+        if (message.size() > options_.max_message_size) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        if (options_.request_compressor == nullptr || options_.request_encoding.empty() ||
+            message.empty()) {
+            return encode_grpc_message(message, false);
+        }
+        Buffer squeezed;
+        const Expected<void> squeezed_ok = options_.request_compressor->compress(message, squeezed);
+        if (!squeezed_ok) {
+            return squeezed_ok.error();
+        }
+        return encode_grpc_message(squeezed.view(), true);
+    }
+
+    // The largest message this client will send or accept, as configured.
+    std::size_t max_message_size() const noexcept { return options_.max_message_size; }
 
     void close() noexcept {
         transport_.reset();
@@ -662,14 +718,6 @@ private:
             first = false;
         }
         return make_ok();
-    }
-
-    // Writes one length prefixed message as the whole body and ends the stream: what a call that
-    // sends one message and waits for one answer does.
-    Expected<void> send_body(std::uint32_t stream_id, BufferView message,
-                             Clock::time_point deadline, bool compressed = false) {
-        const std::string prefixed = encode_grpc_message(message, compressed);
-        return write_data(stream_id, BufferView(prefixed), deadline, true);
     }
 
     // Part of a body its caller is still writing.
@@ -1272,8 +1320,8 @@ private:
         return stream_id;
     }
 
-    // The request head as gRPC writes it. A `budget_ms` of zero leaves `grpc-timeout` off: that is
-    // a stream whose deadline belongs to its caller rather than to one call.
+    // The request head as gRPC writes it. `grpc-timeout` is always written: every stream in this
+    // client is spent a deadline, and the peer is told the one that will actually be enforced.
     std::vector<std::pair<std::string, std::string>> request_headers(
         std::string_view path, const std::vector<HeaderField>& extra_headers,
         std::uint32_t budget_ms) {
@@ -1285,10 +1333,8 @@ private:
             {"content-type", std::string(GRPC_CONTENT_TYPE)},
             {"te", "trailers"},
         };
-        if (budget_ms != 0) {
-            headers.emplace_back("grpc-timeout",
-                                 ::tinyrpc::http2::internal::format_grpc_timeout(budget_ms));
-        }
+        headers.emplace_back("grpc-timeout",
+                             ::tinyrpc::http2::internal::format_grpc_timeout(budget_ms));
         if (!options_.accept_encodings.empty()) {
             std::string advertising;
             for (const AcceptedEncoding& encoding : options_.accept_encodings) {
@@ -1342,7 +1388,11 @@ private:
     // The same reset for the path that cannot wait: queued for the next write, and the record goes
     // now, because the slot is what another stream is waiting for.
     void abandon_stream(std::uint32_t stream_id) noexcept {
-        streams_.erase(stream_id);
+        if (streams_.erase(stream_id) == 0) {
+            // The stream is already gone -- answered, cancelled, or reset by the peer -- so a
+            // reset about it would be a frame the peer has to answer for nothing.
+            return;
+        }
         if (transport_ == nullptr) {
             return;
         }
