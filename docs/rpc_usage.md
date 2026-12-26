@@ -825,11 +825,38 @@ the one that will hear about a peer that is gone. Drops -- and with them the ret
 `ConnectionBudget` unit -- happen only on entries no call holds, on the acquire path that sweeps
 or when a draining pool is swept.
 
+Which call takes which pool is a rule, not a knob. A unary attempt -- the synchronous `call()`
+and every attempt of a `call_async()` -- borrows a loan from the shared pool, because a request
+that ends with one answer needs its channel only for as long as that answer takes. A streaming
+call takes a **lease** from the leased pool instead (`RpcClient::open_stream`), for the reason the
+lease exists at all: a stream pins one connection for its whole life, so sharing it would make
+every other call on that socket wait behind it. Every node carries both pools, built side by side
+in `RpcClient::add_node` from the same `ConnectionPoolOptions` and under the same
+`ConnectionBudget`.
+
+A node that a registry delta removes is drained, not dropped. The balancer retires it so nothing
+new selects it, `begin_drain()` on the shared pool turns off loans and lets go of every channel no
+call is on, and a call already out keeps the channel it holds -- the pool's own reference goes
+away, which is safe precisely because the borrower holds one too. A draining pool lends nothing,
+so nothing else ticks for it: `RpcClient` prunes its draining pools and calls `sweep(now)` on each,
+which is where the entry the last loan left behind is finally dropped, and a node's two pools are
+destroyed only once both report `live_count() == 0`.
+
+The counters describe that lifecycle. `live_count()` counts the channels the pool holds, loaned or
+not, so it does not fall while calls are out and only reaches zero once the last of them is over
+and a sweep has retired its entry. `busy_count()` counts the channels with at least one loan on
+them, `created_count()` and `dropped_count()` count channels ever opened and ever let go,
+`budget_refusals()` counts the refusals the process-wide `ConnectionBudget` made for this node --
+kept apart from the ones this node's own `max_connections` made, the same split the leased pool
+keeps -- and `draining()` says whether the pool will lend again.
+
 ## Client facade
 
 `include/tinyrpc/rpc/rpc_client.hpp` composes the governance headers into one
 call path, so callers do not have to re-derive the ordering or the failure
-feedback loops:
+feedback loops. Which pool each attempt rides, and what happens to a node a
+registry delta removes, is under
+[Client connection pool](#client-connection-pool).
 
 ```cpp
 #include <tinyrpc/tinyrpc.hpp>

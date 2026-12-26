@@ -322,6 +322,13 @@ The HTTP layer has two sides:
   When the lease dies, the channel returns to the idle queue; a disconnected
   channel is closed instead of parked, so a broken peer never re-enters the
   idle queue.
+- `SharedChannelPool::Loan` is the same idea for a channel that stays where it
+  is: it reserves one in-flight slot and keeps the channel alive for the length
+  of one call, while the pool keeps its own reference so the next caller finds a
+  socket that is already warm. The borrower therefore does not own the channel,
+  which is why an entry with a loan on it is never retired, and why every drop
+  happens on an entry no loan holds. Which call takes a loan and which takes a
+  lease is in [rpc_usage.md](rpc_usage.md#client-connection-pool).
 
 ## 4. Error propagation
 
