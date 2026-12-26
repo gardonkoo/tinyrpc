@@ -12,6 +12,13 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- `ThreadPool::stop()` no longer waits for the thread it was called on (#190). Called from
+  inside one of the pool's own tasks it waited for `workers_ == 0`, and the caller is one of
+  those workers: the call could only return after the task it was inside returned, so it never
+  returned, and a pool destroyed from a task deadlocked the same way. The pool now recognises
+  its own worker (a thread-local identity that `worker_loop` sets and restores) and, from
+  there, closes admission and returns instead of waiting. `stop()` on any other thread keeps
+  its contract unchanged, including draining every accepted task before it returns.
 - The client advertises the codings it can decode instead of asking the caller for a table (#190).
   `ClientOptions::accept_encodings` is what a peer is allowed to answer compressed in, and the reply
   path only decodes a name that is in it -- so the advertised list and the set of decoders are one

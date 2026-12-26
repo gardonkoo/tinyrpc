@@ -154,7 +154,10 @@ event loops:
   that cannot be started at all makes `start()` answer `RESOURCE_EXHAUSTED`
   instead of leaving a pool that accepts work no thread will run.
 - `stop()` waits for the accepted tasks without a bound; `stop_for(timeout)`
-  gives the running ones a deadline and then retires the pool. A retired pool
+  gives the running ones a deadline and then retires the pool. Called from
+  inside one of the pool's own tasks, `stop()` cannot wait for the caller and
+  instead closes admission and returns, leaving the queue to the other
+  workers; the pool is not retired by that, and a later `start()` works. A retired pool
   accepts nothing, `start()` keeps answering `THREAD_POOL_NOT_RUNNING`, and the
   pool object may be destroyed while its last worker is still inside caller
   code: that worker owns the state the pool used to own and releases it when the
