@@ -12,6 +12,25 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- A shared channel lends a reserved slot instead of promising one (#190). `SharedChannelPool`
+  chose the channel with the fewest submitted calls and let the channel refuse the overflow
+  afterwards, so every caller in a burst read the same idle channel and was handed it: the count
+  that decided was a reading of the past, taken under one lock, consumed inside another, and the
+  caller that lost the race found out only after the pool had already said yes. `acquire()` now
+  returns a move-only `Loan` that reserves a slot under the pool's lock, keeps the slot while the
+  call is out, gives it back on destruction or `reset()`, and the pool refuses with
+  `RESOURCE_EXHAUSTED` at `CLIENT_MAX_INFLIGHT_PER_CONNECTION` per channel rather than
+  overcommitting. `busy_count()` counts loans, which is what a caller can still be told about a
+  channel.
+- A channel with a call on it is not the pool's to drop (#190). Retirement read
+  `inflight_count()` -- the count of calls already submitted -- and an entry lent a moment ago
+  has none of those yet, so a sweep could drop a channel that was still dialling for somebody:
+  the borrower kept the socket, the budget unit went back to the process with the socket still
+  open, and another node could spend it. An entry carrying a loan is now left alone and its stamp
+  refreshed; drops, and the `ConnectionBudget` release they carry, happen only on entries no call
+  holds. `peer_closed()` is only asked about a channel this loan found with nobody else on it,
+  and a dead one is marked rather than dropped, so the entry leaves on the next sweep with the
+  budget returned exactly once.
 - A call's trace ids ride with the request instead of on the channel (#190). A shared channel
   serves several calls at once, so the ids written per call were whichever caller wrote
   last: two overlapping calls could put one caller's trace on another caller's frame.

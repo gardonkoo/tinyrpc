@@ -449,18 +449,20 @@ public:
                         Expected<Buffer>(ErrorCode::INTERNAL_ERROR), node);
             return ready_future(ErrorCode::INTERNAL_ERROR);
         }
-        Expected<std::shared_ptr<RpcChannel>> shared = pool->acquire(now_ms);
-        if (!shared) {
+        Expected<SharedChannelPool::Loan> borrowed = pool->acquire(now_ms);
+        if (!borrowed) {
             attempt.fail(now_ms);
-            export_span(pipeline, span, service, method, Expected<Buffer>(shared.error()), node);
-            return ready_future(shared.error());
+            export_span(pipeline, span, service, method, Expected<Buffer>(borrowed.error()), node);
+            return ready_future(borrowed.error());
         }
         if (!breaker_.allow(now_ms)) {
             export_span(pipeline, span, service, method, Expected<Buffer>(ErrorCode::CIRCUIT_OPEN),
                         node);
             return ready_future(ErrorCode::CIRCUIT_OPEN);
         }
-        std::shared_ptr<RpcChannel> channel = std::move(shared.value());
+        // The loan is the slot this call reserved, and the channel's handle: it rides into
+        // the collector so the slot is held for as long as the attempt is out.
+        SharedChannelPool::Loan channel = std::move(borrowed.value());
 
         // The request as the repeats will find it. An attempt that repeats resubmits these bytes,
         // so a facade that may repeat owns them rather than pointing into the caller's buffer,
@@ -489,11 +491,14 @@ public:
              routing_key_copy, options, deadline, call_budget_ms, declared_repeatable,
              held = std::move(held), repeatable_request, first_report, attempt = std::move(attempt),
              channel = std::move(channel), inner = std::move(inner)]() mutable -> Expected<Buffer> {
-                // Held only so the connection is not retired while its answer
-                // is still being read; the pool keeps its own reference.
+                // Held until the answer is in: the slot is this call's while the attempt
+                // is out, and the entry is not the pool's to drop while a call rides it.
                 (void)channel;
                 (void)held;
                 Expected<Buffer> result = inner.get();
+                // The answer is here, so another call may take the slot. The channel
+                // object stays alive through the handle captured beside it.
+                channel.reset();
                 if (result) {
                     attempt.succeed();
                     breaker_.on_success();
@@ -893,19 +898,19 @@ private:
             return ErrorCode::INTERNAL_ERROR;
         }
 
-        Expected<std::shared_ptr<RpcChannel>> shared = pool->acquire(now_ms);
-        if (!shared) {
+        Expected<SharedChannelPool::Loan> borrowed = pool->acquire(now_ms);
+        if (!borrowed) {
             // Local capacity, not backend health: shed the node so traffic can
             // spread to its peers, but leave the shared breaker alone.
             attempt.fail(now_ms);
-            return shared.error();
+            return borrowed.error();
         }
 
         if (!breaker_.allow(now_ms)) {
             return ErrorCode::CIRCUIT_OPEN;
         }
 
-        RpcChannel* channel = shared.value().get();
+        RpcChannel* channel = borrowed.value().get();
         // The ids ride on the wire so the backend records the same hop this span
         // describes, and they ride with the request: this channel is shared with every
         // other call in flight, so nothing about one call is left on it.

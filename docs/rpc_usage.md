@@ -797,6 +797,21 @@ released when the pool dies, so `live_count()` never drifts from reality.
 `set_budget()` returns false instead of overcommitting when the budget is too
 small for what is already open.
 
+The pool a client shares between calls -- `SharedChannelPool`, the one behind `RpcClient`, whose
+`acquire()` is what a facade calls per attempt -- lends a *loan* rather than a bare reference. A
+`Loan` is a move-only RAII handle that reserves one of the channel's
+`CLIENT_MAX_INFLIGHT_PER_CONNECTION` slots for the duration of one call, and gives the slot back
+when it goes or is `reset()` early. Reserving is what makes the slot count true: a caller that
+only read how many calls were already submitted saw the same idle channel as every other caller
+arriving at the same moment, so a burst was promised the same slot once per caller and one of
+them was then refused deeper in, after the promise. `acquire()` therefore reserves under the
+pool's lock and stops at the ceiling with `RESOURCE_EXHAUSTED` instead of overcommitting, opening
+another channel when `max_connections` still has room. The same reservation is why a channel with
+a loan on it is never retired: it may not have dialled yet, so it looks idle, and its borrower is
+the one that will hear about a peer that is gone. Drops -- and with them the return of a
+`ConnectionBudget` unit -- happen only on entries no call holds, on the acquire path that sweeps
+or when a draining pool is swept.
+
 ## Client facade
 
 `include/tinyrpc/rpc/rpc_client.hpp` composes the governance headers into one

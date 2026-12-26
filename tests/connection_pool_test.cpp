@@ -1,12 +1,17 @@
 #include "tinyrpc/rpc/connection_pool.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -25,6 +30,7 @@ using tinyrpc::Expected;
 using tinyrpc::rpc::ConnectionPool;
 using tinyrpc::rpc::ConnectionPoolOptions;
 using tinyrpc::rpc::RpcServer;
+using tinyrpc::rpc::SharedChannelPool;
 
 class ConnectionPoolTest : public ::testing::Test {
 protected:
@@ -377,7 +383,7 @@ TEST_F(ConnectionPoolTest, DropsASharedChannelThePeerClosed) {
     {
         const auto lent = pool.acquire(0);
         ASSERT_TRUE(lent.has_value()) << std::string(tinyrpc::to_string(lent.error()));
-        parked = lent.value();
+        parked = lent.value().channel();
         const Buffer request = payload("first");
         ASSERT_TRUE(parked->call("Echo", "Echo", request.view()).has_value());
     }
@@ -389,9 +395,135 @@ TEST_F(ConnectionPoolTest, DropsASharedChannelThePeerClosed) {
 
     const auto lent = pool.acquire(0);
     ASSERT_TRUE(lent.has_value()) << std::string(tinyrpc::to_string(lent.error()));
-    EXPECT_NE(lent.value(), parked) << "a socket whose peer is gone is not lent again";
+    EXPECT_NE(lent.value().channel(), parked) << "a socket whose peer is gone is not lent again";
     EXPECT_EQ(pool.dropped_count(), 1U);
     EXPECT_EQ(pool.created_count(), 2U);
+}
+
+// A loan is a reserved slot, not a reading of how many calls are already submitted. Every caller
+// in this burst arrives before any of them has sent anything, so a count of submissions says the
+// channel is idle to all of them; the pool counts the promises it has made instead and stops at
+// the channel's ceiling. Before, the 65th caller was handed the same idle channel and only found
+// out inside the channel, as a refusal the pool had already promised away.
+TEST_F(ConnectionPoolTest, StopsAtTheCeilingInsteadOfOverpromising) {
+    ConnectionPoolOptions options;
+    options.max_connections = 1;
+    SharedChannelPool pool("127.0.0.1", server_.port(), options);
+
+    std::vector<SharedChannelPool::Loan> held;
+    held.reserve(tinyrpc::CLIENT_MAX_INFLIGHT_PER_CONNECTION);
+    for (std::size_t index = 0; index < tinyrpc::CLIENT_MAX_INFLIGHT_PER_CONNECTION; ++index) {
+        auto loan = pool.acquire(0);
+        ASSERT_TRUE(loan.has_value()) << std::string(tinyrpc::to_string(loan.error()));
+        held.push_back(std::move(loan.value()));
+    }
+
+    const auto beyond = pool.acquire(0);
+    ASSERT_FALSE(beyond.has_value()) << "a slot that is promised is not promised twice";
+    EXPECT_EQ(beyond.error(), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(pool.created_count(), 1U) << "the ceiling is slots on a channel, not a fresh dial";
+
+    held.pop_back();
+    const auto again = pool.acquire(0);
+    ASSERT_TRUE(again.has_value()) << std::string(tinyrpc::to_string(again.error()));
+    EXPECT_EQ(again.value().get(), held.front().get()) << "the slot that came back is the one "
+                                                          "handed out";
+    EXPECT_EQ(pool.created_count(), 1U);
+}
+
+// The reservation is taken under the pool's lock, so a burst that arrives at once cannot be told
+// the same slot twice. Eight threads asking ten times each are given exactly the channel's ceiling
+// of loans between them -- not one more, which would be the same slot promised twice, and not one
+// fewer -- and the node has only the one socket to give.
+TEST_F(ConnectionPoolTest, HandsOutExactlyTheCeilingToABurst) {
+    ConnectionPoolOptions options;
+    options.max_connections = 1;
+    SharedChannelPool pool("127.0.0.1", server_.port(), options);
+
+    constexpr std::size_t kThreads = 8;
+    constexpr std::size_t kAsks = 10;
+    std::mutex held_mutex;
+    std::vector<SharedChannelPool::Loan> held;
+    std::atomic<std::size_t> refused{0};
+
+    std::vector<std::thread> burst;
+    burst.reserve(kThreads);
+    for (std::size_t index = 0; index < kThreads; ++index) {
+        burst.emplace_back([&pool, &held, &held_mutex, &refused] {
+            for (std::size_t ask = 0; ask < kAsks; ++ask) {
+                auto loan = pool.acquire(0);
+                if (!loan) {
+                    EXPECT_EQ(loan.error(), ErrorCode::RESOURCE_EXHAUSTED);
+                    ++refused;
+                    continue;
+                }
+                std::lock_guard<std::mutex> lock(held_mutex);
+                held.push_back(std::move(loan.value()));
+            }
+        });
+    }
+    for (std::thread& thread : burst) {
+        thread.join();
+    }
+
+    EXPECT_EQ(held.size(), tinyrpc::CLIENT_MAX_INFLIGHT_PER_CONNECTION);
+    EXPECT_EQ(refused.load(), kThreads * kAsks - tinyrpc::CLIENT_MAX_INFLIGHT_PER_CONNECTION);
+    EXPECT_EQ(pool.created_count(), 1U) << "the refused asks are slots, not sockets";
+}
+
+// A channel with a loan on it is not the pool's to drop. Without that rule a borrower that took a
+// slot a moment ago could be swept as idle -- it has not even dialled, so it looks idle -- and the
+// budget unit for a socket still in use would go back to the process, letting another node open a
+// connection the process has already accounted for. The sweep is pushed far past the timeout on
+// purpose: what keeps the entry is the loan, not the clock.
+TEST_F(ConnectionPoolTest, KeepsALentChannelThroughASweep) {
+    ConnectionPoolOptions options;
+    options.idle_timeout_ms = 1;
+    auto budget = std::make_shared<tinyrpc::rpc::ConnectionBudget>(2);
+    SharedChannelPool pool("127.0.0.1", server_.port(), options);
+    ASSERT_TRUE(pool.set_budget(budget));
+
+    auto loan = pool.acquire(SharedChannelPool::now_ms());
+    ASSERT_TRUE(loan.has_value()) << std::string(tinyrpc::to_string(loan.error()));
+    EXPECT_EQ(pool.busy_count(), 1U);
+
+    const std::uint64_t much_later = SharedChannelPool::now_ms() + 1000000;
+    pool.sweep(much_later);
+    EXPECT_EQ(pool.live_count(), 1U) << "a loan holds the entry against the sweep";
+    EXPECT_EQ(pool.dropped_count(), 0U);
+    EXPECT_EQ(budget->live_count(), 1U) << "a socket in use keeps its budget unit";
+
+    loan.value().reset();
+    EXPECT_EQ(pool.busy_count(), 0U);
+    pool.sweep(SharedChannelPool::now_ms() + 1000000);
+    EXPECT_EQ(pool.live_count(), 0U) << "the entry the last loan left is reaped by the next sweep";
+    EXPECT_EQ(pool.dropped_count(), 1U);
+    EXPECT_EQ(budget->live_count(), 0U);
+}
+
+// Every slot taken is a reason to open the next socket, not a reason to refuse. A node allowed two
+// connections has to be able to reach the second one once the first is full, or a client with more
+// concurrent calls than one channel can carry would be turned away with capacity left unused.
+TEST_F(ConnectionPoolTest, OpensTheNextConnectionWhenEverySlotIsLent) {
+    ConnectionPoolOptions options;
+    options.max_connections = 2;
+    SharedChannelPool pool("127.0.0.1", server_.port(), options);
+
+    std::vector<SharedChannelPool::Loan> held;
+    held.reserve(tinyrpc::CLIENT_MAX_INFLIGHT_PER_CONNECTION);
+    for (std::size_t index = 0; index < tinyrpc::CLIENT_MAX_INFLIGHT_PER_CONNECTION; ++index) {
+        auto loan = pool.acquire(0);
+        ASSERT_TRUE(loan.has_value()) << std::string(tinyrpc::to_string(loan.error()));
+        held.push_back(std::move(loan.value()));
+    }
+    ASSERT_EQ(pool.created_count(), 1U);
+
+    const auto next = pool.acquire(0);
+    ASSERT_TRUE(next.has_value()) << std::string(tinyrpc::to_string(next.error()));
+    EXPECT_EQ(pool.created_count(), 2U);
+    EXPECT_EQ(pool.live_count(), 2U);
+    EXPECT_NE(next.value().get(), held.front().get())
+        << "the second socket is a different channel, not the full one handed out again";
 }
 
 }  // namespace
