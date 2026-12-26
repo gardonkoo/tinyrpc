@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -12,6 +13,7 @@
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/util/internal/lru_key_table.hpp"
 
 namespace tinyrpc::governance {
 
@@ -97,15 +99,17 @@ public:
             return true;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        auto iterator = buckets_.find(key);
-        if (iterator == buckets_.end()) {
+        auto stored = buckets_.find(key);
+        if (!stored.has_value()) {
             if (buckets_.size() >= options_.max_keys) {
                 evict_lru_locked();
             }
-            iterator = buckets_.try_emplace(key, options_.rate_per_second, options_.burst).first;
+            stored = buckets_.insert(key, options_.rate_per_second, options_.burst);
         }
-        iterator->second.last_used_ms = now_ms;
-        if (!iterator->second.limiter.try_acquire(now_ms)) {
+        buckets_.touch(*stored);
+        // The node a handle names does not move when the table is reordered, so this reference
+        // survives the touch above.
+        if (!(*stored)->value.limiter.try_acquire(now_ms)) {
             ++rejected_peers_;
             return false;
         }
@@ -210,7 +214,6 @@ private:
     struct Bucket {
         Bucket(double rate, double burst) : limiter(rate, burst) {}
         TokenBucketRateLimiter limiter;
-        std::uint64_t last_used_ms = 0;
     };
 
     static PeerLimitOptions normalize(PeerLimitOptions options) {
@@ -223,21 +226,19 @@ private:
         return options;
     }
 
+    // One pop, not a walk: the table keeps recency order, so the coldest bucket is the tail of
+    // a list. A peer that rotates addresses to keep this table full used to make every new
+    // address pay for a scan of all of them, with the lock every call needs held.
     void evict_lru_locked() {
-        auto oldest = buckets_.begin();
-        for (auto iterator = buckets_.begin(); iterator != buckets_.end(); ++iterator) {
-            if (iterator->second.last_used_ms < oldest->second.last_used_ms) {
-                oldest = iterator;
-            }
-        }
-        if (oldest != buckets_.end()) {
-            buckets_.erase(oldest);
+        const auto oldest = buckets_.coldest();
+        if (oldest.has_value()) {
+            buckets_.erase(*oldest);
         }
     }
 
     mutable std::mutex mutex_;
     PeerLimitOptions options_;
-    std::map<std::string, Bucket> buckets_;
+    util::internal::LruKeyTable<Bucket> buckets_;
     std::map<std::uint64_t, std::size_t> in_flight_;
     std::uint64_t rejected_peers_ = 0;
     std::uint64_t rejected_connections_ = 0;

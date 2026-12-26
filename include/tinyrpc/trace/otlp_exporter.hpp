@@ -61,6 +61,19 @@ inline const char* otlp_status(codec::RpcStatus status) noexcept {
 //
 // Free function so the encoding can be checked against the specification without a
 // collector or a socket in the test.
+namespace detail {
+
+// An id as the specification spells it: eight bytes, big endian, lowercase hex.
+inline void append_span_id(std::string& out, std::uint64_t id) {
+    std::uint8_t bytes[8];
+    for (std::size_t index = 0; index < sizeof(bytes); ++index) {
+        bytes[index] = static_cast<std::uint8_t>((id >> (8 * (7 - index))) & 0xFFU);
+    }
+    append_lower_hex(out, bytes, sizeof(bytes));
+}
+
+}  // namespace detail
+
 inline std::string encode_otlp_json(const std::vector<SpanRecord>& spans,
                                     std::string_view service_name) {
     std::string out;
@@ -77,12 +90,13 @@ inline std::string encode_otlp_json(const std::vector<SpanRecord>& spans,
         out += R"({"traceId":")";
         detail::append_lower_hex(out, span.trace_id.data(), span.trace_id.size());
         out += R"(","spanId":")";
-        std::uint8_t span_bytes[8];
-        for (std::size_t byte = 0; byte < sizeof(span_bytes); ++byte) {
-            span_bytes[byte] =
-                static_cast<std::uint8_t>((span.span_id >> (8 * (7 - byte))) & 0xFFU);
+        detail::append_span_id(out, span.span_id);
+        // Omitted for a root: an empty parentSpanId says the same thing, and a parent of
+        // zero would name an id no collector has, which reads as a broken trace.
+        if (span.parent_span_id != 0) {
+            out += R"(","parentSpanId":")";
+            detail::append_span_id(out, span.parent_span_id);
         }
-        detail::append_lower_hex(out, span_bytes, sizeof(span_bytes));
         out += R"(","name":")";
         // service.method is the name a collector groups by, the way it does for gRPC.
         ::tinyrpc::util::internal::json_text::append_escaped(out, span.service);

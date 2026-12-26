@@ -19,6 +19,7 @@ using tinyrpc::to_string;
 using tinyrpc::idl::parse_idl;
 using tinyrpc::idl::parse_idl_file;
 using tinyrpc::idl::resolve_import_path;
+using tinyrpc::idl::resolve_import_path_within;
 using tinyrpc::idl::Schema;
 
 // A directory under the system temp dir, removed on destruction, so a failing case leaves
@@ -41,6 +42,9 @@ public:
         std::error_code ignored;
         std::filesystem::remove_all(path_, ignored);
     }
+
+    // The directory every write lands in, which is also the root a case passes explicitly.
+    std::string root() const { return path_.string(); }
 
     // Writes `body` to `name` and answers the path the parser should be given.
     std::string write(std::string_view name, std::string_view body) const {
@@ -273,6 +277,103 @@ TEST(IdlImportTest, APathIsResolvedAgainstTheImportingFile) {
               "/tmp/proto/common.idl");
     EXPECT_EQ(resolve_import_path("/tmp/proto/root.idl", "./base.idl"), "/tmp/proto/base.idl");
     EXPECT_EQ(resolve_import_path("/tmp/proto/root.idl", "/etc/base.idl"), "/etc/base.idl");
+}
+
+TEST(IdlImportTest, AResolvedImportIsConfinedToTheRoot) {
+    EXPECT_EQ(resolve_import_path_within("/srv/idl/main.idl", "base.idl", "/srv/idl").value(),
+              "/srv/idl/base.idl");
+    EXPECT_EQ(
+        resolve_import_path_within("/srv/idl/sub/main.idl", "../base.idl", "/srv/idl").value(),
+        "/srv/idl/base.idl");
+    // Climbing past the root is refused, though the join above would happily re-root it.
+    EXPECT_EQ(
+        resolve_import_path_within("/srv/idl/main.idl", "../../etc/passwd", "/srv/idl").error(),
+        ErrorCode::IDL_IMPORT_FAILED);
+    // A root is not a prefix: "/srv/idl" does not own "/srv/idl2".
+    EXPECT_EQ(resolve_import_path_within("/srv/idl/main.idl", "../idl2/x.idl", "/srv/idl").error(),
+              ErrorCode::IDL_IMPORT_FAILED);
+    // An absolute request names a file the application never offered, whatever the root.
+    EXPECT_EQ(resolve_import_path_within("/srv/idl/main.idl", "/etc/passwd", "/").error(),
+              ErrorCode::IDL_IMPORT_FAILED);
+}
+
+TEST(IdlImportTest, AnAbsoluteImportIsRefused) {
+    const Tree tree;
+    const std::string entry = tree.write("root.idl", R"IDL(
+package demo.escape;
+
+import "/etc/passwd";
+
+message Root {
+    optional int32 value = 1;
+}
+)IDL");
+
+    Schema schema;
+    const auto parsed = parse_idl_file(entry, schema);
+    ASSERT_FALSE(parsed);
+    EXPECT_EQ(parsed.error(), ErrorCode::IDL_IMPORT_FAILED);
+    EXPECT_EQ(schema.message_count(), 0U);
+}
+
+TEST(IdlImportTest, AnImportThatClimbsOutOfTheRootIsRefused) {
+    const Tree tree;
+    // The target exists, so a loader that read whatever it was handed would produce a schema
+    // here: this is the escape, not a missing file.
+    tree.write("outside.idl", R"IDL(
+package demo.escape;
+
+message Outside {
+    optional int32 value = 1;
+}
+)IDL");
+    const std::string entry = tree.write("idl/root.idl", R"IDL(
+package demo.escape;
+
+import "../outside.idl";
+
+message Root {
+    required Outside outside = 1;
+}
+)IDL");
+
+    // The default root is the entry file's directory, so "outside.idl" is one level too high up.
+    Schema schema;
+    const auto parsed = parse_idl_file(entry, schema);
+    ASSERT_FALSE(parsed);
+    EXPECT_EQ(parsed.error(), ErrorCode::IDL_IMPORT_FAILED);
+    EXPECT_EQ(schema.message_count(), 0U);
+}
+
+TEST(IdlImportTest, AnExplicitRootLetsATreeWiderThanOneDirectoryThrough) {
+    const Tree tree;
+    tree.write("common/base.idl", R"IDL(
+package demo.wide;
+
+message Base {
+    optional int32 value = 1;
+}
+)IDL");
+    const std::string entry = tree.write("service/main.idl", R"IDL(
+package demo.wide;
+
+import "../common/base.idl";
+
+message Main {
+    required Base base = 1;
+}
+)IDL");
+
+    // The same document that the default root refuses loads once the caller says how wide the
+    // tree is, which is the whole point of stating the root rather than inferring it.
+    tinyrpc::idl::LoaderOptions options;
+    options.import_root = tree.root();
+    Schema schema;
+    const auto parsed = parse_idl_file(entry, schema, options);
+    ASSERT_TRUE(parsed) << std::string(to_string(parsed.error()));
+    EXPECT_EQ(schema.message_count(), 2U);
+    EXPECT_NE(schema.find_message("Main"), nullptr);
+    EXPECT_NE(schema.find_message("Base"), nullptr);
 }
 
 }  // namespace

@@ -86,8 +86,28 @@ consume.
 | Key | Type | Default | Range / notes | Component |
 | --- | --- | --- | --- | --- |
 | `level` | string | `info` (`Level::INFO`) | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `off` | `AsyncLogger::set_level` |
-| `file` | string | none (stderr sink) | Append path; opening fails with `LOG_SINK_OPEN_FAILED` and the previous sink stays active | `AsyncLogger::set_file` |
+| `file` | string | none (stderr sink) | Append path; opening fails with `LOG_SINK_OPEN_FAILED` and the previous sink stays active. The file keeps a numbered history beside it, `.1`..`.max_files-1` | `AsyncLogger::set_file` |
 | `console` | bool | `false` | `true` writes to stderr; `false` follows the file sink choice | `AsyncLogger::set_console` |
+
+How much history a file keeps is a code-level policy rather than a key, because it is a bound
+on what a process can cost the disk and the process should not be able to raise it by reading
+its own configuration: `LogFilePolicy` defaults to `LOG_MAX_FILE_SIZE` per file and
+`LOG_MAX_FILES` files in total, the live one included. A rotation happens on a batch boundary
+and never cuts a line, a generation that cannot be moved costs the answer to one write, and a
+write that cannot land is counted in `AsyncLogger::dropped_count()`.
+
+Two further bounds are off by default and belong to the same object, because all four are
+decided at a rotation on the thread that writes the log. `max_age` drops a generation older
+than it and rotates a live file that old even when it is nowhere near full, judged by the file's
+own last write -- so a service writing a line a day still gets a history instead of the same
+file forever. A rotation is the only moment the sink can act, and a quiet log reaches none, so
+`AsyncLogger` asks for the age check on every wake that found nothing to write, which is the
+flush interval it already wakes on. `compressor` names a `codec::Compressor` and compresses each
+generation as it rotates: the roll produces the plain file, the codec's block is written beside
+it under the codec's suffix (`.gz` for gzip), and only then is the plain one removed. The live
+file stays plain and appendable, a generation that cannot be compressed stays where the roll put
+it, and both outcomes are counted -- `RotatingFileSink::compressed()` and
+`compression_failures()`.
 
 ### 2.4 Client section `[client]`
 
@@ -100,7 +120,7 @@ Sample file: `examples/client.ini`.
 | `max_connections` | integer | 64 (`CLIENT_MAX_CONNECTION_PER_NODE`) | Per-node channel cap; 0 normalized to 1 | `ConnectionPoolOptions.max_connections` |
 | `connect_timeout_ms` | integer | 1000 (`CLIENT_DEFAULT_CONNECT_TIMEOUT_MS`) | Connect deadline for a lazily opened channel | `ConnectionPoolOptions.connect_timeout_ms` |
 | `request_timeout_ms` | integer | 3000 (`CLIENT_DEFAULT_REQUEST_TIMEOUT_MS`) | Per-call deadline; 0 normalized to default | `ConnectionPoolOptions.request_timeout_ms` |
-| `idle_timeout_ms` | integer | 30000 (`CLIENT_CONNECTION_IDLE_TIMEOUT_MS`) | Channels idle past this are closed instead of reused | `ConnectionPoolOptions.idle_timeout_ms` |
+| `idle_timeout_ms` | integer | 5000 (`CLIENT_CONNECTION_IDLE_TIMEOUT_MS`) | Channels idle past this are closed instead of reused; a parked socket is also proved alive by a non-blocking peek before it is lent | `ConnectionPoolOptions.idle_timeout_ms` |
 
 ### 2.5 Trace section `[trace]`
 
@@ -218,8 +238,11 @@ Notes:
   `tinyrpc_tls_reload_total{trigger,result}` (`ok`, `failed`, or `off` for a target with no
   material); the previous engine stays in place, so a truncated certificate is a warning rather
   than an outage.
-- `handshake_timeout_ms` has no key yet (`RPC_TLS_HANDSHAKE_TIMEOUT_MS` is the
-  only value); it stays on `Options` for callers that build the struct directly.
+- The handshake deadline is deliberately not a key in this section, because it does not
+  describe the material: it bounds a connection that has not produced plaintext yet, whatever
+  the record layer is. `ConnectionManager::Options::handshake_timeout_ms` carries it
+  (`CONNECTION_HANDSHAKE_TIMEOUT_MS`, 10 s, `0` disables), armed once when the connection is
+  accepted and never refreshed, so a peer that trickles handshake bytes cannot outlive it.
 
 ### 2.7 HTTP server keep-alive (programmatic interface only)
 
@@ -245,6 +268,17 @@ validated first: if any key is unknown, read-only or out of range, the whole
 request is rejected with `400` and nothing is applied. On success the
 snapshot is replaced, the version is bumped and the change callback receives
 the new `(version, snapshot)`.
+
+The body is text, not a byte bag, in both directions. A string in a POST body
+must be valid UTF-8 and must not contain a NUL, escaped or literal: a fragment
+of a character is something no consumer of a key or a value can act on, and a
+NUL truncates the value for anything that still treats a string as a C string.
+Both are rejected as `CONFIG_PARSE_ERROR`. What this server writes back -- the
+snapshot from `GET /admin/config`, an echoed key in an error, a value in a
+refusal -- escapes every control byte and replaces a byte that is not part of a
+valid sequence with U+FFFD, so the answer is always a document a parser will
+read. The replacement is lossy by design: a corrupt peer identity or label
+value is worth seeing, and the marker says which byte was.
 
 ### 3.1 Hot-updatable keys
 

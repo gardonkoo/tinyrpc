@@ -24,6 +24,7 @@
 #include "tinyrpc/rpc/peer_metadata.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
+#include "tinyrpc/util/constant_time.hpp"
 
 namespace tinyrpc::rpc {
 
@@ -82,6 +83,12 @@ struct CallContext {
     // decision a later link reads. Keys and values are short by construction; a link
     // that needs more than a line belongs in the metadata or in the payload.
     std::map<std::string, std::string> attributes;
+    // The wait this call suggests before the caller tries again, in milliseconds. Written by a
+    // link that sheds on capacity -- the method quota is the shipped one -- and read by the
+    // server when it answers: a caller's own backoff cannot know when a spent bucket refills,
+    // and on the native path the reply's metadata block is the only place that can travel.
+    // Zero means no opinion, which is what every other refusal has.
+    std::uint32_t retry_hint_ms = 0;
 
     // The headers the transport carried, for the transports that carry any: a gRPC call over
     // HTTP/2 has them, a native frame does not. The empty case is a real object rather than a
@@ -391,10 +398,10 @@ inline Interceptor make_auth_interceptor(AuthOptions options) {
             return ErrorCode::UNAUTHENTICATED;
         }
         for (const Credential& credential : *credentials) {
-            // Length first, so the comparison is a byte compare of equal length rather
-            // than a scan that depends on the secret's prefix.
-            if (credential.token.size() == token->size() &&
-                std::memcmp(credential.token.data(), token->data(), token->size()) == 0) {
+            // Every credential is compared in constant time: memcmp() stops at the first
+            // differing byte, which hands an attacker the length of the matching prefix one
+            // measurement at a time.
+            if (tinyrpc::constant_time_equal(credential.token, *token)) {
                 context.attributes[kCallerIdentityAttribute] = credential.identity;
                 return next();
             }
@@ -460,9 +467,10 @@ struct ConcurrencyLimitOptions {
     // method: every call to it is refused, which is how one path is taken out of service
     // without a restart. A key nothing calls costs one map entry and nothing else.
     std::map<std::string, std::size_t> limits;
-    // What a refused caller is told to wait, in milliseconds, in the debug line the refusal
-    // writes. Advisory, and configurable because only the operator knows how long a call to a
-    // given method takes to free its slot.
+    // What a refused caller is told to wait, in milliseconds: the debug line the refusal writes
+    // and the reply's metadata carry it, so a client that repeats can wait for the slot to free
+    // instead of guessing. Advisory, and configurable because only the operator knows how long a
+    // call to a given method takes to free its slot.
     std::uint32_t retry_hint_ms = METHOD_QUOTA_RETRY_HINT_MS;
 };
 
@@ -614,8 +622,8 @@ inline constexpr char METHOD_QUOTA_LINK_NAME[] = "governance.method_quota";
 // capacity another method's callers need.
 //
 // RESOURCE_EXHAUSTED rather than OVERLOADED because that is what the peer and identity sheds
-// answer and what the caller can act on; the wire status both map to is OVERLOADED, so the
-// distinction is the server's own bookkeeping, not a promise to a client.
+// answer and what the caller can act on, and because it is what the wire carries: a peer tells
+// "a budget is spent" from "this process is busy" by the status alone.
 inline InterceptorLink make_limit_interceptor(std::shared_ptr<ConcurrencyLimiter> limiter) {
     Interceptor link = [limiter = std::move(limiter)](CallContext& context,
                                                       const Next& next) -> Expected<Buffer> {
@@ -630,6 +638,9 @@ inline InterceptorLink make_limit_interceptor(std::shared_ptr<ConcurrencyLimiter
                 "method quota spent for %s (limit=%zu, in flight=%zu, retry after %u ms)",
                 key.c_str(), limiter->limit_for(key), limiter->in_flight(key),
                 static_cast<unsigned>(hint));
+            // On the reply as well as in the line: a caller that reads the wait from the answer
+            // repeats when the capacity is back, instead of at its own fixed pace.
+            context.retry_hint_ms = hint;
             return ErrorCode::RESOURCE_EXHAUSTED;
         }
         // In a sync chain the slot returns however the next link exits, so a refusal

@@ -99,17 +99,32 @@ done
 # gate would report removals the 0.21 line never reports. A missing mapping set
 # is therefore a configuration error, not a reason to analyse with a different
 # rule book.
-for mapping in gcc.stl.headers.imp gcc.symbols.imp; do
+#
+# All four shipped files are needed, not just the two STL ones: gcc.libc.imp is
+# what maps the libc internals (`<asm/errno.h>` and friends) onto `<errno.h>`, and
+# stl.c.headers.imp is what stops the tool rewriting `<cstdint>` as `<stdint.h>`
+# for a unit that already includes the C++ spelling. The last file is this
+# repository's own: it maps the internals libstdc++ 13 introduced to their public
+# homes, which the 0.21 set predates. See scripts/iwyu.libstdcxx.imp.
+for mapping in gcc.stl.headers.imp gcc.symbols.imp gcc.libc.imp stl.c.headers.imp; do
     if [ ! -f "${IWYU_MAPPING_DIR}/${mapping}" ]; then
         echo "iwyu: ${IWYU_MAPPING_DIR}/${mapping} is missing" >&2
         echo "iwyu: this gate needs the mapping set shipped by include-what-you-use 0.21 (clang 17)" >&2
         exit 2
     fi
 done
+project_mappings="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/iwyu.libstdcxx.imp"
+if [ ! -f "${project_mappings}" ]; then
+    echo "iwyu: ${project_mappings} is missing" >&2
+    exit 2
+fi
 
 iwyu_flags=(-Xiwyu --no_default_mappings
     -Xiwyu "--mapping_file=${IWYU_MAPPING_DIR}/gcc.stl.headers.imp"
-    -Xiwyu "--mapping_file=${IWYU_MAPPING_DIR}/gcc.symbols.imp")
+    -Xiwyu "--mapping_file=${IWYU_MAPPING_DIR}/gcc.symbols.imp"
+    -Xiwyu "--mapping_file=${IWYU_MAPPING_DIR}/gcc.libc.imp"
+    -Xiwyu "--mapping_file=${IWYU_MAPPING_DIR}/stl.c.headers.imp"
+    -Xiwyu "--mapping_file=${project_mappings}")
 
 report="$(mktemp)"
 trap 'rm -f "${report}"' EXIT

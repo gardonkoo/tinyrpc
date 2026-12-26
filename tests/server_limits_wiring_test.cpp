@@ -139,10 +139,10 @@ TEST(ServerLimitsWiringTest, APeerOverItsBucketIsShed) {
     EXPECT_TRUE(call_once(server.port(), "second").has_value());
     const auto shed = call_once(server.port(), "third");
     ASSERT_FALSE(shed.has_value());
-    // A shed link answers RESOURCE_EXHAUSTED, and the frame status a refusal travels back in
-    // has one capacity code: the caller sees OVERLOADED, the same code the per method capacity
-    // link produces. That the bucket is the source is what the control case below establishes.
-    EXPECT_EQ(shed.error(), ErrorCode::OVERLOADED);
+    // A shed link answers RESOURCE_EXHAUSTED, and that is the status the caller sees: the same
+    // code the per method capacity link produces, so a spent budget reads the same whichever
+    // bucket spent it. That the bucket is the source is what the control case below establishes.
+    EXPECT_EQ(shed.error(), ErrorCode::RESOURCE_EXHAUSTED);
 }
 
 TEST(ServerLimitsWiringTest, TurningThePeerLimitOffLeavesTheSameFloodServed) {
@@ -189,7 +189,7 @@ TEST(ServerLimitsWiringTest, TheIdentityLimitStaysOffUntilAsked) {
     // link off the right call, since without auth it is a tighter peer bucket by another name.
     const auto shed = call_once(asked.port(), "third");
     ASSERT_FALSE(shed.has_value());
-    EXPECT_EQ(shed.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(shed.error(), ErrorCode::RESOURCE_EXHAUSTED);
 }
 
 TEST(ServerLimitsWiringTest, AShedPeerShowsUpInTheScrape) {
@@ -419,8 +419,8 @@ TEST(ServerLimitsWiringTest, AFullMethodIsShedWhileAnotherMethodStillAnswers) {
     RpcChannel second_channel("127.0.0.1", server.port(), 2000);
     const Expected<Buffer> refused = second_channel.call("Held", "Hold", request.view());
     ASSERT_FALSE(refused.has_value());
-    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED)
-        << "the client only ever sees the status both capacity codes map to";
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED)
+        << "a spent quota is the same status whichever bucket spent it";
 
     // The other method is not paying for the saturated one.
     RpcChannel echo_channel("127.0.0.1", server.port(), 2000);
@@ -461,7 +461,7 @@ TEST(ServerLimitsWiringTest, AnUnlistedMethodIsHeldToTheDefaultBound) {
     RpcChannel second_channel("127.0.0.1", server.port(), 2000);
     const Expected<Buffer> refused = second_channel.call("Held", "Hold", request.view());
     ASSERT_FALSE(refused.has_value());
-    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
 
     server.release();
     caller.join();

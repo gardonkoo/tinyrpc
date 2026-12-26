@@ -151,16 +151,24 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
   coverage.
 - **What the include gate accepts**: `scripts/iwyu_check.sh` fails on the remove class only -- a
   `- #include` line IWYU lists under "should remove these lines", in the translation unit being
-  compiled. The add class is advice, not a verdict, and it is advice this tree often has to
-  decline: a suggested `<stdint.h>` is never added, because clang-tidy's
-  `modernize-deprecated-headers` rejects that spelling, so taking IWYU's word would fail the
-  same change on the next gate. Two rules follow for anyone reading the report. Do not add a
-  header the unit already reaches in the other spelling -- `<cstdint>` next to a proposed
-  `<stdint.h>`, `<cstdio>` next to `<stdio.h>` -- the duplicate satisfies nothing and the gate
-  sees one include where the source now has two. And do not act on a block attributed to a
-  header rather than to the `.cpp`: the launcher judges the translation unit only, because for a
-  header-only library IWYU's view of a header is the view from one instantiation, which yields
-  removals that do not compile (a type named only in a template signature looks unused).
+  compiled. The add class is advice, not a verdict. The advice comes out in portable headers
+  because the launcher loads a mapping set: the four files IWYU 0.21 ships
+  (`gcc.stl.headers.imp`, `gcc.symbols.imp`, `gcc.libc.imp`, which is what answers
+  `<asm/errno.h>` with `<errno.h>`, and `stl.c.headers.imp`, which keeps `<cstdint>` from being
+  rewritten as `<stdint.h>`), plus this repository's own `scripts/iwyu.libstdcxx.imp`, which maps
+  the libstdc++ 13 internals the 0.21 set predates (`<bits/chrono.h>`, `<bits/std_function.h>`,
+  `<bits/socket_type.h>`). Without that last file a unit that includes `<chrono>` is told to
+  include `<bits/chrono.h>` and to drop `<chrono>`. A missing mapping file is a configure error,
+  not a reason to analyse with a different rule book. Two rules follow for anyone reading the
+  report. Do not add a header the unit already reaches in the other spelling -- `<cstdint>` next
+  to a proposed `<stdint.h>`, `<cstdio>` next to `<stdio.h>` -- the duplicate satisfies nothing
+  and the gate sees one include where the source now has two. And do not act on a block
+  attributed to a header rather than to the `.cpp`: the launcher judges the translation unit
+  only, because for a header-only library IWYU's view of a header is the view from one
+  instantiation, which yields removals that do not compile (a type named only in a template
+  signature looks unused). A unit may also say `// IWYU pragma: keep` on an include it wants for
+  a reason the tool cannot see; `tests/log_rotating_file_test.cpp` does that for `<cstddef>`,
+  which names the type it counts in even though `<cstdio>` would also lend it.
 
 - **Soak**: `scripts/soak.sh` repeats the suite and fails if RSS grows by more than
   `max(25%, 32 MiB)` or the open descriptor count grows by more than 8. It ends inside
@@ -186,6 +194,29 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
   the gate at all stays red rather than green, because an unreadable answer is not an acquittal.
   That keeps a scarce label from reading as either a pass or a code failure, and it leaves the
   gap visible instead of silent -- re-run the workflow once capacity returns.
+
+## Job order is the dispatch order
+
+GitHub starts a run's jobs as runners become available, and the order they are written in is the
+order they are offered, so a file's job order is its scheduling order. Both the caller and every
+reusable workflow therefore list their jobs by measured wall time, shortest first, and the caller
+also offers the reusable workflows in that order -- `changes` first, because it decides what the
+rest run, and `ci-required` last, because it has to read every verdict before it answers. The
+comment above `jobs:` in each file names the run the order was taken from; re-measure when a leg
+changes enough to move, from the table `ci-required` already writes (`ci-metrics.json`), or:
+
+```bash
+gh api "repos/<owner>/<repo>/actions/runs/<run-id>/jobs?per_page=100" \
+  --jq '.jobs[] | [.name, .started_at, .completed_at] | @tsv'
+```
+
+A matrix is one job block with several legs, so its position is a compromise: the legs inside it
+run in the order listed, and `ci-linux.yml` spells the matrix out for that reason instead of
+letting it be derived.
+
+The macOS leg runs on `macos-26`. Apple did not label a 16, so `macos-16` does not exist; macOS 26
+became the arm64 standard runner in February 2026, and `macos-15` was observed cancelling while
+its job waited for a hosted runner.
 
 ## Re-running one slow leg
 

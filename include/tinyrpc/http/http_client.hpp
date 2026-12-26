@@ -26,6 +26,7 @@
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
 #include "tinyrpc/net/transport.hpp"
+#include "tinyrpc/trace/context.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -667,6 +668,20 @@ private:
         if (!has_custom_header("connection")) {
             output += options_.keep_alive_enabled ? "Connection: keep-alive\r\n"
                                                   : "Connection: close\r\n";
+        }
+        // The call this thread is inside, in the form another implementation reads. A header
+        // the caller set wins: it has already said what belongs on this wire.
+        const trace::TraceParent* ambient = trace::current_parent();
+        if (ambient != nullptr && ambient->valid() && !has_custom_header("traceparent")) {
+            output += "traceparent: ";
+            output += trace::format_traceparent(*ambient);
+            output += "\r\n";
+            if (!has_custom_header("tracestate") &&
+                trace::tracestate_acceptable(ambient->tracestate)) {
+                output += "tracestate: ";
+                output += ambient->tracestate;
+                output += "\r\n";
+            }
         }
         for (const auto& entry : custom_headers_) {
             output += entry.first;

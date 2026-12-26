@@ -26,6 +26,12 @@ namespace tinyrpc {
 // submit() fails fast with RESOURCE_EXHAUSTED when the queue is full instead of
 // blocking IO threads, and stop() drains every accepted task before returning.
 //
+// A stop() that runs on one of the pool's own workers is the one case it cannot
+// drain: the caller is one of the threads it would wait for. It closes admission
+// and returns, says in the log that the drain is still running instead of
+// reporting a stop it did not observe, and the workers it could not wait for
+// finish what is left in the queue.
+//
 // Admission and shutdown are decided under one lock: a submit() either enqueues
 // its task and counts it before the closing path shuts admission, or it sees the
 // closed pool and refuses. There is no window in which a task is counted but no
@@ -124,14 +130,27 @@ public:
     }
 
     // Rejects new tasks, drains the queue, and waits for every worker to exit.
+    //
+    // Called from inside one of this pool's own tasks, it cannot wait for what it just
+    // closed: the caller is one of the workers it would be waiting for. It closes
+    // admission and returns at once. Nothing is left dangling by that -- the state belongs
+    // to the workers, not to this object -- but the drain is unfinished when this returns,
+    // and the thread that would have observed it is the one still inside caller code.
     void stop() {
         std::shared_ptr<Core> core = core_;
+        const bool on_own_worker = current_worker() == core.get();
         {
             std::lock_guard<std::mutex> lock(core->mutex_);
             if (core->abandoned_) {
                 return;
             }
             close_locked(*core);
+        }
+        if (on_own_worker) {
+            TINYRPC_LOG_WARN(
+                "thread pool stopped from one of its own workers: admission is closed, the "
+                "queue drains on the other workers, and this thread cannot join itself");
+            return;
         }
         std::unique_lock<std::mutex> lock(core->mutex_);
         core->idle_cv_.wait(lock, [&] { return core->workers_ == 0; });
@@ -241,6 +260,15 @@ private:
         core.cv_.notify_all();
     }
 
+    // Which pool's loop this thread is running, so stop() can tell "called from inside one
+    // of the pool's own tasks" from "called by the owner". Only worker_loop writes it, and
+    // it puts back what it found: a pool created inside a task must not inherit the identity
+    // of the worker that created it.
+    static const Core*& current_worker() noexcept {
+        static thread_local const Core* core = nullptr;
+        return core;
+    }
+
     static void log_stopped(const Core& core) {
         TINYRPC_LOG_INFO(
             "thread pool stopped: completed=%llu rejected=%llu failed=%llu",
@@ -303,6 +331,9 @@ private:
     }
 
     static void worker_loop(std::shared_ptr<Core> core) {
+        const Core*& current = current_worker();
+        const Core* const previous = current;
+        current = core.get();
         std::unique_lock<std::mutex> lock(core->mutex_);
         for (;;) {
             std::function<void()> task;
@@ -329,15 +360,14 @@ private:
                 });
             if (!woken && core->workers_ > core->options_.min_workers &&
                 core->pending_.load(std::memory_order_relaxed) == 0) {
-                --core->workers_;
                 TINYRPC_LOG_DEBUG("thread pool reclaimed an idle worker, %zu remain",
-                                  core->workers_);
-                core->idle_cv_.notify_all();
-                return;
+                                  core->workers_ - 1);
+                break;
             }
         }
         --core->workers_;
         core->idle_cv_.notify_all();
+        current = previous;
     }
 
     std::shared_ptr<Core> core_;

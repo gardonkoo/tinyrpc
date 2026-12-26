@@ -302,7 +302,7 @@ if (!breaker.allow(now_ms)) {
 
 tinyrpc::governance::TokenBucketRateLimiter limiter(1000.0, 2000.0);
 if (!limiter.try_acquire(now_ms)) {
-    // OVERLOADED
+    // RESOURCE_EXHAUSTED
 }
 ```
 
@@ -345,6 +345,74 @@ default to `IDENTITY_LIMIT_RATE_PER_SECOND` (100/s) and
 `tinyrpc_rpc_identity_shed_total` without labels, since an identity is user data
 and does not belong in a series name.
 
+### A share per caller socket
+
+The two limiters above answer per call, and a call only exists once a frame has
+been parsed. `governance::EdgePolicy` answers the questions that come before
+that, at the accept and read points every protocol shares:
+
+```cpp
+#include <tinyrpc/tinyrpc.hpp>
+
+tinyrpc::governance::EdgePolicyOptions edge;
+edge.max_connections_per_peer = 8;
+edge.requests_per_second = 200.0;
+edge.request_burst = 400.0;
+
+auto policy = std::make_shared<tinyrpc::governance::EdgePolicy>(edge);
+options.edge_policy = policy;  // every HTTP listener takes the same object
+```
+
+It answers three questions:
+
+- **How many sockets one caller holds.** `max_connections_per_peer` counts
+  connections per aggregated peer — a /24 or a /64, the key `peer_key` builds —
+  and a socket over the share is refused at accept, before a transport exists
+  for it. The peer reads EOF rather than an answer, which is the one refusal
+  that cannot be stated in the protocol being refused.
+- **How fast one connection asks.** `requests_per_second` and `request_burst`
+  bound the requests one connection may start. The one over the line is
+  answered `RESOURCE_EXHAUSTED` — the status this protocol says when a budget is
+  spent, the same one every other count-based refusal sends — and the connection
+  stays up: arriving while the caller's own earlier requests are still running
+  is not a fault in its framing, and closing the socket would take the pipelined
+  work on it down with the one request that was over.
+- **Whether a connection that started a frame is still sending it.**
+  `min_read_rate_bytes_per_second` over `read_progress_grace_ms` is the average
+  a connection must keep after its first byte. One that falls behind is closed
+  the way an unfinished frame already is: no answer mid-frame, and the frame it
+  was in the middle of is never handed on. `0` disables the budget, which is
+  the default because a peer on a slow link may still be worth serving.
+
+The window restarts only when a transfer really begins — nothing buffered and
+nothing outstanding — so a peer trickling one large frame cannot reset its own
+budget by reading slowly.
+
+The table is bounded by `max_keys` and evicts the coldest peer in constant
+time. A peer that still holds an open socket is pinned out of reach, because
+forgetting its open count would let a caller over its share buy itself back by
+making the table wrap around; the table therefore sits above `max_keys` while
+every peer in it is connected, which is the price of not losing a count.
+
+`set_enabled(false)` stops the refusals without dropping the connections
+already counted, and `rejected_connections()`, `rejected_requests()` and
+`slow_clients_closed()` report what each of the three answers turned away.
+
+One policy object serves every accept point — HTTP/1, HTTP/2, the mux and the
+native listener — so a deployment installs one and gets one answer. On the
+native side it reaches the connection manager through
+`RpcServer::Options::edge_policy`; setting `connections.admission_factory` by
+hand as well is refused at construction with `ALREADY_EXISTS`, since two
+factories would answer the same question with two unrelated verdicts. The
+charge a socket takes lives in its connection and is returned when that
+connection ends, on every path, including the ones that never finish a
+handshake.
+
+The policy bounds sockets and bytes; it does not decide which calls run. The
+peer, identity and method limiters above do that, and a deployment usually
+wants the edge policy in front of them: a socket refused at accept costs no
+parse, no bucket and no log line.
+
 ### A capacity quota per method
 
 The identity quota sheds a caller; it says nothing about how much of the worker
@@ -376,13 +444,19 @@ slot. The default bound is `METHOD_QUOTA_DEFAULT_LIMIT` (64 calls); `0` is not
 "unlimited" but "closed", which is how one method is taken out of service without
 a rebuild.
 
-A refused call is answered `RESOURCE_EXHAUSTED` on the server and reaches the
-caller as `OVERLOADED`: one capacity fact, one wire status, so a client that
-already handles a shed peer handles this. The refusal leaves one DEBUG line naming
-the method, its bound, the calls in flight and the suggested wait
-(`METHOD_QUOTA_RETRY_HINT_MS`, 100 ms by default). The hint stays off the wire — a
-native reply frame has no metadata block and `grpc-*` keys are reserved — so the
-wait is the caller's decision, taken from the line or from `retry_hint_ms()`.
+A refused call is answered `RESOURCE_EXHAUSTED`, on the server and on the wire:
+one capacity fact, one status, so a client reads a spent method quota the same
+way it reads a spent peer bucket, and a client that already retries a shed peer
+retries this without a change -- `make_retry_interceptor` repeats it. The refusal
+leaves one DEBUG line naming the method, its bound, the calls in flight and the
+suggested wait (`METHOD_QUOTA_RETRY_HINT_MS`, 100 ms by default), and the same
+number travels on the answer: the reply's metadata block carries `RETRY_HINT_MS`
+(see [codec_spec.md](codec_spec.md)), so the caller reads the wait where it
+decides about a repeat instead of from a log it may not have. `RpcClient` treats
+it as a floor under its own backoff -- the schedule `options.retry` was configured
+with still applies, and the longer of the two is what it waits. A caller that does
+not retry sees nothing new: an answer with no capacity refusal behind it carries
+no such entry at all.
 
 The quota bounds how much of the shared worker pool one method occupies; it does
 not reserve a worker for anyone. A deployment that relies on it to keep a second
@@ -420,8 +494,9 @@ the outcome afterwards. Links run in the order they were added, so the first one
 outermost; the handler never sees the chain's copy of the metadata, which is what keeps a
 credential out of a service that would log it.
 
-`make_retry_interceptor` repeats only `OVERLOADED`, `CONNECTION_CLOSED` and
-`CONNECTION_TIMEOUT`, only up to `RetryPolicy::max_attempts`, and only for a call that
+`make_retry_interceptor` repeats only `OVERLOADED`, `RESOURCE_EXHAUSTED`,
+`CONNECTION_CLOSED` and `CONNECTION_TIMEOUT`, only up to `RetryPolicy::max_attempts`, and
+only for a call that
 carries an idempotency key or was marked repeatable with `make_idempotent_marker()`.
 The backoff is full jitter over `50 ms x 2^n` capped at 500 ms, and both the jitter and the
 sleep are injectable through `RetryHooks` so a test asserts the schedule instead of

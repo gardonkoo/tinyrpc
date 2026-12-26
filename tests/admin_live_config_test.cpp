@@ -220,7 +220,7 @@ TEST(AdminLiveConfigTest, ARaisedQuotaIsServedWithoutARestart) {
     EXPECT_TRUE(call(rig.port()).has_value());
     const auto shed = call(rig.port());
     ASSERT_FALSE(shed.has_value());
-    EXPECT_EQ(shed.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(shed.error(), ErrorCode::RESOURCE_EXHAUSTED);
 
     const std::string posted = rig.post(
         "{\"rate_limiter.identity_rate_per_second\":1000000,"
@@ -257,7 +257,7 @@ TEST(AdminLiveConfigTest, ARejectedSnapshotLeavesTheLiveBucketWhereItWas) {
     const auto still_shed = call(rig.port());
     ASSERT_FALSE(still_shed.has_value())
         << "a refused snapshot must not have reached the bucket: the burst in it was huge";
-    EXPECT_EQ(still_shed.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(still_shed.error(), ErrorCode::RESOURCE_EXHAUSTED);
 }
 
 }  // namespace

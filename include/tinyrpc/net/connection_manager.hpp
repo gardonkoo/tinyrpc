@@ -55,6 +55,20 @@ public:
         // buffer, the write backlog and the reactor stay exactly as they are. The
         // factory owns the descriptor it is handed.
         std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory{};
+
+        // How long an accepted connection may go without producing plaintext before it is
+        // closed. Zero disables the deadline. It is armed once, at accept, from a clock
+        // rather than from a read, so a peer that trickles handshake bytes -- and is
+        // therefore never idle -- cannot hold the connection open for ever.
+        std::uint32_t handshake_timeout_ms = CONNECTION_HANDSHAKE_TIMEOUT_MS;
+
+        // Asked once per accepted socket, after the peer address is read and before the
+        // transport takes the descriptor: a peer over its share is refused while the descriptor
+        // is still a bare accepted socket, before a handshake turns it into work. Returning
+        // null refuses; what it returns is kept by the connection and given back when the
+        // connection ends, so every close path releases the charge without a second hook.
+        std::function<std::shared_ptr<net::AdmissionAccounting>(std::string_view peer)>
+            admission_factory{};
     };
 
     ConnectionManager(Reactor& reactor, Connection::FrameHandler handler)
@@ -157,6 +171,16 @@ public:
         // Read before the transport takes the descriptor: a TLS transport owns it from
         // then on, and the address belongs to the connection rather than to one call.
         std::string peer = peer_text(socket.get());
+        std::shared_ptr<net::AdmissionAccounting> admission;
+        if (options_.admission_factory) {
+            admission = options_.admission_factory(peer);
+            if (admission == nullptr) {
+                rejected_.fetch_add(1, std::memory_order_relaxed);
+                TINYRPC_LOG_WARN("rejecting connection from %s: over its share",
+                                 peer.empty() ? "unknown" : peer.c_str());
+                return ErrorCode::RESOURCE_EXHAUSTED;
+            }
+        }
         std::unique_ptr<Transport> transport = make_transport(std::move(socket));
         if (transport == nullptr || !is_valid_native_socket(transport->fd())) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
@@ -165,6 +189,7 @@ public:
         }
         auto connection = std::make_unique<Connection>(driver_, std::move(transport), id, handler_,
                                                        std::move(peer));
+        connection->set_admission(std::move(admission));
         const auto added =
             driver_.add(connection->fd(), connection.get(), EventMask::READABLE | EventMask::EDGE);
         if (!added.has_value()) {
@@ -174,10 +199,11 @@ public:
             return added.error();
         }
         ++next_id_;
-        connections_.emplace(id, std::move(connection));
+        const auto inserted = connections_.emplace(id, std::move(connection));
         live_.fetch_add(1, std::memory_order_relaxed);
         accepted_.fetch_add(1, std::memory_order_relaxed);
         schedule_idle(id);
+        schedule_handshake_deadline(id, *inserted.first->second);
         TINYRPC_LOG_DEBUG("accepted connection id=%llu, live=%zu", id, connections_.size());
         return make_ok();
     }
@@ -208,6 +234,13 @@ public:
         return rejected_.load(std::memory_order_relaxed);
     }
 
+    // Connections closed because their record layer never came up. An operator reads this
+    // next to idle_closed_count(): both mean the peer went quiet, but this one went quiet
+    // mid handshake, which is what a port scan looks like from here.
+    std::uint64_t handshake_timeout_closed_count() const noexcept {
+        return handshake_timeout_closed_.load(std::memory_order_relaxed);
+    }
+
     std::uint64_t idle_closed_count() const noexcept {
         return idle_closed_.load(std::memory_order_relaxed);
     }
@@ -236,7 +269,7 @@ public:
         // that was posted to the reactor, with its own buffer — so it is written from there.
         const Expected<void> sent =
             connection.send_frame_scattered(header, service_name, method_name, payload);
-        if (connection.finish_request() && !connection.closed()) {
+        if (connection.finish_request(header.request_id) && !connection.closed()) {
             (void)connection.pump_frames();
         }
         return sent;
@@ -246,13 +279,13 @@ public:
     // frame: a caller cancel or a server shutdown. Reactor thread only. When the
     // window was full, frames already buffered are pumped here, because no new
     // readiness edge reports them.
-    void finish_request(std::uint64_t id) {
+    void finish_request(std::uint64_t id, std::uint64_t request_id) {
         const auto iterator = connections_.find(id);
         if (iterator == connections_.end()) {
             return;
         }
         Connection& connection = *iterator->second;
-        if (connection.finish_request() && !connection.closed()) {
+        if (connection.finish_request(request_id) && !connection.closed()) {
             (void)connection.pump_frames();
         }
     }
@@ -297,11 +330,13 @@ private:
         return options;
     }
 
-    std::uint64_t now_ms() const noexcept {
+    // The wheel runs in this timeline, origin included: the manager hands its clock over once
+    // in start_clock() and never has to keep a second copy of it.
+    static std::uint64_t now_ms() noexcept {
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();
-        return static_cast<std::uint64_t>(now) - wheel_ms_base_;
+        return static_cast<std::uint64_t>(now);
     }
 
     Expected<void> start_clock() {
@@ -311,12 +346,12 @@ private:
             TINYRPC_LOG_ERROR("failed to create the timer wheel clock");
             return ErrorCode::SOCKET_IO_ERROR;
         }
+        // Before anything is armed against the wheel, and only once per wheel: a second start
+        // after a stop must not move the origin out from under the deadlines the first run
+        // left on it.
+        wheel_.start(now_ms());
         clock_ = std::move(timer);
         started_ = true;
-        wheel_ms_base_ =
-            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           std::chrono::steady_clock::now().time_since_epoch())
-                                           .count());
         schedule_reap();
         return make_ok();
     }
@@ -326,6 +361,30 @@ private:
             return;
         }
         wheel_.schedule(options_.idle_timeout_ms, [this, id] { on_idle_deadline(id); });
+    }
+
+    // Arms the one deadline a connection gets before its record layer exists. A transport
+    // that already hands plaintext over -- every plain connection, and a factory that
+    // finished its work before returning -- needs no entry on the wheel at all.
+    void schedule_handshake_deadline(std::uint64_t id, const Connection& connection) {
+        if (options_.handshake_timeout_ms == 0 || connection.plaintext_ready()) {
+            return;
+        }
+        wheel_.schedule(options_.handshake_timeout_ms, [this, id] { on_handshake_deadline(id); });
+    }
+
+    // Runs at the deadline armed when the connection was accepted. One that came up in the
+    // meantime is left alone; one that did not is a peer holding half a handshake, and it is
+    // closed here instead of at the idle sweep it would otherwise survive.
+    void on_handshake_deadline(std::uint64_t id) {
+        const auto iterator = connections_.find(id);
+        if (iterator == connections_.end() || iterator->second->plaintext_ready()) {
+            return;
+        }
+        handshake_timeout_closed_.fetch_add(1, std::memory_order_relaxed);
+        TINYRPC_LOG_INFO("connection id=%llu closed: no plaintext %u ms after accept", id,
+                         options_.handshake_timeout_ms);
+        erase_connection(iterator);
     }
 
     // Runs when a connection's idle deadline elapses. The deadline is lazy: an
@@ -424,13 +483,13 @@ private:
     TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};
     std::unordered_map<std::uint64_t, std::unique_ptr<Connection>> connections_;
     std::uint64_t next_id_ = 1;
-    std::uint64_t wheel_ms_base_ = 0;
     bool started_ = false;
     std::uint16_t port_ = 0;
     std::atomic<std::size_t> live_{0};
     std::atomic<std::uint64_t> accepted_{0};
     std::atomic<std::uint64_t> rejected_{0};
     std::atomic<std::uint64_t> idle_closed_{0};
+    std::atomic<std::uint64_t> handshake_timeout_closed_{0};
 };
 
 }  // namespace tinyrpc

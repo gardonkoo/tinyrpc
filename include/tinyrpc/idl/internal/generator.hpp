@@ -365,6 +365,49 @@ inline std::string typed_reader(const FieldDescriptor& desc, std::string_view so
 
 // Emits messages in dependency order so a struct can hold nested messages by
 // value. Cyclic message graphs are rejected.
+// Every MESSAGE field, and the value of every map, has to name a descriptor before the emitters
+// can spell its type out. The parser guarantees it - resolve_type answers IDL_UNKNOWN_TYPE first -
+// but a Schema assembled or mutated by hand can carry such a field, and the emitters would spell
+// out `nullptr->name`. One pass up front turns that into an error code.
+inline Expected<void> validate_message_types(const MessageDescriptor& message) {
+    for (std::size_t index = 0; index < message.field_count; ++index) {
+        const FieldDescriptor& field = message.fields[index];
+        if (field.type == FieldType::MESSAGE && field.message_type == nullptr) {
+            return ErrorCode::IDL_UNKNOWN_TYPE;
+        }
+        if (field.type != FieldType::MAP) {
+            continue;
+        }
+        const MessageDescriptor* entry = field.message_type;
+        if (entry == nullptr) {
+            return ErrorCode::IDL_UNKNOWN_TYPE;
+        }
+        const FieldDescriptor* key_desc = entry->find_field(1);
+        const FieldDescriptor* value_desc = entry->find_field(2);
+        if (key_desc == nullptr || value_desc == nullptr) {
+            return ErrorCode::IDL_UNKNOWN_TYPE;
+        }
+        if (value_desc->type == FieldType::MESSAGE && value_desc->message_type == nullptr) {
+            return ErrorCode::IDL_UNKNOWN_TYPE;
+        }
+    }
+    return make_ok();
+}
+
+inline Expected<void> validate_message_types(const Schema& schema) {
+    for (std::size_t index = 0; index < schema.message_count(); ++index) {
+        const MessageDescriptor* message = schema.message_at(index);
+        if (message == nullptr) {
+            return ErrorCode::IDL_UNKNOWN_TYPE;
+        }
+        const Expected<void> checked = validate_message_types(*message);
+        if (!checked) {
+            return checked;
+        }
+    }
+    return make_ok();
+}
+
 inline Expected<void> order_messages(const Schema& schema,
                                      std::vector<const MessageDescriptor*>& ordered) {
     std::unordered_map<std::string_view, const MessageDescriptor*> by_name;
@@ -626,12 +669,17 @@ inline void emit_from_message(std::string& out, const MessageDescriptor& message
                 const std::string key_expr = typed_reader(*key_desc, "(*entry_key)");
                 if (value_desc != nullptr && value_desc->type == FieldType::MESSAGE) {
                     const std::string nested_type = cpp_type_name(value_desc->message_type->name);
+                    // An entry may carry a key and no value, which protobuf reads as the value
+                    // type's default: the nested message stays default-constructed instead of
+                    // the null field being dereferenced.
                     out += "                " + nested_type + " entry_nested;\n";
+                    out += "                if (entry_value->message() != nullptr) {\n";
                     out +=
-                        "                const tinyrpc::Expected<void> converted = "
+                        "                    const tinyrpc::Expected<void> converted = "
                         "from_message(*entry_value->message(), entry_nested, schema);\n";
-                    out += "                if (!converted) {\n";
-                    out += "                    return converted.error();\n";
+                    out += "                    if (!converted) {\n";
+                    out += "                        return converted.error();\n";
+                    out += "                    }\n";
                     out += "                }\n";
                     out += "                " + member + "[" + key_expr +
                            "] = std::move(entry_nested);\n";
@@ -821,6 +869,11 @@ inline Expected<std::string> generate_header(const Schema& schema,
                                              const GeneratorOptions& options) {
     if (options.header_guard.empty()) {
         return ErrorCode::IDL_SYNTAX_ERROR;
+    }
+
+    const Expected<void> types = detail::validate_message_types(schema);
+    if (!types) {
+        return types.error();
     }
 
     std::vector<const MessageDescriptor*> ordered;

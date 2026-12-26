@@ -252,8 +252,10 @@ public:
         if (!clock->valid()) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
+        // Once, before the clock can arm anything: the wheel measures from the caller's
+        // timeline, and re-anchoring it later would move the ground under its deadlines.
+        wheel_.start(now_ms());
         clock_ = std::move(clock);
-        wheel_ms_base_ = steady_now_ms();
         return make_ok();
     }
 
@@ -1482,14 +1484,13 @@ private:
                                               .count());
     }
 
-    std::uint64_t now_ms() const noexcept { return steady_now_ms() - wheel_ms_base_; }
+    std::uint64_t now_ms() const noexcept { return steady_now_ms(); }
 
     ::tinyrpc::net::internal::IoDriverHolder driver_holder_;
     IoDriver& driver_;
     std::unique_ptr<Acceptor> acceptor_;
     std::unique_ptr<::tinyrpc::net::internal::PeriodicTimer> clock_;
     TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};
-    std::uint64_t wheel_ms_base_ = 0;
     std::uint16_t port_ = 0;
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, std::unique_ptr<HttpConnection>> connections_;

@@ -359,7 +359,7 @@ void run_native_case(const FixtureCase& item) {
         header.status = static_cast<tinyrpc::codec::RpcStatus>(status);
         header.request_id = request_id;
         header.frame_size = static_cast<std::uint32_t>(frame_size);
-        std::array<std::uint8_t, tinyrpc::RPC_FRAME_HEADER_SIZE> bytes{};
+        std::array<std::uint8_t, tinyrpc::RPC_FRAME_HEADER_PREFIX_SIZE> bytes{};
         tinyrpc::codec::encode_frame_header(header, bytes.data());
         expect_bytes_match(std::vector<std::uint8_t>(bytes.begin(), bytes.end()), item.expectation);
         return;

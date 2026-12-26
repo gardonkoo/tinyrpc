@@ -218,6 +218,18 @@ public:
         if (data == nullptr || size == 0) {
             return;
         }
+        // The source may be a view of this buffer, or of storage a share names: that is how
+        // a caller concatenates a buffer with itself. reserve_for() can replace the storage,
+        // which would leave the source dangling, and memcpy() may not take overlapping
+        // regions at all. Copy into storage this buffer owns first, then append the copy.
+        if (aliases_storage(data, size)) {
+            Buffer copy;
+            copy.reserve_for(size);
+            std::memcpy(copy.storage_->bytes.data(), data, size);
+            copy.end_ = size;
+            append(copy.storage_->bytes.data(), size);
+            return;
+        }
         reserve_for(size);
         std::memcpy(storage_->bytes.data() + end_, data, size);
         end_ += size;
@@ -289,6 +301,18 @@ private:
             storage_ = std::make_shared<Storage>();
         }
         return *storage_;
+    }
+
+    // True when [data, data + size) overlaps the storage this buffer reads or writes.
+    // A null or empty storage owns no bytes, so nothing can alias it.
+    bool aliases_storage(const void* data, std::size_t size) const noexcept {
+        if (storage_ == nullptr || storage_->bytes.empty()) {
+            return false;
+        }
+        const auto* const base = storage_->bytes.data();
+        const auto* const first = static_cast<const std::uint8_t*>(data);
+        const auto* const last = first + size;
+        return first < base + storage_->bytes.size() && last > base;
     }
 
     // Makes the storage this buffer's own. A share takes its live bytes with it,

@@ -224,6 +224,30 @@ TEST(EdgeEvictionTest, NeverEvictsAPeerThatStillHoldsAConnection) {
     EXPECT_FALSE(policy.admit_connection("10.1.2.3", 3, 1000));
 }
 
+// Among the peers that hold no socket, recency decides. Observed from the outside the way the
+// other two tables are: a bucket that survived an eviction is still empty, one that was dropped
+// and asked for again starts full.
+TEST(EdgeEvictionTest, EvictsTheColdestPeerThatHoldsNoSocket) {
+    EdgePolicyOptions options = quota_options(4);
+    options.max_keys = 2;
+    options.accept_rate_per_second = 0.001;
+    options.accept_burst = 1.0;
+    EdgePolicy policy(options);
+    ASSERT_TRUE(policy.admit_connection("10.1.0.3", 1, 0));
+    policy.release_connection(1);
+    ASSERT_TRUE(policy.admit_connection("10.1.1.3", 2, 0));
+    policy.release_connection(2);
+    // A refusal is still a use: 10.1.0.0/24 is here, it just has no token left.
+    EXPECT_FALSE(policy.admit_connection("10.1.0.9", 3, 0));
+    ASSERT_TRUE(policy.admit_connection("10.1.2.3", 4, 0));
+    EXPECT_EQ(policy.tracked_peers(), 2U);
+    // 10.1.1.0/24 was the colder of the two, so it went: the block that was just charged is
+    // still counted, and still empty.
+    EXPECT_FALSE(policy.admit_connection("10.1.0.3", 5, 0));
+    // And the one that went came back as a new bucket, with its token intact.
+    EXPECT_TRUE(policy.admit_connection("10.1.1.3", 6, 0));
+}
+
 // A runtime change of limit is a change of limit: raising the quota admits, lowering it refuses
 // the next connection.
 TEST(EdgeUpdateTest, AdoptsNewConnectionLimits) {

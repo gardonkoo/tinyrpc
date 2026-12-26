@@ -279,9 +279,11 @@ An interceptor observes or short-circuits one call.
   channel, and the repeated attempt redials the transport the failure dropped — connecting
   is part of an attempt, so a peer that hung up does not end a repeatable call. Rerunning
   *node selection* is the one thing it cannot do, because selection needs the client's
-  pools; that belongs to the client-level link, with the same policy. Today the factory is
-  the shipped piece and a facade installs it by hand: `RpcClientOptions` has no retry
-  field yet.
+  pools, and that is what `RpcClient` does: `RpcClientOptions::retry` is the same
+  `RetryPolicy`, the loop sits around the whole governance path so a repeat lands on the
+  next node, and the decision to repeat at all is stricter than the link's -- a failure
+  after the frame was written needs `repeatable` or a key, while one that never left the
+  process needs neither.
 - `RpcChannel::set_interceptors(InterceptorChain)` and
   `RpcServer::Options::interceptors` install the chain. The same policy factories
   (`make_auth_interceptor`, `make_audit_interceptor`, `make_limit_interceptor`,

@@ -21,8 +21,13 @@
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
+#include "tinyrpc/rpc/retry.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
+
+namespace tinyrpc::metrics {
+class Registry;
+}
 
 namespace tinyrpc::registry {
 class Registry;
@@ -52,6 +57,20 @@ enum class LoadBalanceStrategy : std::uint8_t {
     ConsistentHash,
 };
 
+// What a call declares about itself, beyond its bytes. Both fields are about a repeat: the
+// facade will not repeat a call that did not say one of them, because half of a unary failure is
+// indistinguishable from "the peer ran it and the answer was lost".
+struct CallOptions {
+    // Exactly `codec::RPC_METADATA_IDEMPOTENCY_KEY_SIZE` bytes, or the call is refused before it
+    // spends a bucket token: a truncated key dedups two different calls together. The key reaches
+    // the server, where `make_idempotency_interceptor` replays the first answer for a repeat
+    // instead of running the handler a second time.
+    std::optional<std::string> idempotency_key;
+    // The call carries no side effect a repeat could duplicate, so it may be repeated even after
+    // its frame reached the peer.
+    bool repeatable = false;
+};
+
 // Composition knobs for RpcClient. Plain aggregate so a caller can brace
 // initialize it and only name what it cares about.
 struct RpcClientOptions {
@@ -78,6 +97,14 @@ struct RpcClientOptions {
     // Set false to run with no ceiling beyond the per node cap; an explicit `budget` always
     // wins over this flag.
     bool use_shared_budget = true;
+    // How the facade repeats an attempt that may be repeated. `max_attempts` counts the first
+    // attempt, so 1 turns repetition off; the default tries three times, because repeating is
+    // what turns a node that went away between two calls into a call that answered.
+    RetryPolicy retry{};
+    // What a repeat is paid for with. Null leaves the policy as the only bound, which is what a
+    // single client wants; a budget shared by every facet in a process is what keeps them from
+    // amplifying the same wobble together.
+    std::shared_ptr<RetryBudget> retry_budget;
 };
 
 // Client side facade that composes the governance components the framework
@@ -139,6 +166,19 @@ public:
     // because the balancer owns the node objects the pool table points at.
     Expected<void> set_balancer(std::unique_ptr<LoadBalancer> balancer);
 
+    // The same call, declaring what a repeat of it would mean. Without either field the call is
+    // still repeated when it provably never left this process -- a dial or a negotiation that
+    // failed -- and never after its bytes were written.
+    Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
+                          const CallOptions& options, std::uint32_t timeout_ms = 0,
+                          std::string_view routing_key = {});
+
+    // The async twin of the overload above.
+    std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
+                                             BufferView request, const CallOptions& options,
+                                             std::uint32_t timeout_ms = 0,
+                                             std::string_view routing_key = {});
+
     // Issues one unary call through the whole governance chain, as one traced attempt.
     // The optional routing key is what a consistent-hash balancer places a call by: two
     // calls carrying the same key reach the same node while the pool keeps its shape, and
@@ -192,6 +232,13 @@ public:
     TokenBucketRateLimiter& limiter() noexcept;
 
     std::size_t node_count() const noexcept;
+
+    // Publishes what this facade's retry path did, as deltas for a scrape: attempts
+    // started -- the first try included, so a caller that knows its own request count
+    // reads the repeat rate off it -- and repeats a drained retry budget refused. The
+    // counters live on the facade, and the registry takes the difference since the last
+    // scrape, so a registry passed in twice a minute sees only what is new.
+    void publish_metrics(metrics::Registry& registry) const;
 
     // Immutable snapshot of the tracing configuration, published once per
     // set_trace_pipeline() and retired rather than freed, so a call or a stream that holds

@@ -16,6 +16,7 @@
 #include "tinyrpc/concurrency/thread_pool.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/governance/identity_limiter.hpp"
 #include "tinyrpc/governance/peer_limiter.hpp"
 #include "tinyrpc/idl/message_stream.hpp"
@@ -228,6 +229,20 @@ public:
         // refused by start(): two limiters in one chain each see half the traffic and shed at
         // twice the intended rate, which is not a configuration any deployment means.
 
+        // The per peer share of this listener: how many sockets one aggregated peer holds, how
+        // often one connection may ask, and how fast a connection that started a request has to
+        // keep sending it. Null -- the default -- means the global connection cap and the
+        // per connection byte budgets are the only bounds, which is what every earlier version
+        // did. The same policy the HTTP accept paths take, so one deployment answers "is this
+        // caller too loud" once instead of once per protocol.
+        //
+        // A policy is what turns "the process has a ceiling" into "one caller has a share". The
+        // refusals differ from the global cap by design: a socket over the connection share is
+        // closed before a transport is built for it, a request over the rate is answered with
+        // OVERLOADED and the connection stays up, and a connection that falls behind its read
+        // budget is closed the way an unfinished frame already is.
+        std::shared_ptr<governance::EdgePolicy> edge_policy;
+
         // Payload compression, null when this server sends and accepts plain
         // payloads only.
         std::shared_ptr<const codec::Compressor> compressor;
@@ -389,7 +404,9 @@ public:
     std::uint64_t accept_divergences() const noexcept;
 
 private:
-    std::unique_ptr<detail::RpcServerCore> core_;
+    // Shared, not unique: work a handler still owes after stop() reaches the core
+    // through a weak reference, and has to find either a live core or nothing at all.
+    std::shared_ptr<detail::RpcServerCore> core_;
 };
 
 }  // namespace tinyrpc::rpc

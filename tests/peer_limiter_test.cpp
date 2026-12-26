@@ -144,6 +144,29 @@ TEST(PeerRateLimiterTest, EvictsTheLeastRecentlyUsedKey) {
     EXPECT_EQ(limiter.tracked_peers(), 4U);
 }
 
+// Insertion order is not recency order. A peer that keeps calling must not be the bucket
+// that goes because it arrived first, and an empty bucket is how that is observed from the
+// outside: a survivor is still empty, a re-created one has its burst back.
+TEST(PeerRateLimiterTest, KeepsThePeerThatKeptCalling) {
+    PeerLimitOptions options;
+    options.rate_per_second = 0.001;
+    options.burst = 1.0;
+    options.max_keys = 2;
+    PeerRateLimiter limiter(options);
+    EXPECT_TRUE(limiter.allow_peer("10.0.0.1", 0));
+    EXPECT_TRUE(limiter.allow_peer("10.0.1.1", 0));
+    // A refusal is still a use: the peer is here, it just has no token left.
+    EXPECT_FALSE(limiter.allow_peer("10.0.0.9", 0));
+    EXPECT_TRUE(limiter.allow_peer("10.0.2.1", 0));
+    EXPECT_EQ(limiter.tracked_peers(), 2U);
+    // 10.0.1.0/24 was the colder of the two, so it is the one that went: the /24 that was just
+    // charged is still counted, and still empty.
+    EXPECT_FALSE(limiter.allow_peer("10.0.0.1", 0));
+    // And the one that went came back as a new bucket, with its burst intact.
+    EXPECT_TRUE(limiter.allow_peer("10.0.1.9", 0));
+    EXPECT_EQ(limiter.tracked_peers(), 2U);
+}
+
 TEST(PeerLimitInterceptorTest, AnswersResourceExhaustedForAShedPeer) {
     auto limiter = std::make_shared<PeerRateLimiter>(tight_options());
     InterceptorChain chain;

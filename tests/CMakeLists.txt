@@ -31,6 +31,10 @@ add_executable(tinyrpc_tests
     buffer_view_test.cpp
     buffer_test.cpp
     base64_test.cpp
+    constant_time_test.cpp
+    lru_key_table_test.cpp
+    net_admission_test.cpp
+    rpc_edge_policy_test.cpp
     varint_test.cpp
     frame_test.cpp
     idl_codec_test.cpp
@@ -40,6 +44,7 @@ add_executable(tinyrpc_tests
     idl_import_test.cpp
     idl_generator_test.cpp
     idl_stream_test.cpp
+    log_rotating_file_test.cpp
     log_test.cpp
     log_edge_test.cpp
     interval_log_gate_test.cpp
@@ -56,6 +61,7 @@ add_executable(tinyrpc_tests
     batch_exporter_test.cpp
     otlp_exporter_test.cpp
     trace_config_test.cpp
+    trace_w3c_test.cpp
     trace_config_bounds_test.cpp
     trace_exporter_label_test.cpp
     ini_test.cpp
@@ -75,6 +81,8 @@ add_executable(tinyrpc_tests
     fuzz_corpus_test.cpp
     streaming_test.cpp
     rpc_client_test.cpp
+    rpc_client_idempotency_test.cpp
+    rpc_client_retry_test.cpp
     grpc_client_test.cpp
     rpc_client_stream_test.cpp
     rpc_channel_test.cpp
@@ -140,6 +148,7 @@ add_executable(tinyrpc_tests
     authorization_test.cpp
     audit_log_test.cpp
     audit_file_sink_test.cpp
+    rotating_file_test.cpp
     audit_admin_test.cpp
     edge_policy_test.cpp
     peer_limiter_test.cpp
@@ -154,7 +163,7 @@ add_executable(tinyrpc_tests
 # Payload compression is an optional component, so its tests come with it: a build that
 # does not carry zstd would otherwise fail to link a test that exercises it.
 if(TARGET tinyrpc_compress)
-    target_sources(tinyrpc_tests PRIVATE compression_test.cpp)
+    target_sources(tinyrpc_tests PRIVATE compression_test.cpp grpc_encoding_test.cpp)
     target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_TEST_COMPRESSION=1)
 endif()
 

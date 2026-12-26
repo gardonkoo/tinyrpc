@@ -40,6 +40,7 @@ TEST(TraceExporterLabelTest, NamesEveryStatus) {
         {RpcStatus::METHOD_NOT_FOUND, "method_not_found"},
         {RpcStatus::DEADLINE_EXCEEDED, "deadline_exceeded"},
         {RpcStatus::OVERLOADED, "overloaded"},
+        {RpcStatus::RESOURCE_EXHAUSTED, "resource_exhausted"},
         {RpcStatus::INTERNAL_ERROR, "internal_error"},
         {RpcStatus::NOT_SUPPORTED, "not_supported"},
         {RpcStatus::CANCELLED, "cancelled"},
@@ -49,7 +50,7 @@ TEST(TraceExporterLabelTest, NamesEveryStatus) {
         exporter.export_span(make_span("demo", "Echo", status));
         EXPECT_NE(out.str().find(std::string("status=") + label), std::string::npos) << label;
     }
-    EXPECT_EQ(exporter.exported_count(), 9U);
+    EXPECT_EQ(exporter.exported_count(), 10U);
 }
 
 TEST(TraceExporterLabelTest, DistinguishesClientSpansAndNamesThePeer) {

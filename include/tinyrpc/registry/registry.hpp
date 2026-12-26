@@ -1,6 +1,11 @@
 #ifndef TINYRPC_REGISTRY_REGISTRY_HPP
 #define TINYRPC_REGISTRY_REGISTRY_HPP
 
+// <sys/stat.h> is portable, the names it declares are not: POSIX spells them
+// `struct stat` and `::stat`, while the Windows CRT only offers those as aliases of
+// `struct _stat64` and `_stat64`. Reading the alias is also the wrong breadth there,
+// because `_stat` reports a file over 2 GiB as EOVERFLOW rather than a size. stat_path()
+// below is the one place that differs; the rest of this header is portable.
 #include <sys/stat.h>
 
 #include <atomic>
@@ -31,6 +36,22 @@
 #include "tinyrpc/net/socket.hpp"
 
 namespace tinyrpc::registry {
+
+namespace registry_internal {
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+using StatBuffer = struct ::_stat64;
+inline int stat_path(const char* path, StatBuffer* info) noexcept {
+    return ::_stat64(path, info);
+}
+#else
+using StatBuffer = struct stat;
+inline int stat_path(const char* path, StatBuffer* info) noexcept {
+    return ::stat(path, info);
+}
+#endif
+
+}  // namespace registry_internal
 
 // One node as a registry describes it. The fields are exactly the arguments of
 // RpcClient::add_node, so a registry adds no vocabulary a client does not already
@@ -421,8 +442,8 @@ private:
     }
 
     Expected<std::vector<BackendNodeSpec>> load() const {
-        struct stat info {};
-        if (::stat(path_.c_str(), &info) != 0) {
+        registry_internal::StatBuffer info{};
+        if (registry_internal::stat_path(path_.c_str(), &info) != 0) {
             return ErrorCode::NOT_FOUND;
         }
         if (info.st_size < 0 || static_cast<std::uint64_t>(info.st_size) > REGISTRY_MAX_FILE_SIZE) {

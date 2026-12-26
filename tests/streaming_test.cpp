@@ -491,7 +491,13 @@ public:
         return inner_->decompress(input, bound, output);
     }
 
+    std::optional<std::size_t> declared_size(BufferView input) const noexcept override {
+        return inner_->declared_size(input);
+    }
+
     std::uint32_t feature() const noexcept override { return inner_->feature(); }
+
+    std::string_view suffix() const noexcept override { return inner_->suffix(); }
 
     std::size_t squeezed() const { return squeezed_.load(); }
     std::size_t expanded() const { return expanded_.load(); }
@@ -1022,7 +1028,7 @@ TEST_F(RpcStreamTest, LimitLinkHoldsSlotUntilStreamEnds) {
     Buffer answer;
     const Expected<bool> refused = refused_stream.recv(answer);
     ASSERT_FALSE(refused.has_value());
-    EXPECT_EQ(refused.error(), ErrorCode::OVERLOADED);
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
     EXPECT_EQ(limiter->in_flight("Held/Hold"), 1U);
 
     release->store(true, std::memory_order_release);

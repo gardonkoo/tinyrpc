@@ -46,6 +46,7 @@
 #include "tinyrpc/net/reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/resolve.hpp"
+#include "tinyrpc/rpc/edge_admission.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/trace/exporter.hpp"
@@ -505,7 +506,7 @@ private:
     Callback callback_;
 };
 
-class RpcServerCore {
+class RpcServerCore : public std::enable_shared_from_this<RpcServerCore> {
 public:
     using Clock = RpcServer::Clock;
     using Handler = RpcServer::Handler;
@@ -527,6 +528,9 @@ public:
             return;
         }
         if (!wire_resource_limits()) {
+            return;
+        }
+        if (!wire_edge_admission()) {
             return;
         }
         Endpoint endpoint;
@@ -563,6 +567,9 @@ public:
             return;
         }
         if (!wire_resource_limits()) {
+            return;
+        }
+        if (!wire_edge_admission()) {
             return;
         }
         if (reactor_count == 0 || reactor_count > SERVER_MAX_ENDPOINT_COUNT) {
@@ -731,9 +738,19 @@ public:
         if (entry->handler == nullptr && entry->in_place_handler == nullptr) {
             return ErrorCode::NOT_SUPPORTED;
         }
+        // The ids this call runs under, on the metadata the chain and the handler read: an
+        // in-process call has no frame to carry them, and the pair a caller of another
+        // implementation sent arrived as headers the transport turned into this metadata. The
+        // shape is the framed one -- the caller's span is this one's parent and the id is
+        // minted here -- so one collector draws both transports as the same two-span hop.
+        const trace::Span span = begin_span(metadata);
+        if (span.active()) {
+            metadata.trace_id = span.trace_id();
+            metadata.span_id = span.span_id();
+        }
         CallContext call(service, method, metadata, request, headers.peer, headers.reply);
         Buffer in_place;
-        return except_guard(
+        Expected<Buffer> answered = except_guard(
             [&]() {
                 return interceptors_.invoke(call, [&]() -> Expected<Buffer> {
                     if (entry->in_place_handler != nullptr && entry->handler == nullptr) {
@@ -753,6 +770,12 @@ public:
                                   service.data(), static_cast<int>(method.size()), method.data(),
                                   what != nullptr ? what : "unknown exception");
             });
+        // Exported where the answer exists, because there is no later completion on this path:
+        // a call that failed carries the status it failed with, so the hop is not recorded as
+        // a success the caller never saw.
+        export_span(span, service, method,
+                    answered ? codec::RpcStatus::OK : codec::to_rpc_status(answered.error()));
+        return answered;
     }
 
     // The same call, answering into a buffer the caller keeps. Two shapes reach here, and both
@@ -860,15 +883,18 @@ public:
         state->method.assign(method);
         state->transport = std::move(transport);
         state->started = Clock::now();
-        state->settle = [this,
+        // The stream can end after stop() gave up on its pool, so the settlement reaches the
+        // core weakly: a core that is gone means there is nothing left to settle against.
+        state->settle = [weak_core = weak_from_this(),
                          weak_state = std::weak_ptr<ServerStream::State>(state)](ErrorCode error) {
+            const std::shared_ptr<RpcServerCore> core = weak_core.lock();
             const std::shared_ptr<ServerStream::State> active = weak_state.lock();
-            if (active == nullptr) {
+            if (core == nullptr || active == nullptr) {
                 return;
             }
             // No counters and no connection to forget: a stream this server did not accept is
             // not part of any endpoint's stream accounting.
-            settle_stream(active, error, nullptr);
+            core->settle_stream(active, error, nullptr);
         };
         if (const auto identity = call.attributes.find(std::string(kCallerIdentityAttribute));
             identity != call.attributes.end()) {
@@ -932,7 +958,7 @@ public:
         if (!queued) {
             TINYRPC_LOG_WARN("worker pool rejected stream %s.%s", state->service.c_str(),
                              state->method.c_str());
-            const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+            const Expected<Buffer> refused(ErrorCode::RESOURCE_EXHAUSTED);
             std::vector<CompletionHook> hooks;
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
@@ -940,7 +966,7 @@ public:
                 state->settled = true;
             }
             run_completion_hooks(std::move(hooks), refused);
-            return ErrorCode::OVERLOADED;
+            return ErrorCode::RESOURCE_EXHAUSTED;
         }
         return make_ok();
     }
@@ -1056,6 +1082,38 @@ public:
                 return false;
             }
         }
+        return true;
+    }
+
+    // Hands the connection manager the policy as the seam it can use: a factory that answers,
+    // for each accepted socket and before a transport exists for it, the accounting that socket
+    // will be judged against. The manager refuses the socket when the answer is empty, which is
+    // how a peer over its connection share costs no handshake.
+    //
+    // A factory the caller installed directly is refused rather than merged with: the policy
+    // charges a socket once, and two factories would answer the same question with two unrelated
+    // verdicts, so the caller's own accounting would silently stop being judged.
+    bool wire_edge_admission() {
+        if (options_.edge_policy == nullptr) {
+            return true;
+        }
+        if (options_.connections.admission_factory != nullptr) {
+            TINYRPC_LOG_ERROR(
+                "connection admission is already wired; remove that factory or the edge policy "
+                "in Options");
+            wire_error_ = ErrorCode::ALREADY_EXISTS;
+            return false;
+        }
+        const std::shared_ptr<governance::EdgePolicy> policy = options_.edge_policy;
+        options_.connections.admission_factory =
+            [policy](std::string_view peer) -> std::shared_ptr<net::AdmissionAccounting> {
+            governance::EdgeConnection admitted =
+                governance::admit_edge(policy, peer, governance::edge_now_ms());
+            if (!admitted.valid()) {
+                return nullptr;
+            }
+            return std::make_shared<EdgeAdmission>(std::move(admitted));
+        };
         return true;
     }
 
@@ -1318,7 +1376,12 @@ public:
             if (endpoint.reactor == nullptr) {
                 continue;
             }
-            threads_.emplace_back([reactor = endpoint.reactor] { (void)reactor->run(); });
+            threads_.emplace_back([reactor = endpoint.reactor] {
+                // This thread dispatches IO for its lifetime, so it announces that a full log
+                // queue must not park it. A caller driving reactor.run() itself does the same.
+                ::tinyrpc::log::detail::set_thread_must_not_block(true);
+                (void)reactor->run();
+            });
         }
     }
 
@@ -1334,6 +1397,9 @@ public:
         cancel_all_streams();
         release_pools();
         if (!owns_reactors_) {
+            // The caller drives the loop itself, so it is also the one that stops it: the
+            // managers below are cleared on this thread, and ConnectionManager::stop() is a
+            // reactor-thread call. Stop and join the loop first, as owns_reactors_ does here.
             acceptor_.reset();
             for (Endpoint& endpoint : endpoints_) {
                 endpoint.manager->stop();
@@ -1501,6 +1567,18 @@ public:
             (void)registry.add_counter("tinyrpc_rpc_stream_window_stalls_total",
                                        "Stream sends that waited for window credit", stalls - seen);
         }
+        // Frames whose CRC-32 did not match the bytes that arrived, so a corrupted link shows
+        // up as a number and not only as a closed connection in the log. Published as a delta
+        // for the same reason as the stalls above.
+        const std::uint64_t mismatched =
+            frame_checksum_mismatches().load(std::memory_order_relaxed);
+        const std::uint64_t reported =
+            published_checksum_mismatches_.exchange(mismatched, std::memory_order_relaxed);
+        if (mismatched != reported) {
+            (void)registry.add_counter("tinyrpc_rpc_frame_checksum_mismatch_total",
+                                       "Frames dropped because their CRC-32 did not match",
+                                       mismatched - reported);
+        }
         // Which placement rule is in force, as a label so a scrape does not have to know that
         // a number stands for a mode. It also answers "why are the divergence counters zero"
         // without reading the source: round robin never compares.
@@ -1644,7 +1722,11 @@ private:
         // per method split lives on MethodHandles, the same way unary latency does.
         MetricSeries* streams = nullptr;
         MetricSeries* stream_latency = nullptr;
-        std::array<MetricSeries*, static_cast<std::size_t>(codec::RpcStatus::PERMISSION_DENIED) + 1>
+        // One slot per status, sized off the last enumerator: a status added above it without
+        // widening this would be counted nowhere, which is a gap nobody notices until a series
+        // is missing from a scrape.
+        std::array<MetricSeries*,
+                   static_cast<std::size_t>(codec::RpcStatus::RESOURCE_EXHAUSTED) + 1>
             status{};
         std::vector<MethodHandles> methods;
     };
@@ -1662,8 +1744,8 @@ private:
         std::atomic<std::uint64_t> requests{0};
         std::atomic<std::uint64_t> failures{0};
         // Streams open on this endpoint. Written by the reactor that accepted them and by
-        // the workers that end them, so this one is a fetch_add rather than the relaxed
-        // store the request counters get away with.
+        // the workers that end them, so like every counter here it moves by an atomic
+        // read-modify-write rather than by a store of a load.
         std::atomic<std::uint64_t> active_streams{0};
         std::atomic<std::uint32_t> inflight{0};
         // "ip:port" this endpoint answers on. Written once by start(), before
@@ -1986,6 +2068,8 @@ private:
                 return "unauthenticated";
             case codec::RpcStatus::PERMISSION_DENIED:
                 return "permission_denied";
+            case codec::RpcStatus::RESOURCE_EXHAUSTED:
+                return "resource_exhausted";
         }
         return "unknown";
     }
@@ -2352,13 +2436,14 @@ private:
         state->started = Clock::now();
         // Every exit shares one settlement, so the timer, the hooks, the metrics and
         // the registry entry are each accounted once however the stream ends.
-        state->settle = [this, counters_ptr = &counters,
+        state->settle = [weak_core = weak_from_this(), counters_ptr = &counters,
                          weak_state = std::weak_ptr<ServerStream::State>(state)](ErrorCode error) {
+            const std::shared_ptr<RpcServerCore> core = weak_core.lock();
             const std::shared_ptr<ServerStream::State> active = weak_state.lock();
-            if (active == nullptr) {
+            if (core == nullptr || active == nullptr) {
                 return;
             }
-            settle_stream(active, error, counters_ptr);
+            core->settle_stream(active, error, counters_ptr);
         };
         // Both facts belong to the connection and are read here once, because the stream's
         // sender runs on a worker thread that must not touch the connection.
@@ -2399,11 +2484,12 @@ private:
             }
             case StreamRegistration::over_limit: {
                 note_failure(counters);
-                const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+                const Expected<Buffer> refused(ErrorCode::RESOURCE_EXHAUSTED);
                 run_completion_hooks(call.take_completion_hooks(), refused);
                 TINYRPC_LOG_WARN("connection id=%llu is at its stream limit of %zu",
                                  connection.id(), RPC_STREAM_MAX_PER_CONNECTION);
-                return send_stream_end(connection, request_id, codec::RpcStatus::OVERLOADED);
+                return send_stream_end(connection, request_id,
+                                       codec::RpcStatus::RESOURCE_EXHAUSTED);
             }
             case StreamRegistration::closed: {
                 // The server started shutting down while this START was being admitted. The
@@ -2429,13 +2515,14 @@ private:
         // stream instead.
         auto deadline_timer = std::make_shared<std::uint64_t>(0);
         *deadline_timer = endpoint.manager->schedule_timer(
-            delay_ms,
-            [this, deadline_timer, weak_state = std::weak_ptr<ServerStream::State>(state)]() {
+            delay_ms, [weak_core = weak_from_this(), deadline_timer,
+                       weak_state = std::weak_ptr<ServerStream::State>(state)]() {
                 // The wheel has already consumed this handle, so clear it: the
                 // settlement that follows must not cancel a fired id.
                 *deadline_timer = 0;
+                const std::shared_ptr<RpcServerCore> core = weak_core.lock();
                 const std::shared_ptr<ServerStream::State> active = weak_state.lock();
-                if (active == nullptr) {
+                if (core == nullptr || active == nullptr) {
                     return;
                 }
                 {
@@ -2444,8 +2531,8 @@ private:
                         return;
                     }
                 }
-                (void)drop_stream(active->connection_id, active->request_id,
-                                  ErrorCode::DEADLINE_EXCEEDED);
+                (void)core->drop_stream(active->connection_id, active->request_id,
+                                        ErrorCode::DEADLINE_EXCEEDED);
             });
         state->deadline_timer = deadline_timer;
         dispatch_stream(state, entry->stream_handler);
@@ -2499,7 +2586,8 @@ private:
                 TINYRPC_LOG_WARN("stream id=%llu is more than %zu messages behind",
                                  frame.header.request_id, RPC_STREAM_BUFFERED_MESSAGES);
             }
-            (void)drop_stream(connection.id(), frame.header.request_id, ErrorCode::OVERLOADED);
+            (void)drop_stream(connection.id(), frame.header.request_id,
+                              ErrorCode::RESOURCE_EXHAUSTED);
             return true;
         }
         state->ready.notify_one();
@@ -2823,7 +2911,7 @@ private:
         });
         if (!queued) {
             TINYRPC_LOG_WARN("worker pool rejected stream id=%llu", request_id);
-            (void)drop_stream(connection_id, request_id, ErrorCode::OVERLOADED);
+            (void)drop_stream(connection_id, request_id, ErrorCode::RESOURCE_EXHAUSTED);
         }
     }
 
@@ -3053,11 +3141,54 @@ private:
         return scratch.size() < payload.size();
     }
 
+    // What the budget a frame will be charged to can still take. A request is charged to the
+    // per connection payload budget, so what is left of it is the room its payload may use; a
+    // stream message is charged to its stream, and that check runs where the stream is looked
+    // up, so here it only has the per frame ceiling.
+    std::size_t payload_room(const Connection& connection, codec::MessageType type) const noexcept {
+        if (type != codec::MessageType::UNARY_REQUEST) {
+            return RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE;
+        }
+        const std::size_t held = connection.outstanding_bytes();
+        if (held >= SERVER_MAX_INFLIGHT_BYTES_PER_CONNECTION) {
+            return 0U;
+        }
+        const std::size_t left = SERVER_MAX_INFLIGHT_BYTES_PER_CONNECTION - held;
+        return left < RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE ? left
+                                                            : RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE;
+    }
+
+    // Answers a frame the budget will not hold, before any work is spent on it. A request gets
+    // the same OVERLOADED a full window sends and the connection stays up: arriving while the
+    // server is busy is not the peer's fault. A stream message takes its stream down, which is
+    // what the stream budget does to one that goes over after the fact.
+    bool refuse_over_budget(Connection& connection, Endpoint& endpoint, const codec::Frame& encoded,
+                            std::size_t room) {
+        TINYRPC_LOG_DEBUG("connection id=%llu sent more than the %zu bytes left of its budget%s",
+                          connection.id(), room, codec::trace_log_fields(encoded.metadata).c_str());
+        if (encoded.header.type == codec::MessageType::STREAM_MESSAGE) {
+            if (stream_budget_log_.admit()) {
+                TINYRPC_LOG_WARN("stream id=%llu sent an oversized compressed message",
+                                 encoded.header.request_id);
+            }
+            (void)drop_stream(connection.id(), encoded.header.request_id,
+                              ErrorCode::RESOURCE_EXHAUSTED);
+            return true;
+        }
+        note_failure(*endpoint.counters);
+        const trace::Span span = begin_span(encoded.metadata);
+        export_span(span, encoded.service_name.as_string_view(),
+                    encoded.method_name.as_string_view(), codec::RpcStatus::RESOURCE_EXHAUSTED);
+        return send_reply(connection, endpoint, encoded, codec::RpcStatus::RESOURCE_EXHAUSTED,
+                          BufferView{}, false, 0.0, span);
+    }
+
     bool handle_frame(Connection& connection, const codec::Frame& encoded, Endpoint& endpoint) {
         // A compressed payload is expanded here, once, before anything reads it: routing,
         // the chain and the handler then see the bytes the caller wrote and none of them
         // needs to know compression exists. The frame is copied rather than edited because
-        // its views point into the decoder's read buffer.
+        // its views point into the decoder's read buffer. A frame the budget cannot hold is
+        // refused on the size its block declares, before this expansion runs.
         Buffer expanded;
         codec::Frame plain;
         const codec::Frame* source = &encoded;
@@ -3086,9 +3217,27 @@ private:
                 note_failure(*endpoint.counters);
                 return false;
             }
-            const Expected<void> unpacked = options_.compressor->decompress(
-                encoded.payload, RPC_COMPRESSION_MAX_DECOMPRESSED_SIZE, expanded);
+            // What the budget this frame will be charged to can still take. A request is
+            // charged to the per connection payload budget by `note_request_started` below,
+            // with the expanded size, so the room left there is what the block may claim.
+            const std::size_t room = payload_room(connection, encoded.header.type);
+            const std::optional<std::size_t> declared =
+                options_.compressor->declared_size(encoded.payload);
+            if (declared.has_value() && declared.value() > room) {
+                return refuse_over_budget(connection, endpoint, encoded, room);
+            }
+            // A block that declares its size is inflated inside that claim, one that does not is
+            // inflated inside the room that is left: either way the allocation cannot outgrow
+            // the budget the frame is charged to.
+            const std::size_t bound = declared.value_or(room);
+            const Expected<void> unpacked =
+                options_.compressor->decompress(encoded.payload, bound, expanded);
             if (!unpacked) {
+                if (unpacked.error() == ErrorCode::LIMIT_EXCEEDED) {
+                    // An undeclared block that grew past the room, or a claim the decoder could
+                    // not honour: the budget refused it, and the peer's framing is not at fault.
+                    return refuse_over_budget(connection, endpoint, encoded, room);
+                }
                 TINYRPC_LOG_WARN("connection id=%llu sent an unreadable compressed payload: %s",
                                  connection.id(),
                                  std::string(tinyrpc::to_string(unpacked.error())).c_str());
@@ -3105,6 +3254,17 @@ private:
         const codec::Frame& frame = *source;
         const Buffer& payload_source = expanded_payload ? expanded : connection.read_buffer();
         EndpointCounters& counters = *endpoint.counters;
+        // The same rule for a payload that arrived plain. A compressed frame was checked above
+        // against the size its block declares; this is the frame that carried its bytes on the
+        // wire, so the bytes it holds are the request's own answer to "does it fit". Charging
+        // it here is what turns the budget below from an approximation that overshoots by one
+        // frame into a ceiling.
+        if (!expanded_payload && frame.header.type == codec::MessageType::UNARY_REQUEST) {
+            const std::size_t room = payload_room(connection, frame.header.type);
+            if (frame.payload.size() > room) {
+                return refuse_over_budget(connection, endpoint, frame, room);
+            }
+        }
         if (frame.header.type == codec::MessageType::PING) {
             return handle_ping(connection, frame);
         }
@@ -3145,6 +3305,27 @@ private:
             metadata.span_id = span.span_id();
         }
 
+        // The peer's share, asked before this request takes a slot: a connection that is asking
+        // faster than its share is answered rather than closed. Arriving while its own earlier
+        // requests are still running is not a fault in the framing, and dropping the socket would
+        // take the pipelined work on it down with the one request that was over the line.
+        //
+        // The status names the budget, not the process: RESOURCE_EXHAUSTED is what every refusal
+        // by a count answers, so a caller can tell "my share is spent" from "this peer is busy or
+        // going away" -- the second is what the draining check below still says with OVERLOADED.
+        if (const std::shared_ptr<net::AdmissionAccounting>& admission = connection.admission();
+            admission != nullptr && !admission->admit_request()) {
+            note_failure(counters);
+            if (edge_quota_log_.admit()) {
+                TINYRPC_LOG_WARN("connection id=%llu refused: edge policy request quota",
+                                 static_cast<unsigned long long>(connection.id()));
+            }
+            export_span(span, frame.service_name.as_string_view(),
+                        frame.method_name.as_string_view(), codec::RpcStatus::RESOURCE_EXHAUSTED);
+            return send_reply(connection, endpoint, frame, codec::RpcStatus::RESOURCE_EXHAUSTED,
+                              BufferView{}, false, 0.0, span);
+        }
+
         if (draining_.load(std::memory_order_acquire)) {
             codec::FrameHeader overloaded;
             overloaded.type = codec::MessageType::UNARY_RESPONSE;
@@ -3159,10 +3340,12 @@ private:
             return true;
         }
 
-        // Single writer (this reactor thread); graceful shutdown only needs an
-        // approximate read, so a relaxed load + store beats an atomic RMW.
-        counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) + 1,
-                                std::memory_order_relaxed);
+        // An atomic read-modify-write, not a store of a load. The reactor that receives the
+        // request and every completion it posts write this counter, and total_inflight()
+        // polls it as the drain predicate; relaxed ordering is enough for a count nothing
+        // orders against, but load-then-store loses updates the moment the writers are not
+        // the same thread, which today only holds by accident.
+        counters.inflight.fetch_add(1, std::memory_order_relaxed);
         note_request(counters);
 
         // A request whose deadline has already passed is answered instead of
@@ -3227,20 +3410,23 @@ private:
                 note_failure(counters);
                 return send_reply(connection, endpoint, frame,
                                   codec::to_rpc_status(admitted.error()), BufferView{}, false, 0.0,
-                                  span);
+                                  span, call.retry_hint_ms);
             }
             if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame, metadata,
                                 connection.peer_features(), span, payload_source,
                                 call.take_completion_hooks())) {
                 // The queue is full. The request never reached a handler, so the
-                // caller is told so right away instead of waiting for the pool.
+                // caller is told so right away instead of waiting for the pool. A spent
+                // worker queue is a spent budget like any other, so it is answered with
+                // RESOURCE_EXHAUSTED rather than OVERLOADED: nothing is wrong with this peer
+                // beyond having asked at the wrong moment.
                 note_failure(counters);
-                return send_reply(connection, endpoint, frame, codec::RpcStatus::OVERLOADED,
+                return send_reply(connection, endpoint, frame, codec::RpcStatus::RESOURCE_EXHAUSTED,
                                   BufferView{}, false, 0.0, span);
             }
             // Fills one slot of the per connection window. The decode loop stops
             // reading once it is full; the answering completion reopens it.
-            connection.note_request_started();
+            connection.note_request_started(frame.header.request_id, frame.payload.size());
             return true;
         }
 
@@ -3291,7 +3477,7 @@ private:
                 // caller never sees that: the scratch must not carry it into the next request.
                 out.clear();
                 return send_reply(connection, endpoint, frame, codec::to_rpc_status(served.error()),
-                                  BufferView{}, true, handler_seconds, span);
+                                  BufferView{}, true, handler_seconds, span, call.retry_hint_ms);
             }
             TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served in place (%zu bytes)%s",
                               frame.header.request_id, static_cast<int>(service_name.size()),
@@ -3357,7 +3543,7 @@ private:
         }
 
         return send_reply(connection, endpoint, frame, status, response.view(), true,
-                          handler_seconds, span);
+                          handler_seconds, span, call.retry_hint_ms);
     }
 
     // Hands one frame to the worker pool and returns whether it was accepted.
@@ -3409,56 +3595,64 @@ private:
         // or the metrics registry. Captures are per-POD plus a weak reference to
         // the manager, which keeps a completion that arrives after stop() from
         // reaching a destroyed manager.
-        state->complete = [this, counters = endpoint.counters.get(),
+        state->complete = [weak_core = weak_from_this(), counters = endpoint.counters.get(),
                            manager = std::weak_ptr<ConnectionManager>(endpoint.manager),
                            manager_key, reactor = endpoint.reactor, connection_id,
                            request_id = state->request_id, service = state->service,
                            method = state->method, dispatched, timed, queue_micros, deadline_timer,
                            trace_fields, span, peer_features](Expected<Buffer>&& result) {
-            reactor->post([this, counters, manager, manager_key, connection_id, request_id, service,
+            // A handler can return after stop() gave up on its pool. The core is reached
+            // weakly, so a completion that arrives then drops its result instead of writing
+            // through a server that no longer exists.
+            const std::shared_ptr<RpcServerCore> core = weak_core.lock();
+            if (core == nullptr) {
+                return;
+            }
+            reactor->post([core, counters, manager, manager_key, connection_id, request_id, service,
                            method, dispatched, timed, queue_micros, deadline_timer, trace_fields,
                            span, peer_features, result = std::move(result)]() mutable {
                 // The request is answering, so its deadline no longer applies.
-                cancel_async_timer(manager, deadline_timer);
-                complete_async(counters, manager, manager_key, connection_id, request_id, service,
-                               method, std::move(result), dispatched, timed,
-                               queue_micros->load(std::memory_order_relaxed), trace_fields, span,
-                               peer_features, true, false);
+                core->cancel_async_timer(manager, deadline_timer);
+                core->complete_async(counters, manager, manager_key, connection_id, request_id,
+                                     service, method, std::move(result), dispatched, timed,
+                                     queue_micros->load(std::memory_order_relaxed), trace_fields,
+                                     span, peer_features, true, false);
             });
         };
 
         // Settlement for a call retired by cancel, connection close or shutdown:
         // cancel the timer, run hooks once, and account silently without a frame.
-        auto finish_retired = [this, weak_state = std::weak_ptr<RequestContext::State>(state),
-                               counters = endpoint.counters.get(),
-                               manager = std::weak_ptr<ConnectionManager>(endpoint.manager),
-                               manager_key, reactor = endpoint.reactor, connection_id,
-                               request_id = state->request_id, service = state->service,
-                               method = state->method, dispatched, timed, queue_micros,
-                               deadline_timer, trace_fields, span,
-                               peer_features](ErrorCode error, bool defer_window_release) {
-            const std::shared_ptr<RequestContext::State> active = weak_state.lock();
-            if (active == nullptr) {
-                return;
-            }
-            cancel_async_timer(manager, deadline_timer);
-            Expected<Buffer> outcome(error);
-            run_completion_hooks(std::move(active->completion_hooks), outcome);
-            complete_async(counters, manager, manager_key, connection_id, request_id, service,
-                           method, std::move(outcome), dispatched, timed,
-                           queue_micros->load(std::memory_order_relaxed), trace_fields, span,
-                           peer_features, false, defer_window_release);
-            if (defer_window_release && reactor != nullptr) {
-                // Safe to pump now: the posted task runs after the decode loop
-                // finishes consuming the frame that triggered the retirement.
-                reactor->post([manager, connection_id]() {
-                    if (const std::shared_ptr<ConnectionManager> owner = manager.lock();
-                        owner != nullptr) {
-                        owner->finish_request(connection_id);
-                    }
-                });
-            }
-        };
+        auto finish_retired =
+            [weak_core = weak_from_this(), weak_state = std::weak_ptr<RequestContext::State>(state),
+             counters = endpoint.counters.get(),
+             manager = std::weak_ptr<ConnectionManager>(endpoint.manager), manager_key,
+             reactor = endpoint.reactor, connection_id, request_id = state->request_id,
+             service = state->service, method = state->method, dispatched, timed, queue_micros,
+             deadline_timer, trace_fields, span,
+             peer_features](ErrorCode error, bool defer_window_release) {
+                const std::shared_ptr<RpcServerCore> core = weak_core.lock();
+                const std::shared_ptr<RequestContext::State> active = weak_state.lock();
+                if (core == nullptr || active == nullptr) {
+                    return;
+                }
+                core->cancel_async_timer(manager, deadline_timer);
+                Expected<Buffer> outcome(error);
+                run_completion_hooks(std::move(active->completion_hooks), outcome);
+                core->complete_async(counters, manager, manager_key, connection_id, request_id,
+                                     service, method, std::move(outcome), dispatched, timed,
+                                     queue_micros->load(std::memory_order_relaxed), trace_fields,
+                                     span, peer_features, false, defer_window_release);
+                if (defer_window_release && reactor != nullptr) {
+                    // Safe to pump now: the posted task runs after the decode loop
+                    // finishes consuming the frame that triggered the retirement.
+                    reactor->post([manager, connection_id, request_id]() {
+                        if (const std::shared_ptr<ConnectionManager> owner = manager.lock();
+                            owner != nullptr) {
+                            owner->finish_request(connection_id, request_id);
+                        }
+                    });
+                }
+            };
         state->finish_retired = finish_retired;
         state->retire = [weak_state = std::weak_ptr<RequestContext::State>(state),
                          finish_retired](ErrorCode error) {
@@ -3497,22 +3691,22 @@ private:
         // request that is running but not yet findable.
         note_inflight(manager_key, connection_id, state->request_id, state);
 
-        // A task that never enters the pool is refused here: the gate closes, the
-        // armed timer is cancelled, hooks observe OVERLOADED and the inflight
-        // entry disappears. The caller still sends the single OVERLOADED frame.
-        auto refuse_dispatch = [&]() {
+        // A task that never enters the pool is refused here: the gate closes, the armed
+        // timer is cancelled, hooks observe the same error the frame will carry, and the
+        // inflight entry disappears. The caller still sends the single frame for it.
+        auto refuse_dispatch = [&](ErrorCode error) {
             const bool claimed = !state->replied.exchange(true, std::memory_order_acq_rel);
             cancel_async_timer(state->manager, deadline_timer);
             drop_inflight(manager_key, connection_id, state->request_id);
             if (claimed) {
-                const Expected<Buffer> refused(ErrorCode::OVERLOADED);
+                const Expected<Buffer> refused(error);
                 run_completion_hooks(std::move(state->completion_hooks), refused);
             }
         };
 
         const std::shared_ptr<ThreadPool> pool = pool_for(state->service);
         if (pool == nullptr) {
-            refuse_dispatch();
+            refuse_dispatch(ErrorCode::OVERLOADED);
             return false;
         }
         const Expected<void> queued =
@@ -3536,7 +3730,7 @@ private:
                              [&]() { RequestContext(state).reply(ErrorCode::INTERNAL_ERROR); });
             });
         if (!queued) {
-            refuse_dispatch();
+            refuse_dispatch(ErrorCode::RESOURCE_EXHAUSTED);
             TINYRPC_LOG_WARN("worker pool rejected request id=%llu: %s%s", frame.header.request_id,
                              std::string(tinyrpc::to_string(queued.error())).c_str(),
                              trace_fields.c_str());
@@ -3619,8 +3813,7 @@ private:
         }
         // Closed after the outcome is recorded, so a caller that sees inflight at
         // zero also sees this request in the metrics.
-        counters->inflight.store(counters->inflight.load(std::memory_order_relaxed) - 1,
-                                 std::memory_order_relaxed);
+        counters->inflight.fetch_sub(1, std::memory_order_relaxed);
         // Exported once, because this completion runs once: the reply-once gate
         // means the deadline timer and the handler cannot both land here, so a
         // request that was cut off produces one DEADLINE_EXCEEDED span rather than
@@ -3630,7 +3823,7 @@ private:
             // Silent retirement returns the connection's request-window slot here:
             // there is no response frame whose send path would do it.
             if (const std::shared_ptr<ConnectionManager> owner = manager.lock(); owner != nullptr) {
-                owner->finish_request(connection_id);
+                owner->finish_request(connection_id, request_id);
             }
         }
     }
@@ -3682,11 +3875,19 @@ private:
     // sufficient and the caller keeps its storage.
     bool send_reply(Connection& connection, Endpoint& endpoint, const codec::Frame& frame,
                     codec::RpcStatus status, BufferView response, bool routed,
-                    double handler_seconds, const trace::Span& span) {
+                    double handler_seconds, const trace::Span& span,
+                    std::uint32_t retry_after_ms = 0) {
         codec::FrameHeader header;
         header.type = codec::MessageType::UNARY_RESPONSE;
         header.status = status;
         header.request_id = frame.header.request_id;
+        // The one thing a refusal knows that the caller cannot: when the capacity comes back.
+        // Only a link that sheds on capacity has an opinion, so an answer to a call that ran --
+        // or to one refused for any other reason -- keeps the metadata-free shape.
+        codec::FrameMetadata reply_metadata;
+        if (retry_after_ms != 0) {
+            reply_metadata.retry_hint_ms = retry_after_ms;
+        }
         Buffer squeezed;
         BufferView payload = response;
         if (compress_reply(connection, response, squeezed)) {
@@ -3696,11 +3897,10 @@ private:
         // The body already lives in a buffer this call holds — the connection's reply
         // scratch, or the buffer the handler returned — so it goes out next to the prefix
         // instead of being copied into the backlog first.
-        const Expected<void> sent =
-            connection.send_frame_scattered(header, frame.service_name, frame.method_name, payload);
+        const Expected<void> sent = connection.send_frame_scattered(
+            header, frame.service_name, frame.method_name, payload, reply_metadata);
         EndpointCounters& counters = *endpoint.counters;
-        counters.inflight.store(counters.inflight.load(std::memory_order_relaxed) - 1,
-                                std::memory_order_relaxed);
+        counters.inflight.fetch_sub(1, std::memory_order_relaxed);
         note_rpc(counters, frame.service_name.as_string_view(), frame.method_name.as_string_view(),
                  routed, status, handler_seconds, span);
         // After the accounting, so a test that waits for the request to leave also
@@ -3716,23 +3916,24 @@ private:
         return true;
     }
 
-    // Starts the span of one request: the ids the peer sent, or fresh ones when it
-    // sent none, and then the sampler's verdict. Inactive when no exporter is
-    // attached, which is the whole of the switch: an inactive span costs one branch
-    // and no clock read.
+    // Starts the span of one request: the trace the peer named or a fresh one, a span id of
+    // this hop's own, the peer's span id as its parent, and then the sampler's verdict.
+    // Inactive when no exporter is attached, which is the whole of the switch: an inactive
+    // span costs one branch and no clock read.
     trace::Span begin_span(const codec::FrameMetadata& metadata) {
         if (options_.exporter == nullptr) {
             return trace::Span{};
         }
         const codec::TraceId trace_id =
             metadata.trace_id.has_value() ? *metadata.trace_id : trace::new_trace_id();
-        // A peer that sent a trace id but no span id gets one: the span is still one
-        // hop, and a hop with no id cannot be placed in the trace.
-        const std::uint64_t span_id =
-            metadata.span_id.has_value() ? *metadata.span_id : trace::new_span_id();
+        // The peer's span id is the parent of this one rather than this one: one hop is two
+        // spans joined by a parent link, which is what a collector draws and what OTLP
+        // exports. A peer that sent no span id leaves the parent at zero, which is a root.
+        const std::uint64_t parent_span_id = metadata.span_id.value_or(0);
+        const std::uint64_t span_id = trace::new_span_id();
         const bool sampled =
             options_.sampler == nullptr ? true : options_.sampler->should_sample(trace_id);
-        return trace::Span(trace_id, span_id, sampled);
+        return trace::Span(trace_id, span_id, parent_span_id, sampled);
     }
 
     // Hands one finished span to the exporter, if the sampler kept it. Called on the
@@ -3807,6 +4008,7 @@ private:
     // thread; the scrape publishes the delta and records it in the second.
     mutable std::atomic<std::uint64_t> window_stalls_{0};
     mutable std::atomic<std::uint64_t> published_window_stalls_{0};
+    mutable std::atomic<std::uint64_t> published_checksum_mismatches_{0};
 
     mutable std::mutex handlers_mutex_;  // writers only
     std::shared_ptr<const ServiceTable> handlers_owner_;
@@ -3852,6 +4054,7 @@ private:
     // the request: it ends when the server does, and the destructor reports the tail.
     log::IntervalLogGate refused_request_log_{"refused request"};
     log::IntervalLogGate stream_budget_log_{"stream over its byte budget"};
+    log::IntervalLogGate edge_quota_log_{"edge policy refused a request"};
     log::IntervalLogGate stream_backlog_log_{"stream too far behind"};
     // A stream ends on whichever worker ran it, and an operator may replace the sink at
     // runtime; a short mutex is enough for both and this is not a per message path.
@@ -3870,12 +4073,12 @@ TINYRPC_CORE_INLINE RpcServer::Options server_only_connections(
 TINYRPC_CORE_INLINE RpcServer::RpcServer(Reactor& reactor, ConnectionManager::Options options)
     : RpcServer(reactor, detail::server_only_connections(std::move(options))) {}
 TINYRPC_CORE_INLINE RpcServer::RpcServer(Reactor& reactor, Options options)
-    : core_(std::make_unique<detail::RpcServerCore>(reactor, std::move(options))) {}
+    : core_(std::make_shared<detail::RpcServerCore>(reactor, std::move(options))) {}
 TINYRPC_CORE_INLINE RpcServer::RpcServer(std::size_t reactor_count,
                                          ConnectionManager::Options options)
     : RpcServer(reactor_count, detail::server_only_connections(std::move(options))) {}
 TINYRPC_CORE_INLINE RpcServer::RpcServer(std::size_t reactor_count, Options options)
-    : core_(std::make_unique<detail::RpcServerCore>(reactor_count, std::move(options))) {}
+    : core_(std::make_shared<detail::RpcServerCore>(reactor_count, std::move(options))) {}
 TINYRPC_CORE_INLINE RpcServer::~RpcServer() {
     if (core_ != nullptr) {
         core_->stop();

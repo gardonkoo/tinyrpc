@@ -56,7 +56,14 @@ public:
 
     void on_success() {
         failures_.store(0, std::memory_order_relaxed);
-        probe_in_flight_.store(false, std::memory_order_release);
+        // Only a probe closes the breaker. A call admitted while it was closed can finish
+        // after the breaker opened -- it was already inside the peer when the failures piled
+        // up -- and such a late success is not the evidence the probe exists to bring back.
+        // Closing on it skipped the half-open probe and put a peer that is still failing
+        // back in front of the full traffic.
+        if (!probe_in_flight_.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
         const int previous = state_.exchange(closed_state(), std::memory_order_acq_rel);
         if (previous != closed_state()) {
             closed_transitions_.fetch_add(1, std::memory_order_relaxed);

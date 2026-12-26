@@ -38,6 +38,8 @@
 #include "tinyrpc/net/tls/reloader.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"
+#include "tinyrpc/util/constant_time.hpp"
+#include "tinyrpc/util/internal/json_text.hpp"
 #include "tinyrpc/version.hpp"
 
 namespace tinyrpc::http {
@@ -687,18 +689,10 @@ private:
         return ip.size() >= 4 && ip.substr(0, 4) == "127.";
     }
 
-    // Compares without an early exit so the position of the first wrong byte does
-    // not decide how long the comparison runs. The length still leaks, which is
-    // fine: token length is a deployment constant, not a secret.
+    // The one implementation lives in util/constant_time.hpp, so the admin plane and the
+    // call interceptor cannot drift into two different notions of "equal in constant time".
     static bool constant_time_equal(std::string_view left, std::string_view right) noexcept {
-        if (left.size() != right.size()) {
-            return false;
-        }
-        unsigned char difference = 0;
-        for (std::size_t index = 0; index < left.size(); ++index) {
-            difference |= static_cast<unsigned char>(left[index] ^ right[index]);
-        }
-        return difference == 0;
+        return ::tinyrpc::constant_time_equal(left, right);
     }
 
     // The clock the buckets are charged against. Monotonic, because a wall clock that steps
@@ -1158,31 +1152,14 @@ private:
         return {};
     }
 
+    // One escaper for the whole library. This used to be a second copy that handled five
+    // escapes and passed every other control byte through, which is how a reply carrying 0x08 or
+    // 0x1f -- an echoed key, a value read back -- came out as a document no JSON parser accepts.
+    // The signature stays because the call sites build strings rather than streams.
     static std::string json_escape(std::string_view text) {
         std::string output;
-        output.reserve(text.size() + 2);
-        for (const char character : text) {
-            switch (character) {
-                case '"':
-                    output += "\\\"";
-                    break;
-                case '\\':
-                    output += "\\\\";
-                    break;
-                case '\n':
-                    output += "\\n";
-                    break;
-                case '\r':
-                    output += "\\r";
-                    break;
-                case '\t':
-                    output += "\\t";
-                    break;
-                default:
-                    output += character;
-                    break;
-            }
-        }
+        output.reserve(text.size());
+        util::internal::json_text::append_escaped(output, text);
         return output;
     }
 

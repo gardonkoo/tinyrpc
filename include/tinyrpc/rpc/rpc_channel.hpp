@@ -41,6 +41,21 @@ namespace detail {
 class RpcChannelCore;
 }
 
+// What one attempt can say about itself when it comes back failed, for a caller that has to
+// decide whether repeating it is safe. `frame_written` turns true once the whole frame was handed
+// to the socket: before that the peer cannot have run anything, and after it the caller has to
+// assume it might have. A partial write leaves it false -- the frame never arrived whole, so the
+// peer dropped it with the connection.
+//
+// `server_hint_ms` is the other half: a peer that refused on capacity knows when the capacity
+// comes back, and says so in the reply's metadata. Zero means the answer carried no opinion,
+// which is what every answer but a refusal carries. An asynchronous call learns it when the
+// future is collected, so a report handed to one has to outlive that collection.
+struct AttemptReport {
+    bool frame_written = false;
+    std::uint32_t server_hint_ms = 0;
+};
+
 // Unary client channel over one TCP connection.
 //
 // Calls share the connection rather than taking turns on it: each registers its request id,
@@ -65,17 +80,42 @@ public:
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
                           std::uint32_t timeout_ms = 0);
 
+    // The same call, started from metadata the caller owns. The channel fills in the fields it
+    // owns -- the deadline it derives from `timeout_ms` and the trace it was given -- and takes
+    // the rest from `carry`, which today means the idempotency key a server dedups on. Narrow on
+    // purpose: a caller that could set the deadline here would be able to tell the peer it has
+    // more time than it does.
+    Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
+                          std::uint32_t timeout_ms, const codec::FrameMetadata& carry,
+                          AttemptReport* report = nullptr);
+
     // Issues a unary call without waiting for its answer: the request bytes are on the socket
     // when this returns, and the future becomes ready once the answer has been read. A channel
     // reads for every call in flight, so collecting one future also drives the others; a future
     // that is destroyed without being collected cancels its call instead of holding an
     // in-flight slot until the connection ends.
     //
+    // The future may outlive this object. It holds the channel's state weakly, so
+    // destroying the channel fails the calls still in flight and collecting their futures
+    // afterwards returns `CONNECTION_CLOSED` rather than reading a connection that has
+    // been torn down. An answer already read into the call before the channel went away
+    // is still delivered, and the completion hooks of an admission link run once either
+    // way.
+    //
     // The interceptor chain runs for admission only, on the same terms the server uses for a
     // handler that answers later: a link sees the request, may refuse it, and may register a
     // completion hook, which runs exactly once when the call ends.
     std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
                                              BufferView request, std::uint32_t timeout_ms = 0);
+
+    // The async twin of the carry overload above: the links see the metadata the caller brought
+    // before the frame is built from it. The report says whether this attempt put its frame on
+    // the wire, which is what decides if a caller may repeat it; it is filled before the future
+    // is returned, because the submit happens on this thread even though the wait does not.
+    std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
+                                             BufferView request, std::uint32_t timeout_ms,
+                                             const codec::FrameMetadata& carry,
+                                             AttemptReport* report = nullptr);
 
     // Span pipeline of this channel. The exporter is the switch.
     void set_trace_pipeline(std::shared_ptr<trace::Sampler> sampler,
@@ -109,6 +149,13 @@ public:
     // room it has left is what a pool needs in order to decide between reusing it and opening
     // another one.
     std::size_t inflight_count() const noexcept;
+
+    // Whether the peer closed its side of a socket that is not carrying a call. This is the one
+    // thing a channel cannot learn from its own bookkeeping: nothing here fails until something
+    // is written into the closed socket, and by then the caller has spent a round trip on it. A
+    // pool asks before it lends a parked channel; a channel that never dialled, or whose socket
+    // has bytes waiting, answers false, because only an end of file proves the peer gone.
+    bool peer_closed() noexcept;
 
     // Version agreed on the current connection; empty before negotiation and after close().
     std::optional<std::uint16_t> negotiated_version() const noexcept;
@@ -172,7 +219,12 @@ public:
                                  BufferView first = BufferView{}, std::uint32_t timeout_ms = 0);
 
 private:
-    std::unique_ptr<detail::RpcChannelCore> core_;
+    // Shared rather than unique: a future returned by `call_async` may be collected
+    // after this object is gone, and a late collector needs something that outlives the
+    // wait to notice that. It is held weakly by the future, so the connection still dies
+    // with the channel -- what outlives it is the state a late collector reads, not the
+    // socket.
+    std::shared_ptr<detail::RpcChannelCore> core_;
 };
 
 }  // namespace tinyrpc::rpc

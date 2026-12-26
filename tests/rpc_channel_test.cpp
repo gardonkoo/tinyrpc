@@ -7,6 +7,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -19,6 +20,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/trace/span.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -40,6 +42,9 @@ using tinyrpc::rpc::RpcChannel;
 struct PeerFrame {
     FrameHeader header{};
     Buffer payload;
+    // The request's metadata block, which is where a call's trace ids and its deadline
+    // travel. A frame that carries none leaves this empty.
+    tinyrpc::codec::FrameMetadata metadata;
 };
 
 std::string text(const Buffer& buffer) {
@@ -92,6 +97,7 @@ bool read_frame(tinyrpc::NativeSocket fd, Buffer& incoming, PeerFrame& out) {
         if (decoded.has_value()) {
             const tinyrpc::codec::Frame& frame = decoded.value();
             out.header = frame.header;
+            out.metadata = frame.metadata;
             out.payload.append(frame.payload);
             incoming.consume(frame.encoded.size());
             return true;
@@ -137,6 +143,20 @@ bool answer_ping(tinyrpc::NativeSocket fd, std::uint16_t min_version, std::uint1
     Buffer encoded;
     const Expected<void> framed = tinyrpc::codec::encode_frame(
         header, BufferView{}, BufferView{}, BufferView(range, sizeof(range)), encoded);
+    return framed.has_value() && write_all(fd, encoded.view());
+}
+
+// An answer that carries the wait a peer suggests, which is what a refusal on capacity sends.
+bool answer_with_hint(tinyrpc::NativeSocket fd, std::uint64_t request_id, std::uint32_t hint_ms) {
+    FrameHeader header{};
+    header.type = MessageType::UNARY_RESPONSE;
+    header.status = RpcStatus::RESOURCE_EXHAUSTED;
+    header.request_id = request_id;
+    tinyrpc::codec::FrameMetadata metadata;
+    metadata.retry_hint_ms = hint_ms;
+    Buffer encoded;
+    const Expected<void> framed = tinyrpc::codec::encode_frame(header, metadata, BufferView{},
+                                                               BufferView{}, BufferView{}, encoded);
     return framed.has_value() && write_all(fd, encoded.view());
 }
 
@@ -300,6 +320,64 @@ TEST(RpcChannelMultiplexTest, AnswersEveryCallWhenThePeerRepliesOutOfOrder) {
     EXPECT_EQ(alpha_text, "alpha");
     EXPECT_EQ(beta_text, "beta");
     EXPECT_EQ(channel.negotiated_version().value_or(0), tinyrpc::RPC_PROTOCOL_VERSION);
+}
+
+// What the answer says about waiting reaches the caller that has to decide about a repeat.
+// The hint is the one thing a refusal knows and a caller cannot: when the capacity is back.
+TEST(RpcChannelMultiplexTest, ReportsTheWaitTheAnswerSuggested) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        (void)answer_with_hint(fd, request.header.request_id, 250);
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+
+    tinyrpc::rpc::AttemptReport report;
+    const auto refused =
+        channel.call("Echo", "Call", BufferView(std::string_view("body")), 5000, {}, &report);
+
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_TRUE(report.frame_written);
+    EXPECT_EQ(report.server_hint_ms, 250U);
+}
+
+// An answer with no opinion leaves the report at zero, which is what a facade reads as "no
+// floor under my own backoff". The metadata-free shape is every answer but a refusal.
+TEST(RpcChannelMultiplexTest, ReportsNoWaitWhenTheAnswerHasNoOpinion) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        if (!answer(fd, request.header.request_id, "served")) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+
+    tinyrpc::rpc::AttemptReport report;
+    const auto served =
+        channel.call("Echo", "Call", BufferView(std::string_view("body")), 5000, {}, &report);
+
+    ASSERT_TRUE(served.has_value());
+    EXPECT_EQ(report.server_hint_ms, 0U);
 }
 
 // A call that timed out leaves the connection in use. The peer is told to stop, its
@@ -657,6 +735,95 @@ TEST(RpcChannelAsyncTest, CancelsTheCallWhenTheFutureIsDestroyed) {
     EXPECT_TRUE(cancelled->load(std::memory_order_acquire));
 }
 
+// A future that outlives its channel is answered, not walked into. The future holds a weak
+// reference, so collecting after the channel is gone finds nothing left to wait on: the teardown
+// has already failed the slot, and the hook an admission link registered still runs, exactly
+// once, because giving the resource back does not stop mattering when the caller walks away.
+TEST(RpcChannelAsyncTest, CollectingAnAnswerAfterTheChannelIsGone) {
+    auto hooks = std::make_shared<std::atomic<int>>(0);
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        // No answer is written: this case is about who is left to read one.
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+
+    std::future<Expected<Buffer>> future;
+    {
+        RpcChannel channel("127.0.0.1", peer.port(), 4000);
+        tinyrpc::rpc::InterceptorChain chain;
+        chain.add([hooks](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) {
+            context.on_complete([hooks](const Expected<Buffer>&) {
+                hooks->fetch_add(1, std::memory_order_acq_rel);
+            });
+            return next();
+        });
+        channel.set_interceptors(std::move(chain));
+        future = channel.call_async("Echo", "Call", BufferView(std::string_view("orphan")), 4000);
+    }
+
+    const Expected<Buffer> got = future.get();
+    ASSERT_FALSE(got.has_value()) << "a channel that is gone cannot answer";
+    EXPECT_EQ(got.error(), ErrorCode::CONNECTION_CLOSED);
+    EXPECT_EQ(hooks->load(std::memory_order_acquire), 1);
+}
+
+// The other order: the channel goes first, then the future is thrown away. There is no table
+// left to take the call out of, and the hook an admission link registered still has to run --
+// it belongs to the call's slot, which the future owns whether or not a channel is left.
+TEST(RpcChannelAsyncTest, AbandoningAFutureAfterItsChannelIsGoneRunsTheHookOnce) {
+    auto hooks = std::make_shared<std::atomic<int>>(0);
+    auto hook_error = std::make_shared<std::atomic<int>>(0);
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        // No cancel arrives: the connection it would have travelled on is gone as well.
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+
+    std::future<Expected<Buffer>> future;
+    {
+        RpcChannel channel("127.0.0.1", peer.port(), 4000);
+        tinyrpc::rpc::InterceptorChain chain;
+        chain.add([hooks, hook_error](tinyrpc::rpc::CallContext& context,
+                                      const tinyrpc::rpc::Next& next) {
+            context.on_complete([hooks, hook_error](const Expected<Buffer>& outcome) {
+                if (!outcome) {
+                    hook_error->store(static_cast<int>(outcome.error()), std::memory_order_release);
+                }
+                hooks->fetch_add(1, std::memory_order_acq_rel);
+            });
+            return next();
+        });
+        channel.set_interceptors(std::move(chain));
+        future = channel.call_async("Echo", "Call", BufferView(std::string_view("orphan")), 4000);
+    }
+
+    // Thrown away uncollected, which is where the abandon path used to reach a core that no
+    // longer existed: the flag it tested proved the object had been there, not that it was.
+    future = std::future<Expected<Buffer>>{};
+
+    EXPECT_EQ(hooks->load(std::memory_order_acquire), 1);
+    EXPECT_EQ(hook_error->load(std::memory_order_acquire),
+              static_cast<int>(ErrorCode::CONNECTION_CLOSED));
+}
+
 TEST(RpcChannelAsyncTest, RunsTheAdmissionHookOnceWhenTheAnswerArrives) {
     auto hooks = std::make_shared<std::atomic<int>>(0);
     auto deferred_seen = std::make_shared<std::atomic<bool>>(false);
@@ -699,6 +866,140 @@ TEST(RpcChannelAsyncTest, RunsTheAdmissionHookOnceWhenTheAnswerArrives) {
     EXPECT_EQ(text(got.value()), "hooked");
     EXPECT_TRUE(deferred_seen->load(std::memory_order_acquire));
     EXPECT_EQ(hooks->load(std::memory_order_acquire), 1);
+}
+
+// A call's trace ids travel with the request. That is what lets one channel serve several calls
+// at once: ids parked on the connection would be whoever wrote last, not whoever is calling.
+TEST(RpcChannelMultiplexTest, StampsTheCarriedTraceOnItsOwnCall) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
+    const tinyrpc::codec::TraceId trace_id = tinyrpc::trace::new_trace_id();
+    tinyrpc::codec::FrameMetadata captured;
+    std::mutex capture_mutex;
+    ScriptedPeer peer([&captured, &capture_mutex](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(capture_mutex);
+            captured = request.metadata;
+        }
+        if (!answer(fd, request.header.request_id, "served")) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+
+    tinyrpc::codec::FrameMetadata carry;
+    carry.trace_id = trace_id;
+    carry.span_id = 7;
+    const auto served =
+        channel.call("Echo", "Call", BufferView(std::string_view("body")), 5000, carry);
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+
+    std::lock_guard<std::mutex> lock(capture_mutex);
+    ASSERT_TRUE(captured.trace_id.has_value()) << "the request carried no trace id";
+    EXPECT_EQ(*captured.trace_id, trace_id);
+    ASSERT_TRUE(captured.span_id.has_value());
+    EXPECT_EQ(*captured.span_id, 7U);
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
+// The connection's own context is the fallback for a channel one caller owns; what a request
+// carries is that request's and wins over it.
+TEST(RpcChannelMultiplexTest, ACarriedTraceWinsOverTheChannelsOwn) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
+    const tinyrpc::codec::TraceId channel_trace = tinyrpc::trace::new_trace_id();
+    const tinyrpc::codec::TraceId call_trace = tinyrpc::trace::new_trace_id();
+    tinyrpc::codec::FrameMetadata captured;
+    std::mutex capture_mutex;
+    ScriptedPeer peer([&captured, &capture_mutex](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(capture_mutex);
+            captured = request.metadata;
+        }
+        if (!answer(fd, request.header.request_id, "served")) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+    channel.set_trace_context(channel_trace, 3);
+
+    tinyrpc::codec::FrameMetadata carry;
+    carry.trace_id = call_trace;
+    carry.span_id = 9;
+    const auto served =
+        channel.call("Echo", "Call", BufferView(std::string_view("body")), 5000, carry);
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+
+    std::lock_guard<std::mutex> lock(capture_mutex);
+    ASSERT_TRUE(captured.trace_id.has_value());
+    EXPECT_EQ(*captured.trace_id, call_trace) << "the connection default overwrote the call";
+    ASSERT_TRUE(captured.span_id.has_value());
+    EXPECT_EQ(*captured.span_id, 9U);
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
+// And with nothing carried, the connection's own context is what goes out: the shape a caller
+// that owns its channel keeps using.
+TEST(RpcChannelMultiplexTest, ACallWithoutACarryKeepsTheChannelsContext) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
+    const tinyrpc::codec::TraceId channel_trace = tinyrpc::trace::new_trace_id();
+    tinyrpc::codec::FrameMetadata captured;
+    std::mutex capture_mutex;
+    ScriptedPeer peer([&captured, &capture_mutex](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(capture_mutex);
+            captured = request.metadata;
+        }
+        if (!answer(fd, request.header.request_id, "served")) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+    channel.set_trace_context(channel_trace, 3);
+
+    const auto served = channel.call("Echo", "Call", BufferView(std::string_view("body")), 5000);
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+
+    std::lock_guard<std::mutex> lock(capture_mutex);
+    ASSERT_TRUE(captured.trace_id.has_value());
+    EXPECT_EQ(*captured.trace_id, channel_trace);
+    ASSERT_TRUE(captured.span_id.has_value());
+    EXPECT_EQ(*captured.span_id, 3U);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 }  // namespace

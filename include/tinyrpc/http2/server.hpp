@@ -973,7 +973,9 @@ private:
     // that has gone unanswered is a dead peer and goes first, a quiet connection is asked next, a
     // call past its deadline is answered on its own stream, and the idle sweep runs last over
     // whatever the others left. A connection already past its idle timeout is not probed -- the
-    // probe would only cost a round trip before the same close.
+    // probe would only cost a round trip before the same close -- and one waiting on a probe is
+    // left to that probe's deadline rather than swept, so the two verdicts never race for a
+    // silence both of them can see.
     void on_tick() {
         const bool probing = options_.keepalive_probe_ms != 0;
         const bool sweeping = options_.idle_timeout_ms != 0;
@@ -1004,17 +1006,22 @@ private:
                 continue;
             }
             const std::uint64_t quiet_ms = now - connection.last_activity_ms();
+            // The probe's own deadline is the verdict for a connection waiting on one, and it is
+            // asked before the sweep: the peer's answer may already be in the socket, unread only
+            // because this thread got here late, and closing the connection at the idle deadline
+            // would call a peer dead on evidence nobody waited for. The sweep is the fallback for
+            // a silence no probe is watching.
+            if (probing && connection.probe_in_flight()) {
+                if (now - connection.probe_sent_ms() >= options_.keepalive_probe_timeout_ms) {
+                    dead.push_back(entry.first);
+                }
+                continue;
+            }
             if (sweeping && quiet_ms >= options_.idle_timeout_ms) {
                 expired.push_back(entry.first);
                 continue;
             }
             if (!probing) {
-                continue;
-            }
-            if (connection.probe_in_flight()) {
-                if (now - connection.probe_sent_ms() >= options_.keepalive_probe_timeout_ms) {
-                    dead.push_back(entry.first);
-                }
                 continue;
             }
             if (quiet_ms >= options_.keepalive_probe_ms) {

@@ -10,7 +10,7 @@ namespace tinyrpc {
 // ---------------------------------------------------------------------------
 // RPC frame protocol
 //
-// Frame header layout (little endian, fixed 20 bytes):
+// Frame header layout (little endian, 24 bytes):
 //   offset 0  : magic       u16   RPC_FRAME_MAGIC ('T','R')
 //   offset 2  : version     u8    RPC_FRAME_VERSION
 //   offset 3  : type        u8    MessageType
@@ -19,6 +19,8 @@ namespace tinyrpc {
 //   offset 6  : reserved    u16   must be zero
 //   offset 8  : request_id  u64   client generated correlation id
 //   offset 16 : frame_size  u32   total frame size including this header
+//   offset 20 : checksum    u32   CRC-32 of the whole frame, read as zero while it is
+//                                 computed; on every frame
 //
 // Frame body layout, in this order:
 //   [metadata]  varint size + TLV block, present when flags has HAS_METADATA
@@ -28,7 +30,13 @@ namespace tinyrpc {
 // ---------------------------------------------------------------------------
 inline constexpr std::uint16_t RPC_FRAME_MAGIC = 0x5452;  // 'T' | ('R' << 8)
 inline constexpr std::uint8_t RPC_FRAME_VERSION = 1;
-inline constexpr std::size_t RPC_FRAME_HEADER_SIZE = 20;
+// The fixed part of a header: magic through frame_size.
+inline constexpr std::size_t RPC_FRAME_HEADER_PREFIX_SIZE = 20;
+// The CRC-32 that closes every header, over the header and the body together.
+inline constexpr std::size_t RPC_FRAME_CHECKSUM_SIZE = 4;
+// What a header costs on the wire, and where a body starts.
+inline constexpr std::size_t RPC_FRAME_HEADER_SIZE =
+    RPC_FRAME_HEADER_PREFIX_SIZE + RPC_FRAME_CHECKSUM_SIZE;
 inline constexpr std::size_t RPC_FRAME_MAX_TOTAL_SIZE = 8U * 1024U * 1024U;
 inline constexpr std::size_t RPC_FRAME_MAX_PAYLOAD_SIZE =
     RPC_FRAME_MAX_TOTAL_SIZE - RPC_FRAME_HEADER_SIZE;
@@ -181,12 +189,6 @@ inline constexpr std::size_t RPC_LZ4_SIZE_PREFIX = 4;
 // ---------------------------------------------------------------------------
 // TLS
 // ---------------------------------------------------------------------------
-// A handshake that has not finished by this deadline is abandoned and the connection is
-// dropped: an unauthenticated peer that can hold a worker by sending half a ClientHello is
-// a denial of service with a friendly name. It is generous because the client may be
-// behind a slow link, and short enough that a scan of the port costs the scanner more than
-// it costs us.
-inline constexpr std::uint32_t RPC_TLS_HANDSHAKE_TIMEOUT_MS = 10'000;
 // One plaintext record this layer asks the backend to produce. The value is the read
 // buffer the connection already uses, so a record never has to be re-chunked on the way in;
 // TLS 1.3 allows up to 16 KiB of plaintext per record, which is what 16384 means here.
@@ -225,6 +227,15 @@ inline constexpr std::uint32_t SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS = 120;
 // instead of being rejected or queued without bound. Synchronous handlers never
 // occupy a slot.
 inline constexpr std::size_t SERVER_MAX_INFLIGHT_PER_CONNECTION = 64;
+// Payload bytes those requests may hold at the same time. The count above says how
+// many calls a peer can keep outstanding, this says what they cost: the count alone
+// admits SERVER_MAX_INFLIGHT_PER_CONNECTION full size frames, which is hundreds of
+// megabytes of pinned payload per connection. A request that would cross this budget
+// waits in the read buffer, exactly like one that arrives at a full count window. For a
+// compressed frame the budget is spent before the frame is inflated: the size the block
+// declares is checked against what is left here, so a peer cannot turn a few KiB of wire
+// into a frame worth more than the room it was charged to.
+inline constexpr std::size_t SERVER_MAX_INFLIGHT_BYTES_PER_CONNECTION = 32U * 1024U * 1024U;
 // Services that may get a worker pool of their own. The cap is small on purpose: a pool is
 // a thread group, and an operator who isolates twelve services has not isolated anything,
 // they have built twelve queues with twelve chances to be starved.
@@ -255,6 +266,20 @@ inline constexpr std::uintptr_t IOCP_INTERNAL_COMPLETION_KEY = 0;
 inline constexpr std::size_t CONNECTION_READ_BUFFER_SIZE = 64U * 1024U;
 inline constexpr std::size_t CONNECTION_MAX_WRITE_BACKLOG_SIZE = 8U * 1024U * 1024U;
 inline constexpr std::uint32_t CONNECTION_IDLE_SWEEP_INTERVAL_MS = 1000;
+// How long the bytes of one frame may sit in the read buffer without completing it.
+// The idle timeout measures quiet time, so a peer that trickles the bytes of a single
+// frame in small pieces stays "active" for ever while the buffer it makes us hold grows
+// to the frame limit. This deadline measures the frame, and it is checked on every read
+// event, which a trickling peer produces by definition.
+inline constexpr std::uint32_t CONNECTION_FRAME_ASSEMBLY_TIMEOUT_MS = 10000U;
+// How long an accepted connection may go without producing plaintext. A record layer that
+// has not finished its handshake is the one state where a peer holds a connection open
+// while the idle timeout sees activity: every byte of a half written ClientHello refreshes
+// it, and a peer that sends one byte a minute is never idle and never productive. The
+// deadline is armed once, at accept, and nothing the peer sends moves it; it is generous
+// because the client may be behind a slow link, and short enough that a scan of the port
+// costs the scanner more than it costs us.
+inline constexpr std::uint32_t CONNECTION_HANDSHAKE_TIMEOUT_MS = 10'000U;
 
 // ---------------------------------------------------------------------------
 // Buffer growth
@@ -373,7 +398,14 @@ inline constexpr std::size_t REFLECTION_MAX_RESPONSE_BYTES = 64U * 1024U;
 // running arbitrarily far ahead of a peer. Sized for a few hundred microseconds of
 // pipelining, not for bulk transfer, which is what streams are for.
 inline constexpr std::size_t CLIENT_MAX_INFLIGHT_PER_CONNECTION = 64;
-inline constexpr std::uint32_t CLIENT_CONNECTION_IDLE_TIMEOUT_MS = 30000;
+// How long a client leaves a socket parked before it stops lending it out. A parked socket
+// whose peer has moved on is not free: the call that takes it spends a write and a wait before
+// it learns the peer is gone. Five seconds sits below both idle deadlines this framework's own
+// servers apply -- `HTTP_KEEP_ALIVE_TIMEOUT_SECONDS` (10 s) on a reused HTTP connection and
+// `SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS` (120 s) on a native one -- so a parked socket is
+// almost always still open, and the peek that proves it (see `RpcChannel::peer_closed`) is what
+// covers the peer this client cannot reason about.
+inline constexpr std::uint32_t CLIENT_CONNECTION_IDLE_TIMEOUT_MS = 5000;
 // Default process wide ceiling on pooled client channels. A per node cap alone
 // cannot bound the socket count of a client that fans out to many nodes. Four nodes' worth:
 // enough for a client across a small cluster, small enough that a process at this ceiling is
@@ -547,7 +579,12 @@ inline constexpr std::size_t LOG_RING_BUFFER_CAPACITY = 8192;  // power of two
 inline constexpr std::size_t LOG_MAX_MESSAGE_LENGTH = 1024;
 inline constexpr std::size_t LOG_BATCH_FLUSH_COUNT = 256;
 inline constexpr std::uint32_t LOG_FLUSH_INTERVAL_MS = 200;
+// One log file, live or rotated: the batch that would push the live file past this rotates
+// first, so a file overshoots by at most one batch. The history beside it is counted rather
+// than aged unless a caller sets `LogFilePolicy::max_age`, so what a log costs on disk by
+// default is this times LOG_MAX_FILES -- compressed generations are the same bytes, smaller.
 inline constexpr std::size_t LOG_MAX_FILE_SIZE = 64U * 1024U * 1024U;
+inline constexpr std::uint32_t LOG_MAX_FILES = 4;
 // How long one aggregated diagnostic line covers. A refused call or a dropped stream is
 // worth a line, but a peer flooding at a million a second turns that into a line per call:
 // one benchmark run against a shedding server wrote 1.6 GB of stderr in 40 seconds and the
