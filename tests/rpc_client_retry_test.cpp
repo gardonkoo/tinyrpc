@@ -25,6 +25,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/edge_policy.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/retry.hpp"
@@ -391,6 +392,59 @@ TEST_F(RpcClientRetryTest, AnAsyncRepeatSendsTheBytesItKept) {
     ASSERT_TRUE(result.has_value());
     const tinyrpc::BufferView reply = result.value().view();
     EXPECT_EQ(std::string(reinterpret_cast<const char*>(reply.data()), reply.size()), expected);
+}
+
+// The number of tries is a fact about the client, not something to infer from the answer: a call
+// that spent three attempts reads as three, and scraping twice does not count them twice.
+TEST_F(RpcClientRetryTest, PublishesTheAttemptsItTook) {
+    make_client(quick_retry(3));
+    ASSERT_TRUE(client_->add_node("gone", "127.0.0.1", dead_port()).has_value());
+
+    const Buffer request;
+    (void)client_->call("Echo", "Echo", request.view());
+
+    tinyrpc::metrics::Registry registry;
+    client_->publish_metrics(registry);
+    EXPECT_EQ(registry.counter("tinyrpc_rpc_client_attempts_total"), 3U);
+    client_->publish_metrics(registry);
+    EXPECT_EQ(registry.counter("tinyrpc_rpc_client_attempts_total"), 3U)
+        << "the registry takes deltas, so a second scrape of the same totals adds nothing";
+}
+
+// A call the budget stopped is the one an operator cannot see from the answer alone: it looks
+// exactly like a call that never retried. Both numbers together tell the two apart.
+TEST_F(RpcClientRetryTest, PublishesTheRepeatsTheBudgetRefused) {
+    RpcClientOptions options = quick_retry(5);
+    RetryBudgetPolicy budget_policy;
+    budget_policy.max_tokens = 1;
+    budget_policy.floor_percent = 0;
+    options.retry_budget = std::make_shared<RetryBudget>(budget_policy);
+    make_client(options);
+    ASSERT_TRUE(client_->add_node("gone", "127.0.0.1", dead_port()).has_value());
+
+    const Buffer request;
+    (void)client_->call("Echo", "Echo", request.view());
+
+    tinyrpc::metrics::Registry registry;
+    client_->publish_metrics(registry);
+    EXPECT_EQ(registry.counter("tinyrpc_rpc_client_attempts_total"), 2U);
+    EXPECT_EQ(registry.counter("tinyrpc_rpc_client_retry_budget_exhausted_total"), 1U)
+        << "the repeat the drained budget refused is the last thing that happened";
+}
+
+// The asynchronous first try leaves the caller's thread before the future exists, so it is part
+// of the total even when nobody ever collects -- the attempt was made either way.
+TEST_F(RpcClientRetryTest, CountsTheAsyncFirstTryBeforeItIsCollected) {
+    make_client(quick_retry(1));
+    ASSERT_TRUE(client_->add_node("gone", "127.0.0.1", dead_port()).has_value());
+
+    const Buffer request;
+    auto pending = client_->call_async("Echo", "Echo", request.view());
+
+    tinyrpc::metrics::Registry registry;
+    client_->publish_metrics(registry);
+    EXPECT_EQ(registry.counter("tinyrpc_rpc_client_attempts_total"), 1U);
+    (void)pending.get();
 }
 
 }  // namespace

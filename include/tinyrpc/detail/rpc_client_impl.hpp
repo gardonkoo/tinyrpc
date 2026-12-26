@@ -27,6 +27,7 @@
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/registry/registry.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
@@ -311,6 +312,9 @@ public:
                 return result;
             }
             if (retry_budget_ && !retry_budget_->try_acquire()) {
+                // A repeat nobody paid for is the reason this call ends on the error the
+                // policy meant to hide, and the scrape counts it as such.
+                retry_budget_refusals_.fetch_add(1, std::memory_order_relaxed);
                 return result;
             }
             const std::chrono::milliseconds pause =
@@ -420,6 +424,10 @@ public:
         const bool declared_repeatable = options.repeatable || options.idempotency_key.has_value();
 
         const std::uint64_t now_ms = now_millis();
+        // The first try happens here, not in the collector, so it is counted here: a
+        // future nobody reads still made its attempt, and the repeats it earned were
+        // never paid for.
+        attempts_.fetch_add(1, std::memory_order_relaxed);
         if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
             export_span(pipeline, span, service, method, Expected<Buffer>(ErrorCode::OVERLOADED),
                         nullptr);
@@ -520,6 +528,7 @@ public:
                         return result;
                     }
                     if (retry_budget_ && !retry_budget_->try_acquire()) {
+                        retry_budget_refusals_.fetch_add(1, std::memory_order_relaxed);
                         return result;
                     }
                     const std::chrono::milliseconds pause =
@@ -667,6 +676,29 @@ public:
     TokenBucketRateLimiter& limiter() noexcept { return limiter_; }
 
     std::size_t node_count() const noexcept { return balancer_->node_count(); }
+
+    // What the retry path did, as deltas for a scrape. The counters are absolute here
+    // because the call path only bumps an atomic, and the registry is whatever the
+    // caller scrapes with: the last published totals are kept so a second scrape adds
+    // only the increments since the first.
+    void publish_metrics(metrics::Registry& registry) const {
+        const std::uint64_t attempts = attempts_.load(std::memory_order_relaxed);
+        const std::uint64_t seen_attempts =
+            published_attempts_.exchange(attempts, std::memory_order_relaxed);
+        if (attempts != seen_attempts) {
+            (void)registry.add_counter("tinyrpc_rpc_client_attempts_total",
+                                       "Attempts a client started, first try included",
+                                       attempts - seen_attempts);
+        }
+        const std::uint64_t refusals = retry_budget_refusals_.load(std::memory_order_relaxed);
+        const std::uint64_t seen_refusals =
+            published_retry_budget_refusals_.exchange(refusals, std::memory_order_relaxed);
+        if (refusals != seen_refusals) {
+            (void)registry.add_counter("tinyrpc_rpc_client_retry_budget_exhausted_total",
+                                       "Repeats a drained retry budget refused",
+                                       refusals - seen_refusals);
+        }
+    }
 
     // Immutable snapshot of the tracing configuration, published once per
     // set_trace_pipeline() and retired rather than freed, so a call or a stream that holds
@@ -828,6 +860,9 @@ private:
                                std::string_view routing_key, const CallOptions& options,
                                const BackendNode*& node_out, AttemptReport* report) {
         const std::uint64_t now_ms = now_millis();
+        // Counted where the pass starts, before the bucket can refuse it: an attempt is
+        // one run of the chain, whatever answer it ends on.
+        attempts_.fetch_add(1, std::memory_order_relaxed);
 
         if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
             return ErrorCode::OVERLOADED;
@@ -1197,6 +1232,10 @@ private:
     RetryPolicy retry_;
     std::shared_ptr<RetryBudget> retry_budget_;
     RetryHooks retry_hooks_ = default_retry_hooks();
+    std::atomic<std::uint64_t> attempts_{0};
+    std::atomic<std::uint64_t> retry_budget_refusals_{0};
+    mutable std::atomic<std::uint64_t> published_attempts_{0};
+    mutable std::atomic<std::uint64_t> published_retry_budget_refusals_{0};
 
     mutable std::mutex mutex_;
     std::vector<NodeSlot> pools_;
@@ -1405,6 +1444,9 @@ TINYRPC_CORE_INLINE RpcClient::TokenBucketRateLimiter& RpcClient::limiter() noex
 }
 TINYRPC_CORE_INLINE std::size_t RpcClient::node_count() const noexcept {
     return core_->node_count();
+}
+TINYRPC_CORE_INLINE void RpcClient::publish_metrics(metrics::Registry& registry) const {
+    core_->publish_metrics(registry);
 }
 TINYRPC_CORE_INLINE Expected<RpcClient::ClientStream> RpcClient::open_stream(
     std::string_view service, std::string_view method, BufferView first, std::uint32_t timeout_ms,

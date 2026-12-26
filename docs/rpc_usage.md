@@ -932,6 +932,13 @@ a process charges one token per repeat and earns a fraction back per successful 
 whose calls work keeps the ability to repeat and one that is failing everywhere stops amplifying
 it.
 
+How much of that happened is a number: `client.publish_metrics(registry)` adds
+`tinyrpc_rpc_client_attempts_total` -- every attempt the facade started, the first try included,
+so a fronting layer that knows its own request count reads the repeat rate off it -- and
+`tinyrpc_rpc_client_retry_budget_exhausted_total`, the repeats a drained budget refused. The
+second is the one the answer cannot show: a call the budget stopped reads exactly like a call that
+never retried. Both are published as deltas against the previous scrape.
+
 Streams take the same path rather than a parallel one:
 
 ```cpp

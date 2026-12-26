@@ -25,6 +25,10 @@
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
+namespace tinyrpc::metrics {
+class Registry;
+}
+
 namespace tinyrpc::registry {
 class Registry;
 }
@@ -228,6 +232,13 @@ public:
     TokenBucketRateLimiter& limiter() noexcept;
 
     std::size_t node_count() const noexcept;
+
+    // Publishes what this facade's retry path did, as deltas for a scrape: attempts
+    // started -- the first try included, so a caller that knows its own request count
+    // reads the repeat rate off it -- and repeats a drained retry budget refused. The
+    // counters live on the facade, and the registry takes the difference since the last
+    // scrape, so a registry passed in twice a minute sees only what is new.
+    void publish_metrics(metrics::Registry& registry) const;
 
     // Immutable snapshot of the tracing configuration, published once per
     // set_trace_pipeline() and retired rather than freed, so a call or a stream that holds

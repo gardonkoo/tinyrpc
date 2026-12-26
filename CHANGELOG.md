@@ -89,6 +89,12 @@ numbers themselves are written down once, in
   is refused rather than read through a struct whose fields moved.
 
 ### Added
+- A retry path that can be counted (#190). `RpcClient::publish_metrics()` adds
+  `tinyrpc_rpc_client_attempts_total` -- every attempt the facade started, the first try included --
+  and `tinyrpc_rpc_client_retry_budget_exhausted_total`, the repeats a drained
+  `RetryBudget` refused. The second is what the answer cannot show: a call the budget stopped
+  looks exactly like one that never retried. Both go out as deltas, so a scrape that repeats adds
+  nothing.
 - A reply can say how long to wait (#190). A request that is refused because the peer is out of
   capacity -- a spent method quota is the shipped one -- is the one failure whose handler knows
   when the capacity comes back, and until now that number only reached the server's own DEBUG
