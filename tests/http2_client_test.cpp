@@ -159,6 +159,31 @@ public:
         return reset_;
     }
 
+    // How the client wrote one stream's body, in the form it wrote it.
+    struct Body {
+        int frames = 0;
+        std::size_t bytes = 0;
+        // A DATA frame ended the body.
+        bool ended = false;
+        // Trailers ended it instead, as the second header block on the stream.
+        bool trailers = false;
+        std::string trailer_block;
+    };
+
+    // Waits until the body of `stream_id` has been ended, one way or the other.
+    std::optional<Body> wait_for_body(std::uint32_t stream_id, int timeout_ms) {
+        std::unique_lock<std::mutex> lock(body_mutex_);
+        body_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+            const auto found = bodies_.find(stream_id);
+            return found != bodies_.end() && (found->second.ended || found->second.trailers);
+        });
+        const auto found = bodies_.find(stream_id);
+        if (found == bodies_.end() || (!found->second.ended && !found->second.trailers)) {
+            return std::nullopt;
+        }
+        return found->second;
+    }
+
 private:
     static bool wait_ready(tinyrpc::NativeSocket fd, bool write, int timeout_ms) {
         tinyrpc::test::PollFd pending{};
@@ -211,25 +236,28 @@ private:
         received_bytes_ += static_cast<std::size_t>(received);
         // Scanned here rather than by each caller: what a caller is looking for may arrive in the
         // same segment as the bytes some earlier read of this connection was after.
-        note_reset();
+        note_frames();
         return ReadOutcome::Bytes;
     }
 
-    // Records the first reset the client writes, which is how a test gets at what it said about a
-    // stream it considers finished. Whole frames are skipped; a frame the buffer only holds in
-    // part waits for the bytes that complete it.
-    void note_reset() {
+    // Records what the client wrote about a stream: the reset it sent when one is finished with,
+    // how it split a body, and whether the body ended in DATA or in a second header block. Every
+    // read walks the whole buffer from the preface and builds the answer afresh -- counting as it
+    // goes would count the same frame again on the next read -- and a frame the buffer only holds
+    // in part waits for the bytes that complete it.
+    void note_frames() {
         const std::size_t header_size = tinyrpc::http2::internal::FRAME_HEADER_SIZE;
         const BufferView view(from_client_);
+        std::unordered_map<std::uint32_t, Body> bodies;
         std::size_t offset = tinyrpc::http2::internal::CLIENT_PREFACE.size();
         while (offset + header_size <= view.size()) {
             const auto header = tinyrpc::http2::internal::parse_frame_header(view.drop(offset));
             if (!header.has_value()) {
-                return;
+                break;
             }
             const std::size_t total = header_size + header.value().length;
             if (offset + total > view.size()) {
-                return;
+                break;
             }
             if (header.value().type == FrameType::RstStream) {
                 const auto error = tinyrpc::http2::internal::parse_rst_stream(
@@ -243,8 +271,26 @@ private:
                     }
                 }
             }
+            if (header.value().type == FrameType::Data) {
+                Body& body = bodies[header.value().stream_id];
+                body.frames += 1;
+                body.bytes += header.value().length;
+                body.ended = body.ended ||
+                             tinyrpc::http2::internal::has_flag(header.value(), FLAG_END_STREAM);
+            }
+            if (header.value().type == FrameType::Headers &&
+                tinyrpc::http2::internal::has_flag(header.value(), FLAG_END_STREAM)) {
+                // A head that ends the stream is trailers: the request head itself never does.
+                Body& body = bodies[header.value().stream_id];
+                body.trailers = true;
+                body.trailer_block = std::string(
+                    view.subview(offset + header_size, header.value().length).as_string_view());
+            }
             offset += total;
         }
+        std::lock_guard<std::mutex> lock(body_mutex_);
+        bodies_ = std::move(bodies);
+        body_cv_.notify_all();
     }
 
     // Whether the client has opened the given stream, read off the same buffer.
@@ -368,6 +414,9 @@ private:
     std::mutex reset_mutex_;
     std::condition_variable reset_cv_;
     std::optional<Reset> reset_;
+    std::mutex body_mutex_;
+    std::condition_variable body_cv_;
+    std::unordered_map<std::uint32_t, Body> bodies_;
     // What this peer says it accepts, sent as its connection SETTINGS.
     std::vector<tinyrpc::http2::Setting> settings_;
     std::thread thread_;
@@ -1001,6 +1050,89 @@ TEST(Http2ClientWireTest, AbandonsAStreamWhoseHandleWentAway) {
         << server.received_bytes() << " bytes, frames " << server.frame_types() << ")";
     EXPECT_EQ(reset->error,
               static_cast<std::uint32_t>(tinyrpc::http2::internal::FrameError::Cancel));
+}
+
+// What a caller hands over goes out as it handed it over: the client cuts a body only where the
+// peer's frame size or window forces a cut, not where it would be convenient.
+TEST(Http2ClientWireTest, SendsABodyInPiecesAndEndsTheStream) {
+    ScriptedServer server({});
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    auto opened = client.open_stream("/echo/Echo");
+    ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
+    const std::uint32_t stream_id = opened.value().id();
+    const Expected<void> first = opened.value().send(BufferView(std::string_view("hello")));
+    ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
+    const Expected<void> second = opened.value().send(BufferView(std::string_view(" world")));
+    ASSERT_TRUE(second.has_value()) << tinyrpc::to_string(second.error());
+    const Expected<void> ended = opened.value().finish();
+    ASSERT_TRUE(ended.has_value()) << tinyrpc::to_string(ended.error());
+
+    const std::optional<ScriptedServer::Body> body = server.wait_for_body(stream_id, 2000);
+    ASSERT_TRUE(body.has_value()) << "the body was never ended";
+    // Two pieces as written, and the empty frame that says the body is over.
+    EXPECT_EQ(body->frames, 3);
+    EXPECT_EQ(body->bytes, 11U);
+    EXPECT_TRUE(body->ended);
+    EXPECT_FALSE(body->trailers);
+}
+
+// Trailers are the second header block on a stream, and the only place fields may follow a body.
+// They end the stream, so no DATA frame has to.
+TEST(Http2ClientWireTest, EndsABodyWithTrailersInASecondHeaderBlock) {
+    ScriptedServer server({});
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    auto opened = client.open_stream("/echo/Echo");
+    ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
+    const std::uint32_t stream_id = opened.value().id();
+    const Expected<void> sent = opened.value().send(BufferView(std::string_view("hello")));
+    ASSERT_TRUE(sent.has_value()) << tinyrpc::to_string(sent.error());
+    const Expected<void> ended = opened.value().finish({{"x-checksum", "abc"}});
+    ASSERT_TRUE(ended.has_value()) << tinyrpc::to_string(ended.error());
+
+    const std::optional<ScriptedServer::Body> body = server.wait_for_body(stream_id, 2000);
+    ASSERT_TRUE(body.has_value()) << "the trailers never arrived";
+    EXPECT_EQ(body->frames, 1);
+    EXPECT_EQ(body->bytes, 5U);
+    EXPECT_FALSE(body->trailer_block.empty());
+    EXPECT_FALSE(body->ended);
+    ASSERT_TRUE(body->trailers);
+    tinyrpc::http2::internal::HpackDecoder decoder;
+    const auto fields = decoder.decode(BufferView(std::string_view(body->trailer_block)));
+    ASSERT_TRUE(fields.has_value()) << tinyrpc::to_string(fields.error());
+    ASSERT_EQ(fields->size(), 1U);
+    EXPECT_EQ(fields->front().name, std::string("x-checksum"));
+    EXPECT_EQ(fields->front().value, std::string("abc"));
+}
+
+// A stream whose body has been ended takes no more bytes, and saying so does not cost the
+// connection: nothing was written, so nothing has to be taken back.
+TEST(Http2ClientWireTest, RefusesAWriteAfterTheBodyWasEnded) {
+    ScriptedServer server({});
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    auto opened = client.open_stream("/echo/Echo");
+    ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
+    const Expected<void> ended = opened.value().finish();
+    ASSERT_TRUE(ended.has_value()) << tinyrpc::to_string(ended.error());
+
+    const Expected<void> late = opened.value().send(BufferView(std::string_view("late")));
+    ASSERT_FALSE(late.has_value());
+    EXPECT_EQ(late.error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
+    const Expected<void> twice = opened.value().finish();
+    ASSERT_FALSE(twice.has_value());
+    EXPECT_EQ(twice.error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
+
+    const auto next = client.open_stream("/echo/Echo");
+    ASSERT_TRUE(next.has_value()) << tinyrpc::to_string(next.error());
+    EXPECT_EQ(next.value().id(), opened.value().id() + 2U);
 }
 
 }  // namespace

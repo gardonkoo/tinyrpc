@@ -139,6 +139,24 @@ public:
         std::uint32_t id() const noexcept { return stream_id_; }
         explicit operator bool() const noexcept { return client_ != nullptr; }
 
+        // Part of the request body. Whatever the caller hands over goes out: what does not fit the
+        // peer's window or frame size is sliced here, so a caller does not have to know either.
+        Expected<void> send(BufferView data) {
+            if (client_ == nullptr) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            return client_->send_stream_data(stream_id_, data);
+        }
+
+        // Ends the request body, carrying trailers when the caller has any. After this the stream
+        // is half closed here and only the answer is left.
+        Expected<void> finish(const std::vector<HeaderField>& trailers = {}) {
+            if (client_ == nullptr) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            return client_->send_stream_end(stream_id_, trailers);
+        }
+
         // Tells the peer to stop and takes the stream out of the table here: an answer already on
         // the wire is dropped, which is what cancelling means.
         Expected<void> cancel() {
@@ -299,9 +317,10 @@ public:
         const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget_ms);
         const auto opened = start_stream(request_headers(path, extra_headers, budget_ms), deadline);
         if (!opened) {
-            // A ceiling the peer set is this call's failure, not the connection's; anything else
-            // means the head never went out, and the connection cannot be relied on afterwards.
-            if (opened.error() != ErrorCode::RESOURCE_EXHAUSTED) {
+            // A ceiling the peer set, a head too large for its frame size, a stream that is
+            // already gone: each is this call's failure and none of them leaves a partly written
+            // frame behind. Anything else means the connection cannot be relied on afterwards.
+            if (!local_failure(opened.error())) {
                 close();
             }
             return opened.error();
@@ -334,7 +353,12 @@ public:
         }
         const Expected<void> body = send_body(stream_id, payload, deadline, compressed);
         if (!body) {
-            close();
+            // The same split as above: a stream the peer reset while the body was going out is
+            // this call's answer having been decided, not a reason to take the connection away
+            // from the streams it still carries.
+            if (!local_failure(body.error())) {
+                close();
+            }
             return body.error();
         }
         const Expected<void> received =
@@ -465,6 +489,12 @@ private:
         // A write that failed while the frame was being answered: kept on the stream so one
         // stream's write failure is not read as another's.
         ErrorCode send_error = ErrorCode::OK;
+        // This end has written its END_STREAM, so nothing more may go out on this stream. The
+        // peer may still be answering it.
+        bool local_closed = false;
+        // What the caller allowed this stream when it opened it. A handle writes under the same
+        // budget as the call that would have owned the stream, not under one of its own.
+        Clock::time_point deadline;
     };
 
     static std::vector<Setting> client_settings() {
@@ -575,19 +605,19 @@ private:
         return make_ok();
     }
 
-    // Writes one length prefixed message as DATA frames, waiting for the peer's window when the
-    // message is larger than what the connection may have in flight.
-    Expected<void> send_body(std::uint32_t stream_id, BufferView message,
-                             Clock::time_point deadline, bool compressed = false) {
-        const std::string prefixed = encode_grpc_message(message, compressed);
-        BufferView pending(prefixed);
+    // Writes bytes as DATA frames on a stream that is already open: everything the caller hands
+    // over goes out, sliced by the peer's frame size and by the two windows that bound it. Both
+    // credits are spent as the frames leave, because both apply and the smaller one wins.
+    Expected<void> write_data(std::uint32_t stream_id, BufferView bytes, Clock::time_point deadline,
+                              bool end_stream) {
+        BufferView pending = bytes;
         bool first = true;
         while (!pending.empty() || first) {
             Stream* stream = find_stream(stream_id);
             if (stream == nullptr) {
                 // The stream went away under the write: its answer is already decided, and there
-                // is nothing left to send it to.
-                return ErrorCode::CONNECTION_CLOSED;
+                // is nothing left to send it to. The connection is not what failed.
+                return ErrorCode::INVALID_ARGUMENT;
             }
             std::int64_t allowed =
                 std::min<std::int64_t>({stream->send_window, conn_send_window_,
@@ -606,24 +636,102 @@ private:
             }
             const auto length = static_cast<std::size_t>(
                 std::min<std::int64_t>(allowed, static_cast<std::int64_t>(pending.size())));
-            const bool last = length >= pending.size();
+            // The frame that ends the stream is the one that carries the last of the bytes, and an
+            // empty body still needs one frame to say so.
+            const bool last = end_stream && length >= pending.size();
             const BufferView part = pending.subview(0, length);
             std::string frame;
             ::tinyrpc::http2::internal::append_frame(
                 frame, ::tinyrpc::http2::internal::FrameType::Data,
                 last ? ::tinyrpc::http2::internal::FLAG_END_STREAM : 0, stream_id,
                 part.as_string_view());
+            if (last) {
+                stream->local_closed = true;
+            }
             const Expected<void> sent = send_all(BufferView(frame), deadline);
             if (!sent) {
                 return sent.error();
-            }
-            if ((stream = find_stream(stream_id)) == nullptr) {
-                return ErrorCode::CONNECTION_CLOSED;
             }
             stream->send_window -= static_cast<std::int64_t>(length);
             conn_send_window_ -= static_cast<std::int64_t>(length);
             pending = pending.drop(length);
             first = false;
+        }
+        return make_ok();
+    }
+
+    // Writes one length prefixed message as the whole body and ends the stream: what a call that
+    // sends one message and waits for one answer does.
+    Expected<void> send_body(std::uint32_t stream_id, BufferView message,
+                             Clock::time_point deadline, bool compressed = false) {
+        const std::string prefixed = encode_grpc_message(message, compressed);
+        return write_data(stream_id, BufferView(prefixed), deadline, true);
+    }
+
+    // Part of a body its caller is still writing.
+    Expected<void> send_stream_data(std::uint32_t stream_id, BufferView bytes) {
+        const Stream* stream = find_stream(stream_id);
+        if (stream == nullptr || stream->local_closed) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        const Clock::time_point deadline = stream->deadline;
+        const Expected<void> sent = write_data(stream_id, bytes, deadline, false);
+        if (!sent) {
+            if (!local_failure(sent.error())) {
+                close();
+            }
+            return sent.error();
+        }
+        return make_ok();
+    }
+
+    // Ends a body: trailers as the second header block when the caller has any, an empty DATA
+    // frame otherwise. Trailers are the only place fields may follow a stream's data.
+    Expected<void> send_stream_end(std::uint32_t stream_id,
+                                   const std::vector<HeaderField>& trailers) {
+        Stream* stream = find_stream(stream_id);
+        if (stream == nullptr || stream->local_closed) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        const Clock::time_point deadline = stream->deadline;
+        std::vector<std::pair<std::string, std::string>> fields;
+        for (const HeaderField& field : trailers) {
+            // A pseudo header belongs to a head, not to trailers, and a field with no name is not
+            // a field: both are dropped rather than written as something the peer must reject.
+            if (field.name.empty() || field.name.front() == ':') {
+                continue;
+            }
+            fields.emplace_back(field.name, field.value);
+        }
+        if (fields.empty()) {
+            const Expected<void> ended = write_data(stream_id, BufferView(), deadline, true);
+            if (!ended) {
+                if (!local_failure(ended.error())) {
+                    close();
+                }
+                return ended.error();
+            }
+            return make_ok();
+        }
+        const std::string block = encoder_.encode(fields);
+        if (block.size() > peer_.max_frame_size) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        stream = find_stream(stream_id);
+        if (stream == nullptr || stream->local_closed) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        stream->local_closed = true;
+        std::string frame;
+        ::tinyrpc::http2::internal::append_frame(frame,
+                                                 ::tinyrpc::http2::internal::FrameType::Headers,
+                                                 ::tinyrpc::http2::internal::FLAG_END_HEADERS |
+                                                     ::tinyrpc::http2::internal::FLAG_END_STREAM,
+                                                 stream_id, block);
+        const Expected<void> sent = send_all(BufferView(frame), deadline);
+        if (!sent) {
+            close();
+            return sent.error();
         }
         return make_ok();
     }
@@ -1025,12 +1133,13 @@ private:
 
     // Claims the next client id and registers its record before the request is written: a frame
     // that arrives while the request is still going out has to land somewhere.
-    std::uint32_t open_stream_record() {
+    std::uint32_t open_stream_record(Clock::time_point deadline) {
         const std::uint32_t stream_id = next_stream_id_;
         next_stream_id_ += 2U;
         Stream fresh;
         fresh.id = stream_id;
         fresh.send_window = static_cast<std::int64_t>(peer_.initial_window_size);
+        fresh.deadline = deadline;
         streams_.emplace(stream_id, std::move(fresh));
         return stream_id;
     }
@@ -1052,6 +1161,13 @@ private:
     }
 
     static void finish_stream(Stream& stream) noexcept { stream.finished = true; }
+
+    // The connection survives these: this end refused the work, or the stream it was for is
+    // already gone, and either way nothing was written that the peer has to be told about.
+    static bool local_failure(ErrorCode code) noexcept {
+        return code == ErrorCode::RESOURCE_EXHAUSTED || code == ErrorCode::LIMIT_EXCEEDED ||
+               code == ErrorCode::INVALID_ARGUMENT;
+    }
 
     // RFC 9113 section 5.1: a frame about a stream this client has closed is a stream error about
     // a stream that is gone, not a reason to drop a connection other streams may be using --
@@ -1077,11 +1193,18 @@ private:
         if (streams_.size() >= static_cast<std::size_t>(peer_.max_concurrent_streams)) {
             return ErrorCode::RESOURCE_EXHAUSTED;
         }
-        const std::uint32_t stream_id = open_stream_record();
+        // One HEADERS frame carries the block, as the server's own heads and trailers do. A block
+        // the peer's frame size cannot hold would be a frame it has to reject, so the caller hears
+        // about it before an id is claimed.
+        const std::string block = encoder_.encode(headers);
+        if (block.size() > peer_.max_frame_size) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
+        const std::uint32_t stream_id = open_stream_record(deadline);
         std::string wire;
         ::tinyrpc::http2::internal::append_frame(
             wire, ::tinyrpc::http2::internal::FrameType::Headers,
-            ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, encoder_.encode(headers));
+            ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, block);
         const Expected<void> sent = send_all(BufferView(wire), deadline);
         if (!sent) {
             streams_.erase(stream_id);
