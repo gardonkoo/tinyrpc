@@ -279,6 +279,14 @@ public:
         return dropped_;
     }
 
+    // Channels this pool was refused by the shared budget, as opposed to by its own cap. Kept
+    // per pool because the budget cannot keep it: it sees a refusal, not who asked, and "which
+    // node was turned away" is the question an operator holding a RESOURCE_EXHAUSTED has.
+    std::uint64_t budget_refusals() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return budget_refusals_;
+    }
+
     const std::string& host() const noexcept { return host_; }
 
     std::uint16_t port() const noexcept { return port_; }
@@ -352,7 +360,9 @@ private:
             return ErrorCode::RESOURCE_EXHAUSTED;
         }
         if (budget_ != nullptr && !budget_->try_acquire()) {
-            TINYRPC_LOG_WARN("process wide connection budget exhausted at %zu channel(s)",
+            ++budget_refusals_;
+            TINYRPC_LOG_WARN("connection budget is full, no channel to %s:%u (%zu/%zu)",
+                             host_.c_str(), port_, budget_->live_count(),
                              budget_->max_connections());
             return ErrorCode::RESOURCE_EXHAUSTED;
         }
@@ -392,6 +402,7 @@ private:
     bool draining_ = false;
     std::uint64_t created_ = 0;
     std::uint64_t dropped_ = 0;
+    std::uint64_t budget_refusals_ = 0;
     std::shared_ptr<ConnectionBudget> budget_;
 };
 
@@ -542,9 +553,10 @@ public:
                         return ErrorCode::RESOURCE_EXHAUSTED;
                     }
                     if (budget_ != nullptr && !budget_->try_acquire()) {
-                        TINYRPC_LOG_WARN(
-                            "process wide connection budget exhausted at %zu channel(s)",
-                            budget_->max_connections());
+                        ++budget_refusals_;
+                        TINYRPC_LOG_WARN("connection budget is full, no channel to %s:%u (%zu/%zu)",
+                                         host_.c_str(), port_, budget_->live_count(),
+                                         budget_->max_connections());
                         return ErrorCode::RESOURCE_EXHAUSTED;
                     }
                     channel =
@@ -632,6 +644,13 @@ public:
     std::uint64_t dropped_count() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         return dropped_;
+    }
+
+    // The same count as the leased pool keeps: refusals the shared budget made for this node,
+    // kept apart from the ones this node's own max_connections made.
+    std::uint64_t budget_refusals() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return budget_refusals_;
     }
 
     const std::string& host() const noexcept { return host_; }
@@ -742,6 +761,7 @@ private:
     bool draining_ = false;
     std::uint64_t created_ = 0;
     std::uint64_t dropped_ = 0;
+    std::uint64_t budget_refusals_ = 0;
     std::shared_ptr<ConnectionBudget> budget_;
 };
 

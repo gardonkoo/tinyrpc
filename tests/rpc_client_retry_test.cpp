@@ -11,9 +11,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -83,6 +85,8 @@ protected:
     void SetUp() override { ASSERT_TRUE(reactor_.open().has_value()); }
 
     void TearDown() override {
+        // A handler still waiting would hold its worker, and stop() waits for the workers.
+        release_blocked();
         client_.reset();
         reactor_.stop();
         if (loop_.joinable()) {
@@ -169,6 +173,47 @@ protected:
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }
 
+    // A server whose one method waits in its handler until the test lets it go, so a call can be
+    // held on a channel while a second caller asks for one.
+    void start_blocking_server() {
+        RpcServer::Options options;
+        server_ = std::make_unique<RpcServer>(reactor_, std::move(options));
+        ASSERT_TRUE(server_
+                        ->register_service("Echo",
+                                           [this](std::string_view method,
+                                                  tinyrpc::BufferView request) -> Expected<Buffer> {
+                                               if (method != "Echo") {
+                                                   return ErrorCode::METHOD_NOT_FOUND;
+                                               }
+                                               std::unique_lock<std::mutex> lock(block_mutex_);
+                                               ++ran_;
+                                               block_cv_.notify_all();
+                                               block_cv_.wait(lock, [this] { return released_; });
+                                               Buffer response;
+                                               response.append(request);
+                                               return response;
+                                           })
+                        .has_value());
+        ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    // Waits until a call is inside the handler, which is what makes the held channel a fact
+    // rather than a race.
+    bool wait_for_blocked() {
+        std::unique_lock<std::mutex> lock(block_mutex_);
+        return block_cv_.wait_for(lock, std::chrono::seconds(5),
+                                  [this] { return ran_.load() > 0; });
+    }
+
+    void release_blocked() {
+        {
+            std::lock_guard<std::mutex> lock(block_mutex_);
+            released_ = true;
+        }
+        block_cv_.notify_all();
+    }
+
     void make_client(RpcClientOptions options) {
         client_ = std::make_unique<RpcClient>(options);
         spans_ = std::make_shared<CollectingExporter>();
@@ -182,6 +227,9 @@ protected:
     std::shared_ptr<CollectingExporter> spans_;
     std::thread loop_;
     std::atomic<int> ran_{0};
+    std::mutex block_mutex_;
+    std::condition_variable block_cv_;
+    bool released_ = false;
 };
 
 // A dial that failed wrote nothing, so nothing can have run: the repeat needs no declaration. The
@@ -445,6 +493,49 @@ TEST_F(RpcClientRetryTest, CountsTheAsyncFirstTryBeforeItIsCollected) {
     client_->publish_metrics(registry);
     EXPECT_EQ(registry.counter("tinyrpc_rpc_client_attempts_total"), 1U);
     (void)pending.get();
+}
+
+// The ceiling is one object for the whole process, so a refusal on its own does not say which
+// node spent it -- and "raise the budget, or look at one backend" is the decision it has to
+// support. The client publishes the refusals each of its own nodes took, labelled with the name
+// the caller used, which is the only reading that names the node.
+TEST_F(RpcClientRetryTest, PublishesTheNodeTheConnectionBudgetRefused) {
+    start_blocking_server();
+    auto budget = std::make_shared<tinyrpc::rpc::ConnectionBudget>(1);
+
+    RpcClientOptions holder_options;
+    holder_options.budget = budget;
+    holder_options.pool.request_timeout_ms = 5000;
+    RpcClient holder(holder_options);
+    ASSERT_TRUE(holder.add_node("held", "127.0.0.1", server_->port()).has_value());
+
+    const Buffer request;
+    std::future<Expected<Buffer>> pending = holder.call_async("Echo", "Echo", request.view());
+    ASSERT_TRUE(wait_for_blocked()) << "the first call never reached the handler";
+
+    RpcClientOptions refused_options;
+    refused_options.budget = budget;
+    refused_options.retry.max_attempts = 1;
+    RpcClient refused(refused_options);
+    ASSERT_TRUE(refused.add_node("waiting", "127.0.0.1", server_->port()).has_value());
+
+    const Expected<Buffer> answer = refused.call("Echo", "Echo", request.view());
+    ASSERT_FALSE(answer.has_value()) << "the only channel in the process is someone else's";
+    EXPECT_EQ(answer.error(), ErrorCode::RESOURCE_EXHAUSTED);
+
+    tinyrpc::metrics::Registry registry;
+    refused.publish_metrics(registry);
+    const std::string text = registry.render();
+    EXPECT_NE(text.find("tinyrpc_rpc_client_connection_budget_refused_total{node=\"waiting\"} 1"),
+              std::string::npos)
+        << text;
+    EXPECT_EQ(registry.counter("tinyrpc_rpc_client_connection_budget_refused_total"), 0U)
+        << "the series is per node, never an unnamed total";
+    EXPECT_EQ(refused.connection_budget(), budget)
+        << "the client that was refused is the one that shares the ceiling";
+
+    release_blocked();
+    ASSERT_TRUE(pending.get().has_value());
 }
 
 }  // namespace

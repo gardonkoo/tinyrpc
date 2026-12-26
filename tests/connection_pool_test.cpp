@@ -51,7 +51,14 @@ protected:
         loop_ = std::thread([this] { (void)reactor_.run(); });
     }
 
-    void TearDown() override {
+    void TearDown() override { stop_server(); }
+
+    // The loop belongs to this fixture, so the server is torn down from here in the one order the
+    // core accepts: the loop is stopped and joined before the connections are cleared. stop()
+    // clears them on the calling thread -- ConnectionManager::stop() is a reactor-thread call --
+    // and clearing them while the loop was still dispatching the same connections was a
+    // use-after-free the sanitizer legs caught.
+    void stop_server() {
         reactor_.stop();
         if (loop_.joinable()) {
             loop_.join();
@@ -363,7 +370,7 @@ TEST_F(ConnectionPoolTest, DropsAParkedChannelThePeerClosed) {
     ASSERT_EQ(pool.idle_count(), 1U);
 
     // The server goes away, which closes the socket it accepted.
-    server_.stop();
+    stop_server();
     ASSERT_TRUE(wait_until([parked] { return parked->peer_closed(); }))
         << "the parked socket never reported its peer gone";
 
@@ -390,7 +397,7 @@ TEST_F(ConnectionPoolTest, DropsASharedChannelThePeerClosed) {
     ASSERT_EQ(pool.live_count(), 1U);
     ASSERT_EQ(pool.busy_count(), 0U);
 
-    server_.stop();
+    stop_server();
     ASSERT_TRUE(wait_until([&parked] { return parked->peer_closed(); }));
 
     const auto lent = pool.acquire(0);
@@ -441,7 +448,7 @@ TEST_F(ConnectionPoolTest, HandsOutExactlyTheCeilingToABurst) {
     SharedChannelPool pool("127.0.0.1", server_.port(), options);
 
     constexpr std::size_t kThreads = 8;
-    constexpr std::size_t kAsks = 10;
+    static constexpr std::size_t kAsks = 10;
     std::mutex held_mutex;
     std::vector<SharedChannelPool::Loan> held;
     std::atomic<std::size_t> refused{0};
@@ -524,6 +531,64 @@ TEST_F(ConnectionPoolTest, OpensTheNextConnectionWhenEverySlotIsLent) {
     EXPECT_EQ(pool.live_count(), 2U);
     EXPECT_NE(next.value().get(), held.front().get())
         << "the second socket is a different channel, not the full one handed out again";
+}
+
+// The budget counts refusals, but it counts them for the process: the pool that was refused and
+// the pool that would have been refused read the same on it. Which node to look at is the question
+// an operator actually has, so each pool keeps the refusals the ceiling made for it, and keeps
+// them apart from the ones its own cap made.
+TEST_F(ConnectionPoolTest, CountsTheRefusalsTheBudgetMadeForOnePool) {
+    auto budget = std::make_shared<tinyrpc::rpc::ConnectionBudget>(1);
+    ConnectionPoolOptions tight;
+    tight.max_connections = 1;
+    ConnectionPool busy("127.0.0.1", server_.port());
+    ConnectionPool tight_pool("127.0.0.1", server_.port(), tight);
+    ConnectionPool idle("127.0.0.1", server_.port());
+    ASSERT_TRUE(busy.set_budget(budget));
+    ASSERT_TRUE(idle.set_budget(budget));
+
+    auto held = busy.acquire(0);
+    ASSERT_TRUE(held.has_value());
+
+    // Out of its own slots and attached to no budget: a refusal that is nobody else's.
+    auto tight_first = tight_pool.acquire(0);
+    ASSERT_TRUE(tight_first.has_value());
+    const auto node_full = tight_pool.acquire(0);
+    ASSERT_FALSE(node_full.has_value());
+    EXPECT_EQ(node_full.error(), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(tight_pool.budget_refusals(), 0U);
+
+    // A free slot and a spent ceiling: the budget refused, and the count names this pool.
+    const auto process_full = idle.acquire(0);
+    ASSERT_FALSE(process_full.has_value());
+    EXPECT_EQ(process_full.error(), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(idle.budget_refusals(), 1U);
+    EXPECT_EQ(busy.budget_refusals(), 0U) << "the pool holding the only channel was not refused";
+    EXPECT_EQ(tight_pool.budget_refusals(), 0U);
+    EXPECT_EQ(budget->refused_count(), 1U);
+    EXPECT_EQ(busy.live_count(), 1U) << "a refusal elsewhere takes nothing from a live channel";
+}
+
+// The shared pool charges the same ceiling, and this is the count the client publishes per node:
+// a node whose unary calls were refused says so itself, without opening anything for the try.
+TEST_F(ConnectionPoolTest, CountsTheRefusalsTheBudgetMadeForTheSharedPool) {
+    auto budget = std::make_shared<tinyrpc::rpc::ConnectionBudget>(1);
+    ConnectionPoolOptions options;
+    ConnectionPool holder("127.0.0.1", server_.port());
+    SharedChannelPool pool("127.0.0.1", server_.port(), options);
+    ASSERT_TRUE(holder.set_budget(budget));
+    ASSERT_TRUE(pool.set_budget(budget));
+    EXPECT_EQ(pool.budget_refusals(), 0U);
+
+    auto lease = holder.acquire(0);
+    ASSERT_TRUE(lease.has_value());
+
+    const auto refused = pool.acquire(0);
+    ASSERT_FALSE(refused.has_value()) << "the ceiling was spent by the other pool";
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(pool.budget_refusals(), 1U);
+    EXPECT_EQ(pool.created_count(), 0U) << "nothing was opened for the channel it was refused";
+    EXPECT_EQ(budget->refused_count(), 1U);
 }
 
 }  // namespace

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -709,6 +710,45 @@ public:
                                        "Repeats a drained retry budget refused",
                                        refusals - seen_refusals);
         }
+        // The ceiling is the process', so one total cannot say which node spent it. Each node's
+        // pools count what the budget refused them, and the delta since the last scrape goes out
+        // labelled with the name the caller used for that node. The pools are read under the
+        // client lock and the registry is written after it: a scrape is control plane and has no
+        // business holding the table lock across a registry call.
+        std::vector<std::pair<std::string, std::uint64_t>> per_node;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            per_node.reserve(pools_.size());
+            for (const NodeSlot& slot : pools_) {
+                if (slot.node == nullptr) {
+                    continue;
+                }
+                std::uint64_t count = slot.pool == nullptr ? 0 : slot.pool->budget_refusals();
+                if (slot.shared != nullptr) {
+                    count += slot.shared->budget_refusals();
+                }
+                per_node.emplace_back(slot.node->name(), count);
+            }
+        }
+        std::lock_guard<std::mutex> published_lock(published_budget_mutex_);
+        std::map<std::string, std::uint64_t> next;
+        for (const std::pair<std::string, std::uint64_t>& node_refusals : per_node) {
+            const auto seen = published_budget_refusals_.find(node_refusals.first);
+            const std::uint64_t already =
+                seen == published_budget_refusals_.end() ? 0 : seen->second;
+            if (node_refusals.second > already) {
+                (void)registry.add_counter(
+                    "tinyrpc_rpc_client_connection_budget_refused_total",
+                    "Channels refused because the shared connection budget was spent",
+                    {{"node", node_refusals.first}}, node_refusals.second - already);
+            }
+            next.emplace(node_refusals.first,
+                         already > node_refusals.second ? already : node_refusals.second);
+        }
+        // A node that left takes its baseline with it. A name that comes back is a new pool that
+        // starts at zero, which is what the first reading of it would say anyway, so keeping the
+        // old number would only silence that first reading.
+        published_budget_refusals_ = std::move(next);
     }
 
     // Immutable snapshot of the tracing configuration, published once per
@@ -1242,6 +1282,10 @@ private:
     std::atomic<std::uint64_t> retry_budget_refusals_{0};
     mutable std::atomic<std::uint64_t> published_attempts_{0};
     mutable std::atomic<std::uint64_t> published_retry_budget_refusals_{0};
+    // What each node's budget refusals read when they were last published. Keyed by node name,
+    // because that is the label the scrape carries and the only handle a reader has on it.
+    mutable std::mutex published_budget_mutex_;
+    mutable std::map<std::string, std::uint64_t> published_budget_refusals_;
 
     mutable std::mutex mutex_;
     std::vector<NodeSlot> pools_;

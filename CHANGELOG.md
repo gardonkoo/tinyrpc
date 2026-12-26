@@ -12,6 +12,17 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- A connection budget refusal names the node that hit it (#190). The ceiling is one
+  `ConnectionBudget` shared by every pool of every client in the process, so `refused_count()`
+  says that a refusal happened and nothing about which backend was asking for the channel: an
+  operator holding a `RESOURCE_EXHAUSTED` could not tell a node being squeezed by its neighbours
+  from one that spent the whole budget itself. Each pool now counts the refusals the budget made
+  on its behalf, `RpcClient::publish_metrics()` publishes them per node as
+  `tinyrpc_rpc_client_connection_budget_refused_total{node="..."}`, and the log line that reports
+  the ceiling also reports the host and port it refused. The ceiling itself, and the cross-node
+  coupling it implies, are unchanged and are now stated in `docs/rpc_usage.md`: a per-node cap
+  bounds one backend, the budget bounds the process, and a burst at one node can spend what
+  another would have used.
 - Abandoning a future upgrades the channel's state instead of testing a flag beside it (#190).
   `AsyncLifetime` read a shared `alive` flag and then called `settle_abandoned` through a raw
   `RpcChannelCore*`. A true read proved the object had existed at that instant, not that it still

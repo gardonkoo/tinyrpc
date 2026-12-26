@@ -797,6 +797,19 @@ released when the pool dies, so `live_count()` never drifts from reality.
 `set_budget()` returns false instead of overcommitting when the budget is too
 small for what is already open.
 
+The ceiling belongs to the process, not to a node, and that is the trade it makes.
+A node's `max_connections` bounds that node; it is not a reservation out of the
+ceiling, so a burst at one backend spends allowance another backend would have
+used and a call to a node with idle sockets comes back `RESOURCE_EXHAUSTED`. The
+alternative -- a per-node cap and nothing above it -- only meets the descriptor
+limit once the caps are multiplied by every node a process talks to, which is the
+failure the budget exists to prevent. Two readings say which side refused:
+`ConnectionBudget::refused_count()` counts the refusals the ceiling made, and
+`RpcClient::publish_metrics()` publishes
+`tinyrpc_rpc_client_connection_budget_refused_total{node="..."}` per node, so a
+scrape names the backend whose calls were turned away. A pool that refused on its
+own `max_connections` moves neither number.
+
 The pool a client shares between calls -- `SharedChannelPool`, the one behind `RpcClient`, whose
 `acquire()` is what a facade calls per attempt -- lends a *loan* rather than a bare reference. A
 `Loan` is a move-only RAII handle that reserves one of the channel's
@@ -957,7 +970,10 @@ How much of that happened is a number: `client.publish_metrics(registry)` adds
 so a fronting layer that knows its own request count reads the repeat rate off it -- and
 `tinyrpc_rpc_client_retry_budget_exhausted_total`, the repeats a drained budget refused. The
 second is the one the answer cannot show: a call the budget stopped reads exactly like a call that
-never retried. Both are published as deltas against the previous scrape.
+never retried. Both are published as deltas against the previous scrape. A third,
+`tinyrpc_rpc_client_connection_budget_refused_total{node="..."}`, is per node: the connection
+budget is one ceiling for the process and cannot say which backend it refused, so each node's
+pools count what it turned away for them.
 
 Streams take the same path rather than a parallel one:
 
