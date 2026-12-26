@@ -77,6 +77,15 @@ numbers themselves are written down once, in
   is refused rather than read through a struct whose fields moved.
 
 ### Added
+- A reply can say how long to wait (#190). A request that is refused because the peer is out of
+  capacity -- a spent method quota is the shipped one -- is the one failure whose handler knows
+  when the capacity comes back, and until now that number only reached the server's own DEBUG
+  line. The metadata block grows tag 7, `RETRY_HINT_MS`: four bytes on the reply, nothing on a
+  request, and no entry at all when there is nothing to say. `RpcClient` reads it back through
+  `AttemptReport::server_hint_ms` and holds its backoff to it as a floor, so a repeat waits for
+  the capacity it was told about instead of at whatever pace the caller configured. An
+  asynchronous call learns the number when the future is collected, which is why the report it was
+  handed has to outlive that collection.
 - `call_async` repeats on the same terms as `call` (#190). A repeat cannot start before the attempt
   it repeats failed, so the attempts are made by whoever collects the future rather than by
   `call_async` itself, which would then block. The collector uses the same decision, the same

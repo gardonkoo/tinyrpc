@@ -46,8 +46,14 @@ class RpcChannelCore;
 // to the socket: before that the peer cannot have run anything, and after it the caller has to
 // assume it might have. A partial write leaves it false -- the frame never arrived whole, so the
 // peer dropped it with the connection.
+//
+// `server_hint_ms` is the other half: a peer that refused on capacity knows when the capacity
+// comes back, and says so in the reply's metadata. Zero means the answer carried no opinion,
+// which is what every answer but a refusal carries. An asynchronous call learns it when the
+// future is collected, so a report handed to one has to outlive that collection.
 struct AttemptReport {
     bool frame_written = false;
+    std::uint32_t server_hint_ms = 0;
 };
 
 // Unary client channel over one TCP connection.

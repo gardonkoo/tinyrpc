@@ -423,6 +423,53 @@ TEST(FrameTest, RoundTripsMetadataBlock) {
     EXPECT_EQ(decoded->header.frame_size, buffer.size());
 }
 
+// The wait a peer suggests is one of the metadata fields, so it fits in the same block and
+// costs one entry to whatever the answer already carried. A reply is where it belongs: the
+// refusal that knows when its capacity comes back is the one that writes it.
+TEST(FrameTest, RoundTripsTheWaitAReplySuggests) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
+    tinyrpc::codec::FrameMetadata metadata;
+    metadata.retry_hint_ms = 250;
+
+    Buffer with_hint;
+    const auto encoded =
+        encode_frame(make_header(MessageType::UNARY_RESPONSE, 21), metadata,
+                     BufferView("demo.Echo"), BufferView("Call"), BufferView{}, with_hint);
+    ASSERT_TRUE(encoded.has_value()) << std::string(tinyrpc::to_string(encoded.error()));
+
+    const auto decoded = decode_frame(with_hint.view());
+    ASSERT_TRUE(decoded.has_value()) << std::string(tinyrpc::to_string(decoded.error()));
+    ASSERT_TRUE(decoded->metadata.retry_hint_ms.has_value());
+    EXPECT_EQ(decoded->metadata.retry_hint_ms.value(), 250U);
+
+    // One entry and the block's own length: the two byte entry header and the four byte value
+    // behind one byte of varint. An answer whose only opinion is the wait pays for that and
+    // nothing else.
+    Buffer without;
+    const auto plain =
+        encode_frame(make_header(MessageType::UNARY_RESPONSE, 21), tinyrpc::codec::FrameMetadata{},
+                     BufferView("demo.Echo"), BufferView("Call"), BufferView{}, without);
+    ASSERT_TRUE(plain.has_value());
+    EXPECT_EQ(with_hint.size() - without.size(),
+              tinyrpc::codec::metadata_encoded_size(metadata) + 1U);
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
+// A wait is four bytes or it is not a wait: a shorter value would be read past its end, and two
+// of them have no single meaning.
+TEST(FrameTest, RejectsARetryHintThatIsNotOneFourByteValue) {
+    const std::uint8_t short_value[] = {0x07, 3, 1, 0, 0};
+    const auto short_decoded = decode_metadata(BufferView(short_value, sizeof(short_value)));
+    ASSERT_FALSE(short_decoded.has_value());
+    EXPECT_EQ(short_decoded.error(), ErrorCode::MALFORMED_FRAME);
+
+    const std::uint8_t twice[] = {0x07, 4, 1, 0, 0, 0, 0x07, 4, 2, 0, 0, 0};
+    const auto twice_decoded = decode_metadata(BufferView(twice, sizeof(twice)));
+    ASSERT_FALSE(twice_decoded.has_value());
+    EXPECT_EQ(twice_decoded.error(), ErrorCode::MALFORMED_FRAME);
+}
+
 // No metadata means the version 1 frame shape: no flag, no length prefix, and
 // therefore the same size the protocol had before this feature.
 TEST(FrameTest, OmitsTheMetadataBlockWhenEmpty) {

@@ -83,6 +83,10 @@ enum class MetadataTag : std::uint8_t {
     // Who the server decided the caller is, written by the auth link. Bounded by
     // RPC_METADATA_MAX_IDENTITY_SIZE so an identity fits an audit line.
     CALLER_IDENTITY = 6,
+    // How long the server suggests the caller keep before repeating this call. Only
+    // travels downwards: a reply sets it, and nothing reads it from a request, because
+    // the wait is a fact about the server's capacity that the caller cannot know.
+    RETRY_HINT_MS = 7,
 };
 
 // A trace id is a 16 byte binary id, the same width as a W3C traceparent trace
@@ -109,11 +113,16 @@ struct FrameMetadata {
     // Set by the server's auth link, never by a peer: an inbound tag of this name
     // is dropped rather than trusted.
     std::optional<std::string> caller_identity;
+    // A wait in milliseconds the server suggests before the caller repeats this call. Set on
+    // a reply and never on a request: it is the one thing a caller cannot derive, because
+    // only the server knows when the capacity it just ran out of comes back. Zero is not
+    // "come back at once" but "no opinion", which is why the field is an optional.
+    std::optional<std::uint32_t> retry_hint_ms;
 
     bool empty() const noexcept {
         return !deadline_unix_ms.has_value() && !trace_id.has_value() && !span_id.has_value() &&
                !auth_token.has_value() && !idempotency_key.has_value() &&
-               !caller_identity.has_value();
+               !caller_identity.has_value() && !retry_hint_ms.has_value();
     }
 };
 
@@ -125,6 +134,7 @@ inline constexpr std::size_t RPC_METADATA_SPAN_SIZE = 8;
 inline constexpr std::size_t RPC_METADATA_MAX_TOKEN_SIZE = 255;
 inline constexpr std::size_t RPC_METADATA_MAX_IDENTITY_SIZE = 64;
 inline constexpr std::size_t RPC_METADATA_IDEMPOTENCY_KEY_SIZE = 16;
+inline constexpr std::size_t RPC_METADATA_RETRY_HINT_SIZE = 4;
 
 inline constexpr std::size_t metadata_encoded_size(const FrameMetadata& metadata) noexcept {
     std::size_t size = 0;
@@ -145,6 +155,9 @@ inline constexpr std::size_t metadata_encoded_size(const FrameMetadata& metadata
     }
     if (metadata.caller_identity.has_value()) {
         size += RPC_METADATA_ENTRY_HEADER_SIZE + metadata.caller_identity->size();
+    }
+    if (metadata.retry_hint_ms.has_value()) {
+        size += RPC_METADATA_ENTRY_HEADER_SIZE + RPC_METADATA_RETRY_HINT_SIZE;
     }
     return size;
 }
@@ -210,6 +223,12 @@ inline void encode_metadata(const FrameMetadata& metadata, std::uint8_t* output)
         *cursor++ = static_cast<std::uint8_t>(metadata.caller_identity->size());
         std::copy_n(metadata.caller_identity->begin(), metadata.caller_identity->size(), cursor);
         cursor += metadata.caller_identity->size();
+    }
+    if (metadata.retry_hint_ms.has_value()) {
+        *cursor++ = static_cast<std::uint8_t>(MetadataTag::RETRY_HINT_MS);
+        *cursor++ = static_cast<std::uint8_t>(RPC_METADATA_RETRY_HINT_SIZE);
+        ::tinyrpc::codec::internal::store_u32_le(cursor, *metadata.retry_hint_ms);
+        cursor += RPC_METADATA_RETRY_HINT_SIZE;
     }
 }
 
@@ -286,6 +305,12 @@ inline Expected<FrameMetadata> decode_metadata(
                 }
                 metadata.caller_identity =
                     std::string(reinterpret_cast<const char*>(value.data()), length);
+                break;
+            case MetadataTag::RETRY_HINT_MS:
+                if (length != RPC_METADATA_RETRY_HINT_SIZE || metadata.retry_hint_ms.has_value()) {
+                    return ErrorCode::MALFORMED_FRAME;
+                }
+                metadata.retry_hint_ms = ::tinyrpc::codec::internal::load_u32_le(value.data());
                 break;
             default:
                 // Unknown tag: skip the value, that is what the TLV is for.

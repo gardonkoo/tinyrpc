@@ -140,6 +140,20 @@ bool answer_ping(tinyrpc::NativeSocket fd, std::uint16_t min_version, std::uint1
     return framed.has_value() && write_all(fd, encoded.view());
 }
 
+// An answer that carries the wait a peer suggests, which is what a refusal on capacity sends.
+bool answer_with_hint(tinyrpc::NativeSocket fd, std::uint64_t request_id, std::uint32_t hint_ms) {
+    FrameHeader header{};
+    header.type = MessageType::UNARY_RESPONSE;
+    header.status = RpcStatus::RESOURCE_EXHAUSTED;
+    header.request_id = request_id;
+    tinyrpc::codec::FrameMetadata metadata;
+    metadata.retry_hint_ms = hint_ms;
+    Buffer encoded;
+    const Expected<void> framed = tinyrpc::codec::encode_frame(header, metadata, BufferView{},
+                                                               BufferView{}, BufferView{}, encoded);
+    return framed.has_value() && write_all(fd, encoded.view());
+}
+
 bool answer(tinyrpc::NativeSocket fd, std::uint64_t request_id, std::string_view payload) {
     FrameHeader header{};
     header.type = MessageType::UNARY_RESPONSE;
@@ -300,6 +314,64 @@ TEST(RpcChannelMultiplexTest, AnswersEveryCallWhenThePeerRepliesOutOfOrder) {
     EXPECT_EQ(alpha_text, "alpha");
     EXPECT_EQ(beta_text, "beta");
     EXPECT_EQ(channel.negotiated_version().value_or(0), tinyrpc::RPC_PROTOCOL_VERSION);
+}
+
+// What the answer says about waiting reaches the caller that has to decide about a repeat.
+// The hint is the one thing a refusal knows and a caller cannot: when the capacity is back.
+TEST(RpcChannelMultiplexTest, ReportsTheWaitTheAnswerSuggested) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        (void)answer_with_hint(fd, request.header.request_id, 250);
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+
+    tinyrpc::rpc::AttemptReport report;
+    const auto refused =
+        channel.call("Echo", "Call", BufferView(std::string_view("body")), 5000, {}, &report);
+
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_TRUE(report.frame_written);
+    EXPECT_EQ(report.server_hint_ms, 250U);
+}
+
+// An answer with no opinion leaves the report at zero, which is what a facade reads as "no
+// floor under my own backoff". The metadata-free shape is every answer but a refusal.
+TEST(RpcChannelMultiplexTest, ReportsNoWaitWhenTheAnswerHasNoOpinion) {
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        if (!answer(fd, request.header.request_id, "served")) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+
+    tinyrpc::rpc::AttemptReport report;
+    const auto served =
+        channel.call("Echo", "Call", BufferView(std::string_view("body")), 5000, {}, &report);
+
+    ASSERT_TRUE(served.has_value());
+    EXPECT_EQ(report.server_hint_ms, 0U);
 }
 
 // A call that timed out leaves the connection in use. The peer is told to stop, its

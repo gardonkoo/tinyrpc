@@ -313,7 +313,8 @@ public:
             if (retry_budget_ && !retry_budget_->try_acquire()) {
                 return result;
             }
-            const std::chrono::milliseconds pause = retry_hooks_.backoff(ceiling);
+            const std::chrono::milliseconds pause =
+                pause_before_retry(ceiling, report.server_hint_ms);
             if (retry_.wait == WaitMode::sleep && pause.count() > 0) {
                 // A pause that does not fit in what is left of the caller's budget is not a
                 // retry, it is the same failure reported later.
@@ -521,7 +522,8 @@ public:
                     if (retry_budget_ && !retry_budget_->try_acquire()) {
                         return result;
                     }
-                    const std::chrono::milliseconds pause = retry_hooks_.backoff(ceiling);
+                    const std::chrono::milliseconds pause =
+                        pause_before_retry(ceiling, report.server_hint_ms);
                     if (retry_.wait == WaitMode::sleep && pause.count() > 0) {
                         if (!pause_fits(deadline, pause)) {
                             return result;
@@ -578,6 +580,20 @@ public:
 
     static bool pause_fits(Clock::time_point deadline, std::chrono::milliseconds pause) {
         return Clock::now() + pause < deadline;
+    }
+
+    // How long to wait before repeating. The facade's own backoff is the shape it was configured
+    // with; a peer that refused on capacity knows when its capacity comes back, and the answer
+    // says so -- that wait is a floor under the backoff, not a replacement for it, because a
+    // caller's schedule may already be the longer of the two. A wait that does not fit in the
+    // budget is left to the pause_fits check at the call site.
+    std::chrono::milliseconds pause_before_retry(std::chrono::milliseconds ceiling,
+                                                 std::uint32_t server_hint_ms) const {
+        const std::chrono::milliseconds backoff = retry_hooks_.backoff(ceiling);
+        if (server_hint_ms == 0) {
+            return backoff;
+        }
+        return std::max(backoff, std::chrono::milliseconds(server_hint_ms));
     }
 
     // Whether a call declared enough for the facade to repeat it, and a key of the width the

@@ -899,6 +899,14 @@ was lost". A repeat the facade refuses before it starts does not replace the ans
 attempt that reached a node gave -- an open breaker after a socket error still answers the socket
 error.
 
+A refusal that came from the peer's own capacity carries a number of its own: the reply says how
+long to wait, and that wait is a floor under `options.retry.initial_backoff` rather than a
+replacement for it -- the longer of the two is what the facade waits. A deployment bound that
+frees a slot in 200 ms is not something a fixed backoff can guess, and a caller that repeated at
+its own pace would spend its attempts inside the window the answer described. A wait that does not
+fit in what is left of the caller's budget ends the call instead of being shortened, for the same
+reason a backoff does not fit: it would be that failure, reported later.
+
 The caller's timeout bounds the *call*, not each attempt: an attempt gets what is left of it, so a
 retry cannot make one call take three times the timeout that was asked for. That also means a
 timed-out attempt leaves nothing to retry with, which is why `DEADLINE_EXCEEDED` and a full-budget

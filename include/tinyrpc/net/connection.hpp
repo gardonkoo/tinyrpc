@@ -320,15 +320,20 @@ public:
         return false;
     }
 
-    // Queues one frame and flushes as much as the socket accepts.
+    // Queues one frame and flushes as much as the socket accepts. A metadata block is written
+    // only when there is one to write: a frame without it keeps the shape every peer has always
+    // decoded, and empty metadata must not turn into a present but empty block.
     Expected<void> send_frame(const codec::FrameHeader& header, BufferView service_name,
-                              BufferView method_name, BufferView payload) {
+                              BufferView method_name, BufferView payload,
+                              const codec::FrameMetadata& metadata = {}) {
         if (closed()) {
             return ErrorCode::CONNECTION_CLOSED;
         }
         const std::size_t start = write_.size();
         const auto encoded =
-            codec::encode_frame(header, service_name, method_name, payload, write_);
+            metadata.empty()
+                ? codec::encode_frame(header, service_name, method_name, payload, write_)
+                : codec::encode_frame(header, metadata, service_name, method_name, payload, write_);
         if (!encoded.has_value()) {
             return encoded.error();
         }
@@ -353,13 +358,17 @@ public:
     // behind it. A blocked or short write falls back to copying the rest into the backlog, and
     // congestion is the one case where the bytes have to outlive this call.
     Expected<void> send_frame_scattered(const codec::FrameHeader& header, BufferView service_name,
-                                        BufferView method_name, BufferView payload) {
+                                        BufferView method_name, BufferView payload,
+                                        const codec::FrameMetadata& metadata = {}) {
         if (closed()) {
             return ErrorCode::CONNECTION_CLOSED;
         }
         const std::size_t start = write_.size();
         const auto encoded =
-            codec::encode_frame_prefix(header, service_name, method_name, payload, write_);
+            metadata.empty()
+                ? codec::encode_frame_prefix(header, service_name, method_name, payload, write_)
+                : codec::encode_frame_prefix(header, metadata, service_name, method_name, payload,
+                                             write_);
         if (!encoded.has_value()) {
             return encoded.error();
         }

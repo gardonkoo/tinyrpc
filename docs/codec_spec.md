@@ -163,10 +163,22 @@ add one without a flag day.
 | 1 | `DEADLINE_UNIX_MS` | 8 | Absolute deadline, `u64` milliseconds since the unix epoch. |
 | 2 | `TRACE_ID` | 16 | Binary trace id, same width as a W3C `traceparent` trace id. |
 | 3 | `SPAN_ID` | 8 | Span id, `u64`. |
+| 4 | `AUTH_TOKEN` | 1-255 | Credential the server presents to its authentication link. |
+| 5 | `IDEMPOTENCY_KEY` | 16 | Dedup key of a call that may be repeated; any other width is refused. |
+| 6 | `CALLER_IDENTITY` | 1-64 | Identity an upstream hop already authenticated. |
+| 7 | `RETRY_HINT_MS` | 4 | Wait a peer suggests before another attempt, `u32` milliseconds. |
 
-The block is capped at `RPC_METADATA_MAX_SIZE` (1 KiB), which holds the three
-entries above in 44 bytes with room for a dozen future tags and for the credential
-and dedup key that a later change adds.
+Tag 7 is the only entry that travels one way. It appears on a reply, written by a
+server that refused on capacity and knows when that capacity comes back; a request
+never reads it. The wait is a hint and not a schedule: it is what the peer would
+like the caller to wait, and the caller may wait longer or give up. A zero is not
+written -- an entry that says "no opinion" would cost bytes to say nothing -- so
+an answer with no refusal behind it is the same size it always was.
+
+The block is capped at `RPC_METADATA_MAX_SIZE` (1 KiB). The widest request this
+build produces spends 10 bytes on the deadline, 18 on the trace, 10 on the span,
+and at most 257 on the credential, 66 on the identity and 18 on the dedup key,
+which leaves most of the cap to a later tag.
 
 A deadline is absolute rather than a relative timeout on purpose: a request that
 waited in a queue still carries the instant its caller gives up, so the server

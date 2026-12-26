@@ -1397,6 +1397,9 @@ public:
         cancel_all_streams();
         release_pools();
         if (!owns_reactors_) {
+            // The caller drives the loop itself, so it is also the one that stops it: the
+            // managers below are cleared on this thread, and ConnectionManager::stop() is a
+            // reactor-thread call. Stop and join the loop first, as owns_reactors_ does here.
             acceptor_.reset();
             for (Endpoint& endpoint : endpoints_) {
                 endpoint.manager->stop();
@@ -3407,7 +3410,7 @@ private:
                 note_failure(counters);
                 return send_reply(connection, endpoint, frame,
                                   codec::to_rpc_status(admitted.error()), BufferView{}, false, 0.0,
-                                  span);
+                                  span, call.retry_hint_ms);
             }
             if (!dispatch_async(endpoint, entry->async_handler, connection.id(), frame, metadata,
                                 connection.peer_features(), span, payload_source,
@@ -3474,7 +3477,7 @@ private:
                 // caller never sees that: the scratch must not carry it into the next request.
                 out.clear();
                 return send_reply(connection, endpoint, frame, codec::to_rpc_status(served.error()),
-                                  BufferView{}, true, handler_seconds, span);
+                                  BufferView{}, true, handler_seconds, span, call.retry_hint_ms);
             }
             TINYRPC_LOG_DEBUG("request id=%llu %.*s.%.*s served in place (%zu bytes)%s",
                               frame.header.request_id, static_cast<int>(service_name.size()),
@@ -3540,7 +3543,7 @@ private:
         }
 
         return send_reply(connection, endpoint, frame, status, response.view(), true,
-                          handler_seconds, span);
+                          handler_seconds, span, call.retry_hint_ms);
     }
 
     // Hands one frame to the worker pool and returns whether it was accepted.
@@ -3872,11 +3875,19 @@ private:
     // sufficient and the caller keeps its storage.
     bool send_reply(Connection& connection, Endpoint& endpoint, const codec::Frame& frame,
                     codec::RpcStatus status, BufferView response, bool routed,
-                    double handler_seconds, const trace::Span& span) {
+                    double handler_seconds, const trace::Span& span,
+                    std::uint32_t retry_after_ms = 0) {
         codec::FrameHeader header;
         header.type = codec::MessageType::UNARY_RESPONSE;
         header.status = status;
         header.request_id = frame.header.request_id;
+        // The one thing a refusal knows that the caller cannot: when the capacity comes back.
+        // Only a link that sheds on capacity has an opinion, so an answer to a call that ran --
+        // or to one refused for any other reason -- keeps the metadata-free shape.
+        codec::FrameMetadata reply_metadata;
+        if (retry_after_ms != 0) {
+            reply_metadata.retry_hint_ms = retry_after_ms;
+        }
         Buffer squeezed;
         BufferView payload = response;
         if (compress_reply(connection, response, squeezed)) {
@@ -3886,8 +3897,8 @@ private:
         // The body already lives in a buffer this call holds — the connection's reply
         // scratch, or the buffer the handler returned — so it goes out next to the prefix
         // instead of being copied into the backlog first.
-        const Expected<void> sent =
-            connection.send_frame_scattered(header, frame.service_name, frame.method_name, payload);
+        const Expected<void> sent = connection.send_frame_scattered(
+            header, frame.service_name, frame.method_name, payload, reply_metadata);
         EndpointCounters& counters = *endpoint.counters;
         counters.inflight.fetch_sub(1, std::memory_order_relaxed);
         note_rpc(counters, frame.service_name.as_string_view(), frame.method_name.as_string_view(),

@@ -393,8 +393,9 @@ public:
         // collects the future, and a channel already reads for every call in flight, so the
         // collector of one answer drives all the others. No pool, no detach, no thread to
         // join -- the same reason the synchronous path has none.
-        return std::async(std::launch::deferred, [this, request_id, slot, lifetime]() {
+        return std::async(std::launch::deferred, [this, request_id, slot, lifetime, report]() {
             Expected<Buffer> outcome = await_result(Submitted{request_id, slot});
+            take_server_hint(slot, report);
             lifetime->settled.store(true, std::memory_order_release);
             return outcome;
         });
@@ -480,6 +481,9 @@ private:
         bool done = false;
         std::optional<ErrorCode> error;
         codec::RpcStatus status = codec::RpcStatus::OK;
+        // The wait the server asked for before another attempt, in milliseconds; zero when the
+        // answer carried no opinion, which is every answer but a capacity refusal.
+        std::uint32_t server_hint_ms = 0;
         Buffer payload;
         Clock::time_point deadline;
         // Completion hooks an asynchronous call's admission links left behind. They run
@@ -647,7 +651,21 @@ private:
         if (!submitted) {
             return submitted.error();
         }
-        return await_result(submitted.value());
+        const std::shared_ptr<Pending> slot = submitted.value().slot;
+        Expected<Buffer> outcome = await_result(submitted.value());
+        take_server_hint(slot, report);
+        return outcome;
+    }
+
+    // Hands the report what the answer suggested about waiting. Read once the answer is in, and
+    // under the slot's lock like every other field of it; a null report is the caller that does
+    // not retry, which is most of them.
+    static void take_server_hint(const std::shared_ptr<Pending>& slot, AttemptReport* report) {
+        if (report == nullptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(slot->mutex);
+        report->server_hint_ms = slot->server_hint_ms;
     }
 
     Expected<Buffer> take(const std::shared_ptr<Pending>& slot) {
@@ -855,6 +873,7 @@ private:
             std::lock_guard<std::mutex> lock(slot->mutex);
             slot->done = true;
             slot->status = frame.header.status;
+            slot->server_hint_ms = frame.metadata.retry_hint_ms.value_or(0);
             if (plain.size() != 0) {
                 slot->payload.append(plain.view());
             } else {

@@ -26,6 +26,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/governance/edge_policy.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
+#include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/retry.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
 #include "tinyrpc/trace/sampler.hpp"
@@ -41,6 +42,7 @@ using tinyrpc::Expected;
 using tinyrpc::governance::EdgePolicy;
 using tinyrpc::governance::EdgePolicyOptions;
 using tinyrpc::rpc::CallOptions;
+using tinyrpc::rpc::method_quota_key;
 using tinyrpc::rpc::RetryBudget;
 using tinyrpc::rpc::RetryBudgetPolicy;
 using tinyrpc::rpc::RpcClient;
@@ -123,6 +125,31 @@ protected:
         policy_ = std::make_shared<EdgePolicy>(policy_options);
         RpcServer::Options options;
         options.edge_policy = policy_;
+        server_ = std::make_unique<RpcServer>(reactor_, std::move(options));
+        ASSERT_TRUE(server_
+                        ->register_service("Echo",
+                                           [this](std::string_view method,
+                                                  tinyrpc::BufferView request) -> Expected<Buffer> {
+                                               if (method != "Echo") {
+                                                   return ErrorCode::METHOD_NOT_FOUND;
+                                               }
+                                               ++ran_;
+                                               Buffer response;
+                                               response.append(request);
+                                               return response;
+                                           })
+                        .has_value());
+        ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    // A server whose one method is closed by its quota, so every call is refused on capacity
+    // after its frame was read -- the refusal that has something to say about waiting.
+    void start_closed_method_server(std::uint32_t hint_ms) {
+        RpcServer::Options options;
+        options.use_method_quota = true;
+        options.method_quota.limits.emplace(method_quota_key("Echo", "Echo"), 0);
+        options.method_quota.retry_hint_ms = hint_ms;
         server_ = std::make_unique<RpcServer>(reactor_, std::move(options));
         ASSERT_TRUE(server_
                         ->register_service("Echo",
@@ -224,6 +251,30 @@ TEST_F(RpcClientRetryTest, ADeclaredRepeatIsRepeatedAfterTheFrameWasWritten) {
     // The refused attempts never reached a handler, so the one allowed call is still the only one
     // that ran: a repeat of a refused request is refused again, and that is what the caller gets.
     EXPECT_EQ(ran_.load(), 1);
+}
+
+// A refusal knows when the capacity comes back, and says so on the wire. That wait is a floor
+// under the facade's own backoff: the schedule it was configured with is one millisecond here,
+// and the answer holds it to the four hundred the operator named -- a caller that repeated at
+// its own pace would spend its attempts inside the window the refusal described.
+TEST_F(RpcClientRetryTest, TheRefusalsSuggestedWaitIsAFloorUnderTheBackoff) {
+    start_closed_method_server(400);
+    make_client(quick_retry(2));
+    ASSERT_TRUE(client_->add_node("live", "127.0.0.1", server_->port()).has_value());
+
+    const Buffer request;
+    CallOptions declared;
+    declared.repeatable = true;
+    const auto started = std::chrono::steady_clock::now();
+    const Expected<Buffer> refused = client_->call("Echo", "Echo", request.view(), declared);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(spans_->count(), 2U) << "the second attempt happened, and it waited to be allowed";
+    EXPECT_GE(elapsed.count(), 300) << "the one millisecond backoff was held to the server's wait";
+    EXPECT_EQ(ran_.load(), 0) << "the method is closed, so nothing reached the handler";
 }
 
 // The attempts of one call share a trace and differ in span id: a retried call reads as several

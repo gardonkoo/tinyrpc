@@ -447,11 +447,16 @@ a rebuild.
 A refused call is answered `RESOURCE_EXHAUSTED`, on the server and on the wire:
 one capacity fact, one status, so a client reads a spent method quota the same
 way it reads a spent peer bucket, and a client that already retries a shed peer
-retries this without a change -- `make_retry_interceptor` repeats it. The refusal leaves one DEBUG line naming
-the method, its bound, the calls in flight and the suggested wait
-(`METHOD_QUOTA_RETRY_HINT_MS`, 100 ms by default). The hint stays off the wire — a
-native reply frame has no metadata block and `grpc-*` keys are reserved — so the
-wait is the caller's decision, taken from the line or from `retry_hint_ms()`.
+retries this without a change -- `make_retry_interceptor` repeats it. The refusal
+leaves one DEBUG line naming the method, its bound, the calls in flight and the
+suggested wait (`METHOD_QUOTA_RETRY_HINT_MS`, 100 ms by default), and the same
+number travels on the answer: the reply's metadata block carries `RETRY_HINT_MS`
+(see [codec_spec.md](codec_spec.md)), so the caller reads the wait where it
+decides about a repeat instead of from a log it may not have. `RpcClient` treats
+it as a floor under its own backoff -- the schedule `options.retry` was configured
+with still applies, and the longer of the two is what it waits. A caller that does
+not retry sees nothing new: an answer with no capacity refusal behind it carries
+no such entry at all.
 
 The quota bounds how much of the shared worker pool one method occupies; it does
 not reserve a worker for anyone. A deployment that relies on it to keep a second
