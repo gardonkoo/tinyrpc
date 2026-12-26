@@ -12,6 +12,16 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- `TimerWheel` is handed its time origin instead of assuming zero (#190). It computed
+  `deadline = now_ms_ + delay` with `now_ms_` still 0 until the first `advance()`, so every
+  timer armed before that tick was already overdue when the tick landed and fired immediately,
+  whatever delay it asked for; both of this library's wheels hid that by subtracting their own
+  base from a monotonic clock, and because each re-captured that base on `start()`, a restarted
+  `ConnectionManager` left its own wheel's clock in the future -- its idle sweep, idle deadlines
+  and handshake deadlines did not fire again until the second run had lasted as long as the
+  first. `start(now_ms)` now gives the origin once, `schedule()` before it returns 0 instead of
+  arming something with nothing to be relative to, and an `advance()` before it is the origin.
+  The managers pass steady-clock milliseconds directly and keep no base of their own.
 - `ThreadPool::stop()` no longer waits for the thread it was called on (#190). Called from
   inside one of the pool's own tasks it waited for `workers_ == 0`, and the caller is one of
   those workers: the call could only return after the task it was inside returned, so it never

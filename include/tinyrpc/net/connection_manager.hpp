@@ -330,11 +330,13 @@ private:
         return options;
     }
 
-    std::uint64_t now_ms() const noexcept {
+    // The wheel runs in this timeline, origin included: the manager hands its clock over once
+    // in start_clock() and never has to keep a second copy of it.
+    static std::uint64_t now_ms() noexcept {
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();
-        return static_cast<std::uint64_t>(now) - wheel_ms_base_;
+        return static_cast<std::uint64_t>(now);
     }
 
     Expected<void> start_clock() {
@@ -344,12 +346,12 @@ private:
             TINYRPC_LOG_ERROR("failed to create the timer wheel clock");
             return ErrorCode::SOCKET_IO_ERROR;
         }
+        // Before anything is armed against the wheel, and only once per wheel: a second start
+        // after a stop must not move the origin out from under the deadlines the first run
+        // left on it.
+        wheel_.start(now_ms());
         clock_ = std::move(timer);
         started_ = true;
-        wheel_ms_base_ =
-            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           std::chrono::steady_clock::now().time_since_epoch())
-                                           .count());
         schedule_reap();
         return make_ok();
     }
@@ -481,7 +483,6 @@ private:
     TimerWheel wheel_{TIMER_WHEEL_SLOT_COUNT, TIMER_WHEEL_TICK_MS};
     std::unordered_map<std::uint64_t, std::unique_ptr<Connection>> connections_;
     std::uint64_t next_id_ = 1;
-    std::uint64_t wheel_ms_base_ = 0;
     bool started_ = false;
     std::uint16_t port_ = 0;
     std::atomic<std::size_t> live_{0};

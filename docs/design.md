@@ -211,6 +211,11 @@ event loops:
 - A `ConnectionManager` owns one wheel (`TIMER_WHEEL_SLOT_COUNT = 512`
   slots, `TIMER_WHEEL_TICK_MS = 100` ms) and a low-frequency `timerfd`
   whose tick calls `wheel.advance(now_ms)` on the reactor thread.
+- The wheel has no clock of its own: it is handed its origin once, where the
+  owning manager starts its timer, and is advanced in that same timeline. It
+  refuses to arm a timer before it has an origin, and gives the origin once --
+  a second start leaves it alone, so a wheel that outlived a stop still fires
+  the deadlines armed against the first one.
 - All wheel callbacks therefore run on that reactor thread. Delays longer
   than one wheel round are carried over to a later round; a clock jump of a
   full round scans every slot so no deadline is stranded.
