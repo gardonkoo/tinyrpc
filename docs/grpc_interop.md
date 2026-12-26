@@ -191,6 +191,10 @@ Three properties of that path belong here rather than only in the header:
 - **One message is the shape of an answer.** `StreamHandle::recv` decodes one gRPC message; a peer
   that answers with two gets `NOT_SUPPORTED` instead of a first message and a silent truncation.
   Reading a server-streamed answer message by message is not built, and this is where it would start.
+- **What it advertises is what it can decode.** `http2/grpc_encoding.hpp` builds the
+  `grpc-accept-encoding` table from the compressors the build carries, so the names a peer is allowed
+  to answer in and the decoders that read those answers are one list rather than two that have to be
+  kept in step.
 
 ## In CI
 

@@ -28,6 +28,7 @@
 #include "tinyrpc/compress/registry.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/grpc_encoding.hpp"
 #include "tinyrpc/http2/internal/frame.hpp"
 #include "tinyrpc/http2/internal/grpc_timeout.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
@@ -904,7 +905,8 @@ TEST(Http2ClientCompressionTest, ReadsAReplyItAdvertised) {
     std::thread loop([&reactor] { (void)reactor.run(); });
 
     ClientOptions client_options;
-    client_options.accept_encodings.push_back(tinyrpc::http2::AcceptedEncoding{"zstd", compressor});
+    client_options.accept_encodings = tinyrpc::http2::grpc_accept_encodings();
+    ASSERT_FALSE(client_options.accept_encodings.empty()) << "this build advertises no coding";
     Client client(client_options);
     const Expected<void> connected = client.connect("127.0.0.1", server.port());
     ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
@@ -972,6 +974,8 @@ TEST(Http2ClientWireTest, RefusesAReplyWhoseCompressionFlagIsNeitherValue) {
 // the connection's. The client answers it and keeps the connection, because the next call -- and
 // every stream after it -- needs the connection it is on.
 TEST(Http2ClientWireTest, AnswersAFrameAboutAClosedStreamAndKeepsTheConnection) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     std::vector<std::string> frames;
     frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
     frames.push_back(
@@ -1003,6 +1007,7 @@ TEST(Http2ClientWireTest, AnswersAFrameAboutAClosedStreamAndKeepsTheConnection) 
     ASSERT_TRUE(reset.has_value()) << "the closed stream was never answered";
     EXPECT_EQ(reset->error,
               static_cast<std::uint32_t>(tinyrpc::http2::internal::FrameError::StreamClosed));
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 // RFC 9113 section 6.5.2: MAX_CONCURRENT_STREAMS is a ceiling the peer enforces by resetting the
@@ -1029,6 +1034,8 @@ TEST(Http2ClientWireTest, RefusesAStreamBeyondWhatThePeerWillCarry) {
 // Cancelling is a reset the peer reads, and the slot is back before the write is even attempted:
 // the caller has said it does not want the answer.
 TEST(Http2ClientWireTest, CancellingAStreamSendsResetCancel) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     ScriptedServer server({});
     ASSERT_NE(server.port(), 0U);
     Client client;
@@ -1045,11 +1052,14 @@ TEST(Http2ClientWireTest, CancellingAStreamSendsResetCancel) {
     ASSERT_TRUE(reset.has_value()) << "the cancelled stream was never reset";
     EXPECT_EQ(reset->error,
               static_cast<std::uint32_t>(tinyrpc::http2::internal::FrameError::Cancel));
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 // A stream whose handle went away is one nobody will read: the slot comes back at once, and the
 // peer is told on the next write, because a destructor is not a place to wait on a socket.
 TEST(Http2ClientWireTest, AbandonsAStreamWhoseHandleWentAway) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     ScriptedServer server({}, {}, 3,
                           {{tinyrpc::http2::internal::SETTING_MAX_CONCURRENT_STREAMS, 1}});
     ASSERT_NE(server.port(), 0U);
@@ -1072,11 +1082,14 @@ TEST(Http2ClientWireTest, AbandonsAStreamWhoseHandleWentAway) {
         << server.received_bytes() << " bytes, frames " << server.frame_types() << ")";
     EXPECT_EQ(reset->error,
               static_cast<std::uint32_t>(tinyrpc::http2::internal::FrameError::Cancel));
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 // What a caller hands over goes out as it handed it over: the client cuts a body only where the
 // peer's frame size or window forces a cut, not where it would be convenient.
 TEST(Http2ClientWireTest, SendsABodyInPiecesAndEndsTheStream) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     ScriptedServer server({});
     ASSERT_NE(server.port(), 0U);
     Client client;
@@ -1099,11 +1112,14 @@ TEST(Http2ClientWireTest, SendsABodyInPiecesAndEndsTheStream) {
     EXPECT_EQ(body->bytes, 11U);
     EXPECT_TRUE(body->ended);
     EXPECT_FALSE(body->trailers);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 // Trailers are the second header block on a stream, and the only place fields may follow a body.
 // They end the stream, so no DATA frame has to.
 TEST(Http2ClientWireTest, EndsABodyWithTrailersInASecondHeaderBlock) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     ScriptedServer server({});
     ASSERT_NE(server.port(), 0U);
     Client client;
@@ -1130,6 +1146,7 @@ TEST(Http2ClientWireTest, EndsABodyWithTrailersInASecondHeaderBlock) {
     ASSERT_EQ(fields->size(), 1U);
     EXPECT_EQ(fields->front().name, std::string("x-checksum"));
     EXPECT_EQ(fields->front().value, std::string("abc"));
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 // A stream whose body has been ended takes no more bytes, and saying so does not cost the
@@ -1231,6 +1248,8 @@ TEST(Http2ClientWireTest, ForgetsTheDrainStateWhenItReconnects) {
 // credit goes back even though the stream they came on is refused. Nothing else in this test
 // spends credit: both answers are trailers only.
 TEST(Http2ClientWireTest, ReturnsConnectionCreditForABodyItThrowsAway) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     tinyrpc::http2::internal::HpackEncoder encoder;
     std::vector<std::string> frames;
     frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
@@ -1257,12 +1276,15 @@ TEST(Http2ClientWireTest, ReturnsConnectionCreditForABodyItThrowsAway) {
     EXPECT_EQ(reset->error,
               static_cast<std::uint32_t>(tinyrpc::http2::internal::FrameError::StreamClosed));
     EXPECT_EQ(server.connection_credit(), 4U);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 // The read side of the streamed verbs. A handle waits for the answer and decodes it exactly the way
 // a unary call does -- the framing, the coding and the status are not a caller's to reassemble --
 // and the stream leaves the table with it, so the handle is spent afterwards.
 TEST(Http2ClientWireTest, ReadsTheAnswerThroughTheStreamHandle) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     tinyrpc::http2::internal::HpackEncoder encoder;
     std::vector<std::string> frames;
     frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
@@ -1300,6 +1322,7 @@ TEST(Http2ClientWireTest, ReadsTheAnswerThroughTheStreamHandle) {
     const auto again = opened.value().recv();
     ASSERT_FALSE(again.has_value()) << "the answer took the stream out of the table";
     EXPECT_EQ(again.error(), tinyrpc::ErrorCode::INVALID_ARGUMENT);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 // One message is the shape an answer has here. A peer that sends two is told so: handing back the

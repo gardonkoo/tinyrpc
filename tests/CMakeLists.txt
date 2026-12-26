@@ -163,7 +163,7 @@ add_executable(tinyrpc_tests
 # Payload compression is an optional component, so its tests come with it: a build that
 # does not carry zstd would otherwise fail to link a test that exercises it.
 if(TARGET tinyrpc_compress)
-    target_sources(tinyrpc_tests PRIVATE compression_test.cpp)
+    target_sources(tinyrpc_tests PRIVATE compression_test.cpp grpc_encoding_test.cpp)
     target_compile_definitions(tinyrpc_tests PRIVATE TINYRPC_TEST_COMPRESSION=1)
 endif()
 

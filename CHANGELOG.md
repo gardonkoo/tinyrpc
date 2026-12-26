@@ -12,6 +12,17 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- The client advertises the codings it can decode instead of asking the caller for a table (#190).
+  `ClientOptions::accept_encodings` is what a peer is allowed to answer compressed in, and the reply
+  path only decodes a name that is in it -- so the advertised list and the set of decoders are one
+  fact, and a caller had to spell both out by hand for every algorithm the build carried.
+  `http2/grpc_encoding.hpp` builds that table from `compress::providers()`: one entry per compressor
+  this build has, named as the wire names it, paired with the decoder for it, each built at the low
+  end of its own scale because nothing here compresses with it. `identity` is deliberately absent --
+  an uncompressed reply carries a zero flag byte and is read without a decoder. The default is
+  unchanged: a client that advertises nothing still sends no `grpc-accept-encoding` and a peer still
+  may not compress to it, because turning that on for every existing deployment is a wire change and
+  not a gap being closed.
 - The HTTP/2 client drives a call as the four verbs gRPC names, and says which thread drives it
   (#190). `http2::Client` already carried several streams, but a caller could only use them one
   message at a time and only through `unary`: `StreamHandle` sent, ended and cancelled a stream and

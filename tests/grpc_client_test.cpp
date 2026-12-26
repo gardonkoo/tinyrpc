@@ -15,6 +15,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http2/client.hpp"
 #include "tinyrpc/http2/grpc.hpp"
+#include "tinyrpc/http2/grpc_encoding.hpp"
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/rpc/peer_metadata.hpp"
@@ -285,6 +286,28 @@ TEST_F(GrpcClientTest, DrivesACallThroughTheStreamedVerbs) {
     const auto again = stream.recv();
     ASSERT_FALSE(again.has_value());
     EXPECT_EQ(again.error().code, ErrorCode::INVALID_ARGUMENT);
+}
+
+// The list a client advertises is the one it was handed, on the wire and in full: the peer reads
+// every coding this build can decode, in the registry's order, on the head of the call.
+TEST_F(GrpcClientTest, AdvertisesTheCodingsItCanDecode) {
+    tinyrpc::http2::ClientOptions options;
+    options.accept_encodings = tinyrpc::http2::grpc_accept_encodings();
+    ASSERT_FALSE(options.accept_encodings.empty()) << "this build carries no compressor";
+
+    Client transport(options);
+    Connect(transport);
+    GrpcClient client(transport);
+
+    const auto answered = client.call("echo", "Witness", BufferView(std::string_view("x")));
+    ASSERT_TRUE(answered.has_value()) << tinyrpc::rpc::to_string(answered.error());
+    const std::string& seen = answered.value().message;
+    EXPECT_NE(seen.find("grpc-accept-encoding="), std::string::npos) << seen;
+    for (const tinyrpc::http2::AcceptedEncoding& encoding : options.accept_encodings) {
+        EXPECT_NE(seen.find(encoding.name), std::string::npos)
+            << encoding.name << " never reached the peer: " << seen;
+    }
+    EXPECT_EQ(seen.find("identity"), std::string::npos) << seen;
 }
 
 }  // namespace
