@@ -764,7 +764,14 @@ Each `BackendNode` owns one pool. Channels are created on demand up to
 `max_connections`, parked when the lease dies, and reused while they are still
 connected and inside `idle_timeout_ms`; expired or disconnected channels are
 closed instead of being parked, so a broken peer never comes back from the idle
-queue. Leases are move-only RAII handles, channel creation happens outside the
+queue. A parked socket is also proved alive before it is lent: the pool waits for
+readability with no timeout and peeks one byte without taking it, and an empty
+answer means the peer closed while the socket sat here, so the channel is dropped
+and another is taken. That peek runs outside the pool lock, and the park is given
+up for a fresh dial after the second dead socket in a row. The default
+`idle_timeout_ms` is `CLIENT_CONNECTION_IDLE_TIMEOUT_MS` (5 s), below both idle
+deadlines this framework's own servers apply, so the peek is the exception rather
+than the rule. Leases are move-only RAII handles, channel creation happens outside the
 pool lock, and idle expiry is checked lazily on acquire with an injected
 millisecond clock. `live_count()`, `idle_count()`, `created_count()` and
 `dropped_count()` are exposed for metrics.

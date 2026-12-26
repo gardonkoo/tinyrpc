@@ -398,7 +398,14 @@ inline constexpr std::size_t REFLECTION_MAX_RESPONSE_BYTES = 64U * 1024U;
 // running arbitrarily far ahead of a peer. Sized for a few hundred microseconds of
 // pipelining, not for bulk transfer, which is what streams are for.
 inline constexpr std::size_t CLIENT_MAX_INFLIGHT_PER_CONNECTION = 64;
-inline constexpr std::uint32_t CLIENT_CONNECTION_IDLE_TIMEOUT_MS = 30000;
+// How long a client leaves a socket parked before it stops lending it out. A parked socket
+// whose peer has moved on is not free: the call that takes it spends a write and a wait before
+// it learns the peer is gone. Five seconds sits below both idle deadlines this framework's own
+// servers apply -- `HTTP_KEEP_ALIVE_TIMEOUT_SECONDS` (10 s) on a reused HTTP connection and
+// `SERVER_CONNECTION_IDLE_TIMEOUT_SECONDS` (120 s) on a native one -- so a parked socket is
+// almost always still open, and the peek that proves it (see `RpcChannel::peer_closed`) is what
+// covers the peer this client cannot reason about.
+inline constexpr std::uint32_t CLIENT_CONNECTION_IDLE_TIMEOUT_MS = 5000;
 // Default process wide ceiling on pooled client channels. A per node cap alone
 // cannot bound the socket count of a client that fans out to many nodes. Four nodes' worth:
 // enough for a client across a small cluster, small enough that a process at this ceiling is

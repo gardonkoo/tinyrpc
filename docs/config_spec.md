@@ -120,7 +120,7 @@ Sample file: `examples/client.ini`.
 | `max_connections` | integer | 64 (`CLIENT_MAX_CONNECTION_PER_NODE`) | Per-node channel cap; 0 normalized to 1 | `ConnectionPoolOptions.max_connections` |
 | `connect_timeout_ms` | integer | 1000 (`CLIENT_DEFAULT_CONNECT_TIMEOUT_MS`) | Connect deadline for a lazily opened channel | `ConnectionPoolOptions.connect_timeout_ms` |
 | `request_timeout_ms` | integer | 3000 (`CLIENT_DEFAULT_REQUEST_TIMEOUT_MS`) | Per-call deadline; 0 normalized to default | `ConnectionPoolOptions.request_timeout_ms` |
-| `idle_timeout_ms` | integer | 30000 (`CLIENT_CONNECTION_IDLE_TIMEOUT_MS`) | Channels idle past this are closed instead of reused | `ConnectionPoolOptions.idle_timeout_ms` |
+| `idle_timeout_ms` | integer | 5000 (`CLIENT_CONNECTION_IDLE_TIMEOUT_MS`) | Channels idle past this are closed instead of reused; a parked socket is also proved alive by a non-blocking peek before it is lent | `ConnectionPoolOptions.idle_timeout_ms` |
 
 ### 2.5 Trace section `[trace]`
 

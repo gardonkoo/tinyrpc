@@ -59,7 +59,7 @@ TEST(ExamplesConfigTest, ParsesPoolAndTimeoutKeys) {
 
     const auto idle_timeout_ms = document->get_int("client", "idle_timeout_ms");
     ASSERT_TRUE(idle_timeout_ms.has_value());
-    EXPECT_EQ(idle_timeout_ms.value(), 30000);
+    EXPECT_EQ(idle_timeout_ms.value(), 5000);
 }
 
 TEST(ExamplesConfigTest, RejectsUnknownKeyLookups) {

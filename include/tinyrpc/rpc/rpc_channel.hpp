@@ -143,6 +143,13 @@ public:
     // another one.
     std::size_t inflight_count() const noexcept;
 
+    // Whether the peer closed its side of a socket that is not carrying a call. This is the one
+    // thing a channel cannot learn from its own bookkeeping: nothing here fails until something
+    // is written into the closed socket, and by then the caller has spent a round trip on it. A
+    // pool asks before it lends a parked channel; a channel that never dialled, or whose socket
+    // has bytes waiting, answers false, because only an end of file proves the peer gone.
+    bool peer_closed() noexcept;
+
     // Version agreed on the current connection; empty before negotiation and after close().
     std::optional<std::uint16_t> negotiated_version() const noexcept;
 

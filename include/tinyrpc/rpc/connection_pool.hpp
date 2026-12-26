@@ -192,47 +192,48 @@ public:
 
     // Acquires a channel for immediate use. `now_ms` is the pool's millisecond
     // clock, injected so idle expiry is testable.
+    //
+    // A parked socket is handed out only after it proves the peer is still there. Nothing on
+    // this side closes it when the peer goes away, so a call written into a half-closed socket
+    // succeeds locally and fails when the answer never comes: the caller spends a round trip to
+    // learn what one peek would have said. The peek runs outside the lock, because it is a
+    // syscall and the pool is shared, and the park is given up after the second dead socket in
+    // a row -- one stale entry is bad luck, two mean the park is not worth walking.
     Expected<ConnectionLease> acquire(std::uint64_t now_ms) {
-        std::unique_ptr<RpcChannel> channel;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            while (!idle_.empty()) {
-                IdleEntry entry = std::move(idle_.front());
-                idle_.pop_front();
-                if (now_ms > entry.idle_since_ms &&
-                    now_ms - entry.idle_since_ms > options_.idle_timeout_ms) {
-                    // Expiry retires a parked channel without counting it as a
-                    // drop: dropped_count_ tracks channels that died, not ones
-                    // that aged out.
-                    --live_;
-                    if (budget_ != nullptr) {
-                        budget_->release();
+        std::unique_ptr<RpcChannel> parked;
+        std::uint32_t dead = 0;
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                parked = take_parked_locked(now_ms);
+                if (parked == nullptr) {
+                    const Expected<void> reserved = reserve_locked();
+                    if (!reserved) {
+                        return reserved.error();
                     }
-                    TINYRPC_LOG_DEBUG("dropping idle connection to %s:%u", host_.c_str(), port_);
+                    break;
+                }
+            }
+            if (!parked->peer_closed()) {
+                return ConnectionLease(this, std::move(parked));
+            }
+            TINYRPC_LOG_DEBUG("dropping parked connection to %s:%u: the peer closed it",
+                              host_.c_str(), port_);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                drop_locked();
+                if (++dead < 2) {
                     continue;
                 }
-                channel = std::move(entry.channel);
-                break;
-            }
-            if (channel == nullptr) {
-                if (live_ >= options_.max_connections) {
-                    TINYRPC_LOG_WARN("connection pool for %s:%u is exhausted (%zu/%zu)",
-                                     host_.c_str(), port_, live_, options_.max_connections);
-                    return ErrorCode::RESOURCE_EXHAUSTED;
+                const Expected<void> reserved = reserve_locked();
+                if (!reserved) {
+                    return reserved.error();
                 }
-                if (budget_ != nullptr && !budget_->try_acquire()) {
-                    TINYRPC_LOG_WARN("process wide connection budget exhausted at %zu channel(s)",
-                                     budget_->max_connections());
-                    return ErrorCode::RESOURCE_EXHAUSTED;
-                }
-                ++live_;
-                ++created_;
             }
+            break;
         }
-        if (channel == nullptr) {
-            channel = std::make_unique<RpcChannel>(host_, port_, options_.request_timeout_ms);
-        }
-        return ConnectionLease(this, std::move(channel));
+        return ConnectionLease(
+            this, std::make_unique<RpcChannel>(host_, port_, options_.request_timeout_ms));
     }
 
     Expected<ConnectionLease> acquire() { return acquire(now_ms()); }
@@ -319,6 +320,47 @@ private:
         std::uint64_t idle_since_ms = 0;
     };
 
+    // Takes the oldest parked channel that is still inside the idle window, or nothing. Expiry
+    // retires a parked channel without counting it as a drop: dropped_count_ tracks channels
+    // that died, not ones that aged out. The caller holds mutex_.
+    std::unique_ptr<RpcChannel> take_parked_locked(std::uint64_t now_ms) {
+        while (!idle_.empty()) {
+            IdleEntry entry = std::move(idle_.front());
+            idle_.pop_front();
+            if (now_ms > entry.idle_since_ms &&
+                now_ms - entry.idle_since_ms > options_.idle_timeout_ms) {
+                --live_;
+                if (budget_ != nullptr) {
+                    budget_->release();
+                }
+                TINYRPC_LOG_DEBUG("dropping idle connection to %s:%u: parked for %llu ms",
+                                  host_.c_str(), port_,
+                                  static_cast<unsigned long long>(now_ms - entry.idle_since_ms));
+                continue;
+            }
+            return std::move(entry.channel);
+        }
+        return nullptr;
+    }
+
+    // Claims one live slot for a channel about to be dialled, or says which cap refused it. The
+    // caller holds mutex_.
+    Expected<void> reserve_locked() {
+        if (live_ >= options_.max_connections) {
+            TINYRPC_LOG_WARN("connection pool for %s:%u is exhausted (%zu/%zu)", host_.c_str(),
+                             port_, live_, options_.max_connections);
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        if (budget_ != nullptr && !budget_->try_acquire()) {
+            TINYRPC_LOG_WARN("process wide connection budget exhausted at %zu channel(s)",
+                             budget_->max_connections());
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        ++live_;
+        ++created_;
+        return Expected<void>{};
+    }
+
     // Drops one live channel and returns its slot to the budget. The caller
     // holds mutex_.
     void drop_locked() noexcept {
@@ -398,42 +440,70 @@ public:
 
     // Lends a channel for one call. The caller drops its reference when the call is over; the
     // channel stays here, so the next call starts from a connection that is already warm.
+    //
+    // A channel nothing is riding is proved alive before it is lent again, on the terms the
+    // leased pool uses: a socket whose peer went away takes a write and then fails the call that
+    // borrowed it. A channel with calls on it is not probed -- those calls are what will report
+    // the peer -- which is also what keeps the peek off the hot path of a busy client.
     Expected<std::shared_ptr<RpcChannel>> acquire(std::uint64_t now_ms) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (draining_) {
-            return ErrorCode::CONNECTION_CLOSED;
-        }
-        retire_locked(now_ms);
-        // The emptiest channel that still has room, so a burst fills the sockets already open
-        // before it pays for another one.
-        Entry* chosen = nullptr;
-        for (Entry& entry : channels_) {
-            if (entry.channel->inflight_count() >= CLIENT_MAX_INFLIGHT_PER_CONNECTION) {
-                continue;
+        for (;;) {
+            std::shared_ptr<RpcChannel> channel;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (draining_) {
+                    return ErrorCode::CONNECTION_CLOSED;
+                }
+                retire_locked(now_ms);
+                // The emptiest channel that still has room, so a burst fills the sockets already
+                // open before it pays for another one.
+                Entry* chosen = nullptr;
+                for (Entry& entry : channels_) {
+                    if (entry.channel->inflight_count() >= CLIENT_MAX_INFLIGHT_PER_CONNECTION) {
+                        continue;
+                    }
+                    if (chosen == nullptr ||
+                        entry.channel->inflight_count() < chosen->channel->inflight_count()) {
+                        chosen = &entry;
+                    }
+                }
+                if (chosen != nullptr) {
+                    chosen->last_used_ms = now_ms;
+                    channel = chosen->channel;
+                } else {
+                    if (channels_.size() >= options_.max_connections) {
+                        TINYRPC_LOG_WARN("shared pool for %s:%u is full (%zu/%zu)", host_.c_str(),
+                                         port_, channels_.size(), options_.max_connections);
+                        return ErrorCode::RESOURCE_EXHAUSTED;
+                    }
+                    if (budget_ != nullptr && !budget_->try_acquire()) {
+                        TINYRPC_LOG_WARN(
+                            "process wide connection budget exhausted at %zu channel(s)",
+                            budget_->max_connections());
+                        return ErrorCode::RESOURCE_EXHAUSTED;
+                    }
+                    channel =
+                        std::make_shared<RpcChannel>(host_, port_, options_.request_timeout_ms);
+                    ++created_;
+                    channels_.push_back(Entry{channel, now_ms});
+                }
             }
-            if (chosen == nullptr ||
-                entry.channel->inflight_count() < chosen->channel->inflight_count()) {
-                chosen = &entry;
+            // A channel created here has no socket yet, and one with a call on it is in use:
+            // neither says anything about the peer, and both answer false.
+            if (channel->inflight_count() != 0 || !channel->peer_closed()) {
+                return channel;
+            }
+            TINYRPC_LOG_DEBUG("dropping shared connection to %s:%u: the peer closed it",
+                              host_.c_str(), port_);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (std::size_t index = 0; index < channels_.size(); ++index) {
+                    if (channels_[index].channel == channel) {
+                        drop_at(index);
+                        break;
+                    }
+                }
             }
         }
-        if (chosen != nullptr) {
-            chosen->last_used_ms = now_ms;
-            return chosen->channel;
-        }
-        if (channels_.size() >= options_.max_connections) {
-            TINYRPC_LOG_WARN("shared pool for %s:%u is full (%zu/%zu)", host_.c_str(), port_,
-                             channels_.size(), options_.max_connections);
-            return ErrorCode::RESOURCE_EXHAUSTED;
-        }
-        if (budget_ != nullptr && !budget_->try_acquire()) {
-            TINYRPC_LOG_WARN("process wide connection budget exhausted at %zu channel(s)",
-                             budget_->max_connections());
-            return ErrorCode::RESOURCE_EXHAUSTED;
-        }
-        auto channel = std::make_shared<RpcChannel>(host_, port_, options_.request_timeout_ms);
-        ++created_;
-        channels_.push_back(Entry{channel, now_ms});
-        return channel;
     }
 
     Expected<std::shared_ptr<RpcChannel>> acquire() { return acquire(now_ms()); }

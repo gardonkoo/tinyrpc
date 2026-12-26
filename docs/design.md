@@ -603,4 +603,8 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   1000` ms) reaps peers that closed themselves.
 - Client-side pooled channels expire lazily on acquire: a channel idle
   longer than `idle_timeout_ms` (default `CLIENT_CONNECTION_IDLE_TIMEOUT_MS =
-  30000`) is closed instead of parked.
+  5000`, below both deadlines above) is closed instead of parked. A parked
+  socket is also proved alive before it is lent -- readiness with no timeout,
+  then `MSG_PEEK` of one byte, where an empty answer is the peer's close --
+  because this side learns nothing about a dead peer until something touches
+  the socket, and by then the call that borrowed it has spent a round trip.

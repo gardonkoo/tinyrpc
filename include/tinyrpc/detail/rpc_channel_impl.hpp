@@ -214,6 +214,30 @@ public:
 
     bool connected() const noexcept { return is_valid_native_socket(connection().fd); }
 
+    // Reads nothing and takes nothing, so it is safe on a channel another thread is using: a
+    // peek cannot consume a byte, and a readiness check with no timeout cannot wait. An empty
+    // answer that arrives as an error rather than as end of file means somebody else was faster
+    // (the byte is still there for them), and the peer is alive.
+    bool peer_closed() {
+        const Connection io = connection();
+        if (!is_valid_native_socket(io.fd)) {
+            return false;
+        }
+        if (wait_socket_ready(io.fd, true, false, 0) <= 0) {
+            return false;
+        }
+        std::uint8_t byte = 0;
+        const std::ptrdiff_t peeked = peek_socket(io.fd, &byte, 1);
+        if (peeked > 0) {
+            return false;
+        }
+        if (peeked == 0) {
+            return true;
+        }
+        const int error = ::tinyrpc::net::internal::last_socket_error();
+        return !socket_error_would_block(error) && !socket_error_interrupted(error);
+    }
+
     // Calls this channel is waiting on. Read by the pool that shares the connection, to
     // decide between lending this one again and opening another.
     std::size_t inflight_count() const {
@@ -1893,6 +1917,9 @@ TINYRPC_CORE_INLINE bool RpcChannel::connected() const noexcept {
 }
 TINYRPC_CORE_INLINE std::size_t RpcChannel::inflight_count() const noexcept {
     return core_->inflight_count();
+}
+TINYRPC_CORE_INLINE bool RpcChannel::peer_closed() noexcept {
+    return core_->peer_closed();
 }
 TINYRPC_CORE_INLINE std::optional<std::uint16_t> RpcChannel::negotiated_version() const noexcept {
     return core_->negotiated_version();

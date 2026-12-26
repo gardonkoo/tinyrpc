@@ -12,6 +12,18 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- A client does not lend a socket it cannot prove alive (#190). A parked socket whose peer
+  closed accepts a write and then fails the call that borrowed it, and the caller pays a full
+  wait to learn what one peek would have said: nothing on this side closes such a socket, and
+  `connected()` only reports what this side did to it. Both pooled forms now prove a parked
+  socket before handing it out -- readiness with no timeout, then `MSG_PEEK` of one byte, where
+  an empty answer is the peer's end of file -- outside the pool lock, dropping the channel and
+  taking another (or dialling, after the second dead one in a row) rather than lending it.
+  `RpcChannel::peer_closed()` is that proof, public because a caller with its own parking has
+  the same question. The default `idle_timeout_ms` drops from 30 s to 5 s
+  (`CLIENT_CONNECTION_IDLE_TIMEOUT_MS`), which is below both idle deadlines the framework's own
+  servers apply, so a parked socket is still open when it is lent and the peek stays off the
+  common path.
 - A spent budget is its own wire status (#190). `codec::RpcStatus` grows
   `RESOURCE_EXHAUSTED = 11`, and `to_rpc_status` stops folding `ErrorCode::RESOURCE_EXHAUSTED`
   into `OVERLOADED`: every count-based refusal -- a shed peer or identity, a spent method quota,

@@ -1,6 +1,8 @@
 #include "tinyrpc/rpc/connection_pool.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -49,6 +51,21 @@ protected:
             loop_.join();
         }
         server_.stop();
+    }
+
+    // A socket tells nobody when its peer goes away, so the test looks the way the client
+    // does: it asks until the answer is there. The bound is a clock, not a retry count -- a
+    // local close is reported in microseconds, and a test that waited forever would hang the
+    // suite instead of failing it.
+    static bool wait_until(const std::function<bool()>& what) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (what()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return what();
     }
 
     static Buffer payload(std::string_view text) {
@@ -318,6 +335,63 @@ TEST_F(ConnectionPoolTest, DrainsToNothingOnceNoCallIsOnAChannel) {
     pool.begin_drain();
     EXPECT_EQ(pool.live_count(), 0U);
     EXPECT_EQ(pool.acquire(0).error(), ErrorCode::CONNECTION_CLOSED);
+}
+
+// A parked socket whose peer closed is not lent again. Nothing on this side closes it, so a
+// call that borrowed it would write successfully and then wait out its whole deadline for an
+// answer the peer will never send: one peek before the loan turns that round trip into a
+// dropped channel and a fresh dial.
+TEST_F(ConnectionPoolTest, DropsAParkedChannelThePeerClosed) {
+    ConnectionPool pool("127.0.0.1", server_.port());
+    tinyrpc::rpc::RpcChannel* parked = nullptr;
+    {
+        auto lease = pool.acquire(0);
+        ASSERT_TRUE(lease.has_value()) << std::string(tinyrpc::to_string(lease.error()));
+        const Buffer request = payload("first");
+        ASSERT_TRUE(lease->call("Echo", "Echo", request.view()).has_value());
+        // The pool owns the channel the moment the lease goes; the pointer is how this case
+        // watches the socket it parked, and nothing else touches the pool meanwhile.
+        parked = lease->channel();
+    }
+    ASSERT_NE(parked, nullptr);
+    ASSERT_EQ(pool.idle_count(), 1U);
+
+    // The server goes away, which closes the socket it accepted.
+    server_.stop();
+    ASSERT_TRUE(wait_until([parked] { return parked->peer_closed(); }))
+        << "the parked socket never reported its peer gone";
+
+    auto lease = pool.acquire(0);
+    ASSERT_TRUE(lease.has_value()) << std::string(tinyrpc::to_string(lease.error()));
+    EXPECT_EQ(pool.dropped_count(), 1U) << "the dead socket is a drop, not an ageing";
+    EXPECT_EQ(pool.created_count(), 2U) << "the lease is a channel that can still reach a peer";
+    EXPECT_EQ(pool.idle_count(), 0U);
+}
+
+// The shared pool makes the same promise about a channel nothing is riding. A channel with calls
+// on it is left alone: those calls are what will report the peer, and probing a channel in use
+// would put a syscall in front of every call a busy client makes.
+TEST_F(ConnectionPoolTest, DropsASharedChannelThePeerClosed) {
+    tinyrpc::rpc::SharedChannelPool pool("127.0.0.1", server_.port());
+    std::shared_ptr<tinyrpc::rpc::RpcChannel> parked;
+    {
+        const auto lent = pool.acquire(0);
+        ASSERT_TRUE(lent.has_value()) << std::string(tinyrpc::to_string(lent.error()));
+        parked = lent.value();
+        const Buffer request = payload("first");
+        ASSERT_TRUE(parked->call("Echo", "Echo", request.view()).has_value());
+    }
+    ASSERT_EQ(pool.live_count(), 1U);
+    ASSERT_EQ(pool.busy_count(), 0U);
+
+    server_.stop();
+    ASSERT_TRUE(wait_until([&parked] { return parked->peer_closed(); }));
+
+    const auto lent = pool.acquire(0);
+    ASSERT_TRUE(lent.has_value()) << std::string(tinyrpc::to_string(lent.error()));
+    EXPECT_NE(lent.value(), parked) << "a socket whose peer is gone is not lent again";
+    EXPECT_EQ(pool.dropped_count(), 1U);
+    EXPECT_EQ(pool.created_count(), 2U);
 }
 
 }  // namespace
