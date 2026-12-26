@@ -15,7 +15,57 @@ on:
 permissions:
   contents: read
 
+# Jobs here are declared shortest first, by measured wall clock from `started_at` to
+# `completed_at`: the pool creates them in this order and hands out runners as capacity
+# appears. The measurement behind the order, and the rule for a new job, are in ci.yml.
 jobs:
+  socket_family:
+    name: socket seam
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fail when a family or a raw socket call escapes the seam
+        run: bash scripts/check_socket_family.sh
+
+  fuzz-targets:
+    name: fuzz targets
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      include: ${{ steps.list.outputs.include }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Read the entry points the fuzz tree declares
+        id: list
+        env:
+          TIER: ${{ inputs.tier }}
+        run: |
+          mapfile -t names < <(bash scripts/fuzz.sh --list-targets)
+          if [ "${#names[@]}" -eq 0 ]; then
+            echo "::error::scripts/fuzz.sh --list-targets printed no target"
+            exit 1
+          fi
+          printf 'targets: %s\n' "${names[*]}"
+          python3 - "${TIER}" "${names[@]}" <<'PY' >>"${GITHUB_OUTPUT}"
+          import json
+          import sys
+
+          tier = sys.argv[1]
+          targets = sys.argv[2:]
+          if tier == "full":
+              include = [
+                  {"toolchain": toolchain, "target": target, "seconds": 60}
+                  for toolchain in ("gcc", "clang")
+                  for target in targets
+              ]
+          else:
+              include = [{"toolchain": "gcc", "target": targets[0], "seconds": 30}]
+          print("include=" + json.dumps(include))
+          PY
+
   version:
     name: version agreement
     runs-on: ubuntu-24.04
@@ -59,16 +109,6 @@ jobs:
   # compiles, passes its tests, and quietly becomes a second opinion about what v4 means.
   # #165 was that opinion removed, so the one thing worth guarding is that it cannot come
   # back one file at a time. Cheap and lexical, hence this tier rather than a build leg.
-  socket_family:
-    name: socket seam
-    if: inputs.code
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Fail when a family or a raw socket call escapes the seam
-        run: bash scripts/check_socket_family.sh
-
   headers:
     name: standalone headers (${{ matrix.toolchain }})
     if: inputs.code
@@ -86,136 +126,6 @@ jobs:
           packages: g++ clang
       - name: Validate manifest boundaries and compile every header on its own
         run: bash scripts/check_headers.sh --toolchain "${{ matrix.toolchain }}"
-
-  includes:
-    name: include-what-you-use
-    if: inputs.code
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Install toolchain
-        uses: ./.github/actions/setup
-        with:
-          packages: g++ cmake make clang iwyu perl python3
-      # Same shape as the tidy job below: a pull request is judged by what it reaches, a
-      # push to main by the whole tree. The driver falls back to the full pass by itself
-      # whenever the narrowed question cannot be answered, so the fast path can only cost
-      # time, never coverage.
-      - name: Check for unused includes
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          if [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            bash scripts/iwyu.sh --changed --base "${BASE_SHA}"
-          else
-            bash scripts/iwyu.sh
-          fi
-
-  tidy:
-    name: clang-tidy (${{ matrix.shard }})
-    if: inputs.code
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/2", "2/2"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Install toolchain
-        uses: ./.github/actions/setup
-        with:
-          packages: g++ cmake make clang-tidy-18 perl python3
-      - name: Cache fetched dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/gcc/tidy/_deps
-          key: deps-${{ runner.os }}-tidy-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
-          restore-keys: |
-            deps-${{ runner.os }}-tidy-
-      - name: Run clang-tidy over what this change reaches
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          if [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            TIDY=clang-tidy-18 bash scripts/tidy.sh --changed --base "${BASE_SHA}" \
-              --shard "${{ matrix.shard }}"
-          else
-            TIDY=clang-tidy-18 bash scripts/tidy.sh --shard "${{ matrix.shard }}"
-          fi
-
-  coverage:
-    name: coverage
-    if: inputs.code && inputs.tier == 'full'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install toolchain
-        uses: ./.github/actions/setup
-        with:
-          packages: g++ cmake make gcovr python3 perl
-      - name: Cache fetched dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/gcc/coverage/_deps
-          key: deps-${{ runner.os }}-coverage-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
-          restore-keys: |
-            deps-${{ runner.os }}-coverage-
-      - name: Measure coverage
-        run: bash scripts/coverage.sh
-      - name: Upload the coverage report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-report
-          path: |
-            build/gcc/coverage/coverage.txt
-            build/gcc/coverage/coverage.xml
-            build/gcc/coverage/coverage-summary.json
-          if-no-files-found: warn
-
-  fuzz-targets:
-    name: fuzz targets
-    if: inputs.code
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      include: ${{ steps.list.outputs.include }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Read the entry points the fuzz tree declares
-        id: list
-        env:
-          TIER: ${{ inputs.tier }}
-        run: |
-          mapfile -t names < <(bash scripts/fuzz.sh --list-targets)
-          if [ "${#names[@]}" -eq 0 ]; then
-            echo "::error::scripts/fuzz.sh --list-targets printed no target"
-            exit 1
-          fi
-          printf 'targets: %s\n' "${names[*]}"
-          python3 - "${TIER}" "${names[@]}" <<'PY' >>"${GITHUB_OUTPUT}"
-          import json
-          import sys
-
-          tier = sys.argv[1]
-          targets = sys.argv[2:]
-          if tier == "full":
-              include = [
-                  {"toolchain": toolchain, "target": target, "seconds": 60}
-                  for toolchain in ("gcc", "clang")
-                  for target in targets
-              ]
-          else:
-              include = [{"toolchain": "gcc", "target": targets[0], "seconds": 30}]
-          print("include=" + json.dumps(include))
-          PY
 
   fuzz:
     name: fuzz (${{ matrix.toolchain }} / ${{ matrix.target }}, ${{ matrix.seconds }}s)
@@ -292,3 +202,96 @@ jobs:
       - name: Report the compiler cache
         if: always()
         run: ccache --show-stats || true
+  tidy:
+    name: clang-tidy (${{ matrix.shard }})
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make clang-tidy-18 perl python3
+      - name: Cache fetched dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/gcc/tidy/_deps
+          key: deps-${{ runner.os }}-tidy-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-tidy-
+      - name: Run clang-tidy over what this change reaches
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            TIDY=clang-tidy-18 bash scripts/tidy.sh --changed --base "${BASE_SHA}" \
+              --shard "${{ matrix.shard }}"
+          else
+            TIDY=clang-tidy-18 bash scripts/tidy.sh --shard "${{ matrix.shard }}"
+          fi
+
+  includes:
+    name: include-what-you-use
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make clang iwyu perl python3
+      # Same shape as the tidy job below: a pull request is judged by what it reaches, a
+      # push to main by the whole tree. The driver falls back to the full pass by itself
+      # whenever the narrowed question cannot be answered, so the fast path can only cost
+      # time, never coverage.
+      - name: Check for unused includes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "${BASE_SHA}" ] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            bash scripts/iwyu.sh --changed --base "${BASE_SHA}"
+          else
+            bash scripts/iwyu.sh
+          fi
+
+  coverage:
+    name: coverage
+    if: inputs.code && inputs.tier == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make gcovr python3 perl
+      - name: Cache fetched dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/gcc/coverage/_deps
+          key: deps-${{ runner.os }}-coverage-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-coverage-
+      - name: Measure coverage
+        run: bash scripts/coverage.sh
+      - name: Upload the coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report
+          path: |
+            build/gcc/coverage/coverage.txt
+            build/gcc/coverage/coverage.xml
+            build/gcc/coverage/coverage-summary.json
+          if-no-files-found: warn
+

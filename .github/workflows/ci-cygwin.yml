@@ -46,6 +46,9 @@ on:
 permissions:
   contents: read
 
+# Jobs here are declared shortest first, by measured wall clock from `started_at` to
+# `completed_at`: the pool creates them in this order and hands out runners as capacity
+# appears. The measurement behind the order, and the rule for a new job, are in ci.yml.
 jobs:
   # Cygwin gets one toolchain and three backends. This job only fills the cached
   # install root; the backend jobs below run in parallel and restore it, so the

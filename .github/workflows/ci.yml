@@ -12,6 +12,43 @@
 # pull request and every existing leg, fuzz target and package channel remains
 # in the full tier. Branch protection should require only the aggregate
 # `ci-required` check; its individual jobs remain visible for diagnosis.
+#
+# JOB ORDER IS THE DISPATCH ORDER. The pool creates a workflow's jobs in the order
+# they are declared and hands out runners as it finds capacity, so the declaration
+# order decides who is queued first. Both this file and the reusable workflows it
+# calls therefore list their jobs shortest first, by measured wall clock from
+# `started_at` to `completed_at` -- not by name, not by family. The measurement
+# below is run 51981029621 (2026-12-26, 59 commits): every leg that finishes in
+# seconds is created before the legs that take five, ten or thirty minutes, so the
+# verdict on the cheap checks arrives while the expensive ones are still building,
+# and a scarce runner (macOS, Cygwin) is asked for once the pool has already
+# returned the slots the short legs held.
+#
+#   seconds  job                                  seconds  job
+#         3  unix / select Linux matrix                435  unix / freebsd / clang
+#         5  quality / socket seam                     442  packaging / windows vcpkg
+#         5  quality / fuzz targets                    461  windows / ipv6 / dual stack
+#         6  changed paths                             479  quality / clang-tidy (2/2)
+#         6  quality / version agreement               534  packaging / windows conan
+#         9  quality / docs links and anchors          544  quality / include-what-you-use
+#        10  ci-required                               544  unix / ubuntu-22.04 / gcc
+#        29  quality / clang-format                    557  packaging / tls and compression
+#        66  unix / header-only build                  569  unix / centos-stream-9 / gcc
+#        73  packaging / system deps                   618  quality / coverage
+#       103  unix / ipv6 dual stack (docker)           726  unix / clang / tsan
+#       124  packaging / conan                        787  windows / mingw
+#       125  unix / grpc interop                       956  unix / clang / san
+#       149  benchmark                                1089  unix / gcc / tsan
+#       155  quality / standalone headers (clang)      1101  windows / msvc
+#       159  packaging / vcpkg                         1119  unix / gcc / san
+#       190  packaging / installed package             1133  soak
+#       339  quality / clang-tidy (1/2)                1293  cygwin / poll reactor
+#       343  unix / clang / release                    2173  cygwin / winpoll reactor
+#       418  quality / fault injection                 2208  cygwin / iocp backend
+#
+# Keep the order when adding or renaming a job: measure it the same way
+# (scripts/ci_metrics.py prints this per run) and insert it where it belongs. Until a
+# new job has been measured, place it with the legs it is closest to in cost.
 
 name: CI
 
@@ -106,39 +143,10 @@ jobs:
   # distro matrix, macOS, FreeBSD and Solaris, and every check those jobs report is prefixed with
   # this id. Calling it `linux` made the macOS leg arrive as `linux / macos / clang` -- a check name
   # naming one platform while sitting under another, which is the shape this issue exists to remove.
-  unix:
+  benchmark:
     needs: [changes]
-    if: needs.changes.result == 'success' && needs.changes.outputs.code == 'true'
-    uses: ./.github/workflows/ci-linux.yml
-    with:
-      tier: ${{ needs.changes.outputs.tier }}
-      code: ${{ needs.changes.outputs.code == 'true' }}
-
-  windows:
-    needs: [changes]
-    if: needs.changes.result == 'success'
-    uses: ./.github/workflows/ci-windows.yml
-    with:
-      tier: ${{ needs.changes.outputs.tier }}
-      code: ${{ needs.changes.outputs.code == 'true' }}
-
-  # Its own workflow so a single red backend can be re-run on its own, without the MSVC and
-  # MinGW legs beside it: `gh workflow run ci-cygwin.yml -f backend=iocp`. The pull-request path
-  # still runs all three through this call.
-  cygwin:
-    needs: [changes]
-    if: needs.changes.result == 'success'
-    uses: ./.github/workflows/ci-cygwin.yml
-    with:
-      code: ${{ needs.changes.outputs.code == 'true' }}
-
-  quality:
-    needs: [changes]
-    if: needs.changes.result == 'success'
-    uses: ./.github/workflows/ci-quality.yml
-    with:
-      tier: ${{ needs.changes.outputs.tier }}
-      code: ${{ needs.changes.outputs.code == 'true' }}
+    if: needs.changes.result == 'success' && needs.changes.outputs.tier == 'full'
+    uses: ./.github/workflows/benchmark.yml
 
   packaging:
     needs: [changes]
@@ -154,17 +162,46 @@ jobs:
       # builds of one library. Only a manual dispatch that asks for them walks all eight.
       combinations: ${{ inputs.packaging_combinations || 'one' }}
 
-  benchmark:
+  quality:
     needs: [changes]
-    if: needs.changes.result == 'success' && needs.changes.outputs.tier == 'full'
-    uses: ./.github/workflows/benchmark.yml
+    if: needs.changes.result == 'success'
+    uses: ./.github/workflows/ci-quality.yml
+    with:
+      tier: ${{ needs.changes.outputs.tier }}
+      code: ${{ needs.changes.outputs.code == 'true' }}
 
+  windows:
+    needs: [changes]
+    if: needs.changes.result == 'success'
+    uses: ./.github/workflows/ci-windows.yml
+    with:
+      tier: ${{ needs.changes.outputs.tier }}
+      code: ${{ needs.changes.outputs.code == 'true' }}
+
+  # Its own workflow so a single red backend can be re-run on its own, without the MSVC and
+  # MinGW legs beside it: `gh workflow run ci-cygwin.yml -f backend=iocp`. The pull-request path
+  # still runs all three through this call.
   soak:
     needs: [changes]
     if: needs.changes.result == 'success' && needs.changes.outputs.tier == 'full'
     uses: ./.github/workflows/soak.yml
     with:
       minutes: '10'
+
+  unix:
+    needs: [changes]
+    if: needs.changes.result == 'success' && needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/ci-linux.yml
+    with:
+      tier: ${{ needs.changes.outputs.tier }}
+      code: ${{ needs.changes.outputs.code == 'true' }}
+
+  cygwin:
+    needs: [changes]
+    if: needs.changes.result == 'success'
+    uses: ./.github/workflows/ci-cygwin.yml
+    with:
+      code: ${{ needs.changes.outputs.code == 'true' }}
 
   ci-required:
     name: ci-required

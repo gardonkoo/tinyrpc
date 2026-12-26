@@ -27,27 +27,42 @@ on:
 permissions:
   contents: read
 
+# Jobs here are declared shortest first, by measured wall clock from `started_at` to
+# `completed_at`: the pool creates them in this order and hands out runners as capacity
+# appears. The measurement behind the order, and the rule for a new job, are in ci.yml.
 jobs:
-  package:
-    name: installed package
-    if: inputs.code
+  packaging-system:
+    name: packaging (system deps)
+    if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install toolchain
+      - name: Install toolchain and libraries
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make perl
-      - name: Install and consume the package
-        run: bash scripts/check_package.sh
+          packages: g++ cmake make zlib1g-dev libzstd-dev liblz4-dev libssl-dev
+      - name: Install mbedTLS 3 for the system-dependency build
+        run: |
+          version=3.5.2
+          archive="/tmp/mbedtls-${version}.tar.gz"
+          curl -fsSL -o "${archive}" \
+            "https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/v${version}"
+          echo "35890edf1a2c7a7e29eac3118d43302c3e1173e0df0ebaf5db56126dabe5bb05  ${archive}" |
+            sha256sum -c -
+          tar -xzf "${archive}" -C /tmp
+          cmake -S "/tmp/mbedtls-${version}" -B /tmp/mbedtls-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF \
+            -DUSE_SHARED_MBEDTLS_LIBRARY=ON -DUSE_STATIC_MBEDTLS_LIBRARY=OFF
+          cmake --build /tmp/mbedtls-build -j "$(nproc)"
+          sudo cmake --install /tmp/mbedtls-build
+          sudo ldconfig
+      - name: Build, install and consume against the system libraries
+        run: bash scripts/check_system_deps.sh
 
-  # One job per chain, and one combination unless someone asks for all of them. Seven of the
-  # eight combinations are strict subsets of the fully enabled one: proving them on every
-  # change bought thirty-two full builds of the same library. What the subsets do check --
-  # that a package with a feature off really carries none of its archives -- is a release
-  # question, answered by dispatching the CI workflow with `packaging_combinations: all`,
-  # which fans the eight out over parallel jobs again.
   conan:
     name: conan (${{ matrix.combination }})
     if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
@@ -75,34 +90,6 @@ jobs:
           "$RUNNER_TEMP/conan/bin/conan" --version
       - name: Create the package and consume it
         run: bash scripts/check_conan.sh "$RUNNER_TEMP/conan/bin/conan" --index "${{ matrix.combination }}"
-
-  conan-windows:
-    name: windows conan (${{ matrix.combination }})
-    if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
-    runs-on: windows-2022
-    timeout-minutes: 70
-    strategy:
-      fail-fast: false
-      matrix:
-        combination: ${{ inputs.combinations == 'all' && fromJSON('["0","1","2","3","4","5","6","7"]') || fromJSON('["7"]') }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check Perl for building OpenSSL
-        shell: pwsh
-        run: perl --version
-      - name: Install Conan
-        shell: bash
-        run: |
-          temp_dir="$(cygpath -u "$RUNNER_TEMP")"
-          python -m venv "${temp_dir}/conan"
-          "${temp_dir}/conan/Scripts/python.exe" -m pip install --quiet --upgrade pip
-          "${temp_dir}/conan/Scripts/python.exe" -m pip install --quiet "conan>=2.4,<3"
-          "${temp_dir}/conan/Scripts/conan.exe" --version
-      - name: Create the package and consume it
-        shell: bash
-        run: |
-          temp_dir="$(cygpath -u "$RUNNER_TEMP")"
-          bash scripts/check_conan.sh "${temp_dir}/conan/Scripts/conan.exe" --index "${{ matrix.combination }}"
 
   vcpkg:
     name: vcpkg (${{ matrix.combination }})
@@ -137,6 +124,26 @@ jobs:
             bash scripts/check_vcpkg.sh "$RUNNER_TEMP/vcpkg" --index "${{ matrix.combination }}"
           fi
 
+  package:
+    name: installed package
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain
+        uses: ./.github/actions/setup
+        with:
+          packages: g++ cmake make perl
+      - name: Install and consume the package
+        run: bash scripts/check_package.sh
+
+  # One job per chain, and one combination unless someone asks for all of them. Seven of the
+  # eight combinations are strict subsets of the fully enabled one: proving them on every
+  # change bought thirty-two full builds of the same library. What the subsets do check --
+  # that a package with a feature off really carries none of its archives -- is a release
+  # question, answered by dispatching the CI workflow with `packaging_combinations: all`,
+  # which fans the eight out over parallel jobs again.
   vcpkg-windows:
     name: windows vcpkg (${{ matrix.combination }})
     if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
@@ -171,37 +178,33 @@ jobs:
             bash scripts/check_vcpkg.sh "${vcpkg_root}" --index "${{ matrix.combination }}"
           fi
 
-  packaging-system:
-    name: packaging (system deps)
+  conan-windows:
+    name: windows conan (${{ matrix.combination }})
     if: inputs.code && (inputs.tier == 'full' || inputs.packaging)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    runs-on: windows-2022
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        combination: ${{ inputs.combinations == 'all' && fromJSON('["0","1","2","3","4","5","6","7"]') || fromJSON('["7"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install toolchain and libraries
-        uses: ./.github/actions/setup
-        with:
-          packages: g++ cmake make zlib1g-dev libzstd-dev liblz4-dev libssl-dev
-      - name: Install mbedTLS 3 for the system-dependency build
+      - name: Check Perl for building OpenSSL
+        shell: pwsh
+        run: perl --version
+      - name: Install Conan
+        shell: bash
         run: |
-          version=3.5.2
-          archive="/tmp/mbedtls-${version}.tar.gz"
-          curl -fsSL -o "${archive}" \
-            "https://codeload.github.com/Mbed-TLS/mbedtls/tar.gz/refs/tags/v${version}"
-          echo "35890edf1a2c7a7e29eac3118d43302c3e1173e0df0ebaf5db56126dabe5bb05  ${archive}" |
-            sha256sum -c -
-          tar -xzf "${archive}" -C /tmp
-          cmake -S "/tmp/mbedtls-${version}" -B /tmp/mbedtls-build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=/usr/local \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF \
-            -DUSE_SHARED_MBEDTLS_LIBRARY=ON -DUSE_STATIC_MBEDTLS_LIBRARY=OFF
-          cmake --build /tmp/mbedtls-build -j "$(nproc)"
-          sudo cmake --install /tmp/mbedtls-build
-          sudo ldconfig
-      - name: Build, install and consume against the system libraries
-        run: bash scripts/check_system_deps.sh
+          temp_dir="$(cygpath -u "$RUNNER_TEMP")"
+          python -m venv "${temp_dir}/conan"
+          "${temp_dir}/conan/Scripts/python.exe" -m pip install --quiet --upgrade pip
+          "${temp_dir}/conan/Scripts/python.exe" -m pip install --quiet "conan>=2.4,<3"
+          "${temp_dir}/conan/Scripts/conan.exe" --version
+      - name: Create the package and consume it
+        shell: bash
+        run: |
+          temp_dir="$(cygpath -u "$RUNNER_TEMP")"
+          bash scripts/check_conan.sh "${temp_dir}/conan/Scripts/conan.exe" --index "${{ matrix.combination }}"
 
   tls:
     name: tls and compression (all providers)

@@ -187,6 +187,29 @@ ctest --test-dir build/msvc -C Release --output-on-failure --parallel $env:NUMBE
   That keeps a scarce label from reading as either a pass or a code failure, and it leaves the
   gap visible instead of silent -- re-run the workflow once capacity returns.
 
+## Job order is the dispatch order
+
+GitHub starts a run's jobs as runners become available, and the order they are written in is the
+order they are offered, so a file's job order is its scheduling order. Both the caller and every
+reusable workflow therefore list their jobs by measured wall time, shortest first, and the caller
+also offers the reusable workflows in that order -- `changes` first, because it decides what the
+rest run, and `ci-required` last, because it has to read every verdict before it answers. The
+comment above `jobs:` in each file names the run the order was taken from; re-measure when a leg
+changes enough to move, from the table `ci-required` already writes (`ci-metrics.json`), or:
+
+```bash
+gh api "repos/<owner>/<repo>/actions/runs/<run-id>/jobs?per_page=100" \
+  --jq '.jobs[] | [.name, .started_at, .completed_at] | @tsv'
+```
+
+A matrix is one job block with several legs, so its position is a compromise: the legs inside it
+run in the order listed, and `ci-linux.yml` spells the matrix out for that reason instead of
+letting it be derived.
+
+The macOS leg runs on `macos-26`. Apple did not label a 16, so `macos-16` does not exist; macOS 26
+became the arm64 standard runner in February 2026, and `macos-15` was observed cancelling while
+its job waited for a hosted runner.
+
 ## Re-running one slow leg
 
 A job inside a reusable workflow has no entry point of its own: GitHub can re-run failed jobs,
