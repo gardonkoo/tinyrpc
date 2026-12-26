@@ -776,6 +776,54 @@ TEST(RpcChannelAsyncTest, CollectingAnAnswerAfterTheChannelIsGone) {
     EXPECT_EQ(hooks->load(std::memory_order_acquire), 1);
 }
 
+// The other order: the channel goes first, then the future is thrown away. There is no table
+// left to take the call out of, and the hook an admission link registered still has to run --
+// it belongs to the call's slot, which the future owns whether or not a channel is left.
+TEST(RpcChannelAsyncTest, AbandoningAFutureAfterItsChannelIsGoneRunsTheHookOnce) {
+    auto hooks = std::make_shared<std::atomic<int>>(0);
+    auto hook_error = std::make_shared<std::atomic<int>>(0);
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        // No cancel arrives: the connection it would have travelled on is gone as well.
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+
+    std::future<Expected<Buffer>> future;
+    {
+        RpcChannel channel("127.0.0.1", peer.port(), 4000);
+        tinyrpc::rpc::InterceptorChain chain;
+        chain.add([hooks, hook_error](tinyrpc::rpc::CallContext& context,
+                                      const tinyrpc::rpc::Next& next) {
+            context.on_complete([hooks, hook_error](const Expected<Buffer>& outcome) {
+                if (!outcome) {
+                    hook_error->store(static_cast<int>(outcome.error()), std::memory_order_release);
+                }
+                hooks->fetch_add(1, std::memory_order_acq_rel);
+            });
+            return next();
+        });
+        channel.set_interceptors(std::move(chain));
+        future = channel.call_async("Echo", "Call", BufferView(std::string_view("orphan")), 4000);
+    }
+
+    // Thrown away uncollected, which is where the abandon path used to reach a core that no
+    // longer existed: the flag it tested proved the object had been there, not that it was.
+    future = std::future<Expected<Buffer>>{};
+
+    EXPECT_EQ(hooks->load(std::memory_order_acquire), 1);
+    EXPECT_EQ(hook_error->load(std::memory_order_acquire),
+              static_cast<int>(ErrorCode::CONNECTION_CLOSED));
+}
+
 TEST(RpcChannelAsyncTest, RunsTheAdmissionHookOnceWhenTheAnswerArrives) {
     auto hooks = std::make_shared<std::atomic<int>>(0);
     auto deferred_seen = std::make_shared<std::atomic<bool>>(false);
@@ -823,6 +871,8 @@ TEST(RpcChannelAsyncTest, RunsTheAdmissionHookOnceWhenTheAnswerArrives) {
 // A call's trace ids travel with the request. That is what lets one channel serve several calls
 // at once: ids parked on the connection would be whoever wrote last, not whoever is calling.
 TEST(RpcChannelMultiplexTest, StampsTheCarriedTraceOnItsOwnCall) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     const tinyrpc::codec::TraceId trace_id = tinyrpc::trace::new_trace_id();
     tinyrpc::codec::FrameMetadata captured;
     std::mutex capture_mutex;
@@ -860,11 +910,14 @@ TEST(RpcChannelMultiplexTest, StampsTheCarriedTraceOnItsOwnCall) {
     EXPECT_EQ(*captured.trace_id, trace_id);
     ASSERT_TRUE(captured.span_id.has_value());
     EXPECT_EQ(*captured.span_id, 7U);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 // The connection's own context is the fallback for a channel one caller owns; what a request
 // carries is that request's and wins over it.
 TEST(RpcChannelMultiplexTest, ACarriedTraceWinsOverTheChannelsOwn) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     const tinyrpc::codec::TraceId channel_trace = tinyrpc::trace::new_trace_id();
     const tinyrpc::codec::TraceId call_trace = tinyrpc::trace::new_trace_id();
     tinyrpc::codec::FrameMetadata captured;
@@ -904,11 +957,14 @@ TEST(RpcChannelMultiplexTest, ACarriedTraceWinsOverTheChannelsOwn) {
     EXPECT_EQ(*captured.trace_id, call_trace) << "the connection default overwrote the call";
     ASSERT_TRUE(captured.span_id.has_value());
     EXPECT_EQ(*captured.span_id, 9U);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 // And with nothing carried, the connection's own context is what goes out: the shape a caller
 // that owns its channel keeps using.
 TEST(RpcChannelMultiplexTest, ACallWithoutACarryKeepsTheChannelsContext) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
     const tinyrpc::codec::TraceId channel_trace = tinyrpc::trace::new_trace_id();
     tinyrpc::codec::FrameMetadata captured;
     std::mutex capture_mutex;
@@ -943,6 +999,7 @@ TEST(RpcChannelMultiplexTest, ACallWithoutACarryKeepsTheChannelsContext) {
     EXPECT_EQ(*captured.trace_id, channel_trace);
     ASSERT_TRUE(captured.span_id.has_value());
     EXPECT_EQ(*captured.span_id, 3U);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
 }  // namespace

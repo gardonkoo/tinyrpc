@@ -145,8 +145,11 @@ architecture and limit numbers live in [`design.md`](design.md),
   the channel's state weakly, so destroying the channel fails the calls still in flight
   (`CONNECTION_CLOSED`) and collecting those futures afterwards returns that error
   instead of reaching into a connection that is gone. An answer already read into the
-  call before the channel went away is still delivered. The completion hooks an
-  admission link registered run once on every path, including both of these.
+  call before the channel went away is still delivered. A future destroyed without being
+  collected cancels its call while the channel is still there to be told; with the channel gone,
+  the one thing left to do is run that call's completion hooks, which it does from the state the
+  future owns. The hooks an admission link registered therefore run once on every path,
+  including both of these.
 - A call settles exactly once, at its terminal state, whichever exit wins: the handler's
   answer, a refusal, a cancel, a peer close, a `shutdown(grace)` retirement or the
   deadline. Hooks, metrics, audit and limiter slots are released there, so a handler that

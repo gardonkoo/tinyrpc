@@ -12,6 +12,15 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- Abandoning a future upgrades the channel's state instead of testing a flag beside it (#190).
+  `AsyncLifetime` read a shared `alive` flag and then called `settle_abandoned` through a raw
+  `RpcChannelCore*`. A true read proved the object had existed at that instant, not that it still
+  did, so a teardown on another thread between the load and the call turned the abandon path --
+  the one the flag was added to make safe -- into a use-after-free. The lifetime now holds a
+  `weak_ptr` to the core and acts only on the `shared_ptr` it upgraded to, which is also what the
+  collector does. The flag and the store in the destructor are gone: that path was their only
+  reader. A future abandoned after its channel is gone runs the call's completion hooks from the
+  slot it owns, which is the one thing left to do when there is nobody to be told.
 - An asynchronous call outlives its channel without reading through it (#190). The
   future returned by `RpcChannel::call_async` was a deferred lambda over a raw `this`,
   so a channel destroyed before somebody collected its answer left that collector

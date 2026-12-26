@@ -90,9 +90,9 @@ public:
     RpcChannelCore& operator=(const RpcChannelCore&) = delete;
 
     ~RpcChannelCore() {
-        // Reads fall before close(): a future destroyed while its channel is being torn
-        // down must not reach a core that is already unwinding.
-        alive_->store(false, std::memory_order_release);
+        // A future still out there finds nothing to upgrade rather than a flag beside a
+        // pointer that may already be freed: the state is shared, and both the collector
+        // and the abandon path upgrade a weak reference to it.
         close();
     }
 
@@ -418,8 +418,8 @@ public:
         const std::uint64_t request_id = submitted->request_id;
         std::shared_ptr<Pending> slot = std::move(submitted->slot);
         auto lifetime = std::make_shared<AsyncLifetime>();
-        lifetime->alive = alive_;
-        lifetime->core = this;
+        lifetime->core = weak_from_this();
+        lifetime->slot = slot;
         lifetime->request_id = request_id;
         // Deferred, not a thread of its own: the wait happens inside whichever thread
         // collects the future, and a channel already reads for every call in flight, so the
@@ -539,10 +539,16 @@ private:
     // that is destroyed without being collected destroys the lambda that carries this, and
     // that is the moment the id has to leave the table -- waiting for a peer to answer a call
     // whose result has nowhere to go would hold an in-flight slot until the connection died.
-    // `alive` is what keeps a future that outlives its channel from calling into it.
+    //
+    // The channel is reached by upgrading a weak reference, not by testing a flag beside a
+    // raw pointer: a flag that reads true says the object existed when it was read, not that
+    // it still does, and the call that follows the test is what would reach into it. When
+    // the upgrade fails there is no table left to take the call out of, so what remains is
+    // the slot this call owns and the hooks an admission link put in it; the shared slot is
+    // what lets the hooks run without a channel to run them through.
     struct AsyncLifetime {
-        std::weak_ptr<std::atomic<bool>> alive;
-        RpcChannelCore* core = nullptr;
+        std::weak_ptr<RpcChannelCore> core;
+        std::shared_ptr<Pending> slot;
         std::uint64_t request_id = 0;
         std::atomic<bool> settled{false};
 
@@ -550,11 +556,12 @@ private:
             if (settled.load(std::memory_order_acquire)) {
                 return;
             }
-            const std::shared_ptr<std::atomic<bool>> token = alive.lock();
-            if (token == nullptr || !token->load(std::memory_order_acquire)) {
+            const std::shared_ptr<RpcChannelCore> core_state = core.lock();
+            if (core_state != nullptr) {
+                core_state->settle_abandoned(request_id);
                 return;
             }
-            core->settle_abandoned(request_id);
+            (void)finish_orphaned(slot);
         }
     };
 
@@ -1660,9 +1667,6 @@ private:
         }
     }
 
-    // Read by AsyncLifetime to decide whether a future outlived its channel. Held by the
-    // core for its whole life, so a successful lock means the core is still there.
-    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::string host_;
     std::uint16_t port_ = 0;
     std::uint32_t timeout_ms_ = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
