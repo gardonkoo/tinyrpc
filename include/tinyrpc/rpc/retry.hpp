@@ -57,13 +57,16 @@ struct RetryPolicy {
     bool honour_deadline = true;
 };
 
-// The errors a repeat can actually fix: the peer went away, its queue was full, or the
-// transport closed under the frame. Deliberately not DEADLINE_EXCEEDED — the budget is
+// The errors a repeat can actually fix: the peer went away, one of its budgets was spent, or
+// the transport closed under the frame. Deliberately not DEADLINE_EXCEEDED — the budget is
 // already spent — and not anything that describes the request itself, because repeating a
 // request the peer found unacceptable only spends the budget again.
+//
+// RESOURCE_EXHAUSTED is here with OVERLOADED: the two statuses tell a caller which situation it
+// is in, not whether asking again is the right move -- for both it is.
 inline constexpr bool is_retryable(ErrorCode error) noexcept {
-    return error == ErrorCode::OVERLOADED || error == ErrorCode::CONNECTION_CLOSED ||
-           error == ErrorCode::CONNECTION_TIMEOUT;
+    return error == ErrorCode::OVERLOADED || error == ErrorCode::RESOURCE_EXHAUSTED ||
+           error == ErrorCode::CONNECTION_CLOSED || error == ErrorCode::CONNECTION_TIMEOUT;
 }
 
 // Whether a pause still fits before the caller's deadline. The metadata carries an absolute

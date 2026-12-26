@@ -16,11 +16,16 @@ namespace tinyrpc {
 
 // Single threaded hashed timing wheel driven by an explicit clock.
 //
-// The caller advances the wheel with a monotonic millisecond timestamp, usually
-// from one tick of the reactor timer. Delays longer than one wheel round are
-// carried over: entries whose deadline has not been reached are put back into
-// their slot and fire on a later round. Callbacks may schedule or cancel timers,
-// so a slot is moved out and processed after every other entry is detached.
+// The caller owns the timeline. It gives the wheel an origin with start(), then
+// advances it with a monotonic millisecond timestamp, usually from one tick of the
+// reactor timer. The origin is a point on that same timeline, not zero: a
+// timestamp from a real monotonic clock is the right thing to pass somewhere, and
+// there is no base to subtract outside -- a wheel that assumed zero fired whatever
+// it had armed the moment a clock that does not start at zero first advanced it.
+// Delays longer than one wheel round are carried over: entries whose deadline has
+// not been reached are put back into their slot and fire on a later round.
+// Callbacks may schedule or cancel timers, so a slot is moved out and processed
+// after every other entry is detached.
 class TimerWheel {
 public:
     using TimerCallback = std::function<void()>;
@@ -32,8 +37,26 @@ public:
     TimerWheel(const TimerWheel&) = delete;
     TimerWheel& operator=(const TimerWheel&) = delete;
 
-    // Schedules callback delay_ms from the last advanced timestamp.
+    // Gives the wheel its origin, in the timeline advance() will be called with. The origin is
+    // taken once: a second call leaves it alone, because re-anchoring would strand every
+    // deadline that was measured from the first one -- which is what lets a wheel outlive a
+    // stop and a start of the owner, with its clock still running where the deadlines expect.
+    void start(std::uint64_t now_ms) {
+        if (started_) {
+            return;
+        }
+        started_ = true;
+        now_ms_ = now_ms;
+        last_tick_ = now_ms / tick_ms_;
+    }
+
+    // Schedules callback delay_ms from the last advanced timestamp. Returns 0 when the wheel
+    // has no origin yet: a delay has nothing to be relative to, and 0 is the answer cancel()
+    // already reads as "nothing was armed".
     std::uint64_t schedule(std::uint32_t delay_ms, TimerCallback callback) {
+        if (!started_) {
+            return 0;
+        }
         const std::uint64_t id = next_id_++;
         auto entry = std::make_shared<Entry>();
         entry->id = id;
@@ -60,7 +83,14 @@ public:
     }
 
     // Advances to now_ms and fires every expired timer. Returns how many ran.
+    //
+    // An advance before start() is the origin: it is the first timestamp this wheel is given,
+    // so nothing can be measured against it and nothing is due.
     std::size_t advance(std::uint64_t now_ms) {
+        if (!started_) {
+            start(now_ms);
+            return 0;
+        }
         if (now_ms <= now_ms_) {
             return 0;
         }
@@ -158,6 +188,7 @@ private:
     std::vector<std::deque<std::shared_ptr<Entry>>> slots_;
     std::unordered_map<std::uint64_t, std::shared_ptr<Entry>> active_;
     std::uint32_t tick_ms_ = TIMER_WHEEL_TICK_MS;
+    bool started_ = false;
     std::uint64_t now_ms_ = 0;
     std::uint64_t last_tick_ = 0;
     std::uint64_t next_id_ = 1;

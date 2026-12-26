@@ -326,7 +326,7 @@ if(TINYRPC_ENABLE_IWYU)
     if(NOT TINYRPC_IWYU_MAPPING_DIR)
         set(TINYRPC_IWYU_MAPPING_DIR "/usr/share/include-what-you-use")
     endif()
-    foreach(_iwyu_mapping gcc.stl.headers.imp gcc.symbols.imp)
+    foreach(_iwyu_mapping gcc.stl.headers.imp gcc.symbols.imp gcc.libc.imp stl.c.headers.imp)
         if(NOT EXISTS "${TINYRPC_IWYU_MAPPING_DIR}/${_iwyu_mapping}")
             message(FATAL_ERROR
                 "include-what-you-use mapping file ${TINYRPC_IWYU_MAPPING_DIR}/"

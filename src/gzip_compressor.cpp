@@ -5,8 +5,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 
 #include "tinyrpc/codec/compression.hpp"
+#include "tinyrpc/codec/internal/endian.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/util/buffer.hpp"
@@ -128,7 +130,21 @@ public:
         return make_ok();
     }
 
+    std::optional<std::size_t> declared_size(BufferView input) const noexcept override {
+        // ISIZE, the last four bytes of the trailer, is the uncompressed size modulo 2^32. The
+        // block is whole by the time this is asked, and the smallest legal member is a ten byte
+        // header plus an eight byte trailer. A member that lies here is caught by zlib itself,
+        // which checks both the CRC and this field at Z_STREAM_END.
+        if (input.size() < 18U) {
+            return std::nullopt;
+        }
+        return static_cast<std::size_t>(
+            ::tinyrpc::codec::internal::load_u32_le(input.data() + input.size() - 4U));
+    }
+
     std::uint32_t feature() const noexcept override { return RPC_FEATURE_GZIP_COMPRESSION; }
+
+    std::string_view suffix() const noexcept override { return ".gz"; }
 
 private:
     static int clamp_level(int level) noexcept {

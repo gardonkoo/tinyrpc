@@ -169,6 +169,33 @@ because `grpcurl`'s CLI has no way to send several messages on one call -- so cl
 the bidirectional echo have one implementation apiece, and the legs that exercise them are
 `grpc-go`'s word rather than a second opinion.
 
+## What the client does with a stream
+
+The client in this tree reaches these same methods, and the shape it does it in is now one path for
+both cases. A stream is opened, written, ended and read as four separate verbs -- `open_stream`,
+`StreamHandle::send`, `finish`, `recv` -- and a unary call is those four with one message on each
+side, not a second implementation beside them. `rpc::GrpcClient` is the same four verbs one level up,
+where `start` hands back a `GrpcStream` with `send`, `finish`, `recv` and `cancel`, so a caller
+building its request in pieces and a caller holding one buffer end up in the same code.
+
+Three properties of that path belong here rather than only in the header:
+
+- **One thread drives a connection.** There is no lock inside `http2::Client`: every verb reads and
+  writes the same connection, so two threads inside one client is a data race, not a queue. More
+  calls than one connection carries is more connections -- `rpc::RpcClient` lends a connection to one
+  call at a time, and its handover is the happens-before edge between the two threads.
+- **A GOAWAY drains the connection.** Streams at or below the peer's last id still get their answers,
+  streams above it fail with `Unavailable`, new ones are refused with `CONNECTION_CLOSED`, and the
+  connection itself stays usable. A caller hears about the calls it lost and the ones it kept, not
+  one verdict for both.
+- **One message is the shape of an answer.** `StreamHandle::recv` decodes one gRPC message; a peer
+  that answers with two gets `NOT_SUPPORTED` instead of a first message and a silent truncation.
+  Reading a server-streamed answer message by message is not built, and this is where it would start.
+- **What it advertises is what it can decode.** `http2/grpc_encoding.hpp` builds the
+  `grpc-accept-encoding` table from the compressors the build carries, so the names a peer is allowed
+  to answer in and the decoders that read those answers are one list rather than two that have to be
+  kept in step.
+
 ## In CI
 
 `.github/workflows/ci-linux.yml` runs the harness as its own job on `ubuntu-24.04`: it builds the

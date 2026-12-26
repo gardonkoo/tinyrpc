@@ -24,7 +24,12 @@ build/gcc/release/tools/idlc/idlc \
 ```
 
 `--output` holds the message types; the service headers include it (by default
-the base name of `--output`, or an explicit `--include`). The client header
+the base name of `--output`, or an explicit `--include`). The generator spells out
+the type of every message field, so a `Schema` that reaches it with a `MESSAGE`
+field - or a map whose value is a message - naming no descriptor is refused with
+`IDL_UNKNOWN_TYPE` before anything is written. The parser never produces such a
+schema, since `resolve_type` answers `IDL_UNKNOWN_TYPE` first; this guards a
+`Schema` assembled or edited by hand. The client header
 declares `<Service>Client` with one typed method per `rpc`, taking a
 `Call(service, method, request) -> Expected<Buffer>` callback so the transport
 stays outside the generated code. The server header declares the abstract
@@ -169,6 +174,16 @@ many files reach it (a diamond is not a duplicate), a cycle is
 `IDL_MAX_IMPORT_DEPTH` (8) is `IDL_IMPORT_FAILED`, and two documents that
 declare different packages are `IDL_DUPLICATE_SYMBOL`. The size of one document
 is capped by `IDL_MAX_SOURCE_SIZE`, the tree by `IDL_MAX_IMPORT_COUNT`.
+
+An import may not leave its tree. `parse_idl_file(path, schema)` confines every
+import to the directory of `path`, so a document can split itself up but cannot
+name `/etc/passwd` or `../outside.idl`: both are `IDL_IMPORT_FAILED`, and so is
+any request that starts at the filesystem root. A tree wider than one directory
+states its root with `LoaderOptions::import_root` (from `idlc`, `--import-root`),
+and every import has to resolve below it. The root is a boundary, not a sandbox:
+anything below it is readable by every document in the tree, and a symlink is
+followed like any other path, so hand the loader a directory whose contents the
+document is allowed to see.
 
 ## IDL map and oneof
 
@@ -339,6 +354,11 @@ channel.set_trace_context(trace_id, /*span_id=*/0x99);
 // Every call now also sends deadline = now + its own timeout budget.
 ```
 
+`RpcClient` does the same thing per call rather than per connection: the ids of the
+call it is making go into that request's metadata block, so a channel shared by every
+call in flight never holds one caller's ids for another to pick up. Setting them on a
+channel is still the default for a channel one caller owns outright.
+
 The block is a few TLVs in front of the routing names, so a frame without one is
 byte for byte the version 1 shape, and a version 1 server never sees the flag:
 the channel only sets it once the negotiated version reaches 2. On the server the
@@ -366,6 +386,45 @@ server.register_async_service("Relay", [&upstream](RpcServer::RequestContext ctx
 
 `child_metadata()` keeps the trace id and replaces the span id, which is what
 makes the second hop a child of the first instead of a new trace.
+
+### Carrying a trace across implementations
+
+The native frame carries the ids in binary form, and only a peer built from
+these headers reads them. A gateway, a proxy or a service written against another
+library joins a trace through W3C Trace Context instead, so both non-native
+transports read and write that pair:
+
+```cpp
+tinyrpc::trace::TraceParent parent;
+if (const auto received = tinyrpc::trace::parse_traceparent(value);
+    received.has_value()) {
+    parent = *received;                        // trace id, span id, sampled flag
+}
+tinyrpc::trace::ScopedTraceParent scope{parent};   // ambient for this thread
+client.set_trace_context(parent.trace_id);  // or name it per call
+```
+
+- `trace::parse_traceparent` / `trace::format_traceparent` speak the header, and
+  `inject_traceparent` / `extract_traceparent` move the pair on and off any header
+  list. A value that does not parse -- a version of `ff`, a width that is not 55,
+  an id of all zeros, uppercase hex, a separator out of place -- is ignored rather
+  than refused: a malformed tracing header costs the trace and never the call.
+- A gRPC request that arrives with `traceparent` is served under that trace. The
+  bridge consumes the pair (a handler does not see it as a peer header),
+  `CallContext::metadata()` carries the trace id and this hop's own span id, and
+  the exported span names the caller's span as its parent: one hop is two spans
+  joined by a link, not one id shared by both ends.
+- A client puts the context it is inside on the next hop without being told.
+  `HttpClient` writes `traceparent` (and `tracestate`) on the requests it builds,
+  and `rpc::GrpcClient` does the same for a gRPC call;
+  `rpc::GrpcCallOptions::trace_parent` names one explicitly for a caller that is
+  not inside a scope. A header the caller set wins over the ambient one, because
+  two `traceparent` values on one request are a context a receiver is entitled to
+  discard.
+- `tracestate` rides along verbatim and is never interpreted; it is dropped when it
+  exceeds 512 bytes or carries a control character.
+- The native path is unchanged: a peer that speaks only the binary ids keeps
+  working, and both forms describe one trace when a process speaks both.
 
 A PING never enters the request path: it allocates no worker task, takes no
 in-flight slot, is not counted in `tinyrpc_rpc_requests_total` and does not
@@ -423,7 +482,7 @@ and a later `reply()` writes nothing instead of a second frame. See
 
 The pool is sized exactly to `worker_count` (`min_workers == max_workers`); its
 queue capacity and idle timeout come from `Options::workers`
-(`ThreadPool::Options`). A full queue answers `OVERLOADED` instead of blocking
+(`ThreadPool::Options`). A full queue answers `RESOURCE_EXHAUSTED` instead of blocking
 the reactor, and `register_async_service` on a server built without workers is
 refused with `INVALID_ARGUMENT` rather than silently running on the reactor
 thread. `shutdown()` drains in-flight async requests just like synchronous ones;
@@ -439,7 +498,7 @@ because of the window; synchronous handlers do not take slots at all.
 #### A service with a pool of its own
 
 One pool means one queue: a slow service that fills it answers everyone else with
-`OVERLOADED`. A service can be given its own pool instead:
+`RESOURCE_EXHAUSTED`. A service can be given its own pool instead:
 
 ```cpp
 tinyrpc::rpc::RpcServer::Options options;
@@ -642,7 +701,7 @@ answer:
 | --- | --- | --- | --- |
 | the handler answers | one reply | one reply | one `STREAM_END` |
 | admission or interceptor refusal | one reply, that status | one reply, that status | one `STREAM_END`, that status |
-| worker queue or pool refusal | — (runs inline) | one `OVERLOADED` reply | one `STREAM_END` `OVERLOADED` |
+| worker queue or pool refusal | — (runs inline) | one `RESOURCE_EXHAUSTED` reply | one `STREAM_END` `RESOURCE_EXHAUSTED` |
 | caller cancel (`STREAM_CANCEL`) | — (a cancel names a stream) | — | one `STREAM_END` `CANCELLED` |
 | peer close | no frame | no frame | no frame |
 | `shutdown(grace)` timeout | not tracked, so not retired; the reactor pool closes after the grace | retired as `RPC_CANCELLED`, no frame | one `STREAM_END` `RPC_CANCELLED` |
@@ -710,7 +769,14 @@ Each `BackendNode` owns one pool. Channels are created on demand up to
 `max_connections`, parked when the lease dies, and reused while they are still
 connected and inside `idle_timeout_ms`; expired or disconnected channels are
 closed instead of being parked, so a broken peer never comes back from the idle
-queue. Leases are move-only RAII handles, channel creation happens outside the
+queue. A parked socket is also proved alive before it is lent: the pool waits for
+readability with no timeout and peeks one byte without taking it, and an empty
+answer means the peer closed while the socket sat here, so the channel is dropped
+and another is taken. That peek runs outside the pool lock, and the park is given
+up for a fresh dial after the second dead socket in a row. The default
+`idle_timeout_ms` is `CLIENT_CONNECTION_IDLE_TIMEOUT_MS` (5 s), below both idle
+deadlines this framework's own servers apply, so the peek is the exception rather
+than the rule. Leases are move-only RAII handles, channel creation happens outside the
 pool lock, and idle expiry is checked lazily on acquire with an injected
 millisecond clock. `live_count()`, `idle_count()`, `created_count()` and
 `dropped_count()` are exposed for metrics.
@@ -731,11 +797,66 @@ released when the pool dies, so `live_count()` never drifts from reality.
 `set_budget()` returns false instead of overcommitting when the budget is too
 small for what is already open.
 
+The ceiling belongs to the process, not to a node, and that is the trade it makes.
+A node's `max_connections` bounds that node; it is not a reservation out of the
+ceiling, so a burst at one backend spends allowance another backend would have
+used and a call to a node with idle sockets comes back `RESOURCE_EXHAUSTED`. The
+alternative -- a per-node cap and nothing above it -- only meets the descriptor
+limit once the caps are multiplied by every node a process talks to, which is the
+failure the budget exists to prevent. Two readings say which side refused:
+`ConnectionBudget::refused_count()` counts the refusals the ceiling made, and
+`RpcClient::publish_metrics()` publishes
+`tinyrpc_rpc_client_connection_budget_refused_total{node="..."}` per node, so a
+scrape names the backend whose calls were turned away. A pool that refused on its
+own `max_connections` moves neither number.
+
+The pool a client shares between calls -- `SharedChannelPool`, the one behind `RpcClient`, whose
+`acquire()` is what a facade calls per attempt -- lends a *loan* rather than a bare reference. A
+`Loan` is a move-only RAII handle that reserves one of the channel's
+`CLIENT_MAX_INFLIGHT_PER_CONNECTION` slots for the duration of one call, and gives the slot back
+when it goes or is `reset()` early. Reserving is what makes the slot count true: a caller that
+only read how many calls were already submitted saw the same idle channel as every other caller
+arriving at the same moment, so a burst was promised the same slot once per caller and one of
+them was then refused deeper in, after the promise. `acquire()` therefore reserves under the
+pool's lock and stops at the ceiling with `RESOURCE_EXHAUSTED` instead of overcommitting, opening
+another channel when `max_connections` still has room. The same reservation is why a channel with
+a loan on it is never retired: it may not have dialled yet, so it looks idle, and its borrower is
+the one that will hear about a peer that is gone. Drops -- and with them the return of a
+`ConnectionBudget` unit -- happen only on entries no call holds, on the acquire path that sweeps
+or when a draining pool is swept.
+
+Which call takes which pool is a rule, not a knob. A unary attempt -- the synchronous `call()`
+and every attempt of a `call_async()` -- borrows a loan from the shared pool, because a request
+that ends with one answer needs its channel only for as long as that answer takes. A streaming
+call takes a **lease** from the leased pool instead (`RpcClient::open_stream`), for the reason the
+lease exists at all: a stream pins one connection for its whole life, so sharing it would make
+every other call on that socket wait behind it. Every node carries both pools, built side by side
+in `RpcClient::add_node` from the same `ConnectionPoolOptions` and under the same
+`ConnectionBudget`.
+
+A node that a registry delta removes is drained, not dropped. The balancer retires it so nothing
+new selects it, `begin_drain()` on the shared pool turns off loans and lets go of every channel no
+call is on, and a call already out keeps the channel it holds -- the pool's own reference goes
+away, which is safe precisely because the borrower holds one too. A draining pool lends nothing,
+so nothing else ticks for it: `RpcClient` prunes its draining pools and calls `sweep(now)` on each,
+which is where the entry the last loan left behind is finally dropped, and a node's two pools are
+destroyed only once both report `live_count() == 0`.
+
+The counters describe that lifecycle. `live_count()` counts the channels the pool holds, loaned or
+not, so it does not fall while calls are out and only reaches zero once the last of them is over
+and a sweep has retired its entry. `busy_count()` counts the channels with at least one loan on
+them, `created_count()` and `dropped_count()` count channels ever opened and ever let go,
+`budget_refusals()` counts the refusals the process-wide `ConnectionBudget` made for this node --
+kept apart from the ones this node's own `max_connections` made, the same split the leased pool
+keeps -- and `draining()` says whether the pool will lend again.
+
 ## Client facade
 
 `include/tinyrpc/rpc/rpc_client.hpp` composes the governance headers into one
 call path, so callers do not have to re-derive the ordering or the failure
-feedback loops:
+feedback loops. Which pool each attempt rides, and what happens to a node a
+registry delta removes, is under
+[Client connection pool](#client-connection-pool).
 
 ```cpp
 #include <tinyrpc/tinyrpc.hpp>
@@ -787,6 +908,99 @@ settled, so a path that forgets to report cannot leave a node looking busy forev
 A balancer of your own that counts attempts owes the same: the count is what a
 latency-aware strategy reads to decide load, so a leaked one misplaces every
 later call.
+
+### Declaring what a repeat means
+
+A unary call that fails after its bytes reached the peer is ambiguous: the peer may have run the
+handler and lost the answer. The facade does not guess -- `CallOptions` is how a call says what a
+repeat of it would cost:
+
+```cpp
+tinyrpc::rpc::CallOptions declared;
+declared.idempotency_key = key;      // exactly 16 bytes, or the call is refused
+auto reply = client.call("Orders", "Create", request.view(), declared);
+```
+
+The key travels in the frame's metadata, which is what `make_idempotency_interceptor` on the
+server dedups on: a repeat carrying the same key replays the first answer instead of running the
+handler again. A key of any other width is refused with `INVALID_ARGUMENT` before the call spends
+a bucket token, because a truncated key would make two different calls look like one -- the wire
+width is `codec::RPC_METADATA_IDEMPOTENCY_KEY_SIZE` and nothing shorter is accepted.
+
+`declared.repeatable = true` is the cheaper statement: the call carries no side effect a repeat
+could duplicate. It dedups nothing, so a server without the idempotency link runs the handler on
+every call; what it licenses is a repeat after the frame went out, which is otherwise exactly the
+case the facade refuses. A call that declares neither is only repeatable when it provably never
+left this process.
+
+Under `call_async` the declaration means the same and survives the deferral: the key is on the
+frame before the call is handed off.
+
+### Repeating a failed attempt
+
+The facade repeats by default. `options.retry` is the same `RetryPolicy` a retry link takes, and
+one call is one trace with one span per attempt, so a call that needed three tries reads as three
+hops of one request rather than as one span that hides where the time went:
+
+```cpp
+tinyrpc::rpc::RpcClientOptions options;
+options.retry.max_attempts = 3;                      // counts the first try; 1 turns it off
+options.retry.initial_backoff = std::chrono::milliseconds(50);
+options.retry_budget = std::make_shared<tinyrpc::rpc::RetryBudget>();   // optional, see below
+```
+
+Each repeat runs the whole path again -- bucket, node choice, lease, breaker -- which is the one
+thing a channel-level retry link cannot do, because selection needs the pools. Wrapped that way,
+the repeat that follows a failure lands on the next node instead of the one that just failed.
+
+The line it will not cross is whether the frame went out:
+
+| What failed | Repeatable without a declaration |
+|---|---|
+| nothing was written: a dial that failed, a node with no local capacity | yes, on another node |
+| the frame was written, and the peer answered with a retryable status, closed, or timed out | no -- only with `repeatable` or an idempotency key |
+
+The first row is free: the peer cannot have run a request it never received. The second is the
+caller's decision, because half of a unary failure is indistinguishable from "it ran and the answer
+was lost". A repeat the facade refuses before it starts does not replace the answer the last
+attempt that reached a node gave -- an open breaker after a socket error still answers the socket
+error.
+
+A refusal that came from the peer's own capacity carries a number of its own: the reply says how
+long to wait, and that wait is a floor under `options.retry.initial_backoff` rather than a
+replacement for it -- the longer of the two is what the facade waits. A deployment bound that
+frees a slot in 200 ms is not something a fixed backoff can guess, and a caller that repeated at
+its own pace would spend its attempts inside the window the answer described. A wait that does not
+fit in what is left of the caller's budget ends the call instead of being shortened, for the same
+reason a backoff does not fit: it would be that failure, reported later.
+
+The caller's timeout bounds the *call*, not each attempt: an attempt gets what is left of it, so a
+retry cannot make one call take three times the timeout that was asked for. That also means a
+timed-out attempt leaves nothing to retry with, which is why `DEADLINE_EXCEEDED` and a full-budget
+timeout end the call.
+
+`call_async` repeats on the same terms, one step later: the first attempt is on the wire before
+it returns, and the attempts it earned are made by whoever collects the future, because an
+attempt cannot be repeated before it failed and waiting for that here would make an asynchronous
+call block. Two consequences follow. A repeat re-reads the request, so a facade that is allowed to
+repeat keeps its own copy of the request bytes for the life of the future -- which is why a caller
+whose buffer goes away immediately should ask for one attempt. And a repeat on the collector's
+thread is still a blocking dial, so collecting a future is work, not a no-op.
+
+`options.retry_budget` is what a repeat is paid for with. A `RetryBudget` shared by every facade in
+a process charges one token per repeat and earns a fraction back per successful call, so a client
+whose calls work keeps the ability to repeat and one that is failing everywhere stops amplifying
+it.
+
+How much of that happened is a number: `client.publish_metrics(registry)` adds
+`tinyrpc_rpc_client_attempts_total` -- every attempt the facade started, the first try included,
+so a fronting layer that knows its own request count reads the repeat rate off it -- and
+`tinyrpc_rpc_client_retry_budget_exhausted_total`, the repeats a drained budget refused. The
+second is the one the answer cannot show: a call the budget stopped reads exactly like a call that
+never retried. Both are published as deltas against the previous scrape. A third,
+`tinyrpc_rpc_client_connection_budget_refused_total{node="..."}`, is per node: the connection
+budget is one ceiling for the process and cannot say which backend it refused, so each node's
+pools count what it turned away for them.
 
 Streams take the same path rather than a parallel one:
 

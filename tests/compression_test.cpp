@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -152,7 +155,13 @@ public:
         return inner_->decompress(input, bound, output);
     }
 
+    std::optional<std::size_t> declared_size(BufferView input) const noexcept override {
+        return inner_->declared_size(input);
+    }
+
     std::uint32_t feature() const noexcept override { return inner_->feature(); }
+
+    std::string_view suffix() const noexcept override { return inner_->suffix(); }
 
     std::size_t compress_calls() const noexcept {
         return compress_calls_.load(std::memory_order_relaxed);
@@ -338,6 +347,24 @@ protected:
     std::shared_ptr<const Compressor> compressor_;
 };
 
+TEST_F(ZstdCompressorTest, DeclaresItsExpandedSizeBeforeInflating) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
+    const std::string plain = repetitive(8192);
+    Buffer request;
+    request.append(plain);
+    Buffer packed;
+    ASSERT_TRUE(compressor_->compress(request.view(), packed).has_value());
+
+    // Read out of the block header, so a receiver can charge its budget without paying for the
+    // allocation first. A header this short is not a block at all.
+    const auto declared = compressor_->declared_size(packed.view());
+    ASSERT_TRUE(declared.has_value());
+    EXPECT_EQ(declared.value(), plain.size());
+    EXPECT_FALSE(compressor_->declared_size(packed.view().subview(0, 3)).has_value());
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
 TEST_F(ZstdCompressorTest, RoundTripsAPayload) {
     const std::string plain = repetitive(64 * 1024);
     Buffer request;
@@ -412,6 +439,24 @@ protected:
 
     std::shared_ptr<const Compressor> compressor_;
 };
+
+TEST_F(GzipCompressorTest, DeclaresItsExpandedSizeFromTheTrailer) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
+    const std::string plain = repetitive(4096);
+    Buffer request;
+    request.append(plain);
+    Buffer packed;
+    ASSERT_TRUE(compressor_->compress(request.view(), packed).has_value());
+
+    // ISIZE sits in the last four bytes of the member, so the claim is readable without
+    // inflating, and zlib still checks it against what it actually produced.
+    const auto declared = compressor_->declared_size(packed.view());
+    ASSERT_TRUE(declared.has_value());
+    EXPECT_EQ(declared.value(), plain.size());
+    EXPECT_FALSE(compressor_->declared_size(packed.view().subview(0, 12)).has_value());
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
 
 TEST_F(GzipCompressorTest, RoundTripsAPayloadAsARealGzipMember) {
     const std::string plain = repetitive(64 * 1024);
@@ -716,6 +761,22 @@ protected:
     std::shared_ptr<const Compressor> compressor_;
 };
 
+TEST_F(Lz4CompressorTest, DeclaresItsExpandedSizeFromThePrefix) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
+    const std::string plain = repetitive(4096);
+    Buffer request;
+    request.append(plain);
+    Buffer packed;
+    ASSERT_TRUE(compressor_->compress(request.view(), packed).has_value());
+
+    const auto declared = compressor_->declared_size(packed.view());
+    ASSERT_TRUE(declared.has_value());
+    EXPECT_EQ(declared.value(), plain.size());
+    EXPECT_FALSE(compressor_->declared_size(packed.view().subview(0, 2)).has_value());
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
 TEST_F(Lz4CompressorTest, RoundTripsAPayloadWithItsSizePrefix) {
     const std::string plain = repetitive(64 * 1024);
     Buffer request;
@@ -1014,6 +1075,180 @@ TEST_F(CompressionWireTest, ClosesTheConnectionOnAPayloadItNeverNegotiated) {
                                              garbage.view(), frame)
                     .has_value());
     EXPECT_TRUE(closes_after(server_->port(), frame));
+}
+
+// The per connection byte budget is a ceiling, not an approximation. A request is charged what
+// it will hold and checked before that work is queued, so the largest frame the wire allows
+// cannot park more than the budget on the server. Nothing here compresses: a payload that
+// arrives plain is the case that used to overshoot by one whole frame.
+class InflightByteBudgetTest : public ::testing::Test {
+protected:
+    void SetUp() override { ASSERT_TRUE(reactor_.open().has_value()); }
+
+    void Start() {
+        RpcServer::Options options;
+        // Two workers park on the gate, the rest wait in the pool's queue: what holds the
+        // bytes charged is the dispatch, not a running handler.
+        options.worker_count = 2;
+        server_ = std::make_unique<RpcServer>(reactor_, std::move(options));
+        gate_ = std::make_shared<std::promise<void>>();
+        std::shared_future<void> released = gate_->get_future().share();
+        // The reply is one byte whatever the request held. What this case measures is what the
+        // ingress admits: echoing eight megabytes back would put the connection's write backlog
+        // on trial instead, and a peer that has not started reading refuses those replies on its
+        // own, long after the admission decided.
+        const Expected<void> registered = server_->register_async_service(
+            "Slow", [released](RpcServer::RequestContext context, Buffer) mutable {
+                released.wait();
+                Buffer response;
+                response.append(std::string_view("r"));
+                context.reply(std::move(response));
+            });
+        ASSERT_TRUE(registered.has_value());
+        ASSERT_TRUE(server_->start("127.0.0.1", 0).has_value());
+        loop_ = std::thread([this] { (void)reactor_.run(); });
+    }
+
+    void TearDown() override {
+        // Never leave a handler parked: the server waits for them on the way out.
+        Release();
+        reactor_.stop();
+        if (loop_.joinable()) {
+            loop_.join();
+        }
+        if (server_ != nullptr) {
+            server_->stop();
+        }
+    }
+
+    // Opens the gate once, whoever asks first.
+    void Release() {
+        if (gate_ != nullptr && !released_) {
+            released_ = true;
+            gate_->set_value();
+        }
+    }
+
+    static bool send_request(int fd, std::uint64_t id, const std::string& payload) {
+        tinyrpc::codec::FrameHeader header{};
+        header.type = tinyrpc::codec::MessageType::UNARY_REQUEST;
+        header.request_id = id;
+        Buffer frame;
+        if (!tinyrpc::codec::encode_frame(header, BufferView("Slow"), BufferView("Slow"),
+                                          BufferView(std::string_view(payload)), frame)
+                 .has_value()) {
+            return false;
+        }
+        return send_all(fd, frame.data(), frame.size());
+    }
+
+    // A peer that skips the channel still has to write a whole frame to a socket that does not
+    // block, so a short write is waited out rather than mistaken for a refusal.
+    static bool send_all(int fd, const std::uint8_t* data, std::size_t size) {
+        std::size_t sent = 0;
+        int stalls = 0;
+        while (sent < size) {
+            const ssize_t wrote = tinyrpc::test::send_bytes(fd, data + sent, size - sent,
+                                                            tinyrpc::SEND_NO_SIGNAL_FLAGS);
+            if (wrote > 0) {
+                sent += static_cast<std::size_t>(wrote);
+                continue;
+            }
+            if (++stalls > 1000) {
+                return false;
+            }
+            pollfd pending{};
+            pending.fd = fd;
+            pending.events = POLLOUT;
+            (void)tinyrpc::test::poll(&pending, 1, 100);
+        }
+        return true;
+    }
+
+    // Reads whatever the peer has sent by the deadline, which is how a reply is told apart from
+    // silence without decoding it.
+    static std::size_t drain(int fd, std::size_t at_least, int timeout_ms) {
+        std::size_t total = 0;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (total < at_least && std::chrono::steady_clock::now() < deadline) {
+            pollfd pending{};
+            pending.fd = fd;
+            pending.events = POLLIN;
+            const int ready = tinyrpc::test::poll(&pending, 1, 20);
+            if (ready <= 0) {
+                continue;
+            }
+            char buffer[16 * 1024];
+            const ssize_t received = tinyrpc::test::recv_bytes(fd, buffer, sizeof(buffer), 0);
+            if (received <= 0) {
+                return total;
+            }
+            total += static_cast<std::size_t>(received);
+        }
+        return total;
+    }
+
+    static bool wait_until(const std::function<bool()>& ready, int timeout_ms) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ready()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return ready();
+    }
+
+    static std::size_t reply_size(std::size_t payload) {
+        // Empty metadata, and "Slow" for both the service and the method.
+        return tinyrpc::RPC_FRAME_HEADER_SIZE + 8U + payload;
+    }
+
+    // One byte per reply, charged through the same ceiling as any other frame.
+    static constexpr std::size_t kReplyBytes = tinyrpc::RPC_FRAME_HEADER_SIZE + 8U + 1U;
+
+    DefaultReactor reactor_;
+    std::unique_ptr<RpcServer> server_;
+    std::shared_ptr<std::promise<void>> gate_;
+    bool released_ = false;
+    std::thread loop_;
+};
+
+TEST_F(InflightByteBudgetTest, RefusesWhatDoesNotFitBeforeItIsQueued) {
+    Start();
+
+    const auto peer = tinyrpc::connect_tcp("127.0.0.1", server_->port());
+    ASSERT_TRUE(peer.has_value());
+    const int fd = peer->get();
+
+    // Four of the largest frames the wire allows come to just under the budget, and their
+    // handlers are parked, so those bytes stay charged.
+    // The largest payload that still fits a frame: the ceiling counts the header, the block's
+    // length and "Slow" twice, so the four of them come to just under the byte budget.
+    const std::string big(tinyrpc::RPC_FRAME_MAX_PAYLOAD_SIZE - 64U, 'a');
+    for (std::uint64_t id = 1; id <= 4; ++id) {
+        ASSERT_TRUE(send_request(fd, id, big)) << "peer write failed for request " << id;
+    }
+    ASSERT_TRUE(wait_until([this] { return server_->inflight_requests() >= 4; }, 20000))
+        << "the four requests never reached the server";
+
+    // A small request now arrives with no room left. It is answered straight away: one queued
+    // behind the parked handlers would stay silent until they were released, which is exactly
+    // the overshoot this case pins down.
+    const std::string small(1024, 'b');
+    ASSERT_TRUE(send_request(fd, 5, small));
+    const std::size_t answered = drain(fd, tinyrpc::RPC_FRAME_HEADER_SIZE, 20000);
+    EXPECT_GE(answered, tinyrpc::RPC_FRAME_HEADER_SIZE)
+        << "the request was queued behind the parked handlers instead of being refused";
+    EXPECT_LT(answered, reply_size(small.size())) << "the answer is not a bare status frame";
+
+    // And the four that were admitted still get their replies, so the refusal cost the
+    // connection nothing.
+    Release();
+    const std::size_t admitted = drain(fd, 4U * kReplyBytes, 30000);
+    EXPECT_GE(admitted, 4U * kReplyBytes);
 }
 
 }  // namespace

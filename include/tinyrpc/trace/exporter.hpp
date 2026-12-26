@@ -132,6 +132,8 @@ private:
                 return "unauthenticated";
             case codec::RpcStatus::PERMISSION_DENIED:
                 return "permission_denied";
+            case codec::RpcStatus::RESOURCE_EXHAUSTED:
+                return "resource_exhausted";
         }
         return "unknown";
     }

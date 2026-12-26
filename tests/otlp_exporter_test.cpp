@@ -272,4 +272,24 @@ TEST(OtlpExporterTest, WorksAsTheSinkOfABatchExporter) {
     EXPECT_EQ(sink->exported_span_count(), 2U);
 }
 
+// A collector draws the tree from the parent link, so a record without it is a root whether
+// or not it had one.
+TEST(OtlpEncodingTest, EmitsTheParentOnlyWhenThereIsOne) {
+    tinyrpc::trace::SpanRecord child;
+    child.trace_id.fill(0x11);
+    child.span_id = 0x0102030405060708ULL;
+    child.parent_span_id = 0x1112131415161718ULL;
+    child.service = "Echo";
+    child.method = "Call";
+
+    const std::string with_parent = encode_otlp_json({child}, "tinyrpc-test");
+    EXPECT_NE(with_parent.find(R"("parentSpanId":"1112131415161718")"), std::string::npos)
+        << with_parent;
+
+    child.parent_span_id = 0;
+    const std::string root = encode_otlp_json({child}, "tinyrpc-test");
+    EXPECT_EQ(root.find("parentSpanId"), std::string::npos)
+        << "a root names no parent rather than a parent of zero";
+}
+
 }  // namespace

@@ -8,7 +8,6 @@
 #include <string_view>
 #include <vector>
 
-#include "tinyrpc/constants.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -80,7 +79,6 @@ struct Options {
     std::vector<std::string> alpn;
     // Client side only: the name sent in SNI and checked against the certificate.
     std::string server_name;
-    std::uint32_t handshake_timeout_ms = RPC_TLS_HANDSHAKE_TIMEOUT_MS;
 };
 
 // One connection's record layer. The session owns the descriptor it was built from, the

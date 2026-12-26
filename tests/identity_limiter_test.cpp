@@ -92,6 +92,22 @@ TEST(IdentityRateLimiterTest, TheTableEvictsTheLeastRecentlyUsedBucket) {
     EXPECT_EQ(limiter.tracked_identities(), 2U);
 }
 
+// The same recency rule the peer table follows, observed the same way: a survivor of an
+// eviction is still holding the tokens it spent, a bucket that was dropped and asked for again
+// starts full.
+TEST(IdentityRateLimiterTest, TheBucketThatKeptCallingSurvives) {
+    IdentityRateLimiter limiter(options_of(0.001, 1.0, 2));
+    EXPECT_TRUE(limiter.allow_identity("a", "", 0));
+    EXPECT_TRUE(limiter.allow_identity("b", "", 0));
+    EXPECT_FALSE(limiter.allow_identity("a", "", 0));
+    EXPECT_TRUE(limiter.allow_identity("c", "", 0));
+    EXPECT_EQ(limiter.tracked_identities(), 2U);
+    // "b" was the colder tenant, so "a" is still here and still out of tokens.
+    EXPECT_FALSE(limiter.allow_identity("a", "", 0));
+    EXPECT_TRUE(limiter.allow_identity("b", "", 0));
+    EXPECT_EQ(limiter.tracked_identities(), 2U);
+}
+
 TEST(IdentityRateLimiterTest, LoweringTheCeilingDropsBucketsImmediately) {
     IdentityRateLimiter limiter(options_of(100.0, 100.0, 4));
     for (const std::string_view identity : {"a", "b", "c", "d"}) {

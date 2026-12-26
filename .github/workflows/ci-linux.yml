@@ -15,6 +15,9 @@ on:
 permissions:
   contents: read
 
+# Jobs here are declared shortest first, by measured wall clock from `started_at` to
+# `completed_at`: the pool creates them in this order and hands out runners as capacity
+# appears. The measurement behind the order, and the rule for a new job, are in ci.yml.
 jobs:
   matrix:
     name: select Linux matrix
@@ -40,11 +43,19 @@ jobs:
           # pinned here. A leg is worth its wall clock only when it can fail for a reason
           # no other leg can -- if arch-specific code lands, add arm64 back with the same
           # recipe and the same cache keys.
+          # The legs are spelled out rather than produced by a loop over toolchain and mode:
+          # a matrix dispatches its legs in the order the list holds them, and this list is
+          # ordered by measured wall clock (run 51981029621) instead of by the axis values.
+          # clang/release finishes in 343s and gcc/san in 1119s; listing the cheap leg first
+          # puts its verdict in hand before the expensive ones have finished building.
           if os.environ["TIER"] == "full":
               include = [
-                  {"toolchain": toolchain, "mode": mode, "arch": "x86-64", "runner": "ubuntu-24.04"}
-                  for toolchain in ("gcc", "clang")
-                  for mode in ("release", "san", "tsan")
+                  {"toolchain": "clang", "mode": "release", "arch": "x86-64", "runner": "ubuntu-24.04"},  # 343s
+                  {"toolchain": "gcc", "mode": "release", "arch": "x86-64", "runner": "ubuntu-24.04"},    # 574s
+                  {"toolchain": "clang", "mode": "tsan", "arch": "x86-64", "runner": "ubuntu-24.04"},     # 726s
+                  {"toolchain": "clang", "mode": "san", "arch": "x86-64", "runner": "ubuntu-24.04"},      # 956s
+                  {"toolchain": "gcc", "mode": "tsan", "arch": "x86-64", "runner": "ubuntu-24.04"},       # 1089s
+                  {"toolchain": "gcc", "mode": "san", "arch": "x86-64", "runner": "ubuntu-24.04"},        # 1119s
               ]
           else:
               include = [
@@ -54,67 +65,35 @@ jobs:
           print("include=" + json.dumps(include))
           PY
 
-  test:
-    name: ${{ matrix.toolchain }} / ${{ matrix.mode }} (${{ matrix.arch }})
+  header-only:
+    name: header-only build
     if: inputs.code
-    needs: [matrix]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.matrix.outputs.include) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ clang cmake make util-linux ccache perl
-      - uses: ./.github/actions/linux-build-test
-        with:
-          toolchain: ${{ matrix.toolchain }}
-          mode: ${{ matrix.mode }}
-          arch: ${{ matrix.arch }}
-
-      # The shipped examples are the only programs that read examples/server.ini, so its `[tls]`
-      # section is proven only by running them: every unit test can pass while the section goes
-      # stale. `--refusals` adds the other half of the contract -- a section this build cannot
-      # honour stops the start, names the file, and leaves the port free. One leg carries the run
-      # rather than all six: the samples are the same code on every leg, and the packaging job
-      # already pins both providers' handshakes. The configure only adds the samples, so the tree
-      # this leg just built is reused instead of a second one being fetched and compiled.
-      - name: Run the shipped [tls] examples
-        if: matrix.toolchain == 'gcc' && matrix.mode == 'release' && matrix.arch == 'x86-64'
-        shell: bash
+          packages: g++ cmake make perl
+      - name: Configure with the header-only switch on
         run: |
-          cmake -S . -B "${BUILD_DIR}" -DTINYRPC_BUILD_EXAMPLES=ON
-          cmake --build "${BUILD_DIR}" --target tinyrpc_example_tls_server tinyrpc_example_tls_client -j "$(nproc)"
-          bash scripts/tls_example_smoke.sh --build-dir "${BUILD_DIR}" --refusals
-        env:
-          BUILD_DIR: build/${{ matrix.toolchain }}/${{ matrix.mode }}
-
-      # Every v6 case skips when the host cannot bind ::1, which is honest on a machine
-      # without the loopback and indistinguishable from "v6 has never run" on the leg that
-      # is supposed to prove it. scripts/v6_gate.sh probes the loopback around the library,
-      # runs the v6 surface, and fails on a single SKIPPED line, so the tier that claims
-      # this works is the tier where it cannot quietly not work. One leg carries it, for the
-      # same reason the [tls] examples run on one leg: the cases are the same code on every
-      # leg, and the tree this leg already built is reused.
-      - name: Prove IPv6 works rather than skipping
-        if: matrix.toolchain == 'gcc' && matrix.mode == 'release' && matrix.arch == 'x86-64'
-        shell: bash
-        run: bash scripts/v6_gate.sh --build-dir "${BUILD_DIR}"
-        env:
-          BUILD_DIR: build/${{ matrix.toolchain }}/${{ matrix.mode }}
-
-  # The one place the listener and the client are separated by a network interface and an
-  # address family instead of sharing the loopback every other leg runs on. Two containers sit
-  # on one bridge network carrying a v4 and a v6 subnet, so the v6 client reaches an address
-  # only the v6 subnet has and the v4 client an address only the v4 subnet has: an answer on
-  # both is a dual-stack claim with a real hop behind it, not two sockets on 127.0.0.1.
-  # `scripts/v6_dual_stack.sh` builds the network and the image, serves one request per leg,
-  # and fails on anything but 200 with the handler's body. The image is pinned to the runner's
-  # own Ubuntu release because glibc is the one dependency a mount cannot borrow.
+          cmake -S . -B build/header-only \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTINYRPC_HEADER_ONLY=ON \
+            -DTINYRPC_BUILD_TESTS=ON \
+            -DTINYRPC_BUILD_IDLC=OFF
+      - name: Build the targets that prove the mode
+        run: |
+          cmake --build build/header-only -j "$(nproc)" \
+            --target tinyrpc_header_only_link tinyrpc_conformance tinyrpc_umbrella_consumer
+      - name: Test
+        run: |
+          ctest --test-dir build/header-only --output-on-failure -R 'HeaderOnlyLinkTest'
+          ./build/header-only/tests/tinyrpc_conformance
+          ./build/header-only/tests/tinyrpc_umbrella_consumer
+      - name: Report what each header costs to include
+        run: bash scripts/compile_cost.sh
   ipv6-dual-stack:
     name: ipv6 / dual stack (docker network)
     if: inputs.code && inputs.tier == 'full'
@@ -198,10 +177,43 @@ jobs:
             --go-server "${RUNNER_TEMP}/bin/interop_server" \
             --facade-client build/interop/tools/grpc_interop/tinyrpc_interop_facade_client
 
+  # The image is `macos-26`, not `macos-15`: Apple skipped from 15 to 26, so the successor of
+  # `macos-15` carries that name. It has been generally available since February 2026 on the same
+  # arm64 standard runner this leg needs, and it is what a job asking for capacity should name --
+  # the `macos-15` pool is what left this leg queued until the run was torn down.
+  freebsd:
+    name: freebsd / clang
+    if: inputs.code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test in FreeBSD
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y cmake ninja perl5 gmake
+          run: |
+            cmake -S . -B build/freebsd -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DTINYRPC_ENABLE_COMPRESSION=ON \
+              -DTINYRPC_ENABLE_TLS=ON \
+              -DTINYRPC_BUILD_TESTS=ON \
+              -DTINYRPC_BUILD_IDLC=OFF
+            cmake --build build/freebsd -j "$(sysctl -n hw.ncpu)"
+            ctest --test-dir build/freebsd --output-on-failure --parallel "$(sysctl -n hw.ncpu)"
+            test_binary="$(find build/freebsd -type f -name tinyrpc_tests -print -quit)"
+            sh scripts/check_providers.sh "${test_binary}"
+
   macos:
     name: macos / clang
     if: inputs.code
-    runs-on: macos-15
+    # Apple skipped 16 in the label sequence, so there is no `macos-16` to ask for; `macos-26` is
+    # the arm64 standard runner since 2026-02. The leg used to name `macos-15` and was seen
+    # cancelling while its job waited for a hosted runner -- a fact about the pool, not about the
+    # change under test, and one this label no longer shares.
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -236,54 +248,6 @@ jobs:
         if: inputs.tier == 'full'
         shell: bash
         run: bash scripts/v6_dual_stack.sh --mode loopback --build-dir build/clang/release
-
-  freebsd:
-    name: freebsd / clang
-    if: inputs.code
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build and test in FreeBSD
-        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
-        with:
-          usesh: true
-          prepare: |
-            pkg install -y cmake ninja perl5 gmake
-          run: |
-            cmake -S . -B build/freebsd -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DTINYRPC_ENABLE_COMPRESSION=ON \
-              -DTINYRPC_ENABLE_TLS=ON \
-              -DTINYRPC_BUILD_TESTS=ON \
-              -DTINYRPC_BUILD_IDLC=OFF
-            cmake --build build/freebsd -j "$(sysctl -n hw.ncpu)"
-            ctest --test-dir build/freebsd --output-on-failure --parallel "$(sysctl -n hw.ncpu)"
-            test_binary="$(find build/freebsd -type f -name tinyrpc_tests -print -quit)"
-            sh scripts/check_providers.sh "${test_binary}"
-
-  solaris:
-    name: solaris / gcc
-    if: inputs.code
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build and test in Solaris
-        uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7 # v1
-        with:
-          release: "11.4-gcc"
-          run: |
-            cmake -S . -B build/solaris -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DTINYRPC_ENABLE_COMPRESSION=ON \
-              -DTINYRPC_ENABLE_TLS=ON \
-              -DTINYRPC_BUILD_TESTS=ON \
-              -DTINYRPC_BUILD_IDLC=OFF
-            cmake --build build/solaris --target tinyrpc_tests tinyrpc_conformance tinyrpc_umbrella_consumer
-            ctest --test-dir build/solaris --output-on-failure --parallel "$(psrinfo | wc -l)"
-            test_binary="$(find build/solaris -type f -name tinyrpc_tests | sed -n '1p')"
-            sh scripts/check_providers.sh "${test_binary}"
 
   ubuntu-22-04:
     name: ubuntu-22.04 / gcc
@@ -332,32 +296,87 @@ jobs:
       - name: Test
         run: ctest --test-dir build/distro --output-on-failure --parallel "$(nproc)"
 
-  header-only:
-    name: header-only build
+  solaris:
+    name: solaris / gcc
     if: inputs.code
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test in Solaris
+        uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7 # v1
+        with:
+          release: "11.4-gcc"
+          run: |
+            cmake -S . -B build/solaris -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DTINYRPC_ENABLE_COMPRESSION=ON \
+              -DTINYRPC_ENABLE_TLS=ON \
+              -DTINYRPC_BUILD_TESTS=ON \
+              -DTINYRPC_BUILD_IDLC=OFF
+            cmake --build build/solaris --target tinyrpc_tests tinyrpc_conformance tinyrpc_umbrella_consumer
+            ctest --test-dir build/solaris --output-on-failure --parallel "$(psrinfo | wc -l)"
+            test_binary="$(find build/solaris -type f -name tinyrpc_tests | sed -n '1p')"
+            sh scripts/check_providers.sh "${test_binary}"
+
+  test:
+    name: ${{ matrix.toolchain }} / ${{ matrix.mode }} (${{ matrix.arch }})
+    if: inputs.code
+    needs: [matrix]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.include) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain
         uses: ./.github/actions/setup
         with:
-          packages: g++ cmake make perl
-      - name: Configure with the header-only switch on
+          packages: g++ clang cmake make util-linux ccache perl
+      - uses: ./.github/actions/linux-build-test
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          mode: ${{ matrix.mode }}
+          arch: ${{ matrix.arch }}
+
+      # The shipped examples are the only programs that read examples/server.ini, so its `[tls]`
+      # section is proven only by running them: every unit test can pass while the section goes
+      # stale. `--refusals` adds the other half of the contract -- a section this build cannot
+      # honour stops the start, names the file, and leaves the port free. One leg carries the run
+      # rather than all six: the samples are the same code on every leg, and the packaging job
+      # already pins both providers' handshakes. The configure only adds the samples, so the tree
+      # this leg just built is reused instead of a second one being fetched and compiled.
+      - name: Run the shipped [tls] examples
+        if: matrix.toolchain == 'gcc' && matrix.mode == 'release' && matrix.arch == 'x86-64'
+        shell: bash
         run: |
-          cmake -S . -B build/header-only \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DTINYRPC_HEADER_ONLY=ON \
-            -DTINYRPC_BUILD_TESTS=ON \
-            -DTINYRPC_BUILD_IDLC=OFF
-      - name: Build the targets that prove the mode
-        run: |
-          cmake --build build/header-only -j "$(nproc)" \
-            --target tinyrpc_header_only_link tinyrpc_conformance tinyrpc_umbrella_consumer
-      - name: Test
-        run: |
-          ctest --test-dir build/header-only --output-on-failure -R 'HeaderOnlyLinkTest'
-          ./build/header-only/tests/tinyrpc_conformance
-          ./build/header-only/tests/tinyrpc_umbrella_consumer
-      - name: Report what each header costs to include
-        run: bash scripts/compile_cost.sh
+          cmake -S . -B "${BUILD_DIR}" -DTINYRPC_BUILD_EXAMPLES=ON
+          cmake --build "${BUILD_DIR}" --target tinyrpc_example_tls_server tinyrpc_example_tls_client -j "$(nproc)"
+          bash scripts/tls_example_smoke.sh --build-dir "${BUILD_DIR}" --refusals
+        env:
+          BUILD_DIR: build/${{ matrix.toolchain }}/${{ matrix.mode }}
+
+      # Every v6 case skips when the host cannot bind ::1, which is honest on a machine
+      # without the loopback and indistinguishable from "v6 has never run" on the leg that
+      # is supposed to prove it. scripts/v6_gate.sh probes the loopback around the library,
+      # runs the v6 surface, and fails on a single SKIPPED line, so the tier that claims
+      # this works is the tier where it cannot quietly not work. One leg carries it, for the
+      # same reason the [tls] examples run on one leg: the cases are the same code on every
+      # leg, and the tree this leg already built is reused.
+      - name: Prove IPv6 works rather than skipping
+        if: matrix.toolchain == 'gcc' && matrix.mode == 'release' && matrix.arch == 'x86-64'
+        shell: bash
+        run: bash scripts/v6_gate.sh --build-dir "${BUILD_DIR}"
+        env:
+          BUILD_DIR: build/${{ matrix.toolchain }}/${{ matrix.mode }}
+
+  # The one place the listener and the client are separated by a network interface and an
+  # address family instead of sharing the loopback every other leg runs on. Two containers sit
+  # on one bridge network carrying a v4 and a v6 subnet, so the v6 client reaches an address
+  # only the v6 subnet has and the v4 client an address only the v4 subnet has: an answer on
+  # both is a dual-stack claim with a real hop behind it, not two sockets on 127.0.0.1.
+  # `scripts/v6_dual_stack.sh` builds the network and the image, serves one request per leg,
+  # and fails on anything but 200 with the handler's body. The image is pinned to the runner's
+  # own Ubuntu release because glibc is the one dependency a mount cannot borrow.

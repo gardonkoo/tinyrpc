@@ -504,8 +504,8 @@ share one assembly, and a reload through any copy of it reaches all of them: one
 handed to five servers and three clients is one configuration, not eight.
 
 What a reload may change is everything a new handshake can use: certificate chain, private key,
-trust, `require_client_certificate`, `verify_peer`, `verify_hostname`, `min_version`, `alpn`,
-`handshake_timeout_ms` and `server_name`. What it refuses with `INVALID_ARGUMENT` is `enabled`,
+trust, `require_client_certificate`, `verify_peer`, `verify_hostname`, `min_version`, `alpn`
+and `server_name`. What it refuses with `INVALID_ARGUMENT` is `enabled`,
 `provider` and `role`. Turning the record layer on for new connections while the old ones run in
 the clear, restarting under a provider the previous one did not use, or changing which side of the
 handshake this is, each leaves the process in a state no configuration file describes; those take a
@@ -927,7 +927,10 @@ budget up -- and `ClientOptions::accept_encodings` becomes the `grpc-accept-enco
 list. A reply that arrives compressed is decoded only when the `grpc-encoding` it names is
 one of those entries: the flag in the five byte prefix is not on its own an invitation, and
 a name this client never advertised fails the call with `GRPC_INVALID_MESSAGE` rather than
-handing the caller a block it did not agree to. `ClientOptions::request_compressor` and
+handing the caller a block it did not agree to. The flag itself is read strictly: 0 is a
+message as it was written and 1 is a compressed one, so any other byte is a malformed message
+and fails the same way, instead of being taken as "compressed" and sent looking for a decoder.
+`ClientOptions::request_compressor` and
 `request_encoding` are what compress the request; they are injected rather than looked up
 in the registry, so the header stays usable in a build that carries no compressor. A message
 of zero bytes is the one thing left uncompressed: every compressor here refuses an empty

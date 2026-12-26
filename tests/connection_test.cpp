@@ -280,6 +280,67 @@ TEST(ConnectionTest, EvictsIdleConnections) {
     EXPECT_EQ(server.manager.idle_closed_count(), 1U);
 }
 
+// A record layer that has not finished its handshake defeats the idle deadline: every byte
+// of a half written ClientHello refreshes it, so a peer that sends a byte a minute is never
+// idle. The pre handshake deadline is armed once, at accept, and nothing the peer sends moves
+// it.
+TEST(ConnectionTest, ClosesAHandshakeThatOutlivesItsDeadline) {
+    tinyrpc::ConnectionManager::Options options;
+    // Long enough that only the handshake deadline can explain a close.
+    options.idle_timeout_ms = 60'000;
+    options.tick_ms = 10;
+    options.handshake_timeout_ms = 60;
+    options.transport_factory = [](tinyrpc::FdGuard socket) -> std::unique_ptr<tinyrpc::Transport> {
+        auto transport = std::make_unique<tinyrpc::test::ScriptedTransport>();
+        transport->set_fd(socket.release());
+        transport->set_plaintext_ready(false);
+        return transport;
+    };
+    ServerHarness server(options);
+    ASSERT_TRUE(server.reactor.open().has_value());
+    ASSERT_TRUE(server.manager.start("127.0.0.1", 0).has_value());
+    server.run();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(wait_for([&server] { return server.manager.connection_count() == 1; },
+                         std::chrono::seconds(2)));
+
+    EXPECT_TRUE(wait_for([&server] { return server.manager.connection_count() == 0; },
+                         std::chrono::seconds(3)));
+    EXPECT_EQ(server.manager.handshake_timeout_closed_count(), 1U);
+    EXPECT_EQ(server.manager.idle_closed_count(), 0U);
+}
+
+// A plain connection hands plaintext over the moment it is built, so the deadline is never
+// armed for it: the same short value costs a healthy peer nothing.
+TEST(ConnectionTest, LeavesAReadyTransportAlone) {
+    tinyrpc::ConnectionManager::Options options;
+    options.idle_timeout_ms = 60'000;
+    options.tick_ms = 10;
+    options.handshake_timeout_ms = 20;
+    ServerHarness server(options);
+    ASSERT_TRUE(server.reactor.open().has_value());
+    ASSERT_TRUE(server.manager.start("127.0.0.1", 0).has_value());
+    server.run();
+
+    auto client = tinyrpc::connect_tcp("127.0.0.1", server.manager.port());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(wait_for([&server] { return server.manager.connection_count() == 1; },
+                         std::chrono::seconds(2)));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    tinyrpc::Buffer request = encode_request(11, "still-here");
+    ASSERT_TRUE(send_all(client->get(), request.view()));
+    ReceivedFrame reply;
+    ASSERT_TRUE(receive_frame(client->get(), reply));
+    EXPECT_EQ(reply.header.request_id, 11U);
+    EXPECT_EQ(reply.payload, "still-here");
+    EXPECT_EQ(server.manager.handshake_timeout_closed_count(), 0U);
+    EXPECT_EQ(server.manager.connection_count(), 1U);
+}
+
 // A handler that keeps requests outstanding fills the per connection window. At
 // the cap the connection stops reading: the peer is pushed back by TCP instead
 // of queueing unbounded work, and one answer at a time releases one slot and one
@@ -298,7 +359,7 @@ TEST(ConnectionTest, SuspendsReadsWhenTheInflightWindowIsFull) {
             }
             // Stands in for an async dispatch: the request stays outstanding until
             // the test answers it through the manager.
-            connection.note_request_started();
+            connection.note_request_started(frame.header.request_id, frame.payload.size());
             connection_id.store(connection.id());
             handled.fetch_add(1);
             return true;
@@ -696,8 +757,8 @@ TEST_F(ConnectionScriptedTest, WaitsWhenTheTransportStillOwesBytes) {
 TEST_F(ConnectionScriptedTest, SuspendsReadsWhenTheWindowIsFull) {
     std::size_t noted = 0;
     tinyrpc::Connection& connection =
-        make_connection([&noted](tinyrpc::Connection& current, const Frame&) {
-            current.note_request_started();
+        make_connection([&noted](tinyrpc::Connection& current, const Frame& frame) {
+            current.note_request_started(frame.header.request_id, 0);
             ++noted;
             return true;
         });
@@ -711,14 +772,14 @@ TEST_F(ConnectionScriptedTest, SuspendsReadsWhenTheWindowIsFull) {
     EXPECT_FALSE(connection.closed());
     EXPECT_EQ(noted, tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION);
 
-    EXPECT_TRUE(connection.finish_request());
+    EXPECT_TRUE(connection.finish_request(1));
     EXPECT_FALSE(connection.closed());
 }
 
 TEST_F(ConnectionScriptedTest, ClosesWhenReadsCannotBeSuspended) {
     tinyrpc::Connection& connection =
-        make_connection([](tinyrpc::Connection& current, const Frame&) {
-            current.note_request_started();
+        make_connection([](tinyrpc::Connection& current, const Frame& frame) {
+            current.note_request_started(frame.header.request_id, 0);
             return true;
         });
     ASSERT_TRUE(reactor_.remove(socket_.get()).has_value());
@@ -735,7 +796,7 @@ TEST_F(ConnectionScriptedTest, ClosesWhenReadsCannotBeSuspended) {
 TEST_F(ConnectionScriptedTest, SkipsReadingWhileTheWindowIsFull) {
     tinyrpc::Connection& connection = make_connection(echo_handler());
     for (std::size_t i = 0; i < tinyrpc::SERVER_MAX_INFLIGHT_PER_CONNECTION; ++i) {
-        connection.note_request_started();
+        connection.note_request_started(static_cast<std::uint64_t>(i) + 1, 0);
     }
     reads_.push_back(ReadStep{0, 0, {}});
 
@@ -746,7 +807,7 @@ TEST_F(ConnectionScriptedTest, SkipsReadingWhileTheWindowIsFull) {
 
 TEST_F(ConnectionScriptedTest, IgnoresAnAnswerForNothingInFlight) {
     tinyrpc::Connection& connection = make_connection(echo_handler());
-    EXPECT_FALSE(connection.finish_request());
+    EXPECT_FALSE(connection.finish_request(7));
     EXPECT_FALSE(connection.closed());
 }
 
@@ -901,6 +962,53 @@ TEST_F(ConnectionScriptedTest, KeepsTheQueueOrderWhenAnEarlierFrameIsStillOwed) 
                     .has_value());
     expected.append(second_encoded.view());
     EXPECT_EQ(written_, expected.to_string());
+}
+
+// Every frame carries its checksum, whatever the peer advertised: the field is part of the
+// header, not an option a negotiation can switch on.
+TEST_F(ConnectionScriptedTest, WritesTheChecksumOnEveryFrame) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    FrameHeader header;
+    header.type = MessageType::UNARY_RESPONSE;
+    header.request_id = 51;
+    const tinyrpc::BufferView body("checksum body");
+    ASSERT_TRUE(connection.send_frame(header, "echo", "say", body).has_value());
+    ASSERT_FALSE(written_.empty());
+    const std::string wire = written_;
+    EXPECT_EQ(wire.size(), tinyrpc::codec::frame_total_size(4, 3, body.size()));
+    const auto parsed =
+        tinyrpc::codec::decode_frame_header(tinyrpc::BufferView(wire.data(), wire.size()));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_NE(parsed->checksum, 0U);
+    // The receiver reads it back out of the bytes that were written, body included.
+    const auto frame =
+        tinyrpc::codec::decode_frame(parsed.value(), tinyrpc::BufferView(wire.data(), wire.size()));
+    ASSERT_TRUE(frame.has_value()) << tinyrpc::to_string(frame.error());
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(frame->payload.data()), frame->payload.size()),
+        "checksum body");
+}
+
+// A corrupted frame closes the connection and is counted: the bytes arrived wrong, which is a
+// different thing from a peer that broke the protocol, and the counter is what makes the
+// difference visible after the connection is gone.
+TEST_F(ConnectionScriptedTest, ClosesOnAFrameWhoseChecksumDoesNotMatch) {
+    tinyrpc::Connection& connection = make_connection(echo_handler());
+    FrameHeader header;
+    header.type = MessageType::UNARY_REQUEST;
+    header.request_id = 71;
+    tinyrpc::Buffer encoded;
+    ASSERT_TRUE(
+        tinyrpc::codec::encode_frame(header, "echo", "say", tinyrpc::BufferView("body"), encoded)
+            .has_value());
+    std::string wire = encoded.to_string();
+    wire.back() = static_cast<char>(wire.back() ^ 0x20);
+    const std::uint64_t before = tinyrpc::frame_checksum_mismatches().load();
+
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(wire.size()), 0, wire});
+    EXPECT_FALSE(connection.handle_read());
+    EXPECT_TRUE(connection.closed());
+    EXPECT_EQ(tinyrpc::frame_checksum_mismatches().load(), before + 1U);
 }
 
 }  // namespace connection_scripted_test

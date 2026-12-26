@@ -25,6 +25,10 @@ enum class SpanKind : std::uint8_t {
 struct SpanRecord {
     codec::TraceId trace_id{};
     std::uint64_t span_id = 0;
+    // The span that made the call this one belongs to, zero when nothing did. Without it
+    // the records of one trace are a bag of ids with no shape: a collector cannot tell one
+    // hop from two siblings, and nothing can be drawn as a tree.
+    std::uint64_t parent_span_id = 0;
     std::string service;
     std::string method;
     SpanKind kind = SpanKind::SERVER;
@@ -53,11 +57,13 @@ public:
 
     Span() noexcept = default;
 
-    Span(codec::TraceId trace_id, std::uint64_t span_id, bool sampled) noexcept
+    Span(codec::TraceId trace_id, std::uint64_t span_id, std::uint64_t parent_span_id,
+         bool sampled) noexcept
         : active_(true),
           sampled_(sampled),
           trace_id_(trace_id),
           span_id_(span_id),
+          parent_span_id_(parent_span_id),
           started_(Clock::now()),
           started_unix_ns_(wall_now_ns()) {}
 
@@ -71,12 +77,15 @@ public:
 
     std::uint64_t span_id() const noexcept { return span_id_; }
 
+    std::uint64_t parent_span_id() const noexcept { return parent_span_id_; }
+
     // The record of `service`.`method` finishing with `status` now.
     SpanRecord record(std::string_view service, std::string_view method, codec::RpcStatus status,
                       SpanKind kind = SpanKind::SERVER) const {
         SpanRecord record;
         record.trace_id = trace_id_;
         record.span_id = span_id_;
+        record.parent_span_id = parent_span_id_;
         record.service = std::string(service);
         record.method = std::string(method);
         record.kind = kind;
@@ -99,6 +108,7 @@ private:
     bool sampled_ = false;
     codec::TraceId trace_id_{};
     std::uint64_t span_id_ = 0;
+    std::uint64_t parent_span_id_ = 0;
     Clock::time_point started_{};
     std::uint64_t started_unix_ns_ = 0;
 };

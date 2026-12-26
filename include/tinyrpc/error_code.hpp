@@ -32,6 +32,10 @@ enum class ErrorCode : std::uint16_t {
     MALFORMED_FRAME = 40,
     UNSUPPORTED_FRAME_TYPE = 41,
     UNSUPPORTED_VERSION = 42,
+    // The CRC-32 in the frame header did not match the bytes that carried it: the frame was
+    // corrupted on the way here, which is a different thing from a peer that spoke the
+    // protocol badly.
+    FRAME_CHECKSUM_MISMATCH = 43,
 
     // Configuration errors.
     CONFIG_PARSE_ERROR = 60,
@@ -193,6 +197,8 @@ inline std::string_view to_string(ErrorCode code) noexcept {
             return "UNSUPPORTED_FRAME_TYPE";
         case ErrorCode::UNSUPPORTED_VERSION:
             return "UNSUPPORTED_VERSION";
+        case ErrorCode::FRAME_CHECKSUM_MISMATCH:
+            return "FRAME_CHECKSUM_MISMATCH";
         case ErrorCode::CONFIG_PARSE_ERROR:
             return "CONFIG_PARSE_ERROR";
         case ErrorCode::CONFIG_KEY_NOT_FOUND:

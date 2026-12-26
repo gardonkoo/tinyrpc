@@ -428,8 +428,10 @@ rewrite; a server must not automatically turn non-redirect statuses into redirec
   gRPC content subtype), and `te: trailers` metadata. HTTP/1.1 gRPC is not supported.
 - Each gRPC message body is an HTTP/2 DATA payload containing one or more 5-byte framed
   messages: 1-byte compressed flag + 4-byte big-endian message length + message bytes,
-  bounded by `GRPC_MESSAGE_LIMIT`. A compressed flag of 1 requires a negotiated gRPC
-  compression encoding; an unknown/unnegotiated encoding is an explicit error, not
+  bounded by `GRPC_MESSAGE_LIMIT`. The flag is 0 or 1 and nothing else: 1 requires a
+  negotiated gRPC compression encoding, and 2 through 255 is a malformed message
+  (`GRPC_INVALID_MESSAGE` / `INVALID_ARGUMENT`), not a third state and not a marker for
+  "somehow compressed". An unknown/unnegotiated encoding is an explicit error, not
   plaintext.
 - Unary responses carry initial HEADERS (`:status 200`, `content-type`), DATA message(s),
   and trailing HEADERS containing `grpc-status` (numeric) and optional `grpc-message`.

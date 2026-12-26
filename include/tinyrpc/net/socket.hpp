@@ -721,6 +721,22 @@ inline std::ptrdiff_t recv_socket(NativeSocket fd, std::uint8_t* destination,
 #endif
 }
 
+// What is waiting on a socket, without taking it. Zero is the answer a client needs before it
+// lends a parked connection: a readable socket that yields no byte is end of file, so the peer
+// closed while the socket sat idle -- and a call written into that socket fails on its reply,
+// after a round trip it never needed to spend. A negative return is "nothing to read" or an
+// error, and neither proves the peer gone.
+inline std::ptrdiff_t peek_socket(NativeSocket fd, std::uint8_t* destination,
+                                  std::size_t capacity) {
+#if defined(TINYRPC_IO_WINSOCK)
+    const int peeked =
+        ::recv(fd, reinterpret_cast<char*>(destination), static_cast<int>(capacity), MSG_PEEK);
+    return static_cast<std::ptrdiff_t>(peeked);
+#else
+    return ::recv(fd, destination, capacity, MSG_PEEK);
+#endif
+}
+
 inline std::ptrdiff_t send_socket(NativeSocket fd, const std::uint8_t* source, std::size_t size) {
 #if defined(TINYRPC_IO_WINSOCK)
     const int sent = ::send(fd, reinterpret_cast<const char*>(source), static_cast<int>(size),

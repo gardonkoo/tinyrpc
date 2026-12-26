@@ -147,8 +147,7 @@ copy_client_ini() {
         "${PROJECT_DIR}/examples/client.ini" >"${target}"
 }
 
-# One server, one client, one answer. The server serves exactly one request and leaves, so the
-# client is retried until it connects rather than slept over.
+# Both legs answer the same way, whichever side of the socket they came from.
 assert_leg() {
     local leg="$1" server_log="$2" client_out="$3"
     grep -q "HTTP/1.1 200" "${client_out}" || fail "${leg}" "no HTTP/1.1 200 in the answer"
@@ -156,6 +155,10 @@ assert_leg() {
     grep -q "served 1 request(s), done" "${server_log}" || fail "${leg}" "the server did not report the request it served"
 }
 
+# One server, one client, one answer. The listener announces itself on stdout before it serves,
+# and that line is the readiness signal: the client is started once, against a listener that has
+# already printed it. Retrying the client instead would let a half-opened attempt consume the one
+# request this sample serves, and the run would then judge a retry that had nothing left to reach.
 run_loopback_leg() {
     local leg="$1" listen_host="$2" dial_host="$3" family="$4"
     local port server_ini client_ini
@@ -167,19 +170,32 @@ run_loopback_leg() {
 
     "${SERVER_BIN}" "${server_ini}" >"${WORK}/${leg}.server.out" 2>"${WORK}/${leg}.server.err" &
     local server_pid=$!
-    local dialled=0
-    for _ in $(seq 1 100); do
-        if "${CLIENT_BIN}" "${client_ini}" >"${WORK}/${leg}.client.out" 2>"${WORK}/${leg}.client.err"; then
-            dialled=1
+    local ready=0
+    for _ in $(seq 1 200); do
+        if grep -q "serving one request" "${WORK}/${leg}.server.out" 2>/dev/null; then
+            ready=1
             break
         fi
         kill -0 "${server_pid}" 2>/dev/null || break
-        sleep 0.1
+        sleep 0.05
     done
+    if [ "${ready}" -eq 0 ]; then
+        wait "${server_pid}" || true
+        fail "${leg}" "the listener never announced itself on ${listen_host}"
+    fi
+
+    local client_status=0
+    "${CLIENT_BIN}" "${client_ini}" >"${WORK}/${leg}.client.out" 2>"${WORK}/${leg}.client.err" ||
+        client_status=$?
     local server_status=0
     wait "${server_pid}" || server_status=$?
     [ "${server_status}" -eq 0 ] || fail "${leg}" "the server exited ${server_status}"
-    [ "${dialled}" -eq 1 ] || fail "${leg}" "the client never got an answer"
+    if [ "${client_status}" -ne 0 ]; then
+        fail "${leg}" "the client exited ${client_status} against a listener that was up"
+    fi
+    if [ ! -s "${WORK}/${leg}.client.out" ]; then
+        fail "${leg}" "the client exited 0 without printing an answer"
+    fi
     assert_leg "${leg}" "${WORK}/${leg}.server.out" "${WORK}/${leg}.client.out"
     echo "ok: ${leg} (${listen_host} <- ${dial_host})"
 }

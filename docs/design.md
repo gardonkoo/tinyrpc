@@ -144,7 +144,9 @@ event loops:
 - The task queue is a bounded lock-free MPSC ring of
   `THREAD_POOL_MAX_PENDING_TASK_COUNT = 65536` slots. `submit()` never blocks:
   a full queue fails fast with `RESOURCE_EXHAUSTED` so IO threads are not
-  stalled by slow consumers.
+  stalled by slow consumers. Its consumer side is single by contract: one pop
+  at a time, which the pool serialises under its state lock, so every worker
+  may pop without the ring itself being multi-consumer.
 - A task exception is contained per task: it is counted in `failed_count()`
   and does not kill the worker.
 - A worker that cannot be started is not an error a submitter has to handle:
@@ -154,7 +156,10 @@ event loops:
   that cannot be started at all makes `start()` answer `RESOURCE_EXHAUSTED`
   instead of leaving a pool that accepts work no thread will run.
 - `stop()` waits for the accepted tasks without a bound; `stop_for(timeout)`
-  gives the running ones a deadline and then retires the pool. A retired pool
+  gives the running ones a deadline and then retires the pool. Called from
+  inside one of the pool's own tasks, `stop()` cannot wait for the caller and
+  instead closes admission and returns, leaving the queue to the other
+  workers; the pool is not retired by that, and a later `start()` works. A retired pool
   accepts nothing, `start()` keeps answering `THREAD_POOL_NOT_RUNNING`, and the
   pool object may be destroyed while its last worker is still inside caller
   code: that worker owns the state the pool used to own and releases it when the
@@ -163,8 +168,8 @@ event loops:
 - `RpcServer` routes async services through a pool it owns
   (`RpcServer::Options::worker_count`, see 2.3.1). The pool is sized
   `min_workers == max_workers == worker_count`, so a burst waits in the bounded
-  queue and is then rejected with `OVERLOADED` instead of growing the thread
-  count behind the operator's back. With `worker_count == 0`, the default, no
+  queue and is then rejected with `RESOURCE_EXHAUSTED` instead of growing the
+  thread count behind the operator's back. With `worker_count == 0`, the default, no
   pool exists and every handler runs on the reactor thread.
 
 #### 2.3.1 Async handler path
@@ -206,6 +211,11 @@ event loops:
 - A `ConnectionManager` owns one wheel (`TIMER_WHEEL_SLOT_COUNT = 512`
   slots, `TIMER_WHEEL_TICK_MS = 100` ms) and a low-frequency `timerfd`
   whose tick calls `wheel.advance(now_ms)` on the reactor thread.
+- The wheel has no clock of its own: it is handed its origin once, where the
+  owning manager starts its timer, and is advanced in that same timeline. It
+  refuses to arm a timer before it has an origin, and gives the origin once --
+  a second start leaves it alone, so a wheel that outlived a stop still fires
+  the deadlines armed against the first one.
 - All wheel callbacks therefore run on that reactor thread. Delays longer
   than one wheel round are carried over to a later round; a clock jump of a
   full round scans every slot so no deadline is stranded.
@@ -312,6 +322,13 @@ The HTTP layer has two sides:
   When the lease dies, the channel returns to the idle queue; a disconnected
   channel is closed instead of parked, so a broken peer never re-enters the
   idle queue.
+- `SharedChannelPool::Loan` is the same idea for a channel that stays where it
+  is: it reserves one in-flight slot and keeps the channel alive for the length
+  of one call, while the pool keeps its own reference so the next caller finds a
+  socket that is already warm. The borrower therefore does not own the channel,
+  which is why an entry with a loan on it is never retired, and why every drop
+  happens on an entry no loan holds. Which call takes a loan and which takes a
+  lease is in [rpc_usage.md](rpc_usage.md#client-connection-pool).
 
 ## 4. Error propagation
 
@@ -439,6 +456,17 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   happens exactly once because every exit shares one settlement — the handler, the
   deadline timer, a cancel, a peer close and a shutdown retirement cannot each
   produce a record.
+- One hop is two spans joined by a parent link, not one id shared by both ends: a
+  served request mints its own span id and records the caller's as its parent,
+  which is the shape a collector draws and what `parentSpanId` in the OTLP encoding
+  names. A call that never crossed a socket -- the gRPC bridge handing a request to
+  the server in process -- starts and ends its span in that entry, so both
+  transports produce the same pair of spans for the same hop.
+- A hop that started somewhere else joins through W3C `traceparent`
+  (`trace/w3c.hpp`): the pair is read out of the HTTP/2 header block or written
+  onto an outbound request from the context the calling thread is inside. The
+  native frame keeps its binary ids, so a peer that speaks only those is unaffected,
+  and a process that speaks both describes one trace either way.
 - Sampling is a function of the trace id alone (`trace::Sampler`), never of
   arrival order or of a per process counter: every hop sees the same id, so a
   deterministic sampler makes a whole trace sampled or dropped without a sampling
@@ -592,4 +620,8 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   1000` ms) reaps peers that closed themselves.
 - Client-side pooled channels expire lazily on acquire: a channel idle
   longer than `idle_timeout_ms` (default `CLIENT_CONNECTION_IDLE_TIMEOUT_MS =
-  30000`) is closed instead of parked.
+  5000`, below both deadlines above) is closed instead of parked. A parked
+  socket is also proved alive before it is lent -- readiness with no timeout,
+  then `MSG_PEEK` of one byte, where an empty answer is the peer's close --
+  because this side learns nothing about a dead peer until something touches
+  the socket, and by then the call that borrowed it has spent a round trip.

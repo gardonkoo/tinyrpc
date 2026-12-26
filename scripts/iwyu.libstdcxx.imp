@@ -1,0 +1,27 @@
+# Extra include mappings for the libstdc++ this tree is measured against.
+#
+# Why this file exists: include-what-you-use 0.21 ships gcc.stl.headers.imp, gcc.symbols.imp,
+# gcc.libc.imp and stl.c.headers.imp, and those four were written against an older libstdc++.
+# On the libstdc++ 13 that Ubuntu 24.04 pairs with g++ 13, several headers split into internals
+# none of them map yet, so the tool answers with the internal header instead of the public one --
+# `#include <bits/chrono.h>` for `std::chrono`, `#include <bits/std_function.h>` for
+# `std::function`. Judged against that answer, a translation unit that includes the public
+# header reads as "includes a header it never uses", and one that follows the advice stops
+# being portable. The mappings below put each of those internals back onto the header a
+# translation unit may include; they change which header the tool names, never whether it
+# counts one as unused.
+#
+# Keep this list to internals this tree actually meets: an entry that no translation unit
+# reaches hides a future finding rather than answering one. Each entry is written the way
+# gcc.stl.headers.imp writes its own, `private` internal to `public` home -- and a file the
+# shipped sets already map is left to them, because mapping one header twice with a different
+# visibility makes include-what-you-use abort rather than choose.
+[
+  # libstdc++ 13 internals.
+  { include: ["<bits/chrono.h>", private, "<chrono>", public] },
+  { include: ["<bits/shared_ptr.h>", private, "<memory>", public] },
+  { include: ["<bits/std_function.h>", private, "<functional>", public] },
+  { include: ["<bits/stdint-intn.h>", private, "<cstdint>", public] },
+  { include: ["<bits/stdint-uintn.h>", private, "<cstdint>", public] },
+  { include: ["<bits/socket_type.h>", private, "<sys/socket.h>", public] },
+]

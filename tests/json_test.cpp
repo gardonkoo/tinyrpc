@@ -7,6 +7,7 @@
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
+#include "tinyrpc/util/internal/json_text.hpp"
 
 namespace {
 
@@ -58,6 +59,47 @@ TEST(JsonTest, RejectsBrokenUnicodeEscapes) {
     EXPECT_EQ(JsonParser::parse("{\"t\": \"\\uZZZZ\"}").error(), ErrorCode::CONFIG_PARSE_ERROR);
     EXPECT_EQ(JsonParser::parse("{\"t\": \"\\uD83D\"}").error(), ErrorCode::CONFIG_PARSE_ERROR);
     EXPECT_EQ(JsonParser::parse("{\"t\": \"\\uDE00\"}").error(), ErrorCode::CONFIG_PARSE_ERROR);
+}
+
+TEST(JsonTest, RejectsAStringThatIsNotUtf8) {
+    // A lone continuation byte, a truncated sequence, an overlong form, an encoded surrogate and
+    // a code point past the last plane: five ways to hand the parser bytes that are not text.
+    for (const std::string_view document :
+         {std::string_view("{\"t\": \"\x80\"}"), std::string_view("{\"t\": \"\xE4\xBD\"}"),
+          std::string_view("{\"t\": \"\xC0\xAF\"}"), std::string_view("{\"t\": \"\xED\xA0\x80\"}"),
+          std::string_view("{\"t\": \"\xF4\x90\x80\x80\"}")}) {
+        EXPECT_EQ(JsonParser::parse(document).error(), ErrorCode::CONFIG_PARSE_ERROR) << document;
+    }
+}
+
+TEST(JsonTest, AcceptsMultibyteTextAsItArrives) {
+    const auto document =
+        JsonParser::parse("{\"t\": \"\xE4\xBD\xA0\xE5\xA5\xBD \xF0\x9F\x98\x80\"}");
+    ASSERT_TRUE(document.has_value());
+    EXPECT_EQ(document->find("t")->as_string().value(),
+              "\xE4\xBD\xA0\xE5\xA5\xBD \xF0\x9F\x98\x80");
+}
+
+TEST(JsonTest, RejectsANulInAString) {
+    // Legal JSON, and every consumer of this value treats the result as a C string: a NUL would
+    // truncate the key or the value at the first one.
+    EXPECT_EQ(JsonParser::parse("{\"t\": \"a\\u0000b\"}").error(), ErrorCode::CONFIG_PARSE_ERROR);
+}
+
+TEST(JsonTextTest, EscapesEveryControlByteAndReplacesBytesThatAreNotText) {
+    std::string out;
+    tinyrpc::util::internal::json_text::append_escaped(out, "a\b\f\x1f\"\\/z");
+    EXPECT_EQ(out, "a\\u0008\\u000c\\u001f\\\"\\\\/z");
+
+    // One replacement per byte that cannot start a sequence, so the marker says where it was.
+    out.clear();
+    tinyrpc::util::internal::json_text::append_escaped(out, "ok\x80ok");
+    EXPECT_EQ(out, "ok\\ufffdok");
+
+    // A sequence that is valid is copied whole rather than rebuilt byte by byte.
+    out.clear();
+    tinyrpc::util::internal::json_text::append_escaped(out, "\xE4\xBD\xA0");
+    EXPECT_EQ(out, "\xE4\xBD\xA0");
 }
 
 TEST(JsonTest, ParsesNestedArraysAndObjects) {

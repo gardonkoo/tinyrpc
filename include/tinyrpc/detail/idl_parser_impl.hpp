@@ -1524,6 +1524,11 @@ private:
         if (!is_legal_field_number(number.value())) {
             return ErrorCode::IDL_INVALID_FIELD_NUMBER;
         }
+        // The per message field cap is enforced here as well: a message of nothing but
+        // map fields used to walk past it, because only the scalar branch checked it.
+        if (message.fields.size() >= IDL_MAX_FIELD_COUNT_PER_MESSAGE) {
+            return ErrorCode::LIMIT_EXCEEDED;
+        }
         FieldSpec field;
         field.is_map = true;
         field.name = std::move(field_name.value());

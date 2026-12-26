@@ -23,6 +23,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
+#include "tinyrpc/util/internal/utf8.hpp"
 
 namespace tinyrpc::config {
 
@@ -348,6 +349,14 @@ TINYRPC_CORE_INLINE Expected<std::string> JsonParser::parse_string() {
         }
         const char character = take();
         if (character == '"') {
+            // The bytes between the quotes were copied as they arrived, so this is the one place
+            // that decides whether the value is text at all. A truncated sequence or a lone
+            // continuation byte reaches consumers that index it, hash it or hand it to a syscall,
+            // and none of them has a defensible answer for a fragment of a character.
+            if (!util::internal::utf8::is_valid(result)) {
+                TINYRPC_LOG_ERROR("json string is not valid UTF-8");
+                return ErrorCode::CONFIG_PARSE_ERROR;
+            }
             return result;
         }
         if (static_cast<unsigned char>(character) < 0x20U) {
@@ -389,6 +398,13 @@ TINYRPC_CORE_INLINE Expected<std::string> JsonParser::parse_string() {
                     const auto code_point = parse_unicode_escape();
                     if (!code_point.has_value()) {
                         return code_point.error();
+                    }
+                    if (code_point.value() == 0) {
+                        // JSON allows an escaped NUL, and every consumer here treats the result as
+                        // a C string: a key or value with one inside would be silently truncated
+                        // at the first of them. Nothing this file configures needs a NUL.
+                        TINYRPC_LOG_ERROR("json string contains a NUL");
+                        return ErrorCode::CONFIG_PARSE_ERROR;
                     }
                     append_utf8(result, code_point.value());
                     break;

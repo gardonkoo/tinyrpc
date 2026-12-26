@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -16,6 +17,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/governance/peer_limiter.hpp"
 #include "tinyrpc/governance/rate_limiter.hpp"
+#include "tinyrpc/util/internal/lru_key_table.hpp"
 
 namespace tinyrpc::governance {
 
@@ -120,7 +122,8 @@ public:
         if (key.empty()) {
             return true;
         }
-        PeerState& state = peer_state_locked(key, now_ms);
+        const PeerTable::Handle stored = peer_state_locked(key);
+        PeerState& state = stored->value;
         if (options_.max_connections_per_peer != 0 &&
             state.open >= options_.max_connections_per_peer) {
             ++rejected_connections_;
@@ -131,6 +134,11 @@ public:
             return false;
         }
         ++state.open;
+        if (state.open == 1) {
+            // Out of reach of eviction while it holds a socket: forgetting this count would let
+            // a caller that is over quota buy itself back by making the table wrap around.
+            peers_.pin(stored);
+        }
         connections_.emplace(std::piecewise_construct, std::forward_as_tuple(connection_id),
                              std::forward_as_tuple(key, options_));
         ++open_connections_;
@@ -149,9 +157,12 @@ public:
         if (iterator == connections_.end()) {
             return;
         }
-        const auto peer = peers_.find(iterator->second.key);
-        if (peer != peers_.end() && peer->second.open > 0) {
-            --peer->second.open;
+        const auto stored = peers_.find(iterator->second.key);
+        if (stored.has_value() && (*stored)->value.open > 0) {
+            --(*stored)->value.open;
+            if ((*stored)->value.open == 0) {
+                peers_.unpin(*stored);
+            }
         }
         connections_.erase(iterator);
         --open_connections_;
@@ -269,10 +280,10 @@ public:
         EdgePolicyOptions next = normalize(options);
         std::lock_guard<std::mutex> lock(mutex_);
         options_ = next;
-        for (auto& entry : peers_) {
-            entry.second.accepts.set_rate_per_second(next.accept_rate_per_second);
-            entry.second.accepts.set_burst_capacity(next.accept_burst);
-        }
+        peers_.for_each([&next](auto& entry) {
+            entry.value.accepts.set_rate_per_second(next.accept_rate_per_second);
+            entry.value.accepts.set_burst_capacity(next.accept_burst);
+        });
         for (auto& entry : connections_) {
             entry.second.requests.set_rate_per_second(next.requests_per_second);
             entry.second.requests.set_burst_capacity(next.request_burst);
@@ -312,9 +323,10 @@ private:
             : accepts(options.accept_rate_per_second, options.accept_burst) {}
 
         std::size_t open = 0;
-        std::uint64_t last_used_ms = 0;
         TokenBucketRateLimiter accepts;
     };
+
+    using PeerTable = util::internal::LruKeyTable<PeerState>;
 
     struct ConnectionState {
         ConnectionState(std::string peer_key_value, const EdgePolicyOptions& options)
@@ -350,37 +362,30 @@ private:
         return options;
     }
 
-    PeerState& peer_state_locked(const std::string& key, std::uint64_t now_ms) {
-        auto iterator = peers_.find(key);
-        if (iterator == peers_.end()) {
-            if (peers_.size() >= options_.max_keys) {
-                evict_lru_locked();
-            }
-            iterator = peers_
-                           .emplace(std::piecewise_construct, std::forward_as_tuple(key),
-                                    std::forward_as_tuple(options_))
-                           .first;
+    // The peer's counters together with its position in the recency order, because the caller
+    // also decides whether that position is out of reach of eviction. Recording the use happens
+    // here so a refused connection still counts as one, as before.
+    PeerTable::Handle peer_state_locked(const std::string& key) {
+        const auto found = peers_.find(key);
+        if (found.has_value()) {
+            peers_.touch(*found);
+            return *found;
         }
-        iterator->second.last_used_ms = now_ms;
-        return iterator->second;
+        if (peers_.size() >= options_.max_keys) {
+            evict_lru_locked();
+        }
+        return peers_.insert(key, options_);
     }
 
     // Drops the least recently seen peer that holds no open connection. A peer with sockets
-    // still open is not evictable: forgetting its count would let a caller that is over quota
-    // buy itself back by making the table wrap around.
+    // still open is not a candidate, and the table keeps those out of the list this reads, so
+    // the answer is the tail rather than a walk of every entry. Nothing to drop when every peer
+    // is holding a socket: the table then sits above its ceiling until one of them is released,
+    // which is the price of not forgetting an open count.
     void evict_lru_locked() {
-        auto oldest = peers_.end();
-        for (auto iterator = peers_.begin(); iterator != peers_.end(); ++iterator) {
-            if (iterator->second.open != 0) {
-                continue;
-            }
-            if (oldest == peers_.end() ||
-                iterator->second.last_used_ms < oldest->second.last_used_ms) {
-                oldest = iterator;
-            }
-        }
-        if (oldest != peers_.end()) {
-            peers_.erase(oldest);
+        const auto oldest = peers_.coldest();
+        if (oldest.has_value()) {
+            peers_.erase(*oldest);
         }
     }
 
@@ -391,7 +396,7 @@ private:
     bool enabled_ = true;
     // Never returns the id of an existing connection, whatever the calling server or reactor.
     std::atomic<std::uint64_t> next_connection_id_{1};
-    std::map<std::string, PeerState> peers_;
+    PeerTable peers_;
     std::map<std::uint64_t, ConnectionState> connections_;
     std::uint64_t rejected_connections_ = 0;
     std::uint64_t rejected_requests_ = 0;

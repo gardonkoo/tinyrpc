@@ -16,14 +16,9 @@
 #include <utility>
 #include <vector>
 
-#if defined(_WIN32) && !defined(__CYGWIN__)
-#include <io.h>
-#else
-#include <unistd.h>
-#endif
-
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
+#include "tinyrpc/util/internal/rotating_file.hpp"
 
 namespace tinyrpc::audit {
 
@@ -230,32 +225,27 @@ public:
                  std::uint32_t max_files = AUDIT_FILE_MAX_FILES)
         : path_(std::move(path)),
           max_bytes_(max_bytes == 0 ? 1 : max_bytes),
-          max_files_(max_files == 0 ? 1 : max_files) {}
+          max_files_(max_files == 0 ? 1 : max_files),
+          live_(path_) {}
 
     RotatingFile(const RotatingFile&) = delete;
     RotatingFile& operator=(const RotatingFile&) = delete;
 
     ~RotatingFile() {
         std::lock_guard<std::mutex> lock(mutex_);
-        close_locked();
+        live_.close();
     }
 
     // Opens the live file in append mode. Returns false when it cannot, so a caller that
     // wants to refuse to start without an audit trail can.
     bool open() {
         std::lock_guard<std::mutex> lock(mutex_);
-        close_locked();
-        file_ = std::fopen(path_.c_str(), "ab");
-        if (file_ == nullptr) {
-            return false;
-        }
-        written_ = file_size_locked();
-        return true;
+        return live_.open();
     }
 
     bool is_open() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return file_ != nullptr;
+        return live_.is_open();
     }
 
     // Appends one record. Returns the sequence it was written under; a record that could
@@ -263,7 +253,7 @@ public:
     std::uint64_t append(const Record& record) {
         std::lock_guard<std::mutex> lock(mutex_);
         const std::uint64_t sequence = next_sequence_++;
-        if (file_ == nullptr) {
+        if (!live_.is_open()) {
             ++dropped_;
             return sequence;
         }
@@ -276,7 +266,7 @@ public:
     // the queue would leave no gap and the file would read as if nothing were missing.
     bool write_line(std::string_view line) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (file_ == nullptr) {
+        if (!live_.is_open()) {
             ++dropped_;
             return false;
         }
@@ -288,7 +278,7 @@ public:
     // unreadable by anything that reads it back line by line.
     bool write_block(std::string_view block) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (file_ == nullptr) {
+        if (!live_.is_open()) {
             ++dropped_;
             return false;
         }
@@ -299,10 +289,7 @@ public:
     // the line" means today.
     bool flush() {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (file_ == nullptr) {
-            return false;
-        }
-        return std::fflush(file_) == 0;
+        return live_.flush();
     }
 
     // Flushes and then syncs, which is what survives the machine rather than the process.
@@ -310,13 +297,7 @@ public:
     // where it matters, not on every line at the points where it does not.
     bool durable() {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (file_ == nullptr) {
-            return false;
-        }
-        if (std::fflush(file_) != 0) {
-            return false;
-        }
-        return sync_locked();
+        return live_.sync();
     }
 
     // How many times the live file has been rotated. A sink that syncs on rotation has to be
@@ -344,73 +325,47 @@ private:
     // block is written as one piece: `fwrite` of a single buffer is one call to the kernel
     // instead of one per record, which is the cost the queue exists to amortise.
     bool write_locked(std::string_view block) {
-        if (file_ == nullptr) {
+        if (!live_.is_open()) {
             return false;
         }
-        if (written_ + block.size() > max_bytes_ && written_ > 0) {
+        if (live_.bytes() + block.size() > max_bytes_ && live_.bytes() > 0) {
             rotate_locked();
         }
-        if (file_ == nullptr) {
+        if (!live_.is_open()) {
             return false;
         }
-        if (std::fwrite(block.data(), 1, block.size(), file_) != block.size()) {
+        if (!live_.append(block)) {
             ++dropped_;
             return false;
         }
-        std::fflush(file_);
-        written_ += block.size();
+        (void)live_.flush();
         return true;
     }
 
-#if defined(_WIN32) && !defined(__CYGWIN__)
-    bool sync_locked() { return ::_commit(::_fileno(file_)) == 0; }
-#else
-    bool sync_locked() { return ::fsync(::fileno(file_)) == 0; }
-#endif
-
-    std::size_t file_size_locked() const {
-        if (file_ == nullptr) {
-            return 0;
-        }
-        const long position = std::ftell(file_);
-        return position > 0 ? static_cast<std::size_t>(position) : 0;
-    }
-
-    std::string numbered(std::uint32_t index) const { return path_ + "." + std::to_string(index); }
-
-    void close_locked() {
-        if (file_ != nullptr) {
-            std::fclose(file_);
-            file_ = nullptr;
-        }
-        written_ = 0;
+    std::string numbered(std::uint32_t index) const {
+        return util::internal::numbered_path(path_, index);
     }
 
     // The live file becomes .1, .1 becomes .2, and the oldest is removed. Renames rather
     // than copies, and the file is reopened rather than kept, so a rotation leaves no
-    // handle on a name that now belongs to history.
+    // handle on a name that now belongs to history. The rename dance is the one thing an
+    // audit trail and a diagnostic log have in common, so it lives in the primitive; what
+    // happens to the file afterwards is this class's promise and stays here.
     void rotate_locked() {
-        close_locked();
         ++rotations_;
         if (max_files_ == 1) {
-            std::remove(path_.c_str());
-        } else {
-            std::remove(numbered(max_files_ - 1).c_str());
-            for (std::uint32_t index = max_files_ - 1; index > 1; --index) {
-                std::rename(numbered(index - 1).c_str(), numbered(index).c_str());
-            }
-            std::rename(path_.c_str(), numbered(1).c_str());
+            (void)live_.roll_to(std::string_view{});
+            return;
         }
-        file_ = std::fopen(path_.c_str(), "ab");
-        written_ = 0;
+        util::internal::shift_numbered_history(path_, max_files_);
+        (void)live_.roll_to(numbered(1));
     }
 
     mutable std::mutex mutex_;
     std::string path_;
     std::size_t max_bytes_;
     std::uint32_t max_files_;
-    std::FILE* file_ = nullptr;
-    std::size_t written_ = 0;
+    util::internal::LiveFile live_;
     std::uint64_t next_sequence_ = 1;
     std::uint64_t dropped_ = 0;
     std::uint32_t rotations_ = 0;

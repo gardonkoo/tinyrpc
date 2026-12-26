@@ -32,6 +32,7 @@
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
 #include "tinyrpc/rpc/rpc_channel.hpp"
+#include "tinyrpc/trace/context.hpp"
 #include "tinyrpc/trace/exporter.hpp"
 #include "tinyrpc/trace/sampler.hpp"
 #include "tinyrpc/trace/span.hpp"
@@ -72,7 +73,10 @@ struct RpcChannel::Stream::State {
 
 namespace detail {
 
-class RpcChannelCore {
+// Shared and weak-referenceable: an asynchronous call's future outlives the channel
+// object it was issued on, and both ends of that wait -- the collector and the abandon
+// path -- have to know whether this state still exists rather than assume it.
+class RpcChannelCore : public std::enable_shared_from_this<RpcChannelCore> {
 public:
     using Clock = RpcChannel::Clock;
     using Stream = RpcChannel::Stream;
@@ -86,14 +90,15 @@ public:
     RpcChannelCore& operator=(const RpcChannelCore&) = delete;
 
     ~RpcChannelCore() {
-        // Reads fall before close(): a future destroyed while its channel is being torn
-        // down must not reach a core that is already unwinding.
-        alive_->store(false, std::memory_order_release);
+        // A future still out there finds nothing to upgrade rather than a flag beside a
+        // pointer that may already be freed: the state is shared, and both the collector
+        // and the abandon path upgrade a weak reference to it.
         close();
     }
 
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
-                          std::uint32_t timeout_ms = 0) {
+                          std::uint32_t timeout_ms = 0, const codec::FrameMetadata& carry = {},
+                          AttemptReport* report = nullptr) {
         if (service.empty() || method.empty()) {
             return ErrorCode::INVALID_ARGUMENT;
         }
@@ -107,7 +112,7 @@ public:
         const trace::Span span = begin_span(trace_id, span_id);
 
         Expected<Buffer> result =
-            call_once(service, method, request, timeout_ms, trace_id, span_id);
+            call_once(service, method, request, timeout_ms, trace_id, span_id, carry, report);
         export_span(span, service, method, result);
         return result;
     }
@@ -150,10 +155,15 @@ public:
         fail_all(ErrorCode::CONNECTION_CLOSED);
     }
 
-    // Trace context attached to every request this channel sends. The ids travel
-    // in the metadata block rather than in the payload, so a server can log a
-    // request without the service schema knowing about them. A peer that only
-    // speaks version 1 never sees them, and the call still succeeds.
+    // Trace context this connection sends for a call that names none of its own. The ids
+    // travel in the metadata block rather than in the payload, so a server can log a
+    // request without the service schema knowing about them. A peer that only speaks
+    // version 1 never sees them, and the call still succeeds.
+    //
+    // This is the right shape for a channel one caller owns. A channel shared by several
+    // calls in flight must not be told anything per call -- the member would be the last
+    // caller's ids stamped on the next request -- so a caller that shares carries its own
+    // through the request instead, which is what `take_carried` merges.
     void set_trace_context(codec::TraceId trace_id, std::uint64_t span_id) noexcept {
         trace_id_ = trace_id;
         span_id_ = span_id;
@@ -211,6 +221,30 @@ public:
     }
 
     bool connected() const noexcept { return is_valid_native_socket(connection().fd); }
+
+    // Reads nothing and takes nothing, so it is safe on a channel another thread is using: a
+    // peek cannot consume a byte, and a readiness check with no timeout cannot wait. An empty
+    // answer that arrives as an error rather than as end of file means somebody else was faster
+    // (the byte is still there for them), and the peer is alive.
+    bool peer_closed() {
+        const Connection io = connection();
+        if (!is_valid_native_socket(io.fd)) {
+            return false;
+        }
+        if (wait_socket_ready(io.fd, true, false, 0) <= 0) {
+            return false;
+        }
+        std::uint8_t byte = 0;
+        const std::ptrdiff_t peeked = peek_socket(io.fd, &byte, 1);
+        if (peeked > 0) {
+            return false;
+        }
+        if (peeked == 0) {
+            return true;
+        }
+        const int error = ::tinyrpc::net::internal::last_socket_error();
+        return !socket_error_would_block(error) && !socket_error_interrupted(error);
+    }
 
     // Calls this channel is waiting on. Read by the pool that shares the connection, to
     // decide between lending this one again and opening another.
@@ -326,13 +360,16 @@ public:
     // answers later: links decide now, may refuse, and whatever hook they registered runs
     // once when the call ends.
     std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
-                                             BufferView request, std::uint32_t timeout_ms) {
+                                             BufferView request, std::uint32_t timeout_ms,
+                                             const codec::FrameMetadata& carry = {},
+                                             AttemptReport* report = nullptr) {
         if (service.empty() || method.empty()) {
             return ready_future(ErrorCode::INVALID_ARGUMENT);
         }
         const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
         const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget);
         codec::FrameMetadata metadata = call_metadata(budget, call_trace_id(), call_span_id());
+        take_carried(metadata, carry);
 
         // Admission only, on a copy of the metadata: the links see the request, the frame
         // they leave behind is what gets written, and the completion hooks travel on to the
@@ -373,7 +410,7 @@ public:
         // link that took a resource on admission still has to give it back.
         std::vector<CompletionHook> unhooked = hooks;
         Expected<Submitted> submitted = submit_multiplexed(service, method, request, chain_metadata,
-                                                           deadline, std::move(hooks));
+                                                           deadline, std::move(hooks), report);
         if (!submitted) {
             run_completion_hooks(std::move(unhooked), Expected<Buffer>(submitted.error()));
             return ready_future(submitted.error());
@@ -381,24 +418,41 @@ public:
         const std::uint64_t request_id = submitted->request_id;
         std::shared_ptr<Pending> slot = std::move(submitted->slot);
         auto lifetime = std::make_shared<AsyncLifetime>();
-        lifetime->alive = alive_;
-        lifetime->core = this;
+        lifetime->core = weak_from_this();
+        lifetime->slot = slot;
         lifetime->request_id = request_id;
         // Deferred, not a thread of its own: the wait happens inside whichever thread
         // collects the future, and a channel already reads for every call in flight, so the
         // collector of one answer drives all the others. No pool, no detach, no thread to
         // join -- the same reason the synchronous path has none.
-        return std::async(std::launch::deferred, [this, request_id, slot, lifetime]() {
-            Expected<Buffer> outcome = await_result(Submitted{request_id, slot});
-            lifetime->settled.store(true, std::memory_order_release);
-            return outcome;
-        });
+        // Weakly, so this future never keeps a socket alive for a reader nobody is waiting
+        // for: a channel that dies before its answer is collected fails the call, on the
+        // terms its teardown already applied to the slot, instead of being read through
+        // after it is gone.
+        return std::async(
+            std::launch::deferred, [weak = weak_from_this(), request_id, slot, lifetime, report]() {
+                const std::shared_ptr<RpcChannelCore> core = weak.lock();
+                if (core == nullptr) {
+                    lifetime->settled.store(true, std::memory_order_release);
+                    return finish_orphaned(slot);
+                }
+                Expected<Buffer> outcome = core->await_result(Submitted{request_id, slot});
+                core->take_server_hint(slot, report);
+                lifetime->settled.store(true, std::memory_order_release);
+                return outcome;
+            });
     }
 
 private:
     codec::TraceId call_trace_id() const {
         if (trace_id_.has_value()) {
             return *trace_id_;
+        }
+        // The call this thread is inside decides the trace, so a hop that continues one
+        // started elsewhere does not start a second trace beside it. An id set on the
+        // channel wins over it: a caller that named one has said what it wants.
+        if (const trace::TraceParent* parent = trace::current_parent(); parent != nullptr) {
+            return parent->trace_id;
         }
         return tracing() ? trace::new_trace_id() : codec::TraceId{};
     }
@@ -415,7 +469,8 @@ private:
     // of an export on every early return.
     Expected<Buffer> call_once(std::string_view service, std::string_view method,
                                BufferView request, std::uint32_t timeout_ms,
-                               const codec::TraceId& trace_id, std::uint64_t span_id) {
+                               const codec::TraceId& trace_id, std::uint64_t span_id,
+                               const codec::FrameMetadata& carry, AttemptReport* report) {
         const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
         const auto deadline = Clock::now() + std::chrono::milliseconds(budget);
 
@@ -430,6 +485,7 @@ private:
         // so a link can add a tag to it; the block is what a token or a dedup key
         // travels in, and the transport only sizes and frames it.
         codec::FrameMetadata metadata = call_metadata(budget, trace_id, span_id);
+        take_carried(metadata, carry);
         const std::shared_ptr<const InterceptorChain> chain = interceptors();
         // Connecting inside the transmit rather than in front of the chain is what makes a
         // retry a retry. Everything that ends an attempt -- a peer hanging up, a read error, a
@@ -449,7 +505,7 @@ private:
                     return negotiated.error();
                 }
             }
-            return call_multiplexed(service, method, request, framed, deadline);
+            return call_multiplexed(service, method, request, framed, deadline, report);
         };
         if (chain == nullptr || chain->empty()) {
             return transmit(metadata);
@@ -467,6 +523,9 @@ private:
         bool done = false;
         std::optional<ErrorCode> error;
         codec::RpcStatus status = codec::RpcStatus::OK;
+        // The wait the server asked for before another attempt, in milliseconds; zero when the
+        // answer carried no opinion, which is every answer but a capacity refusal.
+        std::uint32_t server_hint_ms = 0;
         Buffer payload;
         Clock::time_point deadline;
         // Completion hooks an asynchronous call's admission links left behind. They run
@@ -480,10 +539,16 @@ private:
     // that is destroyed without being collected destroys the lambda that carries this, and
     // that is the moment the id has to leave the table -- waiting for a peer to answer a call
     // whose result has nowhere to go would hold an in-flight slot until the connection died.
-    // `alive` is what keeps a future that outlives its channel from calling into it.
+    //
+    // The channel is reached by upgrading a weak reference, not by testing a flag beside a
+    // raw pointer: a flag that reads true says the object existed when it was read, not that
+    // it still does, and the call that follows the test is what would reach into it. When
+    // the upgrade fails there is no table left to take the call out of, so what remains is
+    // the slot this call owns and the hooks an admission link put in it; the shared slot is
+    // what lets the hooks run without a channel to run them through.
     struct AsyncLifetime {
-        std::weak_ptr<std::atomic<bool>> alive;
-        RpcChannelCore* core = nullptr;
+        std::weak_ptr<RpcChannelCore> core;
+        std::shared_ptr<Pending> slot;
         std::uint64_t request_id = 0;
         std::atomic<bool> settled{false};
 
@@ -491,11 +556,12 @@ private:
             if (settled.load(std::memory_order_acquire)) {
                 return;
             }
-            const std::shared_ptr<std::atomic<bool>> token = alive.lock();
-            if (token == nullptr || !token->load(std::memory_order_acquire)) {
+            const std::shared_ptr<RpcChannelCore> core_state = core.lock();
+            if (core_state != nullptr) {
+                core_state->settle_abandoned(request_id);
                 return;
             }
-            core->settle_abandoned(request_id);
+            (void)finish_orphaned(slot);
         }
     };
 
@@ -515,7 +581,8 @@ private:
     Expected<Submitted> submit_multiplexed(std::string_view service, std::string_view method,
                                            BufferView request, const codec::FrameMetadata& metadata,
                                            Clock::time_point deadline,
-                                           std::vector<CompletionHook> hooks = {}) {
+                                           std::vector<CompletionHook> hooks = {},
+                                           AttemptReport* report = nullptr) {
         auto slot = std::make_shared<Pending>();
         slot->deadline = deadline;
         // Set before the slot is published: a reader may dispatch this id the moment the
@@ -571,6 +638,11 @@ private:
                 close();
                 return sent.error();
             }
+            // The whole frame is on the socket: from here the peer may run it, and only a
+            // caller that declared a repeat safe may send it again.
+            if (report != nullptr) {
+                report->frame_written = true;
+            }
         }
 
         return Submitted{request_id, std::move(slot)};
@@ -622,13 +694,27 @@ private:
     // suite the moment this lands.
     Expected<Buffer> call_multiplexed(std::string_view service, std::string_view method,
                                       BufferView request, const codec::FrameMetadata& metadata,
-                                      Clock::time_point deadline) {
+                                      Clock::time_point deadline, AttemptReport* report = nullptr) {
         Expected<Submitted> submitted =
-            submit_multiplexed(service, method, request, metadata, deadline);
+            submit_multiplexed(service, method, request, metadata, deadline, {}, report);
         if (!submitted) {
             return submitted.error();
         }
-        return await_result(submitted.value());
+        const std::shared_ptr<Pending> slot = submitted.value().slot;
+        Expected<Buffer> outcome = await_result(submitted.value());
+        take_server_hint(slot, report);
+        return outcome;
+    }
+
+    // Hands the report what the answer suggested about waiting. Read once the answer is in, and
+    // under the slot's lock like every other field of it; a null report is the caller that does
+    // not retry, which is most of them.
+    static void take_server_hint(const std::shared_ptr<Pending>& slot, AttemptReport* report) {
+        if (report == nullptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(slot->mutex);
+        report->server_hint_ms = slot->server_hint_ms;
     }
 
     Expected<Buffer> take(const std::shared_ptr<Pending>& slot) {
@@ -657,6 +743,21 @@ private:
         }
         run_completion_hooks(std::move(hooks), outcome);
         return outcome;
+    }
+
+    // The outcome of a call whose channel is gone by the time somebody collects its answer.
+    // The teardown already failed the slot, and what is left here is the one thing that has
+    // to happen anyway: an admission link that took a resource has to give it back, so the
+    // hooks are moved out of the slot under its lock and run once with the error the call
+    // ended with. Static because there is no core left to call.
+    static Expected<Buffer> finish_orphaned(const std::shared_ptr<Pending>& slot) {
+        std::vector<CompletionHook> hooks;
+        {
+            std::lock_guard<std::mutex> lock(slot->mutex);
+            hooks = std::move(slot->hooks);
+        }
+        run_completion_hooks(std::move(hooks), Expected<Buffer>(ErrorCode::CONNECTION_CLOSED));
+        return Expected<Buffer>(ErrorCode::CONNECTION_CLOSED);
     }
 
     // Ends a call whose future was destroyed: the id leaves the table, the peer is told to
@@ -701,10 +802,7 @@ private:
             if (incoming_.size() >= RPC_FRAME_HEADER_SIZE) {
                 const Expected<codec::FrameHeader> header =
                     codec::decode_frame_header(incoming_.view());
-                if (!header.has_value()) {
-                    return header.error();
-                }
-                if (incoming_.size() >= header->frame_size) {
+                if (header.has_value() && incoming_.size() >= header->frame_size) {
                     const Expected<codec::Frame> frame =
                         codec::decode_frame(*header, incoming_.view());
                     if (!frame.has_value()) {
@@ -714,6 +812,12 @@ private:
                     incoming_.consume(frame.value().header.frame_size);
                     handed_over = true;
                     return delivered;
+                }
+                // A header that carries a checksum is longer than the fixed part, so a read
+                // can leave it four bytes short: that is a frame still arriving, and the next
+                // read finishes it.
+                if (!header.has_value() && header.error() != ErrorCode::TRUNCATED) {
+                    return header.error();
                 }
             }
             const std::ptrdiff_t received = read_some(chunk, sizeof(chunk));
@@ -833,6 +937,7 @@ private:
             std::lock_guard<std::mutex> lock(slot->mutex);
             slot->done = true;
             slot->status = frame.header.status;
+            slot->server_hint_ms = frame.metadata.retry_hint_ms.value_or(0);
             if (plain.size() != 0) {
                 slot->payload.append(plain.view());
             } else {
@@ -1139,14 +1244,16 @@ private:
     }
 
     // Inactive unless an exporter is attached, and inactive when the sampler drops
-    // the trace. The ids are minted by the caller either way, because the server's
-    // span is derived from them.
+    // the trace. The ids are minted by the caller either way, because they are what the next
+    // hop derives its own span and its parent link from.
     trace::Span begin_span(const codec::TraceId& trace_id, std::uint64_t span_id) const {
         if (exporter_ == nullptr) {
             return trace::Span{};
         }
         const bool sampled = sampler_ == nullptr ? true : sampler_->should_sample(trace_id);
-        return trace::Span(trace_id, span_id, sampled);
+        // The call this one continues is the parent, when this thread is inside a context of
+        // the same trace; a call that starts a trace has none.
+        return trace::Span(trace_id, span_id, trace::parent_span_for(trace_id), sampled);
     }
 
     // The client side of one hop. Recorded with the same ids the server will use, so
@@ -1164,6 +1271,24 @@ private:
     // Metadata for one request. The deadline is the absolute end of this call's
     // budget, so a request that sat in a queue on the way is recognized as stale
     // instead of getting a fresh full timeout on arrival.
+    // The fields a caller may bring with the request. Everything the channel owns -- the
+    // deadline it derives and the trace it was given -- stays as built; a field it does not own
+    // travels through when the caller set it. One field today: the key a server dedups on.
+    // What the caller put on this call, over what the connection would send by default.
+    // Both fields are per request by nature: two calls riding one channel are two calls,
+    // and the connection is not where either of them lives.
+    static void take_carried(codec::FrameMetadata& metadata, const codec::FrameMetadata& carry) {
+        if (carry.idempotency_key.has_value()) {
+            metadata.idempotency_key = carry.idempotency_key;
+        }
+        if (carry.trace_id.has_value()) {
+            metadata.trace_id = carry.trace_id;
+        }
+        if (carry.span_id.has_value()) {
+            metadata.span_id = carry.span_id;
+        }
+    }
+
     codec::FrameMetadata call_metadata(std::uint32_t budget, const codec::TraceId& trace_id,
                                        std::uint64_t span_id) const {
         codec::FrameMetadata metadata;
@@ -1215,6 +1340,8 @@ private:
                 return ErrorCode::UNAUTHENTICATED;
             case codec::RpcStatus::PERMISSION_DENIED:
                 return ErrorCode::PERMISSION_DENIED;
+            case codec::RpcStatus::RESOURCE_EXHAUSTED:
+                return ErrorCode::RESOURCE_EXHAUSTED;
         }
         return ErrorCode::INTERNAL_ERROR;
     }
@@ -1540,9 +1667,6 @@ private:
         }
     }
 
-    // Read by AsyncLifetime to decide whether a future outlived its channel. Held by the
-    // core for its whole life, so a successful lock means the core is still there.
-    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::string host_;
     std::uint16_t port_ = 0;
     std::uint32_t timeout_ms_ = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
@@ -1779,7 +1903,7 @@ TINYRPC_CORE_INLINE Expected<void> RpcChannel::Stream::push(codec::MessageType t
 
 TINYRPC_CORE_INLINE RpcChannel::RpcChannel(std::string host, std::uint16_t port,
                                            std::uint32_t timeout_ms)
-    : core_(std::make_unique<detail::RpcChannelCore>(std::move(host), port, timeout_ms)) {}
+    : core_(std::make_shared<detail::RpcChannelCore>(std::move(host), port, timeout_ms)) {}
 TINYRPC_CORE_INLINE RpcChannel::~RpcChannel() {
     close();
 }
@@ -1788,11 +1912,23 @@ TINYRPC_CORE_INLINE Expected<Buffer> RpcChannel::call(std::string_view service,
                                                       std::uint32_t timeout_ms) {
     return core_->call(service, method, request, timeout_ms);
 }
+TINYRPC_CORE_INLINE Expected<Buffer> RpcChannel::call(std::string_view service,
+                                                      std::string_view method, BufferView request,
+                                                      std::uint32_t timeout_ms,
+                                                      const codec::FrameMetadata& carry,
+                                                      AttemptReport* report) {
+    return core_->call(service, method, request, timeout_ms, carry, report);
+}
 TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcChannel::call_async(std::string_view service,
                                                                          std::string_view method,
                                                                          BufferView request,
                                                                          std::uint32_t timeout_ms) {
     return core_->call_async(service, method, request, timeout_ms);
+}
+TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcChannel::call_async(
+    std::string_view service, std::string_view method, BufferView request, std::uint32_t timeout_ms,
+    const codec::FrameMetadata& carry, AttemptReport* report) {
+    return core_->call_async(service, method, request, timeout_ms, carry, report);
 }
 TINYRPC_CORE_INLINE void RpcChannel::set_trace_pipeline(
     std::shared_ptr<trace::Sampler> sampler, std::shared_ptr<trace::Exporter> exporter) noexcept {
@@ -1827,6 +1963,9 @@ TINYRPC_CORE_INLINE bool RpcChannel::connected() const noexcept {
 }
 TINYRPC_CORE_INLINE std::size_t RpcChannel::inflight_count() const noexcept {
     return core_->inflight_count();
+}
+TINYRPC_CORE_INLINE bool RpcChannel::peer_closed() noexcept {
+    return core_->peer_closed();
 }
 TINYRPC_CORE_INLINE std::optional<std::uint16_t> RpcChannel::negotiated_version() const noexcept {
     return core_->negotiated_version();

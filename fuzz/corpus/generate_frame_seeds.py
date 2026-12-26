@@ -21,20 +21,23 @@ Both are fed to the fuzzer: valid seeds are where coverage feedback starts, and 
 invalid ones put the rejection branches in reach of the first mutation. The split lives
 in the directory name because a test has to know which verdict to expect.
 
-The bytes here follow include/tinyrpc/codec/frame.hpp: a 20 byte header
+The bytes here follow include/tinyrpc/codec/frame.hpp: a 24 byte header
 (magic u16, version u8, type u8, flags u8, status u8, reserved u16, request id u64,
-frame size u32, every number little endian), then an optional metadata block behind a
-varint length, then a varint length and the service name, a varint length and the method
-name, then the payload.
+frame size u32, checksum u32, every number little endian), then an optional metadata
+block behind a varint length, then a varint length and the service name, a varint length
+and the method name, then the payload. The checksum covers the header with its own four
+bytes read as zero, followed by the body.
 """
 
 import argparse
 import pathlib
 import struct
+import zlib
 
 MAGIC = 0x5452  # 'TR' on the wire: low byte first
 VERSION = 1
-HEADER_SIZE = 20
+HEADER_SIZE = 24
+CHECKSUM_SIZE = 4
 
 UNARY_REQUEST = 1
 UNARY_RESPONSE = 2
@@ -76,8 +79,13 @@ def entry(tag, value):
 
 
 def frame(message_type, flags=FLAG_NONE, status=STATUS_OK, request_id=0, service=b"",
-          method=b"", payload=b"", metadata=b"", frame_size=None):
-    """Assembles one frame; `frame_size` overrides the honest size for broken seeds."""
+          method=b"", payload=b"", metadata=b"", frame_size=None, checksum=None):
+    """Assembles one frame.
+
+    `frame_size` overrides the honest size for broken seeds, and `checksum` the value a
+    real sender would compute, which is how a seed that is refused for its checksum alone
+    is built.
+    """
     body = b""
     if metadata:
         body += varint(len(metadata)) + metadata
@@ -86,7 +94,7 @@ def frame(message_type, flags=FLAG_NONE, status=STATUS_OK, request_id=0, service
     body += payload
 
     total = HEADER_SIZE + len(body)
-    header = struct.pack(
+    fixed = struct.pack(
         "<HBBBBHQI",
         MAGIC,
         VERSION,
@@ -97,7 +105,12 @@ def frame(message_type, flags=FLAG_NONE, status=STATUS_OK, request_id=0, service
         request_id,
         total if frame_size is None else frame_size,
     )
-    return header + body
+    if checksum is None:
+        # The field reads as zero while the value is computed, because it cannot cover
+        # itself; the bytes after it are the body unchanged.
+        zeroed = struct.pack("<I", 0)
+        checksum = zlib.crc32(fixed + zeroed + body) & 0xFFFFFFFF
+    return fixed + struct.pack("<I", checksum) + body
 
 
 def valid_seeds():
@@ -166,6 +179,10 @@ def invalid_seeds():
         # Past RPC_MAX_SERVICE_NAME_LENGTH (128).
         "service_name_over_limit": frame(UNARY_REQUEST, request_id=30, service=b"S" * 200,
                                          method=b"call"),
+        # Every other byte is a legal frame; only the CRC-32 is wrong, which is what a
+        # corrupted link hands to the decoder.
+        "checksum_mismatch": frame(STREAM_MESSAGE, request_id=31, payload=b"x",
+                                    checksum=0xDEADBEEF),
     }
 
 

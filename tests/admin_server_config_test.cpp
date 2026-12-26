@@ -140,6 +140,27 @@ TEST_F(AdminConfigTest, EscapesAnUnknownKeyThatCarriesControlCharacters) {
     EXPECT_NE(response.find("unknown key: we\\\"ird\\\\k\\n\\r\\tey"), std::string::npos);
 }
 
+TEST_F(AdminConfigTest, EscapesTheControlBytesWithNoShortForm) {
+    // 0x08 and 0x1f have no short escape, and this reply used to carry them raw: the body was
+    // then not a document any parser would read. They are numeric escapes now, and nothing raw
+    // leaves this server.
+    const std::string body = "{\"we\\u0008ird\\u001fkey\": 1}";
+    const std::string response = post(body);
+    EXPECT_NE(response.find("400"), std::string::npos);
+    EXPECT_NE(response.find("we\\u0008ird\\u001fkey"), std::string::npos);
+    EXPECT_EQ(response.find('\b'), std::string::npos);
+    EXPECT_EQ(response.find('\x1f'), std::string::npos);
+}
+
+TEST_F(AdminConfigTest, RejectsAKeyThatIsNotUtf8) {
+    // The parser refuses the body before the allowlist sees it, so a key that is not text cannot
+    // be echoed, stored or compared.
+    const std::string body = "{\"bad\x80key\": 1}";
+    const std::string response = post(body);
+    EXPECT_NE(response.find("400"), std::string::npos);
+    EXPECT_NE(response.find("invalid json object"), std::string::npos);
+}
+
 TEST_F(AdminConfigTest, RejectsAReadOnlyKey) {
     const std::string response = post("{\"server.listen_port\": 8080}");
     EXPECT_NE(response.find("400"), std::string::npos);

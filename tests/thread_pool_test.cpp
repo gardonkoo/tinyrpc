@@ -411,4 +411,52 @@ TEST(ThreadPoolTest, AStopRaceLosesNoTaskAndNeverWrapsThePendingCount) {
               static_cast<std::size_t>(SUBMITTER_COUNT) * TASKS_PER_SUBMITTER);
 }
 
+// A stop() that runs on one of the pool's own workers cannot wait for itself: that worker is one
+// of the threads it would be waiting for, so the call would only ever return if the task it is
+// inside returned first. It closes admission and returns, and the pool is not retired by that --
+// once the worker leaves its loop, starting again is allowed.
+TEST(ThreadPoolTest, StopsFromInsideATaskInsteadOfWaitingForItself) {
+    // Deliberately leaked when this fails: a regression here is the task never returning, and
+    // the destructor would be the second thread waiting for it, with no deadline either.
+    auto* pool = new ThreadPool(ThreadPool::Options{1, 1, 8, 50});
+    ASSERT_TRUE(pool->start().has_value());
+
+    std::atomic<bool> returned{false};
+    std::atomic<bool> ran{false};
+    ASSERT_TRUE(pool->submit([pool, &returned] {
+                        pool->stop();
+                        returned.store(true, std::memory_order_release);
+                    })
+                    .has_value());
+    ASSERT_TRUE(wait_until([&returned] { return returned.load(std::memory_order_acquire); },
+                           std::chrono::seconds(5)))
+        << "stop() on a worker waited for the worker it was called on";
+
+    // Stopping from the outside is what proves the worker left the loop, and a start() after it
+    // must still work: the self-stop closed the gate, it did not retire the pool.
+    pool->stop();
+    EXPECT_EQ(pool->worker_count(), 0U);
+    ASSERT_TRUE(pool->start().has_value());
+    ASSERT_TRUE(pool->submit([&ran] { ran.store(true, std::memory_order_release); }).has_value());
+    ASSERT_TRUE(wait_until([&ran] { return ran.load(std::memory_order_acquire); },
+                           std::chrono::seconds(5)));
+    delete pool;
+}
+
+// The destructor is the same stop(): a pool destroyed from inside its own task returns instead of
+// waiting, and the state that worker is still holding keeps the pool's core alive until it does.
+TEST(ThreadPoolTest, DestroyingThePoolFromInsideATaskReturns) {
+    auto* pool = new ThreadPool(ThreadPool::Options{1, 1, 8, 50});
+    ASSERT_TRUE(pool->start().has_value());
+
+    std::atomic<bool> returned{false};
+    ASSERT_TRUE(pool->submit([pool, &returned] {
+                        delete pool;
+                        returned.store(true, std::memory_order_release);
+                    })
+                    .has_value());
+    EXPECT_TRUE(wait_until([&returned] { return returned.load(std::memory_order_acquire); },
+                           std::chrono::seconds(5)));
+}
+
 }  // namespace

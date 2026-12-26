@@ -68,7 +68,11 @@ Capabilities openssl_capabilities() noexcept {
     capabilities.client_certificate = true;
     capabilities.alpn = true;
     capabilities.sni = true;
-    capabilities.session_reuse = true;
+    // OpenSSL can resume a session, but this layer keeps no cache, stores no ticket material
+    // and never calls SSL_set_session or SSL_session_reused, so nothing it builds is ever
+    // resumed. Reporting the library's ability as this seam's ability would make the
+    // registry's gate a lie; #191 is what turns this back on.
+    capabilities.session_reuse = false;
     return capabilities;
 }
 
@@ -612,9 +616,6 @@ Options options_from(const tinyrpc_tls_config_v1& config) {
     options.server_name = config.server_name != nullptr ? config.server_name : "";
     // Absent means "compare": that is what every provider did before the field existed.
     options.verify_hostname = config.verify_hostname != 0;
-    if (config.handshake_timeout_ms != 0) {
-        options.handshake_timeout_ms = config.handshake_timeout_ms;
-    }
     if (config.alpn != nullptr) {
         for (const char* const* name = config.alpn; *name != nullptr; ++name) {
             options.alpn.emplace_back(*name);

@@ -11,7 +11,275 @@ numbers themselves are written down once, in
 
 ## [Unreleased]
 
+### Changed
+- `TimerWheel` is handed its time origin instead of assuming zero (#190). It computed
+  `deadline = now_ms_ + delay` with `now_ms_` still 0 until the first `advance()`, so every
+  timer armed before that tick was already overdue when the tick landed and fired immediately,
+  whatever delay it asked for; both of this library's wheels hid that by subtracting their own
+  base from a monotonic clock, and because each re-captured that base on `start()`, a restarted
+  `ConnectionManager` left its own wheel's clock in the future -- its idle sweep, idle deadlines
+  and handshake deadlines did not fire again until the second run had lasted as long as the
+  first. `start(now_ms)` now gives the origin once, `schedule()` before it returns 0 instead of
+  arming something with nothing to be relative to, and an `advance()` before it is the origin.
+  The managers pass steady-clock milliseconds directly and keep no base of their own.
+- `ThreadPool::stop()` no longer waits for the thread it was called on (#190). Called from
+  inside one of the pool's own tasks it waited for `workers_ == 0`, and the caller is one of
+  those workers: the call could only return after the task it was inside returned, so it never
+  returned, and a pool destroyed from a task deadlocked the same way. The pool now recognises
+  its own worker (a thread-local identity that `worker_loop` sets and restores) and, from
+  there, closes admission and returns instead of waiting. `stop()` on any other thread keeps
+  its contract unchanged, including draining every accepted task before it returns.
+- The client advertises the codings it can decode instead of asking the caller for a table (#190).
+  `ClientOptions::accept_encodings` is what a peer is allowed to answer compressed in, and the reply
+  path only decodes a name that is in it -- so the advertised list and the set of decoders are one
+  fact, and a caller had to spell both out by hand for every algorithm the build carried.
+  `http2/grpc_encoding.hpp` builds that table from `compress::providers()`: one entry per compressor
+  this build has, named as the wire names it, paired with the decoder for it, each built at the low
+  end of its own scale because nothing here compresses with it. `identity` is deliberately absent --
+  an uncompressed reply carries a zero flag byte and is read without a decoder. The default is
+  unchanged: a client that advertises nothing still sends no `grpc-accept-encoding` and a peer still
+  may not compress to it, because turning that on for every existing deployment is a wire change and
+  not a gap being closed.
+- The HTTP/2 client drives a call as the four verbs gRPC names, and says which thread drives it
+  (#190). `http2::Client` already carried several streams, but a caller could only use them one
+  message at a time and only through `unary`: `StreamHandle` sent, ended and cancelled a stream and
+  had no way to read one, so the streamed surface was write-only and every read went through the
+  one-shot call. A handle now reads its own answer (`StreamHandle::recv`); `unary` is those four
+  verbs in one line -- open, write, end, read -- and `rpc::GrpcClient` grew the same shape, with
+  `start` handing back a `GrpcStream` that `send`s, `finish`es, `recv`s and `cancel`s, and
+  `call_path` driving it. Two consequences are worth naming. The deadline is now always written as
+  `grpc-timeout` and spent locally as the same number: a caller-managed stream used to omit the
+  header and keep its deadline to itself, which left the peer working towards a moment this client
+  had already stopped waiting at. And an answer carrying more than one message is `NOT_SUPPORTED`
+  rather than silently truncated to its first. The connection is still one thread's -- nothing here
+  adds a lock -- and `docs/grpc_interop.md` now says so where a caller will read it.
+- The gRPC message prefix's flag is judged as the two-valued field it is (#190). Both halves read
+  any non-zero byte as "compressed" -- the client at the reply (`http2/client.hpp`) and the shared
+  `parse_grpc_prefix` the server reads requests with -- so a peer that wrote 2 got its bytes sent
+  to a decoder under an encoding it never named, and the caller had no way to notice. The flag is
+  now 0 or 1 in `parse_grpc_prefix` itself, which is where both directions judge it, and 2 through
+  255 is `GRPC_INVALID_MESSAGE`: `INVALID_ARGUMENT` on a request, a refused call on a reply. What
+  is not changed is the copy a compressed reply still pays on its way into
+  `CallResult::message`: `Compressor::decompress` fills a `Buffer` and the reply is a
+  `std::string`, so removing it means changing one of those two contracts, and a single bounded
+  copy per compressed reply is not worth that.
+- A connection budget refusal names the node that hit it (#190). The ceiling is one
+  `ConnectionBudget` shared by every pool of every client in the process, so `refused_count()`
+  says that a refusal happened and nothing about which backend was asking for the channel: an
+  operator holding a `RESOURCE_EXHAUSTED` could not tell a node being squeezed by its neighbours
+  from one that spent the whole budget itself. Each pool now counts the refusals the budget made
+  on its behalf, `RpcClient::publish_metrics()` publishes them per node as
+  `tinyrpc_rpc_client_connection_budget_refused_total{node="..."}`, and the log line that reports
+  the ceiling also reports the host and port it refused. The ceiling itself, and the cross-node
+  coupling it implies, are unchanged and are now stated in `docs/rpc_usage.md`: a per-node cap
+  bounds one backend, the budget bounds the process, and a burst at one node can spend what
+  another would have used.
+- Abandoning a future upgrades the channel's state instead of testing a flag beside it (#190).
+  `AsyncLifetime` read a shared `alive` flag and then called `settle_abandoned` through a raw
+  `RpcChannelCore*`. A true read proved the object had existed at that instant, not that it still
+  did, so a teardown on another thread between the load and the call turned the abandon path --
+  the one the flag was added to make safe -- into a use-after-free. The lifetime now holds a
+  `weak_ptr` to the core and acts only on the `shared_ptr` it upgraded to, which is also what the
+  collector does. The flag and the store in the destructor are gone: that path was their only
+  reader. A future abandoned after its channel is gone runs the call's completion hooks from the
+  slot it owns, which is the one thing left to do when there is nobody to be told.
+- An asynchronous call outlives its channel without reading through it (#190). The
+  future returned by `RpcChannel::call_async` was a deferred lambda over a raw `this`,
+  so a channel destroyed before somebody collected its answer left that collector
+  calling `await_result` on freed memory -- a use-after-free on the ordinary path, with
+  no error code and no assertion anywhere between the two. The channel's state is now
+  shared and the future holds it weakly: collecting after the channel is gone answers
+  `CONNECTION_CLOSED` (the teardown already failed the call) and still runs the
+  completion hooks an admission link registered, exactly once. The connection still
+  dies with the channel -- what outlives it is the state a late collector reads, not
+  the socket -- and the synchronous path is unchanged.
+- A shared channel lends a reserved slot instead of promising one (#190). `SharedChannelPool`
+  chose the channel with the fewest submitted calls and let the channel refuse the overflow
+  afterwards, so every caller in a burst read the same idle channel and was handed it: the count
+  that decided was a reading of the past, taken under one lock, consumed inside another, and the
+  caller that lost the race found out only after the pool had already said yes. `acquire()` now
+  returns a move-only `Loan` that reserves a slot under the pool's lock, keeps the slot while the
+  call is out, gives it back on destruction or `reset()`, and the pool refuses with
+  `RESOURCE_EXHAUSTED` at `CLIENT_MAX_INFLIGHT_PER_CONNECTION` per channel rather than
+  overcommitting. `busy_count()` counts loans, which is what a caller can still be told about a
+  channel.
+- A channel with a call on it is not the pool's to drop (#190). Retirement read
+  `inflight_count()` -- the count of calls already submitted -- and an entry lent a moment ago
+  has none of those yet, so a sweep could drop a channel that was still dialling for somebody:
+  the borrower kept the socket, the budget unit went back to the process with the socket still
+  open, and another node could spend it. An entry carrying a loan is now left alone and its stamp
+  refreshed; drops, and the `ConnectionBudget` release they carry, happen only on entries no call
+  holds. `peer_closed()` is only asked about a channel this loan found with nobody else on it,
+  and a dead one is marked rather than dropped, so the entry leaves on the next sweep with the
+  budget returned exactly once.
+- A call's trace ids ride with the request instead of on the channel (#190). A shared channel
+  serves several calls at once, so the ids written per call were whichever caller wrote
+  last: two overlapping calls could put one caller's trace on another caller's frame.
+  `RpcClient` now carries the pair in the metadata block it already builds, and
+  `RpcChannel::set_trace_context` keeps its meaning as the default of a channel one caller
+  owns.
+- A client does not lend a socket it cannot prove alive (#190). A parked socket whose peer
+  closed accepts a write and then fails the call that borrowed it, and the caller pays a full
+  wait to learn what one peek would have said: nothing on this side closes such a socket, and
+  `connected()` only reports what this side did to it. Both pooled forms now prove a parked
+  socket before handing it out -- readiness with no timeout, then `MSG_PEEK` of one byte, where
+  an empty answer is the peer's end of file -- outside the pool lock, dropping the channel and
+  taking another (or dialling, after the second dead one in a row) rather than lending it.
+  `RpcChannel::peer_closed()` is that proof, public because a caller with its own parking has
+  the same question. The default `idle_timeout_ms` drops from 30 s to 5 s
+  (`CLIENT_CONNECTION_IDLE_TIMEOUT_MS`), which is below both idle deadlines the framework's own
+  servers apply, so a parked socket is still open when it is lent and the peek stays off the
+  common path.
+- A spent budget is its own wire status (#190). `codec::RpcStatus` grows
+  `RESOURCE_EXHAUSTED = 11`, and `to_rpc_status` stops folding `ErrorCode::RESOURCE_EXHAUSTED`
+  into `OVERLOADED`: every count-based refusal -- a shed peer or identity, a spent method quota,
+  a connection past its request share, a frame over its in-flight byte budget, a stream past
+  `RPC_STREAM_MAX_PER_CONNECTION` or past its buffered-message backlog, a full worker queue --
+  now says `RESOURCE_EXHAUSTED`, while `OVERLOADED` is left to mean the process is busy or
+  draining. A caller can finally tell "try again with less" from "try another peer" off the
+  status instead of off the server's log. Both statuses stay retryable, so
+  `make_retry_interceptor` behaves as it did; the per-status metric gains a
+  `status="resource_exhausted"` series and the metric slot table is sized off the last
+  enumerator so the next status cannot be counted nowhere. The gRPC mapping needed no change --
+  `ErrorCode::RESOURCE_EXHAUSTED` already answered `ResourceExhausted` there, which is what made
+  the native protocol the outlier.
+- The bounded tables that pick a victim by least recent use pick it in constant time (#190).
+  `PeerRateLimiter`, `IdentityRateLimiter` and `EdgePolicy` each kept a `std::map` and walked it
+  under their own lock for every key past the ceiling, so a peer that rotated keys made that walk
+  -- not the insertion -- the cost of filling the table. They now keep the recency order in a list
+  a lookup already points into (`util::internal::LruKeyTable`): a key that is used again moves to
+  the front, and the coldest entry is the tail. A peer that still holds an open socket is pinned
+  out of reach, so the edge policy's table can sit above `max_keys` while every peer in it is
+  connected -- which is what it already did, now without the walk.
+- A JSON string is text in both directions (#190). The configuration parser rejects a string
+  whose bytes are not valid UTF-8 and one that holds a NUL, escaped or literal: a truncated
+  sequence reaches consumers that index it or hand it to a syscall, and a NUL truncates the value
+  for anything that treats a string as a C string. Both answer `CONFIG_PARSE_ERROR`.
+- A log file keeps a numbered history instead of one generation it always overwrote (#190).
+  `log::RotatingFileSink` rotates on a batch boundary -- so a line is never cut in half and a
+  batch larger than `max_bytes` still lands whole -- moves the live file to `.1` and shifts
+  `.1`..`.max_files-1` through the primitive the audit trail uses, drops what an operator who
+  lowers `max_files` left above the count, and counts a write it could not land in
+  `AsyncLogger::dropped_count()` instead of retrying it. `LogFilePolicy` carries `max_bytes`
+  (`LOG_MAX_FILE_SIZE`), `max_files` (`LOG_MAX_FILES`), `max_age` (zero, off) and `compressor`
+  (null, off); `AsyncLogger::set_file` takes one and keeps its old signature through the
+  default. Age is the file's own last write, swept by the write loop on the wakes it already
+  takes to flush, so a quiet service's history moves without a timer of its own. A codec
+  compresses each generation as it rotates and names the file after the suffix the codec
+  reports -- `codec::Compressor::suffix()` is new for that -- leaving the live file plain and
+  appendable and counting a compression that fails.
+
+### Fixed
+- A reply is a JSON document whatever the value inside it (#190). The admin server kept its own
+  escaper that handled `"`, `\\`, `\n`, `\r` and `\t` and passed every other control byte
+  through, so an echoed key or a read-back value holding `0x08` or `0x1f` produced a body no
+  parser accepts. It now delegates to `util::internal::json_text::append_escaped`, which escapes
+  every byte below `0x20` and writes U+FFFD for a byte that is not part of a valid UTF-8
+  sequence; valid sequences are copied whole.
+- A TLS capability no longer overstates what this layer does (#190). Both providers report
+  `session_reuse = false`: OpenSSL could resume a session, but nothing here caches one or asks
+  for it, and a capability is a promise the seam can keep -- #191 is the work that makes it
+  true for one backend instead of two answers that disagree.
+- A handshake that outlives its deadline closes the connection instead of waiting for the idle
+  sweep (#190). The deadline was a constant written into the record layer's configuration and
+  never read again, so a peer that sent a byte of handshake every minute was never idle and
+  never productive: it held a connection, a descriptor and whatever the record layer had
+  allocated for as long as it liked. `ConnectionManager` now arms the deadline when it accepts
+  a connection whose transport is not handing plaintext over yet, closes that connection when
+  it elapses if it still is not, and counts the close in `handshake_timeout_closed_count()`.
+  `ConnectionManager::Options::handshake_timeout_ms` carries the value
+  (`CONNECTION_HANDSHAKE_TIMEOUT_MS`, 10 s, `0` disables), and it is armed once, so nothing the
+  peer sends moves it. Removed: `RPC_TLS_HANDSHAKE_TIMEOUT_MS`,
+  `tls::Options::handshake_timeout_ms`, and the provider ABI slot it was copied into -- neither
+  backend read it. The provider ABI is version 3, and a provider built against version 1 or 2
+  is refused rather than read through a struct whose fields moved.
+
 ### Added
+- A retry path that can be counted (#190). `RpcClient::publish_metrics()` adds
+  `tinyrpc_rpc_client_attempts_total` -- every attempt the facade started, the first try included --
+  and `tinyrpc_rpc_client_retry_budget_exhausted_total`, the repeats a drained
+  `RetryBudget` refused. The second is what the answer cannot show: a call the budget stopped
+  looks exactly like one that never retried. Both go out as deltas, so a scrape that repeats adds
+  nothing.
+- A reply can say how long to wait (#190). A request that is refused because the peer is out of
+  capacity -- a spent method quota is the shipped one -- is the one failure whose handler knows
+  when the capacity comes back, and until now that number only reached the server's own DEBUG
+  line. The metadata block grows tag 7, `RETRY_HINT_MS`: four bytes on the reply, nothing on a
+  request, and no entry at all when there is nothing to say. `RpcClient` reads it back through
+  `AttemptReport::server_hint_ms` and holds its backoff to it as a floor, so a repeat waits for
+  the capacity it was told about instead of at whatever pace the caller configured. An
+  asynchronous call learns the number when the future is collected, which is why the report it was
+  handed has to outlive that collection.
+- `call_async` repeats on the same terms as `call` (#190). A repeat cannot start before the attempt
+  it repeats failed, so the attempts are made by whoever collects the future rather than by
+  `call_async` itself, which would then block. The collector uses the same decision, the same
+  budget and the same pause as the synchronous loop, and one span per attempt keeps a repeated
+  asynchronous call readable. Because a repeat re-reads the request, a facade that may repeat keeps
+  its own copy of the request bytes for the life of the future; `max_attempts = 1` copies nothing
+  and leaves the caller's buffer free as soon as `call_async` returns, as before.
+- The facade repeats an attempt that failed (#190). `RpcClientOptions::retry` takes the same
+  `RetryPolicy` the channel-level retry link does -- three attempts by default, `max_attempts = 1`
+  to turn it off -- and the loop sits around the whole governance path, so a repeat re-runs the
+  bucket, the node choice, the lease and the breaker and lands on the next node instead of the one
+  that just failed. What may be repeated depends on whether the frame went out: an attempt that
+  wrote nothing is repeated on any failure that blames a backend (a dial that failed, a node with
+  no local capacity), while one whose frame reached the peer is repeated only when the call
+  declared itself repeatable -- with an idempotency key or `repeatable` -- or failed with a
+  retryable status. `RpcChannel::call` now reports which of the two happened in an
+  `AttemptReport`, and the caller's timeout bounds the call rather than each attempt, so three
+  tries cannot make one call three times as long as asked. One span per attempt under one trace
+  makes a retried call read as several hops of one request. `RpcClientOptions::retry_budget`
+  optionally makes each repeat pay a shared `RetryBudget`, and a repeat the facade refuses before
+  it starts no longer replaces the error the last attempt that reached a node reported.
+- A facade call can declare what a repeat of it would mean (#190). `rpc::CallOptions` carries an
+  `idempotency_key` -- exactly `codec::RPC_METADATA_IDEMPOTENCY_KEY_SIZE` bytes, refused with
+  `INVALID_ARGUMENT` at any other width instead of truncated, so two different calls cannot be
+  deduped into one -- and a `repeatable` flag for a call whose side effect a repeat cannot
+  duplicate. `RpcClient::call` and `call_async` take it as an overload; the key reaches the frame
+  metadata the server's `make_idempotency_interceptor` already reads, which until now only a
+  hand-assembled channel could fill in. `RpcChannel::call` and `call_async` take the same
+  declaration as a `codec::FrameMetadata` carry, whose deadline and trace pair the channel keeps
+  for itself.
+- The native listener answers to the same edge policy as the HTTP ones (#190).
+  `RpcServer::Options::edge_policy` hands the policy to the connection manager, which asks it
+  about each accepted socket before a transport is built: a peer over its connection share is
+  refused there and reads EOF, and the charge that socket took is held by the connection and
+  given back when it ends. A request over the connection's rate is answered `OVERLOADED` -- the
+  status a full in-flight window already sends, and what `to_rpc_status` maps the local
+  `RESOURCE_EXHAUSTED` to -- and the connection stays up, and a connection that falls behind its
+  read budget is closed mid-frame without the frame it was sending being handed on.
+  `rpc::EdgeAdmission` is the adapter that lets a connection ask in bytes what the policy answers
+  about the connection it admitted. Off by default, and a `connections.admission_factory`
+  installed by hand next to a policy is refused with `ALREADY_EXISTS` rather than silently
+  disagreeing with it.
+- The W3C pair is on every hop that crosses this implementation's boundary (#190): a gRPC
+  caller's `traceparent` is read out of the HTTP/2 header block by the bridge and becomes the
+  ids of the call it makes, an HTTP/1 request written by `HttpClient` carries the context the
+  calling thread is inside, and `GrpcCallOptions::trace_parent` names one explicitly. The pair
+  is consumed rather than passed on as a peer header, so a handler continues the trace by
+  scoping the context it was given, and the exported span names the caller's span as its
+  parent — `parentSpanId` in the OTLP encoding — which is the link a collector draws the tree
+  from.
+- A hop can join a trace it did not start, in the form other implementations read (#190):
+  `trace::parse_traceparent` / `format_traceparent` speak W3C Trace Context,
+  `inject_traceparent` / `extract_traceparent` put the pair on and off a header list (a
+  `std::pair` list for HTTP/1, an `http2::HeaderField` block for HTTP/2), and
+  `TraceParent::tracestate` rides along verbatim. Every refusal in the specification -- a
+  version of `ff`, a width that is not 55, an id of all zeros, uppercase hex, a separator
+  out of place, a version 0 value with anything after its flags -- is a `nullopt` rather
+  than an error, so a malformed tracing header costs the trace and not the call. A
+  `trace::ScopedTraceParent` makes a received context ambient for the thread that serves
+  it, which is what lets an outbound hop carry it without being handed anything.
+- Every frame carries a CRC-32 of itself in its header (#190): `checksum` (`u32`, LE) sits
+  at offset 20, which makes the header 24 bytes instead of 20 and turns a flipped bit
+  anywhere in the frame — `request_id`, `status`, routing or payload — into
+  `FRAME_CHECKSUM_MISMATCH` instead of a request the peer never sent. A receiver verifies
+  the value before it parses the body, counts a mismatch as
+  `tinyrpc_rpc_frame_checksum_mismatch_total` and closes the connection with one log line.
+  A header split across two reads is `TRUNCATED` and waits. `codec::seal_frame` fills the
+  field in for a frame assembled by hand; `encode_frame` writes it as it goes. Cost on a
+  302-byte frame is about `+150 ns` on encode and on decode, documented in
+  `docs/codec_spec.md` §1.8.
 - A method can be bounded by how many calls it holds in flight at once (#178):
   `ConcurrencyLimiter` takes a bound per method plus a default for everything the
   table does not name, keyed by `Package.Service/Method`, and
@@ -963,6 +1231,56 @@ numbers themselves are written down once, in
   to main takes it.
 
 ### Fixed
+- The IDL generator no longer dereferences a message type that is not there (#190): three sites
+  spelled out `message_type->name` - a plain `MESSAGE` field in `to_message` as well as in
+  `from_message`, and a map's message value in both directions - so a `Schema` assembled or edited
+  by hand crashed `idlc` instead of reporting the problem. The parser cannot produce one, since
+  `resolve_type` answers `IDL_UNKNOWN_TYPE` first. The emitters now check every field once, before
+  anything is written, and return `IDL_UNKNOWN_TYPE`.
+- A map entry that omits one of its two halves decodes to that half's default (#190): an entry
+  carrying only a key and no value used to reach the generated conversion as a null message and
+  dereference it, which a peer could trigger with a single entry: one entry that carried only
+  its key under a `map<string, EntryMeta>` killed the decoding thread. The value-less entry now
+  reads as a
+  default-constructed nested message, matching how protobuf fills a missing map value, and a
+  keyless entry (which already read as the default key) joins the entry keyed by that default
+  under the last-wins rule. Both are pinned by tests; `docs/codec_spec.md` states the rule.
+- An IDL `import` can no longer leave its tree (#190): the loader joined paths but confined
+  nothing, so `../../../../etc/passwd` in a document handed to it came out as `/etc/passwd` and
+  was read. `parse_idl_file` now confines every import to the directory of the entry file, and a
+  request that climbs out of it - or that starts at the filesystem root - is
+  `IDL_IMPORT_FAILED`. A tree wider than one directory states its root with the new
+  `LoaderOptions::import_root`, which `idlc` takes as `--import-root`, and the boundary is also
+  available on its own as `resolve_import_path_within`. This changes behaviour: a schema that
+  reached a sibling directory through `../` fails under the default root until the caller names
+  the wider one. The check is textual, so a symlink below the root is still followed.
+- The per endpoint in-flight counter moves by an atomic read-modify-write (#190): the three
+  sites that write it - dispatch, the async completion and the inline reply - used a store of a
+  load, which only holds while one thread writes. Nothing about today's behaviour changes (they
+  all run on that endpoint's reactor), but `RpcServer::inflight_requests()`, the graceful
+  shutdown drain predicate and the basis of the method quota no longer rest on that accident.
+- An uncompressed request that does not fit the byte budget is refused before it is queued
+  (#190): the check a compressed frame gets against its block's declared size now also applies to
+  the payload that arrives plain, which is what makes
+  `SERVER_MAX_INFLIGHT_BYTES_PER_CONNECTION` a ceiling rather than an approximation that
+  overshoots by up to one frame. The request is answered `OVERLOADED` and the connection stays
+  open, the same as a full window; no refusal reaches a handler.
+- A peer that pipelines frames no longer has its connection closed for it (#190): `Connection`
+  decoded only once the socket ran dry, so one burst had to fit in the read buffer, and the bound
+  it enforced - twice `RPC_FRAME_MAX_TOTAL_SIZE` - is what two legal frames back to back reach.
+  The buffer is now decoded at the bound, and a full in-flight window leaves the surplus bytes in
+  the kernel instead of reading them into a buffer nothing may consume.
+- A compressed request is refused on the size its block declares, before it is inflated (#190):
+  `codec::Compressor::declared_size()` reads the claim out of the block header - the zstd frame
+  header, the four byte length lz4 already writes, the gzip trailer's ISIZE - without decoding
+  anything, and `RpcServer` checks it against `SERVER_MAX_INFLIGHT_BYTES_PER_CONNECTION` before
+  it allocates. A request bigger than what is left of the budget is answered `OVERLOADED` with
+  the connection left open, a stream message takes its stream down with `RESOURCE_EXHAUSTED`,
+  and `LIMIT_EXCEEDED` from the decoder now means the budget refused it rather than the peer's
+  framing being unreadable. A peer used to be able to spend 8 MiB of allocation and
+  decompression on the reactor from a few KiB of wire before any budget applied; the expansion
+  can no longer outgrow the room the frame is charged to. Adding the method to
+  `codec::Compressor` is a source break for a backend outside this tree.
 - A field's message teardown no longer stops the build on gcc 11 (#186). The value storage holds a
   `std::string` and the nested message it owns in the same bytes, and libstdc++'s string keeps a
   pointer to its own small buffer there, so the delete inlined from `~unique_ptr()` read as freeing
@@ -1170,6 +1488,14 @@ numbers themselves are written down once, in
   reopens registration), and the join itself is bounded by
   `ThreadPool::stop_for(THREAD_POOL_STOP_GRACE_MS)`: a pool that does not come back is
   reported and kept alive rather than joined, because its detached threads still point at it.
+
+### Changed
+- A request this server serves mints its own span id and records the caller's as its parent
+  (#190), instead of both sides of one hop sharing the caller's id. The equality a collector
+  used to see between client and server becomes a parent link, which is the shape a W3C trace
+  has, so `server.parent_span_id == client.span_id` and the two ids differ. The in-process
+  entry — what the gRPC bridge hands a call to — exported no span at all before: it now starts
+  one from the ids the transport delivered and exports it with the status the call returned.
 
 ## [0.9.0] - 2026-12-14
 

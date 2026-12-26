@@ -83,12 +83,13 @@ TEST(TraceSamplerTest, RatioSamplerKeepsRoughlyItsShare) {
 
 TEST(TraceSpanTest, RecordsTheIdsTheOutcomeAndTheTime) {
     const TraceId id = id_with_first_byte(0x7F);
-    const Span span(id, 0x1234, true);
+    const Span span(id, 0x1234, 0xBEEF, true);
     ASSERT_TRUE(span.active());
     ASSERT_TRUE(span.sampled());
     const tinyrpc::trace::SpanRecord record = span.record("Echo", "Call", RpcStatus::OK);
     EXPECT_EQ(record.trace_id, id);
     EXPECT_EQ(record.span_id, 0x1234U);
+    EXPECT_EQ(record.parent_span_id, 0xBEEFU) << "the parent is part of the record";
     EXPECT_EQ(record.service, "Echo");
     EXPECT_EQ(record.method, "Call");
     EXPECT_EQ(record.status, RpcStatus::OK);
@@ -97,7 +98,7 @@ TEST(TraceSpanTest, RecordsTheIdsTheOutcomeAndTheTime) {
 }
 
 TEST(TraceSpanTest, RecordsWhichSideOfTheCallItCameFrom) {
-    const Span span(id_with_first_byte(0x03), 0x11, true);
+    const Span span(id_with_first_byte(0x03), 0x11, 0, true);
     EXPECT_EQ(span.record("Echo", "Call", RpcStatus::OK, tinyrpc::trace::SpanKind::CLIENT).kind,
               tinyrpc::trace::SpanKind::CLIENT);
     EXPECT_EQ(span.record("Echo", "Call", RpcStatus::OK, tinyrpc::trace::SpanKind::SERVER).kind,
@@ -106,13 +107,14 @@ TEST(TraceSpanTest, RecordsWhichSideOfTheCallItCameFrom) {
 
 TEST(TraceSpanTest, ASpanTheSamplerDroppedStillCarriesItsIds) {
     const TraceId id = id_with_first_byte(0x02);
-    const Span span(id, 0x09, false);
+    const Span span(id, 0x09, 0, false);
     EXPECT_TRUE(span.active());
     EXPECT_FALSE(span.sampled());
     // The ids are what the next hop bases its own verdict on, so they survive the
     // dropped verdict.
     EXPECT_EQ(span.trace_id(), id);
     EXPECT_EQ(span.span_id(), 0x09U);
+    EXPECT_EQ(span.parent_span_id(), 0U) << "a call that starts a trace has no parent";
 }
 
 TEST(TraceSpanTest, ADefaultSpanIsInactive) {

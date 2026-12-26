@@ -57,7 +57,7 @@ level building block.
 | Core | `tinyrpc.hpp`, `constants.hpp`, `error_code.hpp`, `expected.hpp`, `version.hpp` | Umbrella, limits, result/error vocabulary and version |
 | RPC | `rpc/rpc_server.hpp`, `rpc/rpc_client.hpp`, `rpc/rpc_channel.hpp`, `rpc/connection_pool.hpp`, `rpc/interceptor.hpp`, `rpc/retry.hpp`, `rpc/reflection.hpp`, `rpc/grpc_bridge.hpp`, `rpc/authorization.hpp`, `rpc/idempotency.hpp`, `rpc/identity_limit.hpp`, `rpc/peer_limit.hpp` | Server/client facades, channels, governance integration, interception, retry and authorization helpers |
 | HTTP/1 | `http/http_message.hpp`, `http/http_server.hpp`, `http/http_client.hpp`, `http/admin_server.hpp`, `http/protocol_mux.hpp` | Bounded HTTP/1.x messages, servers, client and protocol selection |
-| HTTP/2 and gRPC | `http2/server.hpp`, `http2/client.hpp`, `http2/grpc.hpp` | HTTP/2 server/client and gRPC-facing bridge |
+| HTTP/2 and gRPC | `http2/server.hpp`, `http2/client.hpp`, `http2/grpc.hpp`, `http2/grpc_encoding.hpp` | HTTP/2 server/client and gRPC-facing bridge |
 | Transport and I/O | `net/transport.hpp`, `net/io_driver.hpp`, `net/reactor.hpp`, `net/default_reactor.hpp`, `net/socket.hpp`, `net/socket_handle.hpp`, `net/connection.hpp`, `net/connection_manager.hpp`, `net/resolver.hpp`, `net/async_resolver.hpp` | Stream seam, I/O driver and reactor contracts, sockets, connections and name resolution |
 | TLS | `net/tls/tls.hpp`, `net/tls/tls_options.hpp`, `net/tls/config.hpp`, `net/tls/tls_transport.hpp`, `net/tls/registry.hpp` | TLS context/session API, options, transport adapter and backend registry |
 | Codec and compression | `codec/frame.hpp`, `codec/compression.hpp`, `compress/compression_options.hpp`, `compress/registry.hpp` | Framing, payload compression interface, options and codec registry |
@@ -65,7 +65,7 @@ level building block.
 | Discovery | `registry/registry.hpp` | Service registry and discovery subscription contract |
 | IDL | `idl/schema.hpp`, `idl/descriptor.hpp`, `idl/parser.hpp`, `idl/loader.hpp`, `idl/binary_codec.hpp`, `idl/dynamic_message.hpp`, `idl/message_stream.hpp`, `idl/field_type.hpp` | Schema model, parsing/loading, descriptor-driven encoding and streaming |
 | Observability | `metrics/registry.hpp`, `metrics/exemplar.hpp`, `metrics/otlp_pusher.hpp`, `trace/span.hpp`, `trace/sampler.hpp`, `trace/exporter.hpp`, `trace/batch_exporter.hpp`, `trace/otlp_exporter.hpp`, `trace/config.hpp`, `audit/audit_log.hpp` | Metrics, tracing pipeline and audit records/sinks |
-| Runtime utilities | `config/ini.hpp`, `config/json.hpp`, `log/logger.hpp`, `concurrency/thread_pool.hpp`, `timer/timer_wheel.hpp`, `util/buffer.hpp`, `util/buffer_view.hpp`, `util/fd_guard.hpp` | Configuration, logging, pools, timers, buffers and RAII helpers |
+| Runtime utilities | `config/ini.hpp`, `config/json.hpp`, `log/logger.hpp`, `log/rotating_file_sink.hpp`, `concurrency/thread_pool.hpp`, `timer/timer_wheel.hpp`, `util/buffer.hpp`, `util/buffer_view.hpp`, `util/fd_guard.hpp` | Configuration, logging, pools, timers, buffers and RAII helpers |
 
 TLS support is fixed to the two bundled adapters: OpenSSL and mbedTLS. With
 `TINYRPC_ENABLE_TLS=ON` (the default) both adapters are built and linked, and runtime
@@ -141,6 +141,15 @@ architecture and limit numbers live in [`design.md`](design.md),
   Decoded frame views borrow the caller's input buffer and must not outlive it.
 - Asynchronous request contexts own the copied service/method/request data they need, so
   handlers may return after the connection's read buffer is reused.
+- A future returned by `RpcChannel::call_async` owns its call, not its channel: it holds
+  the channel's state weakly, so destroying the channel fails the calls still in flight
+  (`CONNECTION_CLOSED`) and collecting those futures afterwards returns that error
+  instead of reaching into a connection that is gone. An answer already read into the
+  call before the channel went away is still delivered. A future destroyed without being
+  collected cancels its call while the channel is still there to be told; with the channel gone,
+  the one thing left to do is run that call's completion hooks, which it does from the state the
+  future owns. The hooks an admission link registered therefore run once on every path,
+  including both of these.
 - A call settles exactly once, at its terminal state, whichever exit wins: the handler's
   answer, a refusal, a cancel, a peer close, a `shutdown(grace)` retirement or the
   deadline. Hooks, metrics, audit and limiter slots are released there, so a handler that

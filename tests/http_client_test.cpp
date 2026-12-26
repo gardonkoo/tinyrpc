@@ -7,6 +7,7 @@
 #include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/default_reactor.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/trace/context.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
 
 #include <gtest/gtest.h>
@@ -104,6 +105,34 @@ void write_raw(tinyrpc::NativeSocket fd, std::string_view data) {
         }
         return;
     }
+}
+
+// Reads one request head from a peer socket. accept_connection() hands out a non-blocking
+// descriptor, so an empty read is "nothing here yet" rather than the end of the request: wait
+// for readability and read again. A head that never completes comes back short, and the
+// assertion that follows is where that has to show up -- the peer does not guess at it here.
+std::string read_request_head(tinyrpc::NativeSocket fd) {
+    std::string received;
+    char chunk[512];
+    while (received.find("\r\n\r\n") == std::string::npos) {
+        pollfd pending{};
+        pending.fd = fd;
+        pending.events = POLLIN;
+        if (tinyrpc::test::poll(&pending, 1, 1000) <= 0) {
+            return received;
+        }
+        const std::ptrdiff_t got = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk), 0);
+        if (got > 0) {
+            received.append(chunk, static_cast<std::size_t>(got));
+            continue;
+        }
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        // EOF or a real error: whatever arrived is the head, complete or not.
+        return received;
+    }
+    return received;
 }
 
 // Reactor driven HttpServer with a single /health route.
@@ -421,6 +450,72 @@ TEST(HttpClientConnectionTest, RejectsUpgradeResponse) {
     auto response = client.get("/health");
     ASSERT_FALSE(response.has_value());
     EXPECT_EQ(response.error(), ErrorCode::HTTP_PROTOCOL_UNSUPPORTED);
+}
+
+// The HTTP/1 half of the propagation: a caller that scoped a context expects it on the
+// request this client writes, without passing it into the call.
+TEST(HttpClientTraceTest, WritesTheAmbientTraceParentOnTheRequest) {
+    FdGuard listener;
+    const std::uint16_t port = listen_loopback(listener);
+    std::string head;
+    auto peer = std::make_unique<RawPeer>(std::move(listener), [&head](tinyrpc::NativeSocket fd) {
+        head = read_request_head(fd);
+        write_raw(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        tinyrpc::close_native_socket(fd);
+    });
+
+    tinyrpc::trace::TraceParent parent;
+    parent.trace_id = tinyrpc::codec::TraceId{0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11,
+                                              0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19};
+    parent.span_id = 0x0102030405060708ULL;
+    parent.sampled = true;
+    parent.tracestate = "vendor=value";
+
+    HttpClient client("127.0.0.1", port);
+    {
+        tinyrpc::trace::ScopedTraceParent scope{parent};
+        auto response = client.get("/health");
+        ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    }
+    // Joins the peer before the bytes it captured are read: the answer only orders the socket
+    // writes, not the string the peer thread assigned them to.
+    peer.reset();
+
+    EXPECT_NE(head.find("traceparent: 00-0a0b0c0d0e0f10111213141516171819-0102030405060708-01"),
+              std::string::npos)
+        << head;
+    EXPECT_NE(head.find("tracestate: vendor=value"), std::string::npos) << head;
+}
+
+TEST(HttpClientTraceTest, AHeaderTheCallerSetBeatsTheAmbientOne) {
+    FdGuard listener;
+    const std::uint16_t port = listen_loopback(listener);
+    std::string head;
+    auto peer = std::make_unique<RawPeer>(std::move(listener), [&head](tinyrpc::NativeSocket fd) {
+        head = read_request_head(fd);
+        write_raw(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        tinyrpc::close_native_socket(fd);
+    });
+
+    tinyrpc::trace::TraceParent parent;
+    parent.trace_id = tinyrpc::codec::TraceId{0x01};
+    parent.span_id = 0x0202ULL;
+
+    HttpClient client("127.0.0.1", port);
+    client.set_header("traceparent", "00-11111111111111111111111111111111-2222222222222222-00");
+    {
+        tinyrpc::trace::ScopedTraceParent scope{parent};
+        auto response = client.get("/health");
+        ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
+    }
+    peer.reset();
+
+    // One value, the caller's: two traceparent headers on one request is a context a
+    // receiver is entitled to discard.
+    EXPECT_NE(head.find("traceparent: 00-11111111111111111111111111111111-2222222222222222-00"),
+              std::string::npos)
+        << head;
+    EXPECT_EQ(head.find("00-01000000000000000000000000000000"), std::string::npos) << head;
 }
 
 }  // namespace

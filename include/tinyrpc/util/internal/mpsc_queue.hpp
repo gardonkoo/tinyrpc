@@ -24,6 +24,13 @@ inline std::size_t round_up_power_of_two(std::size_t value) noexcept {
 // CAS and the single consumer publishes it back by stamping position +
 // capacity. Producers never take a lock; a full queue makes try_push return
 // false and leaves the caller in charge of back pressure (block, reject, drop).
+//
+// "Single consumer" here means one pop in flight at a time, not one thread ever:
+// try_pop advances dequeue_position_ with a plain store, so two pops that overlap
+// can both take the same slot and one entry goes missing. The caller serialises
+// pops -- ThreadPool does it under its state lock, which is what lets any number of
+// its workers pop from one queue -- and a caller that cannot serialise them needs a
+// multi-consumer queue rather than a lock here.
 // T must be default constructible and movable.
 template <typename T>
 class MpscQueue {
@@ -64,6 +71,7 @@ public:
         }
     }
 
+    // Single consumer: pops must not overlap. See the class comment.
     bool try_pop(T& value) noexcept {
         const std::size_t position = dequeue_position_.load(std::memory_order_relaxed);
         Slot& slot = slots_[position & mask_];

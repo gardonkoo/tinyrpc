@@ -75,7 +75,7 @@ element count and string/bytes length limits during encode and decode.
 | Bound | Value | Constant |
 | --- | --- | --- |
 | Maximum total frame size | 8 MiB | `RPC_FRAME_MAX_TOTAL_SIZE` |
-| Maximum payload size | 8 MiB − 20 bytes | `RPC_FRAME_MAX_PAYLOAD_SIZE` |
+| Maximum payload size | 8 MiB − 24 bytes | `RPC_FRAME_MAX_PAYLOAD_SIZE` |
 | Service / method name length | 128 bytes each | `RPC_MAX_SERVICE_NAME_LENGTH` / `RPC_MAX_METHOD_NAME_LENGTH` |
 | Read buffer close threshold | 16 MiB (2 × max frame) | `RPC_FRAME_MAX_TOTAL_SIZE * 2` |
 | Write backlog cap | 8 MiB | `CONNECTION_MAX_WRITE_BACKLOG_SIZE` |
@@ -135,6 +135,7 @@ disagrees with `Host` or for browser evidence without the custom header.
 | Logger message length | 1024 bytes | `LOG_MAX_MESSAGE_LENGTH` |
 | Logger batch flush | 256 records | `LOG_BATCH_FLUSH_COUNT` |
 | Logger file max size | 64 MiB | `LOG_MAX_FILE_SIZE` |
+| Logger file history | 4 files, live one included | `LOG_MAX_FILES` |
 | Timer wheel slots | 512 | `TIMER_WHEEL_SLOT_COUNT` |
 | Timer wheel tick | 100 ms | `TIMER_WHEEL_TICK_MS` |
 | Thread pool pending tasks | 65536 | `THREAD_POOL_MAX_PENDING_TASK_COUNT` |
@@ -378,9 +379,8 @@ tree and what it does not cover — so neither half is mistaken for the other:
    the shared pool rather than reserving a worker for anyone: the guarantee that a
    saturated method leaves another one answerable holds only while the overrides sum
    below `worker_count`, which is what `service_workers` is for when it does not. A
-   refusal is `RESOURCE_EXHAUSTED` on the server (`OVERLOADED` on the wire) and a
-   single DEBUG line, because a retry hint has nowhere to travel in a native reply
-   frame. The identity quota's three knobs are also the `rate_limiter.identity_*` keys; the
+   refusal is `RESOURCE_EXHAUSTED`, on the server and on the wire, plus a single DEBUG
+   line, because a retry hint has nowhere to travel in a native reply frame. The identity quota's three knobs are also the `rate_limiter.identity_*` keys; the
    peer limiter's are constructor options with no config key, and the standalone token
    bucket behind `rate_limiter.rate_per_second` is a third shed, per deployment rather
    than per peer. Refusals are visible: `tinyrpc_rpc_peer_shed_total{reason=…}` splits

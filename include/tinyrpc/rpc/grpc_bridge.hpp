@@ -13,6 +13,7 @@
 #include "tinyrpc/http2/server.hpp"
 #include "tinyrpc/rpc/peer_metadata.hpp"
 #include "tinyrpc/rpc/rpc_server.hpp"
+#include "tinyrpc/trace/context.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -72,6 +73,13 @@ public:
         // has to separate the two credential headers, which are consumed rather than passed on.
         PeerMetadata peer_headers;
         for (const http2::HeaderField& field : request.metadata) {
+            // The tracing pair is consumed here rather than handed on: the ids it holds are
+            // already the call's own after the extraction below, and a handler that wants to
+            // continue the trace scopes the context it was given.
+            if (trace::detail::equals_ignore_case(field.name, trace::TRACEPARENT_HEADER) ||
+                trace::detail::equals_ignore_case(field.name, trace::TRACESTATE_HEADER)) {
+                continue;
+            }
             if (field.name != "authorization" && field.name != "x-tinyrpc-token") {
                 peer_headers.add(field.name, field.value);
                 continue;
@@ -86,6 +94,13 @@ public:
             // field exists to hold is a caller mistake the auth link will reject anyway, and
             // the alternative is a status this bridge cannot map to anything better.
             metadata.auth_token = std::string(value.substr(0, codec::RPC_METADATA_MAX_TOKEN_SIZE));
+        }
+        // The pair a caller of another implementation sends instead of the binary ids: the
+        // trace and the span that made the call, which becomes the parent of the span this
+        // endpoint is about to start.
+        if (const auto parent = trace::extract_traceparent(request.metadata); parent.has_value()) {
+            metadata.trace_id = parent->trace_id;
+            metadata.span_id = parent->span_id;
         }
         // Where the call may leave headers of its own: a link or the handler writes one, and
         // the endpoint renders whatever survived into the reply's header block.
@@ -142,6 +157,13 @@ public:
                 value.remove_prefix(BEARER_PREFIX.size());
             }
             metadata.auth_token = std::string(value.substr(0, codec::RPC_METADATA_MAX_TOKEN_SIZE));
+        }
+        // Same adoption as the unary path: a streaming caller's traceparent is the parent of
+        // the span this stream starts.
+        if (const auto parent = trace::extract_traceparent(transport->metadata());
+            parent.has_value()) {
+            metadata.trace_id = parent->trace_id;
+            metadata.span_id = parent->span_id;
         }
         const Expected<void> admitted =
             server_.invoke_stream(service, method, transport, std::move(metadata));

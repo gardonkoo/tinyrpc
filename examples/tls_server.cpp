@@ -141,6 +141,10 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stdout, "tinyrpc sample listening on %s:%u, serving one request\n",
                  endpoint.host.c_str(), static_cast<unsigned>(server.port()));
+    // A supervisor that redirects this stream waits for that line before it dials, so the line has
+    // to leave the buffer while the process is still serving rather than when it exits: stdio
+    // block-buffers a redirected stdout, and the wait would then last as long as the serve budget.
+    std::fflush(stdout);
 
     // The loop runs on its own thread so this one can watch the counter and stop it from the
     // outside: `HttpServer::stop()` must not race the reactor dispatching the same connection.
