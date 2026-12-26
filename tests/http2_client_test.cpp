@@ -709,4 +709,24 @@ TEST_F(ClientTest, SendsAnEmptyMessageWithoutCompressingIt) {
     EXPECT_EQ(server_->request_count(), 1U);
 }
 
+// The prefix's flag is 0 or 1 and nothing else. A peer that sets 2 is sending a malformed
+// message, not a compressed one: looking for a decoder for it would be reading bytes this client
+// never agreed to, so the call fails where the byte is judged instead of deeper in a decode.
+TEST(Http2ClientWireTest, RefusesAReplyWhoseCompressionFlagIsNeitherValue) {
+    std::string body;
+    body.push_back('\x02');
+    body.append("\x00\x00\x00\x03", 4);
+    body.append("abc");
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
+    frames.push_back(frame_bytes(FrameType::Data, FLAG_END_STREAM, 1, body));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::GRPC_INVALID_MESSAGE);
+}
+
 }  // namespace

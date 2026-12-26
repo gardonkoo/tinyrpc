@@ -12,6 +12,16 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- The gRPC message prefix's flag is judged as the two-valued field it is (#190). Both halves read
+  any non-zero byte as "compressed" -- the client at the reply (`http2/client.hpp`) and the shared
+  `parse_grpc_prefix` the server reads requests with -- so a peer that wrote 2 got its bytes sent
+  to a decoder under an encoding it never named, and the caller had no way to notice. The flag is
+  now 0 or 1 in `parse_grpc_prefix` itself, which is where both directions judge it, and 2 through
+  255 is `GRPC_INVALID_MESSAGE`: `INVALID_ARGUMENT` on a request, a refused call on a reply. What
+  is not changed is the copy a compressed reply still pays on its way into
+  `CallResult::message`: `Compressor::decompress` fills a `Buffer` and the reply is a
+  `std::string`, so removing it means changing one of those two contracts, and a single bounded
+  copy per compressed reply is not worth that.
 - A connection budget refusal names the node that hit it (#190). The ceiling is one
   `ConnectionBudget` shared by every pool of every client in the process, so `refused_count()`
   says that a refusal happened and nothing about which backend was asking for the channel: an

@@ -927,7 +927,10 @@ budget up -- and `ClientOptions::accept_encodings` becomes the `grpc-accept-enco
 list. A reply that arrives compressed is decoded only when the `grpc-encoding` it names is
 one of those entries: the flag in the five byte prefix is not on its own an invitation, and
 a name this client never advertised fails the call with `GRPC_INVALID_MESSAGE` rather than
-handing the caller a block it did not agree to. `ClientOptions::request_compressor` and
+handing the caller a block it did not agree to. The flag itself is read strictly: 0 is a
+message as it was written and 1 is a compressed one, so any other byte is a malformed message
+and fails the same way, instead of being taken as "compressed" and sent looking for a decoder.
+`ClientOptions::request_compressor` and
 `request_encoding` are what compress the request; they are injected rather than looked up
 in the registry, so the header stays usable in a build that carries no compressor. A message
 of zero bytes is the one thing left uncompressed: every compressor here refuses an empty

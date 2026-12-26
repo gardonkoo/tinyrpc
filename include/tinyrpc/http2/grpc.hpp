@@ -242,12 +242,23 @@ struct GrpcPrefix {
     std::uint32_t length = 0;
 };
 
+// The prefix's flag has two values and no others: 0 for a message as it was written, 1 for one
+// compressed with the encoding the headers named. A receiver that read any non-zero byte as
+// "compressed" would hand bytes back under an encoding it never verified, and a caller has no way
+// to notice that -- so the byte is judged here, once, for both directions.
+inline bool valid_grpc_flag(std::uint8_t flag) noexcept {
+    return flag <= 1U;
+}
+
 inline Expected<GrpcPrefix> parse_grpc_prefix(BufferView bytes) {
     if (bytes.size() < GRPC_PREFIX_SIZE) {
         return ErrorCode::TRUNCATED;
     }
+    if (!valid_grpc_flag(bytes[0])) {
+        return ErrorCode::GRPC_INVALID_MESSAGE;
+    }
     GrpcPrefix prefix;
-    prefix.compressed = bytes[0] != 0;
+    prefix.compressed = bytes[0] == 1U;
     prefix.length = (static_cast<std::uint32_t>(bytes[1]) << 24U) |
                     (static_cast<std::uint32_t>(bytes[2]) << 16U) |
                     (static_cast<std::uint32_t>(bytes[3]) << 8U) |

@@ -347,7 +347,13 @@ public:
         if (reply_body_.size() < GRPC_PREFIX_SIZE + length.value()) {
             return ErrorCode::GRPC_INVALID_MESSAGE;
         }
-        if (reply_body_[0] != '\0') {
+        if (!::tinyrpc::http2::valid_grpc_flag(static_cast<std::uint8_t>(reply_body_[0]))) {
+            // 0 and 1 are the only two values the prefix defines. A third one is a malformed
+            // message, not a compression marker: reading it as "compressed" would send the bytes
+            // looking for a decoder under an encoding the peer never named.
+            return ErrorCode::GRPC_INVALID_MESSAGE;
+        }
+        if (reply_body_[0] == '\x01') {
             // The peer compressed. Only a name this client advertised may arrive here -- anything
             // else would hand back compressed bytes under a plain name, which is worse than
             // failing, because the caller has no way to notice.
