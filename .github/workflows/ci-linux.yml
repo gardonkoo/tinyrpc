@@ -209,7 +209,11 @@ jobs:
   macos:
     name: macos / clang
     if: inputs.code
-    runs-on: macos-15
+    # Apple skipped 16 in the label sequence, so there is no `macos-16` to ask for; `macos-26` is
+    # the arm64 standard runner since 2026-02. The leg used to name `macos-15` and was seen
+    # cancelling while its job waited for a hosted runner -- a fact about the pool, not about the
+    # change under test, and one this label no longer shares.
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
