@@ -159,6 +159,12 @@ public:
         return reset_;
     }
 
+    // What the client handed back to the connection's window, as the frames it wrote show it.
+    std::size_t connection_credit() {
+        std::lock_guard<std::mutex> lock(body_mutex_);
+        return connection_credit_;
+    }
+
     // How the client wrote one stream's body, in the form it wrote it.
     struct Body {
         int frames = 0;
@@ -249,6 +255,8 @@ private:
         const std::size_t header_size = tinyrpc::http2::internal::FRAME_HEADER_SIZE;
         const BufferView view(from_client_);
         std::unordered_map<std::uint32_t, Body> bodies;
+        std::optional<Reset> reset;
+        std::size_t credit = 0;
         std::size_t offset = tinyrpc::http2::internal::CLIENT_PREFACE.size();
         while (offset + header_size <= view.size()) {
             const auto header = tinyrpc::http2::internal::parse_frame_header(view.drop(offset));
@@ -263,12 +271,8 @@ private:
                 const auto error = tinyrpc::http2::internal::parse_rst_stream(
                     view.subview(offset + header_size, header.value().length));
                 if (error.has_value()) {
-                    std::lock_guard<std::mutex> lock(reset_mutex_);
-                    if (!reset_.has_value()) {
-                        reset_ = Reset{header.value().stream_id,
-                                       static_cast<std::uint32_t>(error.value())};
-                        reset_cv_.notify_all();
-                    }
+                    reset =
+                        Reset{header.value().stream_id, static_cast<std::uint32_t>(error.value())};
                 }
             }
             if (header.value().type == FrameType::Data) {
@@ -286,11 +290,28 @@ private:
                 body.trailer_block = std::string(
                     view.subview(offset + header_size, header.value().length).as_string_view());
             }
+            if (header.value().type == FrameType::WindowUpdate && header.value().stream_id == 0) {
+                const auto increment = tinyrpc::http2::internal::parse_window_update(
+                    view.subview(offset + header_size, header.value().length));
+                if (increment.has_value()) {
+                    credit += increment.value();
+                }
+            }
             offset += total;
         }
-        std::lock_guard<std::mutex> lock(body_mutex_);
-        bodies_ = std::move(bodies);
-        body_cv_.notify_all();
+        // Bodies and credit first, then the reset: a test that waited for one of them is about to
+        // read the others, and what they all describe came out of the same walk.
+        {
+            std::lock_guard<std::mutex> lock(body_mutex_);
+            bodies_ = std::move(bodies);
+            connection_credit_ = credit;
+            body_cv_.notify_all();
+        }
+        std::lock_guard<std::mutex> lock(reset_mutex_);
+        if (reset.has_value() && !reset_.has_value()) {
+            reset_ = reset;
+        }
+        reset_cv_.notify_all();
     }
 
     // Whether the client has opened the given stream, read off the same buffer.
@@ -417,6 +438,7 @@ private:
     std::mutex body_mutex_;
     std::condition_variable body_cv_;
     std::unordered_map<std::uint32_t, Body> bodies_;
+    std::size_t connection_credit_ = 0;
     // What this peer says it accepts, sent as its connection SETTINGS.
     std::vector<tinyrpc::http2::Setting> settings_;
     std::thread thread_;
@@ -1133,6 +1155,81 @@ TEST(Http2ClientWireTest, RefusesAWriteAfterTheBodyWasEnded) {
     const auto next = client.open_stream("/echo/Echo");
     ASSERT_TRUE(next.has_value()) << tinyrpc::to_string(next.error());
     EXPECT_EQ(next.value().id(), opened.value().id() + 2U);
+}
+
+// GOAWAY is not the connection dying: the streams the peer named are still answered, and reading
+// them is the whole reason the connection outlives the frame.
+TEST(Http2ClientWireTest, AnswersTheStreamsThePeerPromisedBeforeGoingAway) {
+    tinyrpc::http2::internal::HpackEncoder encoder;
+    std::vector<std::string> after;
+    after.push_back(tinyrpc::http2::internal::make_goaway(
+        1, tinyrpc::http2::internal::FrameError::NoError, ""));
+    after.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
+    after.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1,
+                                encoder.encode({{"grpc-status", "0"}})));
+    ScriptedServer server({}, std::move(after), 1);
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(result.value().status, GrpcStatus::Ok);
+}
+
+// The streams above the line the peer drew are over: it has said it will not answer them, and a
+// caller waiting for a frame that is not coming would only be waiting out its deadline.
+TEST(Http2ClientWireTest, FailsTheStreamsAboveThePeerGoawayLine) {
+    std::vector<std::string> after;
+    after.push_back(tinyrpc::http2::internal::make_goaway(
+        0, tinyrpc::http2::internal::FrameError::NoError, ""));
+    ScriptedServer server({}, std::move(after), 1);
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
+    EXPECT_EQ(result.value().status, GrpcStatus::Unavailable);
+
+    // A new stream is not this connection's to open, and saying so does not close it either: the
+    // answers the peer promised are still worth reading.
+    const auto next = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_FALSE(next.has_value());
+    EXPECT_EQ(next.error(), tinyrpc::ErrorCode::CONNECTION_CLOSED);
+    EXPECT_TRUE(client.connected());
+}
+
+// Bytes thrown away still counted against the connection's window when they arrived, so the
+// credit goes back even though the stream they came on is refused. Nothing else in this test
+// spends credit: both answers are trailers only.
+TEST(Http2ClientWireTest, ReturnsConnectionCreditForABodyItThrowsAway) {
+    tinyrpc::http2::internal::HpackEncoder encoder;
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1,
+                                 encoder.encode({{"grpc-status", "0"}})));
+    std::vector<std::string> later;
+    later.push_back(frame_bytes(FrameType::Data, 0, 1, std::string_view("late")));
+    later.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 3, response_head_block()));
+    later.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3,
+                                encoder.encode({{"grpc-status", "0"}})));
+    ScriptedServer server(std::move(frames), std::move(later));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    const auto first = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
+    const auto second = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(second.has_value()) << tinyrpc::to_string(second.error());
+    EXPECT_EQ(second.value().status, GrpcStatus::Ok);
+
+    const std::optional<ScriptedServer::Reset> reset = server.wait_for_reset(1, 2000);
+    ASSERT_TRUE(reset.has_value()) << "the thrown away body was never refused";
+    EXPECT_EQ(reset->error,
+              static_cast<std::uint32_t>(tinyrpc::http2::internal::FrameError::StreamClosed));
+    EXPECT_EQ(server.connection_credit(), 4U);
 }
 
 }  // namespace

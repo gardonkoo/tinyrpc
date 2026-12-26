@@ -877,8 +877,35 @@ private:
                 }
                 return make_ok();
             }
-            case ::tinyrpc::http2::internal::FrameType::GoAway:
-                return ErrorCode::CONNECTION_CLOSED;
+            case ::tinyrpc::http2::internal::FrameType::GoAway: {
+                if (frame.stream_id != 0) {
+                    return ErrorCode::HTTP2_PROTOCOL_ERROR;
+                }
+                const auto announced = ::tinyrpc::http2::internal::parse_goaway(payload);
+                if (!announced.has_value()) {
+                    return announced.error();
+                }
+                // RFC 9113 section 6.8: a second GOAWAY may only lower the last stream id. One
+                // that raises it is a peer saying two different things about what it will answer.
+                if (draining_ && announced.value().last_stream_id > last_answered_stream_) {
+                    return ErrorCode::HTTP2_PROTOCOL_ERROR;
+                }
+                draining_ = true;
+                last_answered_stream_ = announced.value().last_stream_id;
+                // The streams the peer has just said it will not answer are over now, and saying
+                // so here is what keeps their callers from waiting out a deadline for a frame
+                // that is not coming. The ones at or below the line keep reading: those are the
+                // answers the peer promised.
+                for (auto& entry : streams_) {
+                    if (entry.first > last_answered_stream_ && !entry.second.finished) {
+                        finish_stream(entry.second);
+                        entry.second.reply.status = GrpcStatus::Unavailable;
+                        entry.second.reply.status_message =
+                            "the peer is going away and will not answer this stream";
+                    }
+                }
+                return make_ok();
+            }
             case ::tinyrpc::http2::internal::FrameType::PushPromise:
                 // A promise to a client that advertised ENABLE_PUSH=0 is a protocol error, and
                 // this client has nowhere to receive one anyway.
@@ -1083,6 +1110,13 @@ private:
             if (frame.stream_id == 0 || frame.stream_id >= next_stream_id_) {
                 return ErrorCode::HTTP2_PROTOCOL_ERROR;
             }
+            // The bytes were still counted against the connection's window when they arrived, and
+            // giving that credit back is what keeps a peer from stalling on data that was thrown
+            // away here.
+            const Expected<void> credited = return_connection_credit(payload.size());
+            if (!credited) {
+                return credited.error();
+            }
             return refuse_closed_stream(frame);
         }
         // Padding counts against flow control but is not part of the message.
@@ -1100,10 +1134,11 @@ private:
         }
         if (stream->body.size() + body.size() > options_.max_message_size + GRPC_PREFIX_SIZE) {
             // The declared length is checked again after the stream ends; this is the bound that
-            // keeps a peer from filling memory before it gets there.
+            // keeps a peer from filling memory before it gets there. The frame that crossed it is
+            // still credited back to the connection, for the same reason as above.
             stream->send_error = ErrorCode::LIMIT_EXCEEDED;
             finish_stream(*stream);
-            return make_ok();
+            return return_connection_credit(payload.size());
         }
         stream->body.append(body.as_string_view());
         // Return the window at once: this client hands every byte to the caller's message, so
@@ -1163,10 +1198,25 @@ private:
     static void finish_stream(Stream& stream) noexcept { stream.finished = true; }
 
     // The connection survives these: this end refused the work, or the stream it was for is
-    // already gone, and either way nothing was written that the peer has to be told about.
-    static bool local_failure(ErrorCode code) noexcept {
+    // already gone, and either way nothing was written that the peer has to be told about. A peer
+    // that is draining refuses new streams for the same reason: what it will answer is still
+    // worth reading, so the connection stays open until those answers are in.
+    bool local_failure(ErrorCode code) const noexcept {
         return code == ErrorCode::RESOURCE_EXHAUSTED || code == ErrorCode::LIMIT_EXCEEDED ||
-               code == ErrorCode::INVALID_ARGUMENT;
+               code == ErrorCode::INVALID_ARGUMENT ||
+               (code == ErrorCode::CONNECTION_CLOSED && draining_);
+    }
+
+    // RFC 9113 section 6.9: bytes that arrived against the connection's window are accounted for
+    // even when the stream they came on is not one this client will read.
+    Expected<void> return_connection_credit(std::size_t bytes) {
+        if (bytes == 0) {
+            return make_ok();
+        }
+        const std::string update =
+            ::tinyrpc::http2::internal::make_window_update(0, static_cast<std::uint32_t>(bytes));
+        return send_all(BufferView(update),
+                        Clock::now() + std::chrono::milliseconds(CONTROL_WRITE_TIMEOUT_MS));
     }
 
     // RFC 9113 section 5.1: a frame about a stream this client has closed is a stream error about
@@ -1185,6 +1235,11 @@ private:
         const std::vector<std::pair<std::string, std::string>>& headers,
         Clock::time_point deadline) {
         if (transport_ == nullptr || !peer_ready_) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        // After GOAWAY the peer will not answer a stream it has not seen, so opening one spends an
+        // id and a round trip to learn what the last frame already said.
+        if (draining_) {
             return ErrorCode::CONNECTION_CLOSED;
         }
         // RFC 9113 section 6.5.2: MAX_CONCURRENT_STREAMS is a ceiling the peer will enforce by
@@ -1337,6 +1392,10 @@ private:
     std::int64_t conn_send_window_ =
         static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
     std::uint32_t next_stream_id_ = 1;
+    // The peer's GOAWAY, kept for as long as this connection lives: it is the highest stream the
+    // peer will still answer, and the reason a stream above it is over before its answer is.
+    bool draining_ = false;
+    std::uint32_t last_answered_stream_ = 0;
     // Resets decided where nothing may wait -- a stream whose handle went away -- written by the
     // next call that writes anything.
     std::string reset_queue_;
