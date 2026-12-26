@@ -152,10 +152,15 @@ public:
         fail_all(ErrorCode::CONNECTION_CLOSED);
     }
 
-    // Trace context attached to every request this channel sends. The ids travel
-    // in the metadata block rather than in the payload, so a server can log a
-    // request without the service schema knowing about them. A peer that only
-    // speaks version 1 never sees them, and the call still succeeds.
+    // Trace context this connection sends for a call that names none of its own. The ids
+    // travel in the metadata block rather than in the payload, so a server can log a
+    // request without the service schema knowing about them. A peer that only speaks
+    // version 1 never sees them, and the call still succeeds.
+    //
+    // This is the right shape for a channel one caller owns. A channel shared by several
+    // calls in flight must not be told anything per call -- the member would be the last
+    // caller's ids stamped on the next request -- so a caller that shares carries its own
+    // through the request instead, which is what `take_carried` merges.
     void set_trace_context(codec::TraceId trace_id, std::uint64_t span_id) noexcept {
         trace_id_ = trace_id;
         span_id_ = span_id;
@@ -1234,9 +1239,18 @@ private:
     // The fields a caller may bring with the request. Everything the channel owns -- the
     // deadline it derives and the trace it was given -- stays as built; a field it does not own
     // travels through when the caller set it. One field today: the key a server dedups on.
+    // What the caller put on this call, over what the connection would send by default.
+    // Both fields are per request by nature: two calls riding one channel are two calls,
+    // and the connection is not where either of them lives.
     static void take_carried(codec::FrameMetadata& metadata, const codec::FrameMetadata& carry) {
         if (carry.idempotency_key.has_value()) {
             metadata.idempotency_key = carry.idempotency_key;
+        }
+        if (carry.trace_id.has_value()) {
+            metadata.trace_id = carry.trace_id;
+        }
+        if (carry.span_id.has_value()) {
+            metadata.span_id = carry.span_id;
         }
     }
 

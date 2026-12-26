@@ -461,11 +461,6 @@ public:
             return ready_future(ErrorCode::CIRCUIT_OPEN);
         }
         std::shared_ptr<RpcChannel> channel = std::move(shared.value());
-        if (span_id != 0) {
-            channel->set_trace_context(trace_id, span_id);
-        } else {
-            channel->clear_trace_context();
-        }
 
         // The request as the repeats will find it. An attempt that repeats resubmits these bytes,
         // so a facade that may repeat owns them rather than pointing into the caller's buffer,
@@ -481,7 +476,7 @@ public:
         auto first_report = std::make_shared<AttemptReport>();
         std::future<Expected<Buffer>> inner =
             channel->call_async(service, method, request, attempt_budget(deadline, call_budget_ms),
-                                carry_metadata(options), first_report.get());
+                                carry_metadata(options, trace_id, span_id), first_report.get());
         // The names are copied and the node pointer is dropped for the same reason the lease
         // is kept: the lambda runs when somebody collects, which may be long after the node
         // table changed.
@@ -615,10 +610,21 @@ public:
 
     // What travels to the channel besides the request: the fields the channel does not own. The
     // deadline and the trace pair are its own, so nothing here can shorten or lengthen a call.
-    static codec::FrameMetadata carry_metadata(const CallOptions& options) {
+    // What one attempt tells the channel about itself. The ids travel here rather than on
+    // the channel because the channel is shared: a member written per call is one caller's
+    // trace stamped on another caller's request the moment two calls overlap.
+    static codec::FrameMetadata carry_metadata(const CallOptions& options,
+                                               const codec::TraceId& trace_id,
+                                               std::uint64_t span_id) {
         codec::FrameMetadata carry;
         if (options.idempotency_key.has_value()) {
             carry.idempotency_key = options.idempotency_key;
+        }
+        if (trace_id != codec::TraceId{}) {
+            carry.trace_id = trace_id;
+        }
+        if (span_id != 0) {
+            carry.span_id = span_id;
         }
         return carry;
     }
@@ -901,16 +907,11 @@ private:
 
         RpcChannel* channel = shared.value().get();
         // The ids ride on the wire so the backend records the same hop this span
-        // describes. A shared channel still holds the context of the call before it, so
-        // an untraced attempt clears it rather than inheriting someone else's ids.
-        if (span_id != 0) {
-            channel->set_trace_context(trace_id, span_id);
-        } else {
-            channel->clear_trace_context();
-        }
-
+        // describes, and they ride with the request: this channel is shared with every
+        // other call in flight, so nothing about one call is left on it.
         const Expected<Buffer> response =
-            channel->call(service, method, request, timeout_ms, carry_metadata(options), report);
+            channel->call(service, method, request, timeout_ms,
+                          carry_metadata(options, trace_id, span_id), report);
         if (response) {
             attempt.succeed();
             breaker_.on_success();

@@ -7,6 +7,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -19,6 +20,7 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/trace/span.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 #include "tinyrpc/util/fd_guard.hpp"
@@ -40,6 +42,9 @@ using tinyrpc::rpc::RpcChannel;
 struct PeerFrame {
     FrameHeader header{};
     Buffer payload;
+    // The request's metadata block, which is where a call's trace ids and its deadline
+    // travel. A frame that carries none leaves this empty.
+    tinyrpc::codec::FrameMetadata metadata;
 };
 
 std::string text(const Buffer& buffer) {
@@ -92,6 +97,7 @@ bool read_frame(tinyrpc::NativeSocket fd, Buffer& incoming, PeerFrame& out) {
         if (decoded.has_value()) {
             const tinyrpc::codec::Frame& frame = decoded.value();
             out.header = frame.header;
+            out.metadata = frame.metadata;
             out.payload.append(frame.payload);
             incoming.consume(frame.encoded.size());
             return true;
@@ -771,6 +777,131 @@ TEST(RpcChannelAsyncTest, RunsTheAdmissionHookOnceWhenTheAnswerArrives) {
     EXPECT_EQ(text(got.value()), "hooked");
     EXPECT_TRUE(deferred_seen->load(std::memory_order_acquire));
     EXPECT_EQ(hooks->load(std::memory_order_acquire), 1);
+}
+
+// A call's trace ids travel with the request. That is what lets one channel serve several calls
+// at once: ids parked on the connection would be whoever wrote last, not whoever is calling.
+TEST(RpcChannelMultiplexTest, StampsTheCarriedTraceOnItsOwnCall) {
+    const tinyrpc::codec::TraceId trace_id = tinyrpc::trace::new_trace_id();
+    tinyrpc::codec::FrameMetadata captured;
+    std::mutex capture_mutex;
+    ScriptedPeer peer([&captured, &capture_mutex](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(capture_mutex);
+            captured = request.metadata;
+        }
+        if (!answer(fd, request.header.request_id, "served")) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+
+    tinyrpc::codec::FrameMetadata carry;
+    carry.trace_id = trace_id;
+    carry.span_id = 7;
+    const auto served =
+        channel.call("Echo", "Call", BufferView(std::string_view("body")), 5000, carry);
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+
+    std::lock_guard<std::mutex> lock(capture_mutex);
+    ASSERT_TRUE(captured.trace_id.has_value()) << "the request carried no trace id";
+    EXPECT_EQ(*captured.trace_id, trace_id);
+    ASSERT_TRUE(captured.span_id.has_value());
+    EXPECT_EQ(*captured.span_id, 7U);
+}
+
+// The connection's own context is the fallback for a channel one caller owns; what a request
+// carries is that request's and wins over it.
+TEST(RpcChannelMultiplexTest, ACarriedTraceWinsOverTheChannelsOwn) {
+    const tinyrpc::codec::TraceId channel_trace = tinyrpc::trace::new_trace_id();
+    const tinyrpc::codec::TraceId call_trace = tinyrpc::trace::new_trace_id();
+    tinyrpc::codec::FrameMetadata captured;
+    std::mutex capture_mutex;
+    ScriptedPeer peer([&captured, &capture_mutex](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(capture_mutex);
+            captured = request.metadata;
+        }
+        if (!answer(fd, request.header.request_id, "served")) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+    channel.set_trace_context(channel_trace, 3);
+
+    tinyrpc::codec::FrameMetadata carry;
+    carry.trace_id = call_trace;
+    carry.span_id = 9;
+    const auto served =
+        channel.call("Echo", "Call", BufferView(std::string_view("body")), 5000, carry);
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+
+    std::lock_guard<std::mutex> lock(capture_mutex);
+    ASSERT_TRUE(captured.trace_id.has_value());
+    EXPECT_EQ(*captured.trace_id, call_trace) << "the connection default overwrote the call";
+    ASSERT_TRUE(captured.span_id.has_value());
+    EXPECT_EQ(*captured.span_id, 9U);
+}
+
+// And with nothing carried, the connection's own context is what goes out: the shape a caller
+// that owns its channel keeps using.
+TEST(RpcChannelMultiplexTest, ACallWithoutACarryKeepsTheChannelsContext) {
+    const tinyrpc::codec::TraceId channel_trace = tinyrpc::trace::new_trace_id();
+    tinyrpc::codec::FrameMetadata captured;
+    std::mutex capture_mutex;
+    ScriptedPeer peer([&captured, &capture_mutex](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(capture_mutex);
+            captured = request.metadata;
+        }
+        if (!answer(fd, request.header.request_id, "served")) {
+            return;
+        }
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 5000);
+    channel.set_trace_context(channel_trace, 3);
+
+    const auto served = channel.call("Echo", "Call", BufferView(std::string_view("body")), 5000);
+    ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
+
+    std::lock_guard<std::mutex> lock(capture_mutex);
+    ASSERT_TRUE(captured.trace_id.has_value());
+    EXPECT_EQ(*captured.trace_id, channel_trace);
+    ASSERT_TRUE(captured.span_id.has_value());
+    EXPECT_EQ(*captured.span_id, 3U);
 }
 
 }  // namespace

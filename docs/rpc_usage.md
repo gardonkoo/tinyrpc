@@ -354,6 +354,11 @@ channel.set_trace_context(trace_id, /*span_id=*/0x99);
 // Every call now also sends deadline = now + its own timeout budget.
 ```
 
+`RpcClient` does the same thing per call rather than per connection: the ids of the
+call it is making go into that request's metadata block, so a channel shared by every
+call in flight never holds one caller's ids for another to pick up. Setting them on a
+channel is still the default for a channel one caller owns outright.
+
 The block is a few TLVs in front of the routing names, so a frame without one is
 byte for byte the version 1 shape, and a version 1 server never sees the flag:
 the channel only sets it once the negotiated version reaches 2. On the server the
@@ -396,7 +401,7 @@ if (const auto received = tinyrpc::trace::parse_traceparent(value);
     parent = *received;                        // trace id, span id, sampled flag
 }
 tinyrpc::trace::ScopedTraceParent scope{parent};   // ambient for this thread
-client.set_trace_context(parent.trace_id, /*span_id=*/0);  // or name it per call
+client.set_trace_context(parent.trace_id);  // or name it per call
 ```
 
 - `trace::parse_traceparent` / `trace::format_traceparent` speak the header, and

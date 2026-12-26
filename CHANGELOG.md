@@ -12,6 +12,12 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- A call's trace ids ride with the request instead of on the channel (#190). A shared channel
+  serves several calls at once, so the ids written per call were whichever caller wrote
+  last: two overlapping calls could put one caller's trace on another caller's frame.
+  `RpcClient` now carries the pair in the metadata block it already builds, and
+  `RpcChannel::set_trace_context` keeps its meaning as the default of a channel one caller
+  owns.
 - A client does not lend a socket it cannot prove alive (#190). A parked socket whose peer
   closed accepts a write and then fails the call that borrowed it, and the caller pays a full
   wait to learn what one peek would have said: nothing on this side closes such a socket, and
