@@ -451,6 +451,10 @@ public:
         conn_send_window_ =
             static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
         next_stream_id_ = 1;
+        // A new connection is a peer that has said nothing about draining, and a latch kept from
+        // the last one would refuse every stream this one is opened for.
+        draining_ = false;
+        last_answered_stream_ = 0;
     }
 
     bool connected() const noexcept { return transport_ != nullptr; }

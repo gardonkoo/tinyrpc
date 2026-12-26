@@ -1200,6 +1200,33 @@ TEST(Http2ClientWireTest, FailsTheStreamsAboveThePeerGoawayLine) {
     EXPECT_TRUE(client.connected());
 }
 
+// A client that reconnects is talking to a peer that has said nothing about draining, and a
+// latch kept from the last connection would refuse every stream the new one was opened for.
+TEST(Http2ClientWireTest, ForgetsTheDrainStateWhenItReconnects) {
+    std::vector<std::string> drained_frames;
+    drained_frames.push_back(tinyrpc::http2::internal::make_goaway(
+        0, tinyrpc::http2::internal::FrameError::NoError, ""));
+    ScriptedServer drained({}, std::move(drained_frames), 1);
+    ASSERT_NE(drained.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", drained.port()).has_value());
+    const auto refused = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(refused.has_value()) << tinyrpc::to_string(refused.error());
+    EXPECT_EQ(refused.value().status, GrpcStatus::Unavailable);
+
+    tinyrpc::http2::internal::HpackEncoder encoder;
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1,
+                                 encoder.encode({{"grpc-status", "0"}})));
+    ScriptedServer fresh(std::move(frames));
+    ASSERT_NE(fresh.port(), 0U);
+    ASSERT_TRUE(client.connect("127.0.0.1", fresh.port()).has_value());
+    const auto answered = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(answered.has_value()) << tinyrpc::to_string(answered.error());
+    EXPECT_EQ(answered.value().status, GrpcStatus::Ok);
+}
+
 // Bytes thrown away still counted against the connection's window when they arrived, so the
 // credit goes back even though the stream they came on is refused. Nothing else in this test
 // spends credit: both answers are trailers only.
