@@ -77,6 +77,15 @@ numbers themselves are written down once, in
   is refused rather than read through a struct whose fields moved.
 
 ### Added
+- A facade call can declare what a repeat of it would mean (#190). `rpc::CallOptions` carries an
+  `idempotency_key` -- exactly `codec::RPC_METADATA_IDEMPOTENCY_KEY_SIZE` bytes, refused with
+  `INVALID_ARGUMENT` at any other width instead of truncated, so two different calls cannot be
+  deduped into one -- and a `repeatable` flag for a call whose side effect a repeat cannot
+  duplicate. `RpcClient::call` and `call_async` take it as an overload; the key reaches the frame
+  metadata the server's `make_idempotency_interceptor` already reads, which until now only a
+  hand-assembled channel could fill in. `RpcChannel::call` and `call_async` take the same
+  declaration as a `codec::FrameMetadata` carry, whose deadline and trace pair the channel keeps
+  for itself.
 - The native listener answers to the same edge policy as the HTTP ones (#190).
   `RpcServer::Options::edge_policy` hands the policy to the connection manager, which asks it
   about each accepted socket before a transport is built: a peer over its connection share is

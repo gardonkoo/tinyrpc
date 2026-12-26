@@ -94,7 +94,7 @@ public:
     }
 
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
-                          std::uint32_t timeout_ms = 0) {
+                          std::uint32_t timeout_ms = 0, const codec::FrameMetadata& carry = {}) {
         if (service.empty() || method.empty()) {
             return ErrorCode::INVALID_ARGUMENT;
         }
@@ -108,7 +108,7 @@ public:
         const trace::Span span = begin_span(trace_id, span_id);
 
         Expected<Buffer> result =
-            call_once(service, method, request, timeout_ms, trace_id, span_id);
+            call_once(service, method, request, timeout_ms, trace_id, span_id, carry);
         export_span(span, service, method, result);
         return result;
     }
@@ -327,13 +327,15 @@ public:
     // answers later: links decide now, may refuse, and whatever hook they registered runs
     // once when the call ends.
     std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
-                                             BufferView request, std::uint32_t timeout_ms) {
+                                             BufferView request, std::uint32_t timeout_ms,
+                                             const codec::FrameMetadata& carry = {}) {
         if (service.empty() || method.empty()) {
             return ready_future(ErrorCode::INVALID_ARGUMENT);
         }
         const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
         const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget);
         codec::FrameMetadata metadata = call_metadata(budget, call_trace_id(), call_span_id());
+        take_carried(metadata, carry);
 
         // Admission only, on a copy of the metadata: the links see the request, the frame
         // they leave behind is what gets written, and the completion hooks travel on to the
@@ -422,7 +424,8 @@ private:
     // of an export on every early return.
     Expected<Buffer> call_once(std::string_view service, std::string_view method,
                                BufferView request, std::uint32_t timeout_ms,
-                               const codec::TraceId& trace_id, std::uint64_t span_id) {
+                               const codec::TraceId& trace_id, std::uint64_t span_id,
+                               const codec::FrameMetadata& carry) {
         const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
         const auto deadline = Clock::now() + std::chrono::milliseconds(budget);
 
@@ -437,6 +440,7 @@ private:
         // so a link can add a tag to it; the block is what a token or a dedup key
         // travels in, and the transport only sizes and frames it.
         codec::FrameMetadata metadata = call_metadata(budget, trace_id, span_id);
+        take_carried(metadata, carry);
         const std::shared_ptr<const InterceptorChain> chain = interceptors();
         // Connecting inside the transmit rather than in front of the chain is what makes a
         // retry a retry. Everything that ends an attempt -- a peer hanging up, a read error, a
@@ -1176,6 +1180,15 @@ private:
     // Metadata for one request. The deadline is the absolute end of this call's
     // budget, so a request that sat in a queue on the way is recognized as stale
     // instead of getting a fresh full timeout on arrival.
+    // The fields a caller may bring with the request. Everything the channel owns -- the
+    // deadline it derives and the trace it was given -- stays as built; a field it does not own
+    // travels through when the caller set it. One field today: the key a server dedups on.
+    static void take_carried(codec::FrameMetadata& metadata, const codec::FrameMetadata& carry) {
+        if (carry.idempotency_key.has_value()) {
+            metadata.idempotency_key = carry.idempotency_key;
+        }
+    }
+
     codec::FrameMetadata call_metadata(std::uint32_t budget, const codec::TraceId& trace_id,
                                        std::uint64_t span_id) const {
         codec::FrameMetadata metadata;
@@ -1802,11 +1815,22 @@ TINYRPC_CORE_INLINE Expected<Buffer> RpcChannel::call(std::string_view service,
                                                       std::uint32_t timeout_ms) {
     return core_->call(service, method, request, timeout_ms);
 }
+TINYRPC_CORE_INLINE Expected<Buffer> RpcChannel::call(std::string_view service,
+                                                      std::string_view method, BufferView request,
+                                                      std::uint32_t timeout_ms,
+                                                      const codec::FrameMetadata& carry) {
+    return core_->call(service, method, request, timeout_ms, carry);
+}
 TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcChannel::call_async(std::string_view service,
                                                                          std::string_view method,
                                                                          BufferView request,
                                                                          std::uint32_t timeout_ms) {
     return core_->call_async(service, method, request, timeout_ms);
+}
+TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcChannel::call_async(
+    std::string_view service, std::string_view method, BufferView request, std::uint32_t timeout_ms,
+    const codec::FrameMetadata& carry) {
+    return core_->call_async(service, method, request, timeout_ms, carry);
 }
 TINYRPC_CORE_INLINE void RpcChannel::set_trace_pipeline(
     std::shared_ptr<trace::Sampler> sampler, std::shared_ptr<trace::Exporter> exporter) noexcept {

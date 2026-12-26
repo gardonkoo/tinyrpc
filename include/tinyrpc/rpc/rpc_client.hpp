@@ -52,6 +52,20 @@ enum class LoadBalanceStrategy : std::uint8_t {
     ConsistentHash,
 };
 
+// What a call declares about itself, beyond its bytes. Both fields are about a repeat: the
+// facade will not repeat a call that did not say one of them, because half of a unary failure is
+// indistinguishable from "the peer ran it and the answer was lost".
+struct CallOptions {
+    // Exactly `codec::RPC_METADATA_IDEMPOTENCY_KEY_SIZE` bytes, or the call is refused before it
+    // spends a bucket token: a truncated key dedups two different calls together. The key reaches
+    // the server, where `make_idempotency_interceptor` replays the first answer for a repeat
+    // instead of running the handler a second time.
+    std::optional<std::string> idempotency_key;
+    // The call carries no side effect a repeat could duplicate, so it may be repeated even after
+    // its frame reached the peer.
+    bool repeatable = false;
+};
+
 // Composition knobs for RpcClient. Plain aggregate so a caller can brace
 // initialize it and only name what it cares about.
 struct RpcClientOptions {
@@ -138,6 +152,19 @@ public:
     // Replaces the built-in strategy. Only valid before the first add_node(),
     // because the balancer owns the node objects the pool table points at.
     Expected<void> set_balancer(std::unique_ptr<LoadBalancer> balancer);
+
+    // The same call, declaring what a repeat of it would mean. Without either field the call is
+    // still repeated when it provably never left this process -- a dial or a negotiation that
+    // failed -- and never after its bytes were written.
+    Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
+                          const CallOptions& options, std::uint32_t timeout_ms = 0,
+                          std::string_view routing_key = {});
+
+    // The async twin of the overload above.
+    std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
+                                             BufferView request, const CallOptions& options,
+                                             std::uint32_t timeout_ms = 0,
+                                             std::string_view routing_key = {});
 
     // Issues one unary call through the whole governance chain, as one traced attempt.
     // The optional routing key is what a consistent-hash balancer places a call by: two

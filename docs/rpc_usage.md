@@ -842,6 +842,33 @@ A balancer of your own that counts attempts owes the same: the count is what a
 latency-aware strategy reads to decide load, so a leaked one misplaces every
 later call.
 
+### Declaring what a repeat means
+
+A unary call that fails after its bytes reached the peer is ambiguous: the peer may have run the
+handler and lost the answer. The facade does not guess -- `CallOptions` is how a call says what a
+repeat of it would cost:
+
+```cpp
+tinyrpc::rpc::CallOptions declared;
+declared.idempotency_key = key;      // exactly 16 bytes, or the call is refused
+auto reply = client.call("Orders", "Create", request.view(), declared);
+```
+
+The key travels in the frame's metadata, which is what `make_idempotency_interceptor` on the
+server dedups on: a repeat carrying the same key replays the first answer instead of running the
+handler again. A key of any other width is refused with `INVALID_ARGUMENT` before the call spends
+a bucket token, because a truncated key would make two different calls look like one -- the wire
+width is `codec::RPC_METADATA_IDEMPOTENCY_KEY_SIZE` and nothing shorter is accepted.
+
+`declared.repeatable = true` is the cheaper statement: the call carries no side effect a repeat
+could duplicate. It dedups nothing, so a server without the idempotency link runs the handler on
+every call; what it licenses is a repeat after the frame went out, which is otherwise exactly the
+case the facade refuses. A call that declares neither is only repeatable when it provably never
+left this process.
+
+Under `call_async` the declaration means the same and survives the deferral: the key is on the
+frame before the call is handed off.
+
 Streams take the same path rather than a parallel one:
 
 ```cpp

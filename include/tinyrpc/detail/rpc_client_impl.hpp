@@ -265,11 +265,15 @@ public:
     // the strategies that do not place by key ignore it. A retry of one call passes the same
     // key, or the retry would land on a node the first attempt never touched.
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
-                          std::uint32_t timeout_ms = 0, std::string_view routing_key = {}) {
+                          std::uint32_t timeout_ms = 0, std::string_view routing_key = {},
+                          const CallOptions& options = {}) {
         // Registry changes are applied here so a caller that only calls never has to poll.
         // The work is bounded, and resolution happens on this thread, which is not a
         // reactor.
         (void)apply_registry_deltas();
+        if (!check_call_options(options)) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
         // The pipeline is read once per call and carried through it: a reconfiguration
         // in flight then cannot start a span one way and export it another. The snapshot
         // stays alive because superseded ones are retired rather than freed.
@@ -286,8 +290,8 @@ public:
         // Filled in once a backend was chosen, so the span can name the node even when
         // the call was rejected after the choice instead of on the wire.
         const BackendNode* node = nullptr;
-        Expected<Buffer> result =
-            call_once(service, method, request, timeout_ms, trace_id, span_id, routing_key, node);
+        Expected<Buffer> result = call_once(service, method, request, timeout_ms, trace_id, span_id,
+                                            routing_key, options, node);
         export_span(pipeline, span, service, method, result, node);
         return result;
     }
@@ -305,8 +309,12 @@ public:
     // what keeps the channel warm between calls.
     std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
                                              BufferView request, std::uint32_t timeout_ms,
-                                             std::string_view routing_key) {
+                                             std::string_view routing_key,
+                                             const CallOptions& options = {}) {
         (void)apply_registry_deltas();
+        if (!check_call_options(options)) {
+            return ready_future(ErrorCode::INVALID_ARGUMENT);
+        }
         const TracePipeline* pipeline = pipeline_.load(std::memory_order_acquire);
         const bool traced = pipeline != nullptr && pipeline->exporter != nullptr;
         const codec::TraceId trace_id = call_trace_id(traced);
@@ -354,7 +362,7 @@ public:
         }
 
         std::future<Expected<Buffer>> inner =
-            channel->call_async(service, method, request, timeout_ms);
+            channel->call_async(service, method, request, timeout_ms, carry_metadata(options));
         // The names are copied and the node pointer is dropped for the same reason the lease
         // is kept: the lambda runs when somebody collects, which may be long after the node
         // table changed.
@@ -379,6 +387,24 @@ public:
                                                  node_name);
                               return result;
                           });
+    }
+
+    // Whether a call declared enough for the facade to repeat it, and a key of the width the
+    // codec will accept. Checked before the call spends anything: a refusal here is the caller's
+    // mistake, not the backend's, so it must not look like an attempt on a node.
+    static bool check_call_options(const CallOptions& options) noexcept {
+        return !options.idempotency_key.has_value() ||
+               options.idempotency_key->size() == codec::RPC_METADATA_IDEMPOTENCY_KEY_SIZE;
+    }
+
+    // What travels to the channel besides the request: the fields the channel does not own. The
+    // deadline and the trace pair are its own, so nothing here can shorten or lengthen a call.
+    static codec::FrameMetadata carry_metadata(const CallOptions& options) {
+        codec::FrameMetadata carry;
+        if (options.idempotency_key.has_value()) {
+            carry.idempotency_key = options.idempotency_key;
+        }
+        return carry;
     }
 
     // Span pipeline of this facade. The exporter is the switch, the same way it is on
@@ -592,7 +618,8 @@ private:
     Expected<Buffer> call_once(std::string_view service, std::string_view method,
                                BufferView request, std::uint32_t timeout_ms,
                                const codec::TraceId& trace_id, std::uint64_t span_id,
-                               std::string_view routing_key, const BackendNode*& node_out) {
+                               std::string_view routing_key, const CallOptions& options,
+                               const BackendNode*& node_out) {
         const std::uint64_t now_ms = now_millis();
 
         if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
@@ -640,7 +667,8 @@ private:
             channel->clear_trace_context();
         }
 
-        const Expected<Buffer> response = channel->call(service, method, request, timeout_ms);
+        const Expected<Buffer> response =
+            channel->call(service, method, request, timeout_ms, carry_metadata(options));
         if (response) {
             attempt.succeed();
             breaker_.on_success();
@@ -1120,6 +1148,18 @@ TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcClient::call_async(
     std::string_view service, std::string_view method, BufferView request, std::uint32_t timeout_ms,
     std::string_view routing_key) {
     return core_->call_async(service, method, request, timeout_ms, routing_key);
+}
+TINYRPC_CORE_INLINE Expected<Buffer> RpcClient::call(std::string_view service,
+                                                     std::string_view method, BufferView request,
+                                                     const CallOptions& options,
+                                                     std::uint32_t timeout_ms,
+                                                     std::string_view routing_key) {
+    return core_->call(service, method, request, timeout_ms, routing_key, options);
+}
+TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcClient::call_async(
+    std::string_view service, std::string_view method, BufferView request,
+    const CallOptions& options, std::uint32_t timeout_ms, std::string_view routing_key) {
+    return core_->call_async(service, method, request, timeout_ms, routing_key, options);
 }
 TINYRPC_CORE_INLINE void RpcClient::set_trace_pipeline(std::shared_ptr<trace::Sampler> sampler,
                                                        std::shared_ptr<trace::Exporter> exporter) {
