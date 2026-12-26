@@ -354,13 +354,16 @@ decoder.
 
 Both are links, both need one decision that is easy to get wrong:
 
-- **Retry** (`RpcClientOptions` grows a policy): default 3 attempts, exponential backoff
+- **Retry** (`RpcClientOptions::retry`): default 3 attempts, exponential backoff
   50 ms × 2 with full jitter capped at 500 ms, and it retries **only** `OVERLOADED`,
   `RESOURCE_EXHAUSTED`, `CONNECTION_CLOSED` and `CONNECTION_TIMEOUT`, and **only** when the
   call is declared
   idempotent or carries an idempotency key. Retrying `DEADLINE_EXCEEDED` is pointless —
   the budget is already spent — and retrying a non-idempotent call turns one failure into
-  two effects.
+  two effects. The facade's loop adds one case the link cannot see: an attempt whose frame
+  never reached the socket wrote nothing, so a backend failure there is repeated even
+  without a declaration. The caller's timeout bounds the whole call rather than each
+  attempt.
 - **Idempotency store** (server, optional per service): key `(service, method, key)`,
   LRU capped at 4096 entries with a 10-minute TTL, storing the outcome so a retry
   replays the first answer instead of running the handler again. Only handlers

@@ -82,6 +82,7 @@ add_executable(tinyrpc_tests
     streaming_test.cpp
     rpc_client_test.cpp
     rpc_client_idempotency_test.cpp
+    rpc_client_retry_test.cpp
     grpc_client_test.cpp
     rpc_client_stream_test.cpp
     rpc_channel_test.cpp

@@ -869,6 +869,46 @@ left this process.
 Under `call_async` the declaration means the same and survives the deferral: the key is on the
 frame before the call is handed off.
 
+### Repeating a failed attempt
+
+The facade repeats by default. `options.retry` is the same `RetryPolicy` a retry link takes, and
+one call is one trace with one span per attempt, so a call that needed three tries reads as three
+hops of one request rather than as one span that hides where the time went:
+
+```cpp
+tinyrpc::rpc::RpcClientOptions options;
+options.retry.max_attempts = 3;                      // counts the first try; 1 turns it off
+options.retry.initial_backoff = std::chrono::milliseconds(50);
+options.retry_budget = std::make_shared<tinyrpc::rpc::RetryBudget>();   // optional, see below
+```
+
+Each repeat runs the whole path again -- bucket, node choice, lease, breaker -- which is the one
+thing a channel-level retry link cannot do, because selection needs the pools. Wrapped that way,
+the repeat that follows a failure lands on the next node instead of the one that just failed.
+
+The line it will not cross is whether the frame went out:
+
+| What failed | Repeatable without a declaration |
+|---|---|
+| nothing was written: a dial that failed, a node with no local capacity | yes, on another node |
+| the frame was written, and the peer answered with a retryable status, closed, or timed out | no -- only with `repeatable` or an idempotency key |
+
+The first row is free: the peer cannot have run a request it never received. The second is the
+caller's decision, because half of a unary failure is indistinguishable from "it ran and the answer
+was lost". A repeat the facade refuses before it starts does not replace the answer the last
+attempt that reached a node gave -- an open breaker after a socket error still answers the socket
+error.
+
+The caller's timeout bounds the *call*, not each attempt: an attempt gets what is left of it, so a
+retry cannot make one call take three times the timeout that was asked for. That also means a
+timed-out attempt leaves nothing to retry with, which is why `DEADLINE_EXCEEDED` and a full-budget
+timeout end the call.
+
+`options.retry_budget` is what a repeat is paid for with. A `RetryBudget` shared by every facade in
+a process charges one token per repeat and earns a fraction back per successful call, so a client
+whose calls work keeps the ability to repeat and one that is failing everywhere stops amplifying
+it.
+
 Streams take the same path rather than a parallel one:
 
 ```cpp

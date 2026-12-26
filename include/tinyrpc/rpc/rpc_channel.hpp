@@ -41,6 +41,15 @@ namespace detail {
 class RpcChannelCore;
 }
 
+// What one attempt can say about itself when it comes back failed, for a caller that has to
+// decide whether repeating it is safe. `frame_written` turns true once the whole frame was handed
+// to the socket: before that the peer cannot have run anything, and after it the caller has to
+// assume it might have. A partial write leaves it false -- the frame never arrived whole, so the
+// peer dropped it with the connection.
+struct AttemptReport {
+    bool frame_written = false;
+};
+
 // Unary client channel over one TCP connection.
 //
 // Calls share the connection rather than taking turns on it: each registers its request id,
@@ -71,7 +80,8 @@ public:
     // purpose: a caller that could set the deadline here would be able to tell the peer it has
     // more time than it does.
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
-                          std::uint32_t timeout_ms, const codec::FrameMetadata& carry);
+                          std::uint32_t timeout_ms, const codec::FrameMetadata& carry,
+                          AttemptReport* report = nullptr);
 
     // Issues a unary call without waiting for its answer: the request bytes are on the socket
     // when this returns, and the future becomes ready once the answer has been read. A channel

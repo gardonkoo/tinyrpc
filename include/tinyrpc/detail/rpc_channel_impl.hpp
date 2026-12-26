@@ -94,7 +94,8 @@ public:
     }
 
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
-                          std::uint32_t timeout_ms = 0, const codec::FrameMetadata& carry = {}) {
+                          std::uint32_t timeout_ms = 0, const codec::FrameMetadata& carry = {},
+                          AttemptReport* report = nullptr) {
         if (service.empty() || method.empty()) {
             return ErrorCode::INVALID_ARGUMENT;
         }
@@ -108,7 +109,7 @@ public:
         const trace::Span span = begin_span(trace_id, span_id);
 
         Expected<Buffer> result =
-            call_once(service, method, request, timeout_ms, trace_id, span_id, carry);
+            call_once(service, method, request, timeout_ms, trace_id, span_id, carry, report);
         export_span(span, service, method, result);
         return result;
     }
@@ -425,7 +426,7 @@ private:
     Expected<Buffer> call_once(std::string_view service, std::string_view method,
                                BufferView request, std::uint32_t timeout_ms,
                                const codec::TraceId& trace_id, std::uint64_t span_id,
-                               const codec::FrameMetadata& carry) {
+                               const codec::FrameMetadata& carry, AttemptReport* report) {
         const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
         const auto deadline = Clock::now() + std::chrono::milliseconds(budget);
 
@@ -460,7 +461,7 @@ private:
                     return negotiated.error();
                 }
             }
-            return call_multiplexed(service, method, request, framed, deadline);
+            return call_multiplexed(service, method, request, framed, deadline, report);
         };
         if (chain == nullptr || chain->empty()) {
             return transmit(metadata);
@@ -526,7 +527,8 @@ private:
     Expected<Submitted> submit_multiplexed(std::string_view service, std::string_view method,
                                            BufferView request, const codec::FrameMetadata& metadata,
                                            Clock::time_point deadline,
-                                           std::vector<CompletionHook> hooks = {}) {
+                                           std::vector<CompletionHook> hooks = {},
+                                           AttemptReport* report = nullptr) {
         auto slot = std::make_shared<Pending>();
         slot->deadline = deadline;
         // Set before the slot is published: a reader may dispatch this id the moment the
@@ -582,6 +584,11 @@ private:
                 close();
                 return sent.error();
             }
+            // The whole frame is on the socket: from here the peer may run it, and only a
+            // caller that declared a repeat safe may send it again.
+            if (report != nullptr) {
+                report->frame_written = true;
+            }
         }
 
         return Submitted{request_id, std::move(slot)};
@@ -633,9 +640,9 @@ private:
     // suite the moment this lands.
     Expected<Buffer> call_multiplexed(std::string_view service, std::string_view method,
                                       BufferView request, const codec::FrameMetadata& metadata,
-                                      Clock::time_point deadline) {
+                                      Clock::time_point deadline, AttemptReport* report = nullptr) {
         Expected<Submitted> submitted =
-            submit_multiplexed(service, method, request, metadata, deadline);
+            submit_multiplexed(service, method, request, metadata, deadline, {}, report);
         if (!submitted) {
             return submitted.error();
         }
@@ -1818,8 +1825,9 @@ TINYRPC_CORE_INLINE Expected<Buffer> RpcChannel::call(std::string_view service,
 TINYRPC_CORE_INLINE Expected<Buffer> RpcChannel::call(std::string_view service,
                                                       std::string_view method, BufferView request,
                                                       std::uint32_t timeout_ms,
-                                                      const codec::FrameMetadata& carry) {
-    return core_->call(service, method, request, timeout_ms, carry);
+                                                      const codec::FrameMetadata& carry,
+                                                      AttemptReport* report) {
+    return core_->call(service, method, request, timeout_ms, carry, report);
 }
 TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcChannel::call_async(std::string_view service,
                                                                          std::string_view method,

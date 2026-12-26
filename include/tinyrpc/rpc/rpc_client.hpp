@@ -21,6 +21,7 @@
 #include "tinyrpc/governance/rate_limiter.hpp"
 #include "tinyrpc/idl/message_stream.hpp"
 #include "tinyrpc/rpc/connection_pool.hpp"
+#include "tinyrpc/rpc/retry.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
@@ -92,6 +93,14 @@ struct RpcClientOptions {
     // Set false to run with no ceiling beyond the per node cap; an explicit `budget` always
     // wins over this flag.
     bool use_shared_budget = true;
+    // How the facade repeats an attempt that may be repeated. `max_attempts` counts the first
+    // attempt, so 1 turns repetition off; the default tries three times, because repeating is
+    // what turns a node that went away between two calls into a call that answered.
+    RetryPolicy retry{};
+    // What a repeat is paid for with. Null leaves the policy as the only bound, which is what a
+    // single client wants; a budget shared by every facet in a process is what keeps them from
+    // amplifying the same wobble together.
+    std::shared_ptr<RetryBudget> retry_budget;
 };
 
 // Client side facade that composes the governance components the framework

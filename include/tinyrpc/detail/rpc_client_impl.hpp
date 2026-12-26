@@ -100,7 +100,9 @@ public:
           balancer_(make_balancer(options_)),
           breaker_(options_.breaker),
           limiter_(options_.rate_per_second, options_.burst_capacity),
-          limiter_enabled_(options_.rate_per_second > 0.0 && options_.burst_capacity > 0.0) {
+          limiter_enabled_(options_.rate_per_second > 0.0 && options_.burst_capacity > 0.0),
+          retry_(options_.retry),
+          retry_budget_(std::move(options_.retry_budget)) {
         // A client that names no ceiling joins the process one, so that the sum of the
         // channels every client in this process holds stays bounded. An explicit budget wins,
         // and saying no leaves the per node cap as the only limit.
@@ -280,20 +282,82 @@ public:
         const TracePipeline* pipeline = pipeline_.load(std::memory_order_acquire);
         const bool traced = pipeline != nullptr && pipeline->exporter != nullptr;
         const codec::TraceId trace_id = call_trace_id(traced);
-        // A fresh span id per attempt, never taken from the context: a caller that retries
-        // a failed call then shows up as several attempts under one trace instead of one
-        // span that hides where the time went.
-        const std::uint64_t span_id = traced ? trace::new_span_id() : 0;
 
-        const trace::Span span = begin_span(pipeline, trace_id, span_id);
+        // The caller's timeout bounds the call, not each attempt. Three attempts that each spent
+        // the whole timeout would be a call three times as long as the caller asked for, so what
+        // an attempt gets is what is left of the budget -- which also makes the backoff above it
+        // answer to the same clock.
+        const std::uint32_t call_budget_ms =
+            timeout_ms == 0 ? options_.pool.request_timeout_ms : timeout_ms;
+        const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(call_budget_ms);
+        const bool declared_repeatable = options.repeatable || options.idempotency_key.has_value();
 
-        // Filled in once a backend was chosen, so the span can name the node even when
-        // the call was rejected after the choice instead of on the wire.
-        const BackendNode* node = nullptr;
-        Expected<Buffer> result = call_once(service, method, request, timeout_ms, trace_id, span_id,
-                                            routing_key, options, node);
-        export_span(pipeline, span, service, method, result, node);
-        return result;
+        std::optional<ErrorCode> reached_node_error;
+        std::chrono::milliseconds ceiling = retry_.initial_backoff;
+        for (std::uint32_t attempt = 1;; ++attempt) {
+            // A fresh span id per attempt, never taken from the context: a caller that retries
+            // a failed call then shows up as several attempts under one trace instead of one
+            // span that hides where the time went.
+            const std::uint64_t span_id = traced ? trace::new_span_id() : 0;
+            const trace::Span span = begin_span(pipeline, trace_id, span_id);
+
+            // Filled in once a backend was chosen, so the span can name the node even when
+            // the call was rejected after the choice instead of on the wire.
+            const BackendNode* node = nullptr;
+            AttemptReport report;
+            Expected<Buffer> result =
+                call_once(service, method, request, attempt_budget(deadline, call_budget_ms),
+                          trace_id, span_id, routing_key, options, node, &report);
+            export_span(pipeline, span, service, method, result, node);
+            if (result) {
+                if (retry_budget_) {
+                    retry_budget_->record_success();
+                }
+                return result;
+            }
+            // The line a repeat must not cross blind, decided on what this attempt did. Nothing
+            // was written, so the peer cannot have run anything: a failure that blames the backend
+            // is free to repeat, which is what makes a dial that failed or a node with no local
+            // capacity worth another node. Once the frame is on the wire the failure may be the
+            // peer's answer already being spent, and only a call that said a repeat was safe may
+            // send it again -- the caller is the only one that knows what a second run would cost.
+            const bool may_repeat =
+                attempt < retry_.max_attempts &&
+                (report.frame_written ? declared_repeatable && is_retryable(result.error())
+                                      : worth_another_node(result.error()));
+            // The answer as the caller should see it. An attempt the facade refused before it
+            // started says nothing about the peer, so it must not replace what the last attempt
+            // that reached a node said: CIRCUIT_OPEN reported after a SOCKET_IO_ERROR would tell
+            // the caller the node was fine and merely busy.
+            const bool refused_here = !report.frame_written && !is_backend_failure(result.error());
+            if (refused_here && reached_node_error.has_value()) {
+                result = Expected<Buffer>(*reached_node_error);
+            } else if (!refused_here && node != nullptr) {
+                reached_node_error = result.error();
+            }
+            if (!may_repeat) {
+                return result;
+            }
+            if (retry_budget_ && !retry_budget_->try_acquire()) {
+                return result;
+            }
+            const std::chrono::milliseconds pause = retry_hooks_.backoff(ceiling);
+            if (retry_.wait == WaitMode::sleep && pause.count() > 0) {
+                // A pause that does not fit in what is left of the caller's budget is not a
+                // retry, it is the same failure reported later.
+                if (!pause_fits(deadline, pause)) {
+                    return result;
+                }
+                if (::tinyrpc::util::internal::blocking_forbidden()) {
+                    TINYRPC_LOG_DEBUG("repeating without a wait: this thread must not block");
+                } else {
+                    retry_hooks_.sleep(pause);
+                }
+            }
+            const auto grown = static_cast<std::int64_t>(ceiling.count()) * retry_.multiplier;
+            ceiling = std::chrono::milliseconds(
+                std::min<std::int64_t>(grown, retry_.max_backoff.count()));
+        }
     }
 
     // The same attempt the synchronous call makes, split at the point where the frame is on
@@ -387,6 +451,31 @@ public:
                                                  node_name);
                               return result;
                           });
+    }
+
+    // Whether a failure that never reached a node is worth another one. Only the failures that
+    // blame a backend are; OVERLOADED is excluded because before the wire it can only be this
+    // facade's own bucket, which does not refill between two attempts of the same call, and a
+    // caller's own refusal is not something a repeat can fix. Once the frame is written the
+    // question is a different one, asked at the call site.
+    static bool worth_another_node(ErrorCode error) noexcept {
+        return is_backend_failure(error) && error != ErrorCode::OVERLOADED;
+    }
+
+    // What one attempt gets of what is left of the caller's budget, and never zero: a zero
+    // timeout means "the default" to the channel, so a budget that ran out has to be one
+    // millisecond rather than a different meaning.
+    static std::uint32_t attempt_budget(Clock::time_point deadline, std::uint32_t call_budget_ms) {
+        const auto left =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (left <= 0) {
+            return 1;
+        }
+        return static_cast<std::uint32_t>(std::min<std::int64_t>(left, call_budget_ms));
+    }
+
+    static bool pause_fits(Clock::time_point deadline, std::chrono::milliseconds pause) {
+        return Clock::now() + pause < deadline;
     }
 
     // Whether a call declared enough for the facade to repeat it, and a key of the width the
@@ -619,7 +708,7 @@ private:
                                BufferView request, std::uint32_t timeout_ms,
                                const codec::TraceId& trace_id, std::uint64_t span_id,
                                std::string_view routing_key, const CallOptions& options,
-                               const BackendNode*& node_out) {
+                               const BackendNode*& node_out, AttemptReport* report) {
         const std::uint64_t now_ms = now_millis();
 
         if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
@@ -668,7 +757,7 @@ private:
         }
 
         const Expected<Buffer> response =
-            channel->call(service, method, request, timeout_ms, carry_metadata(options));
+            channel->call(service, method, request, timeout_ms, carry_metadata(options), report);
         if (response) {
             attempt.succeed();
             breaker_.on_success();
@@ -984,6 +1073,12 @@ private:
     CircuitBreaker breaker_;
     TokenBucketRateLimiter limiter_;
     bool limiter_enabled_ = false;
+    // How an attempt that failed is decided on: the policy, what a repeat is paid for with, and
+    // the schedule it waits out. The hooks are the ones the retry link uses, so a facade repeat
+    // and a channel repeat pace themselves the same way.
+    RetryPolicy retry_;
+    std::shared_ptr<RetryBudget> retry_budget_;
+    RetryHooks retry_hooks_ = default_retry_hooks();
 
     mutable std::mutex mutex_;
     std::vector<NodeSlot> pools_;

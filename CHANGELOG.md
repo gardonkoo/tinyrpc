@@ -77,6 +77,20 @@ numbers themselves are written down once, in
   is refused rather than read through a struct whose fields moved.
 
 ### Added
+- The facade repeats an attempt that failed (#190). `RpcClientOptions::retry` takes the same
+  `RetryPolicy` the channel-level retry link does -- three attempts by default, `max_attempts = 1`
+  to turn it off -- and the loop sits around the whole governance path, so a repeat re-runs the
+  bucket, the node choice, the lease and the breaker and lands on the next node instead of the one
+  that just failed. What may be repeated depends on whether the frame went out: an attempt that
+  wrote nothing is repeated on any failure that blames a backend (a dial that failed, a node with
+  no local capacity), while one whose frame reached the peer is repeated only when the call
+  declared itself repeatable -- with an idempotency key or `repeatable` -- or failed with a
+  retryable status. `RpcChannel::call` now reports which of the two happened in an
+  `AttemptReport`, and the caller's timeout bounds the call rather than each attempt, so three
+  tries cannot make one call three times as long as asked. One span per attempt under one trace
+  makes a retried call read as several hops of one request. `RpcClientOptions::retry_budget`
+  optionally makes each repeat pay a shared `RetryBudget`, and a repeat the facade refuses before
+  it starts no longer replaces the error the last attempt that reached a node reported.
 - A facade call can declare what a repeat of it would mean (#190). `rpc::CallOptions` carries an
   `idempotency_key` -- exactly `codec::RPC_METADATA_IDEMPOTENCY_KEY_SIZE` bytes, refused with
   `INVALID_ARGUMENT` at any other width instead of truncated, so two different calls cannot be

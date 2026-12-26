@@ -177,13 +177,14 @@ TEST_F(RpcClientTest, OpensTheBreakerAfterBackendFailures) {
     stop_server();
 
     const Buffer request = make_payload("unreachable");
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        const auto failed = client.call("Echo", "Echo", request.view());
-        ASSERT_FALSE(failed.has_value());
-        EXPECT_EQ(failed.error(), ErrorCode::SOCKET_IO_ERROR);
-    }
+    // The two failures the threshold needs happen inside this one call: the default policy tries
+    // three times, so the repeat is what reaches the threshold. The answer the caller gets is the
+    // socket error both attempts produced, not the CIRCUIT_OPEN the last try was refused with.
+    const auto failed = client.call("Echo", "Echo", request.view());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error(), ErrorCode::SOCKET_IO_ERROR);
 
-    // The third call never reaches the backend: the breaker fails it fast.
+    // The next call never reaches the backend: the breaker fails it fast.
     const auto rejected = client.call("Echo", "Echo", request.view());
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(rejected.error(), ErrorCode::CIRCUIT_OPEN);
@@ -266,6 +267,9 @@ TEST_F(RpcClientTest, BudgetCapsChannelsAcrossNodes) {
     auto budget = std::make_shared<ConnectionBudget>(1);
     RpcClientOptions options;
     options.budget = budget;
+    // One attempt: this is about the ceiling, not about what a repeat would find on the other
+    // node -- a repeat there is a facade case of its own.
+    options.retry.max_attempts = 1;
     RpcClient client(options);
     ASSERT_TRUE(client.add_node("first", "127.0.0.1", server_.port()).has_value());
     ASSERT_TRUE(client.add_node("second", "127.0.0.1", server_.port()).has_value());
@@ -435,6 +439,8 @@ TEST(RpcClientTraceTest, RecordsARejectionThatNeverReachedABackend) {
 TEST(RpcClientTraceTest, RecordsACallTheBreakerRefusedWithTheNodeItWasMeantFor) {
     RpcClientOptions options;
     options.breaker.failure_threshold = 1;
+    // One attempt per call, so the two records below are the two calls and not a repeat as well.
+    options.retry.max_attempts = 1;
     auto spans = std::make_shared<tinyrpc::testing::CollectingExporter>();
     RpcClient client(options);
     client.set_trace_pipeline(std::make_shared<tinyrpc::trace::AlwaysOnSampler>(), spans);
