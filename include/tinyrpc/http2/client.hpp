@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -235,18 +236,10 @@ public:
         }
         const std::uint32_t budget_ms = timeout_ms == 0 ? options_.request_timeout_ms : timeout_ms;
         const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget_ms);
-        const std::uint32_t stream_id = next_stream_id_;
-        next_stream_id_ += 2;
-
-        reply_ = CallResult{};
-        reply_body_.clear();
-        reply_encoding_.clear();
-        reply_finished_ = false;
-        reply_headers_seen_ = false;
-        header_block_open_ = false;
-        header_block_.clear();
-        stream_send_window_ = peer_.initial_window_size;
-        send_error_ = ErrorCode::OK;
+        // The record comes before the request, not after it: the pump finds a stream by its id,
+        // and a frame that arrives while the request is still being written has to land in the
+        // record that is waiting for it.
+        const std::uint32_t stream_id = open_stream_record();
 
         std::string wire;
         std::vector<std::pair<std::string, std::string>> headers{
@@ -322,45 +315,49 @@ public:
             close();
             return body.error();
         }
-        const Expected<void> received = read_until([this]() { return reply_finished_; }, deadline);
+        const Expected<void> received =
+            read_until([this, stream_id]() { return stream_done(stream_id); }, deadline);
         if (!received) {
             close();
             return received.error();
         }
-        if (send_error_ != ErrorCode::OK) {
-            return send_error_;
+        // The record leaves the table here, which is also what closes the stream: an id below
+        // `next_stream_id_` with no record is one this client is finished with.
+        Stream answer = take_stream(stream_id);
+        if (answer.send_error != ErrorCode::OK) {
+            return answer.send_error;
         }
-        if (reply_.status != GrpcStatus::Ok) {
-            return reply_;
+        if (answer.reply.status != GrpcStatus::Ok) {
+            return std::move(answer.reply);
         }
-        if (reply_body_.empty()) {
+        if (answer.body.empty()) {
             // A Trailers-Only reply that says OK: nothing to parse, and nothing missing either.
-            return reply_;
+            return std::move(answer.reply);
         }
-        const auto length = peek_grpc_length(BufferView(reply_body_));
+        const auto length = peek_grpc_length(BufferView(answer.body));
         if (!length.has_value()) {
             return length.error();
         }
         if (length.value() > options_.max_message_size) {
             return ErrorCode::LIMIT_EXCEEDED;
         }
-        if (reply_body_.size() < GRPC_PREFIX_SIZE + length.value()) {
+        if (answer.body.size() < GRPC_PREFIX_SIZE + length.value()) {
             return ErrorCode::GRPC_INVALID_MESSAGE;
         }
-        if (!::tinyrpc::http2::valid_grpc_flag(static_cast<std::uint8_t>(reply_body_[0]))) {
+        if (!::tinyrpc::http2::valid_grpc_flag(static_cast<std::uint8_t>(answer.body[0]))) {
             // 0 and 1 are the only two values the prefix defines. A third one is a malformed
             // message, not a compression marker: reading it as "compressed" would send the bytes
             // looking for a decoder under an encoding the peer never named.
             return ErrorCode::GRPC_INVALID_MESSAGE;
         }
-        if (reply_body_[0] == '\x01') {
+        if (answer.body[0] == '\x01') {
             // The peer compressed. Only a name this client advertised may arrive here -- anything
             // else would hand back compressed bytes under a plain name, which is worse than
             // failing, because the caller has no way to notice.
             const codec::Compressor* decoder = nullptr;
             for (const AcceptedEncoding& encoding : options_.accept_encodings) {
                 if (::tinyrpc::http2::internal::ascii_equal_folded(encoding.name,
-                                                                   reply_encoding_)) {
+                                                                   answer.encoding)) {
                     decoder = encoding.compressor.get();
                     break;
                 }
@@ -370,28 +367,27 @@ public:
             }
             Buffer plain;
             const Expected<void> decoded = decoder->decompress(
-                BufferView(reply_body_).subview(GRPC_PREFIX_SIZE, length.value()),
+                BufferView(answer.body).subview(GRPC_PREFIX_SIZE, length.value()),
                 options_.max_message_size, plain);
             if (!decoded) {
                 return decoded.error();
             }
-            reply_.message = plain.to_string();
-            return reply_;
+            answer.reply.message = plain.to_string();
+            return std::move(answer.reply);
         }
-        reply_.message = reply_body_.substr(GRPC_PREFIX_SIZE, length.value());
-        return reply_;
+        answer.reply.message = answer.body.substr(GRPC_PREFIX_SIZE, length.value());
+        return std::move(answer.reply);
     }
 
     void close() noexcept {
         transport_.reset();
         incoming_.clear();
-        reply_encoding_.clear();
+        streams_.clear();
+        open_header_block_.reset();
         peer_ready_ = false;
         protocol_.clear();
         peer_ = ::tinyrpc::http2::internal::PeerSettings{};
         conn_send_window_ =
-            static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
-        stream_send_window_ =
             static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
         next_stream_id_ = 1;
     }
@@ -403,6 +399,33 @@ public:
     std::string_view negotiated_protocol() const noexcept { return protocol_; }
 
 private:
+    // One stream of this connection. A unary call owns one for its lifetime; what the pump needs
+    // from it is the answer being assembled, and -- once the record is gone -- the fact that the
+    // id is closed.
+    struct Stream {
+        std::uint32_t id = 0;
+        // What may still go out on this stream, as the peer has granted it. The connection's own
+        // credit is kept beside it, because both bounds apply and the smaller one wins.
+        std::int64_t send_window =
+            static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
+        CallResult reply;
+        std::string body;
+        // The encoding the peer named for this body, empty when it sent the message as it is.
+        std::string encoding;
+        // This stream's header block while it is open, and how many fragments it has taken.
+        std::string header_block;
+        std::size_t header_fragments = 0;
+        // The head block has been decoded; the next HEADERS on this stream is trailers.
+        bool headers_seen = false;
+        bool header_block_open = false;
+        bool header_block_end_stream = false;
+        // The answer is complete on the wire, whatever it says.
+        bool finished = false;
+        // A write that failed while the frame was being answered: kept on the stream so one
+        // stream's write failure is not read as another's.
+        ErrorCode send_error = ErrorCode::OK;
+    };
+
     static std::vector<Setting> client_settings() {
         // ENABLE_PUSH=0 because this client has nowhere to put a promised stream, and
         // INITIAL_WINDOW_SIZE at the protocol default so a server's first DATA frame is never
@@ -502,8 +525,14 @@ private:
         BufferView pending(prefixed);
         bool first = true;
         while (!pending.empty() || first) {
+            Stream* stream = find_stream(stream_id);
+            if (stream == nullptr) {
+                // The stream went away under the write: its answer is already decided, and there
+                // is nothing left to send it to.
+                return ErrorCode::CONNECTION_CLOSED;
+            }
             std::int64_t allowed =
-                std::min<std::int64_t>({stream_send_window_, conn_send_window_,
+                std::min<std::int64_t>({stream->send_window, conn_send_window_,
                                         static_cast<std::int64_t>(peer_.max_frame_size)});
             if (allowed <= 0) {
                 // Nothing may go out until the peer grants window. Reading is the only way that
@@ -530,7 +559,10 @@ private:
             if (!sent) {
                 return sent.error();
             }
-            stream_send_window_ -= static_cast<std::int64_t>(length);
+            if ((stream = find_stream(stream_id)) == nullptr) {
+                return ErrorCode::CONNECTION_CLOSED;
+            }
+            stream->send_window -= static_cast<std::int64_t>(length);
             conn_send_window_ -= static_cast<std::int64_t>(length);
             pending = pending.drop(length);
             first = false;
@@ -612,7 +644,7 @@ private:
 
     Expected<void> handle_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
                                 BufferView payload, Clock::time_point deadline) {
-        if (header_block_open_ &&
+        if (open_header_block_.has_value() &&
             frame.type != ::tinyrpc::http2::internal::FrameType::Continuation) {
             // RFC 9113 section 6.2: a header block is CONTINUATION frames and nothing
             // else until END_HEADERS.
@@ -641,10 +673,19 @@ private:
                     if (!::tinyrpc::http2::internal::add_window(conn_send_window_, delta)) {
                         return ErrorCode::HTTP2_STREAM_ERROR;
                     }
-                } else if (frame.stream_id == next_stream_id_ - 2) {
-                    if (!::tinyrpc::http2::internal::add_window(stream_send_window_, delta)) {
-                        return ErrorCode::HTTP2_STREAM_ERROR;
+                    return make_ok();
+                }
+                Stream* stream = find_stream(frame.stream_id);
+                if (stream == nullptr) {
+                    if (frame.stream_id >= next_stream_id_) {
+                        return ErrorCode::HTTP2_PROTOCOL_ERROR;
                     }
+                    // Credit for a stream that is gone: the connection window above is still the
+                    // one this call spends, so the frame is not this call's business.
+                    return make_ok();
+                }
+                if (!::tinyrpc::http2::internal::add_window(stream->send_window, delta)) {
+                    return ErrorCode::HTTP2_STREAM_ERROR;
                 }
                 return make_ok();
             }
@@ -653,11 +694,20 @@ private:
                 if (!error.has_value()) {
                     return ErrorCode::HTTP2_MALFORMED_FRAME;
                 }
-                reply_finished_ = true;
-                reply_.status = GrpcStatus::Unavailable;
-                reply_.status_message = "stream reset by the peer";
+                Stream* stream = find_stream(frame.stream_id);
+                if (stream == nullptr) {
+                    // A reset about a stream this client already closed says nothing about the
+                    // ones still open, and an id it never opened is a protocol error.
+                    if (frame.stream_id >= next_stream_id_) {
+                        return ErrorCode::HTTP2_PROTOCOL_ERROR;
+                    }
+                    return make_ok();
+                }
+                finish_stream(*stream);
+                stream->reply.status = GrpcStatus::Unavailable;
+                stream->reply.status_message = "stream reset by the peer";
                 if (error.value() == ::tinyrpc::http2::internal::FrameError::Cancel) {
-                    reply_.status = GrpcStatus::Cancelled;
+                    stream->reply.status = GrpcStatus::Cancelled;
                 }
                 return make_ok();
             }
@@ -681,9 +731,22 @@ private:
         if (::tinyrpc::http2::internal::has_flag(frame, ::tinyrpc::http2::internal::FLAG_ACK)) {
             return payload.empty() ? make_ok() : ErrorCode::HTTP2_MALFORMED_FRAME;
         }
+        const std::uint32_t previous_initial = peer_.initial_window_size;
         const Expected<void> applied = ::tinyrpc::http2::internal::apply_settings(payload, peer_);
         if (!applied) {
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        }
+        // RFC 9113 section 6.5.2: a new INITIAL_WINDOW_SIZE changes every open stream's send
+        // window by the difference between the two values, not to the new value. Applying it to
+        // new streams only would leave a call that is already running on the old bound.
+        if (peer_.initial_window_size != previous_initial) {
+            const auto delta = static_cast<std::int64_t>(peer_.initial_window_size) -
+                               static_cast<std::int64_t>(previous_initial);
+            for (auto& entry : streams_) {
+                if (!::tinyrpc::http2::internal::add_window(entry.second.send_window, delta)) {
+                    return ErrorCode::HTTP2_STREAM_ERROR;
+                }
+            }
         }
         peer_ready_ = true;
         const std::string ack = ::tinyrpc::http2::internal::make_settings_ack();
@@ -705,40 +768,59 @@ private:
     }
 
     // A HEADERS frame that opens a response header block. Splitting the block across
-    // CONTINUATION frames is the sender's choice, so the fragments are collected and the
-    // block is decoded once END_HEADERS arrives, as the server does for a request.
+    // CONTINUATION frames is the sender's choice, so the fragments are collected on the stream
+    // they belong to and decoded once END_HEADERS arrives, as the server does for a request.
     Expected<void> handle_headers_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
                                         BufferView payload) {
-        if (header_block_open_ || frame.stream_id != current_stream_id()) {
+        Stream* stream = find_stream(frame.stream_id);
+        if (stream == nullptr) {
+            // A block about a stream this client is finished with describes nothing it can use.
+            // An id it never opened is a protocol error, which is the line frame ids draw: 0 is
+            // the connection, and anything at or above the next id was never opened here.
+            if (frame.stream_id == 0 || frame.stream_id >= next_stream_id_) {
+                return ErrorCode::HTTP2_PROTOCOL_ERROR;
+            }
+            return refuse_closed_stream(frame);
+        }
+        if (open_header_block_.has_value() || stream->header_block_open) {
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
         }
-        header_block_open_ = true;
-        header_block_.clear();
-        header_fragments_ = 0;
-        header_block_end_stream_ = ::tinyrpc::http2::internal::has_flag(
+        open_header_block_ = frame.stream_id;
+        stream->header_block_open = true;
+        stream->header_block.clear();
+        stream->header_fragments = 0;
+        stream->header_block_end_stream = ::tinyrpc::http2::internal::has_flag(
             frame, ::tinyrpc::http2::internal::FLAG_END_STREAM);
-        return collect_header_fragment(frame, payload);
+        return collect_header_fragment(*stream, frame, payload);
     }
 
-    // A CONTINUATION frame of the open block, which belongs to the stream of the call.
+    // A CONTINUATION frame belongs to the stream that opened the block, and to no other.
     Expected<void> handle_continuation_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
                                              BufferView payload) {
-        if (frame.stream_id != current_stream_id()) {
+        if (!open_header_block_.has_value() || open_header_block_.value() != frame.stream_id) {
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
         }
-        return collect_header_fragment(frame, payload);
+        Stream* stream = find_stream(frame.stream_id);
+        if (stream == nullptr) {
+            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        }
+        return collect_header_fragment(*stream, frame, payload);
     }
 
-    // Appends one fragment to the open block and decodes the whole block on END_HEADERS.
-    Expected<void> collect_header_fragment(const ::tinyrpc::http2::internal::FrameHeader& frame,
+    // Appends one fragment to the stream's open block and decodes the whole block on
+    // END_HEADERS. The accumulator is per stream, so a block about one stream can be assembled
+    // while another stream's DATA is in flight; that a block is open at all stays connection
+    // wide, because HPACK decoding is ordered.
+    Expected<void> collect_header_fragment(Stream& stream,
+                                           const ::tinyrpc::http2::internal::FrameHeader& frame,
                                            BufferView payload) {
         const auto fragment = ::tinyrpc::http2::internal::header_fragment(frame, payload);
         if (!fragment.has_value()) {
             return ErrorCode::HTTP2_MALFORMED_FRAME;
         }
         const BufferView bytes = fragment.value().bytes;
-        header_block_.append(bytes.as_string_view());
-        if (++header_fragments_ > HTTP2_MAX_CONTINUATION_COUNT) {
+        stream.header_block.append(bytes.as_string_view());
+        if (++stream.header_fragments > HTTP2_MAX_CONTINUATION_COUNT) {
             // The bound the server holds a request to as well: a reply that needs more
             // fragments is streaming a header set, not describing a response.
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
@@ -747,8 +829,9 @@ private:
                                                   ::tinyrpc::http2::internal::FLAG_END_HEADERS)) {
             return make_ok();
         }
-        header_block_open_ = false;
-        const auto decoded = decoder_.decode(BufferView(header_block_));
+        open_header_block_.reset();
+        stream.header_block_open = false;
+        const auto decoded = decoder_.decode(BufferView(stream.header_block));
         if (!decoded.has_value()) {
             return ErrorCode::HTTP2_COMPRESSION_ERROR;
         }
@@ -756,8 +839,8 @@ private:
         // after it is trailers, which by definition carries only regular fields. Treating the
         // two alike is how a client ends up reading `grpc-status` from a head block that refused
         // the call.
-        const bool head_block = !reply_headers_seen_;
-        reply_headers_seen_ = true;
+        const bool head_block = !stream.headers_seen;
+        stream.headers_seen = true;
         bool saw_status = false;
         for (const HeaderField& field : decoded.value()) {
             if (field.name == ":status") {
@@ -766,8 +849,8 @@ private:
                 }
                 saw_status = true;
                 if (field.value != "200") {
-                    reply_.status = GrpcStatus::Internal;
-                    reply_.status_message = std::string("HTTP status ") + field.value;
+                    stream.reply.status = GrpcStatus::Internal;
+                    stream.reply.status_message = std::string("HTTP status ") + field.value;
                 }
                 continue;
             }
@@ -776,16 +859,16 @@ private:
                 // the body it is about to send. A trailer naming it describes nothing this call
                 // can still act on.
                 if (head_block) {
-                    reply_encoding_ = field.value;
+                    stream.encoding = field.value;
                 }
                 continue;
             }
             if (field.name == "grpc-status") {
-                reply_.status = status_from_text(field.value);
+                stream.reply.status = status_from_text(field.value);
                 continue;
             }
             if (field.name == "grpc-message") {
-                reply_.status_message = decode_grpc_message_text(field.value);
+                stream.reply.status_message = decode_grpc_message_text(field.value);
                 continue;
             }
             if (field.name == "grpc-status-details-bin") {
@@ -801,10 +884,10 @@ private:
                 if (!parsed.has_value()) {
                     return parsed.error();
                 }
-                reply_.status_details = parsed.value();
+                stream.reply.status_details = parsed.value();
                 // Kept in the raw trailer list as well: a caller with its own protobuf runtime
                 // reads the same bytes this layer just read, and nothing here is the only copy.
-                reply_.trailers.emplace_back(field.name, field.value);
+                stream.reply.trailers.emplace_back(field.name, field.value);
                 continue;
             }
             if (::tinyrpc::http2::internal::is_pseudo_header(field.name)) {
@@ -813,22 +896,28 @@ private:
             if (head_block) {
                 continue;  // content-type and the like describe the body, not the call
             }
-            reply_.trailers.emplace_back(field.name, field.value);
+            stream.reply.trailers.emplace_back(field.name, field.value);
         }
         if (head_block && !saw_status) {
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
         }
-        if (header_block_end_stream_) {
-            reply_finished_ = true;
+        if (stream.header_block_end_stream) {
+            finish_stream(stream);
         }
         return make_ok();
     }
 
     Expected<void> handle_data(const ::tinyrpc::http2::internal::FrameHeader& frame,
                                BufferView payload) {
-        if (frame.stream_id != current_stream_id()) {
-            // DATA on the connection, or on a stream this client never opened, is not a reply.
-            return ErrorCode::HTTP2_PROTOCOL_ERROR;
+        Stream* stream = find_stream(frame.stream_id);
+        if (stream == nullptr || stream->finished) {
+            // Data about a stream this client is finished with: the answer it belongs to has
+            // already been handed over, and the connection underneath is not what is at fault.
+            // An id never opened, or the connection itself, is a protocol error.
+            if (frame.stream_id == 0 || frame.stream_id >= next_stream_id_) {
+                return ErrorCode::HTTP2_PROTOCOL_ERROR;
+            }
+            return refuse_closed_stream(frame);
         }
         // Padding counts against flow control but is not part of the message.
         const auto stripped = ::tinyrpc::http2::internal::data_payload(frame, payload);
@@ -839,18 +928,18 @@ private:
         if (body.empty()) {
             if (::tinyrpc::http2::internal::has_flag(frame,
                                                      ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
-                reply_finished_ = true;
+                finish_stream(*stream);
             }
             return make_ok();
         }
-        if (reply_body_.size() + body.size() > options_.max_message_size + GRPC_PREFIX_SIZE) {
+        if (stream->body.size() + body.size() > options_.max_message_size + GRPC_PREFIX_SIZE) {
             // The declared length is checked again after the stream ends; this is the bound that
             // keeps a peer from filling memory before it gets there.
-            send_error_ = ErrorCode::LIMIT_EXCEEDED;
-            reply_finished_ = true;
+            stream->send_error = ErrorCode::LIMIT_EXCEEDED;
+            finish_stream(*stream);
             return make_ok();
         }
-        reply_body_.append(body.as_string_view());
+        stream->body.append(body.as_string_view());
         // Return the window at once: this client hands every byte to the caller's message, so
         // there is nothing it could hold back.
         std::string credit;
@@ -861,18 +950,59 @@ private:
         const Expected<void> sent =
             send_all(BufferView(credit), Clock::now() + std::chrono::milliseconds(1000));
         if (!sent) {
-            send_error_ = sent.error();
+            // One stream's write failure is that stream's verdict, not another's.
+            stream->send_error = sent.error();
         }
         if (::tinyrpc::http2::internal::has_flag(frame,
                                                  ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
-            reply_finished_ = true;
+            finish_stream(*stream);
         }
         return make_ok();
     }
 
-    // The stream of the call in flight; the id is claimed before the request is written,
-    // which is why it is the last claimed id rather than the next one.
-    std::uint32_t current_stream_id() const noexcept { return next_stream_id_ - 2U; }
+    Stream* find_stream(std::uint32_t stream_id) {
+        const auto found = streams_.find(stream_id);
+        return found == streams_.end() ? nullptr : &found->second;
+    }
+
+    // Claims the next client id and registers its record before the request is written: a frame
+    // that arrives while the request is still going out has to land somewhere.
+    std::uint32_t open_stream_record() {
+        const std::uint32_t stream_id = next_stream_id_;
+        next_stream_id_ += 2U;
+        Stream fresh;
+        fresh.id = stream_id;
+        fresh.send_window = static_cast<std::int64_t>(peer_.initial_window_size);
+        streams_.emplace(stream_id, std::move(fresh));
+        return stream_id;
+    }
+
+    bool stream_done(std::uint32_t stream_id) const {
+        const auto found = streams_.find(stream_id);
+        return found != streams_.end() && found->second.finished;
+    }
+
+    // Takes the record out of the table, which is also what closes the stream.
+    Stream take_stream(std::uint32_t stream_id) {
+        const auto found = streams_.find(stream_id);
+        if (found == streams_.end()) {
+            return Stream{};
+        }
+        Stream taken = std::move(found->second);
+        streams_.erase(found);
+        return taken;
+    }
+
+    static void finish_stream(Stream& stream) noexcept { stream.finished = true; }
+
+    // RFC 9113 section 5.1: a frame about a stream this client has closed is a stream error about
+    // a stream that is gone, not a reason to drop a connection other streams may be using --
+    // which is what the single stream client had to do, having nowhere else to put the frame.
+    Expected<void> refuse_closed_stream(const ::tinyrpc::http2::internal::FrameHeader& frame) {
+        const std::string reset = ::tinyrpc::http2::internal::make_rst_stream(
+            frame.stream_id, ::tinyrpc::http2::internal::FrameError::StreamClosed);
+        return send_all(BufferView(reset), Clock::now() + std::chrono::milliseconds(1000));
+    }
 
     static GrpcStatus status_from_text(std::string_view text) noexcept {
         std::uint32_t value = 0;
@@ -908,28 +1038,19 @@ private:
     ::tinyrpc::http2::internal::HpackEncoder encoder_;
     ::tinyrpc::http2::internal::HpackDecoder decoder_;
     ::tinyrpc::http2::internal::PeerSettings peer_;
-    CallResult reply_;
-    std::string reply_body_;
+    // The streams this connection is carrying, by id. The pump finds the record a frame belongs
+    // to here, so a frame about one stream never has to be read as "the" stream's.
+    std::unordered_map<std::uint32_t, Stream> streams_;
+    // The id of the stream whose header block is open, empty when none is. Connection wide
+    // because HPACK decoding is ordered: a block is CONTINUATION frames and nothing else until
+    // END_HEADERS, even though the fragments accumulate on the stream they belong to.
+    std::optional<std::uint32_t> open_header_block_;
     std::string authority_;
     std::string protocol_;
     std::int64_t conn_send_window_ =
         static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
-    std::int64_t stream_send_window_ =
-        static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
     std::uint32_t next_stream_id_ = 1;
-    ErrorCode send_error_ = ErrorCode::OK;
     bool peer_ready_ = false;
-    bool reply_finished_ = false;
-    // The head block of the reply has arrived; the next HEADERS on this stream is trailers.
-    bool reply_headers_seen_ = false;
-    // The encoding the peer named for this reply, empty when it sent the body as it is.
-    std::string reply_encoding_;
-    // A response header block split across CONTINUATION frames is collected here and decoded
-    // once END_HEADERS arrives; `header_fragments_` bounds the fragments of one block.
-    std::string header_block_;
-    std::size_t header_fragments_ = 0;
-    bool header_block_open_ = false;
-    bool header_block_end_stream_ = false;
 };
 
 }  // namespace tinyrpc::http2
