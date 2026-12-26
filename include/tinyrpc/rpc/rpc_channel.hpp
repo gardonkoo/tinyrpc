@@ -95,6 +95,13 @@ public:
     // that is destroyed without being collected cancels its call instead of holding an
     // in-flight slot until the connection ends.
     //
+    // The future may outlive this object. It holds the channel's state weakly, so
+    // destroying the channel fails the calls still in flight and collecting their futures
+    // afterwards returns `CONNECTION_CLOSED` rather than reading a connection that has
+    // been torn down. An answer already read into the call before the channel went away
+    // is still delivered, and the completion hooks of an admission link run once either
+    // way.
+    //
     // The interceptor chain runs for admission only, on the same terms the server uses for a
     // handler that answers later: a link sees the request, may refuse it, and may register a
     // completion hook, which runs exactly once when the call ends.
@@ -212,7 +219,12 @@ public:
                                  BufferView first = BufferView{}, std::uint32_t timeout_ms = 0);
 
 private:
-    std::unique_ptr<detail::RpcChannelCore> core_;
+    // Shared rather than unique: a future returned by `call_async` may be collected
+    // after this object is gone, and a late collector needs something that outlives the
+    // wait to notice that. It is held weakly by the future, so the connection still dies
+    // with the channel -- what outlives it is the state a late collector reads, not the
+    // socket.
+    std::shared_ptr<detail::RpcChannelCore> core_;
 };
 
 }  // namespace tinyrpc::rpc

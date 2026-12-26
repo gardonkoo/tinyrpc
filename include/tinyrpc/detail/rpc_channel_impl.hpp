@@ -73,7 +73,10 @@ struct RpcChannel::Stream::State {
 
 namespace detail {
 
-class RpcChannelCore {
+// Shared and weak-referenceable: an asynchronous call's future outlives the channel
+// object it was issued on, and both ends of that wait -- the collector and the abandon
+// path -- have to know whether this state still exists rather than assume it.
+class RpcChannelCore : public std::enable_shared_from_this<RpcChannelCore> {
 public:
     using Clock = RpcChannel::Clock;
     using Stream = RpcChannel::Stream;
@@ -422,12 +425,22 @@ public:
         // collects the future, and a channel already reads for every call in flight, so the
         // collector of one answer drives all the others. No pool, no detach, no thread to
         // join -- the same reason the synchronous path has none.
-        return std::async(std::launch::deferred, [this, request_id, slot, lifetime, report]() {
-            Expected<Buffer> outcome = await_result(Submitted{request_id, slot});
-            take_server_hint(slot, report);
-            lifetime->settled.store(true, std::memory_order_release);
-            return outcome;
-        });
+        // Weakly, so this future never keeps a socket alive for a reader nobody is waiting
+        // for: a channel that dies before its answer is collected fails the call, on the
+        // terms its teardown already applied to the slot, instead of being read through
+        // after it is gone.
+        return std::async(
+            std::launch::deferred, [weak = weak_from_this(), request_id, slot, lifetime, report]() {
+                const std::shared_ptr<RpcChannelCore> core = weak.lock();
+                if (core == nullptr) {
+                    lifetime->settled.store(true, std::memory_order_release);
+                    return finish_orphaned(slot);
+                }
+                Expected<Buffer> outcome = core->await_result(Submitted{request_id, slot});
+                core->take_server_hint(slot, report);
+                lifetime->settled.store(true, std::memory_order_release);
+                return outcome;
+            });
     }
 
 private:
@@ -723,6 +736,21 @@ private:
         }
         run_completion_hooks(std::move(hooks), outcome);
         return outcome;
+    }
+
+    // The outcome of a call whose channel is gone by the time somebody collects its answer.
+    // The teardown already failed the slot, and what is left here is the one thing that has
+    // to happen anyway: an admission link that took a resource has to give it back, so the
+    // hooks are moved out of the slot under its lock and run once with the error the call
+    // ended with. Static because there is no core left to call.
+    static Expected<Buffer> finish_orphaned(const std::shared_ptr<Pending>& slot) {
+        std::vector<CompletionHook> hooks;
+        {
+            std::lock_guard<std::mutex> lock(slot->mutex);
+            hooks = std::move(slot->hooks);
+        }
+        run_completion_hooks(std::move(hooks), Expected<Buffer>(ErrorCode::CONNECTION_CLOSED));
+        return Expected<Buffer>(ErrorCode::CONNECTION_CLOSED);
     }
 
     // Ends a call whose future was destroyed: the id leaves the table, the peer is told to
@@ -1871,7 +1899,7 @@ TINYRPC_CORE_INLINE Expected<void> RpcChannel::Stream::push(codec::MessageType t
 
 TINYRPC_CORE_INLINE RpcChannel::RpcChannel(std::string host, std::uint16_t port,
                                            std::uint32_t timeout_ms)
-    : core_(std::make_unique<detail::RpcChannelCore>(std::move(host), port, timeout_ms)) {}
+    : core_(std::make_shared<detail::RpcChannelCore>(std::move(host), port, timeout_ms)) {}
 TINYRPC_CORE_INLINE RpcChannel::~RpcChannel() {
     close();
 }

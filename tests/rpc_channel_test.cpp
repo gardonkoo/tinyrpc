@@ -735,6 +735,47 @@ TEST(RpcChannelAsyncTest, CancelsTheCallWhenTheFutureIsDestroyed) {
     EXPECT_TRUE(cancelled->load(std::memory_order_acquire));
 }
 
+// A future that outlives its channel is answered, not walked into. The future holds a weak
+// reference, so collecting after the channel is gone finds nothing left to wait on: the teardown
+// has already failed the slot, and the hook an admission link registered still runs, exactly
+// once, because giving the resource back does not stop mattering when the caller walks away.
+TEST(RpcChannelAsyncTest, CollectingAnAnswerAfterTheChannelIsGone) {
+    auto hooks = std::make_shared<std::atomic<int>>(0);
+    ScriptedPeer peer([](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        // No answer is written: this case is about who is left to read one.
+        PeerFrame ignored;
+        Buffer rest;
+        (void)read_frame(fd, rest, ignored);
+    });
+
+    std::future<Expected<Buffer>> future;
+    {
+        RpcChannel channel("127.0.0.1", peer.port(), 4000);
+        tinyrpc::rpc::InterceptorChain chain;
+        chain.add([hooks](tinyrpc::rpc::CallContext& context, const tinyrpc::rpc::Next& next) {
+            context.on_complete([hooks](const Expected<Buffer>&) {
+                hooks->fetch_add(1, std::memory_order_acq_rel);
+            });
+            return next();
+        });
+        channel.set_interceptors(std::move(chain));
+        future = channel.call_async("Echo", "Call", BufferView(std::string_view("orphan")), 4000);
+    }
+
+    const Expected<Buffer> got = future.get();
+    ASSERT_FALSE(got.has_value()) << "a channel that is gone cannot answer";
+    EXPECT_EQ(got.error(), ErrorCode::CONNECTION_CLOSED);
+    EXPECT_EQ(hooks->load(std::memory_order_acquire), 1);
+}
+
 TEST(RpcChannelAsyncTest, RunsTheAdmissionHookOnceWhenTheAnswerArrives) {
     auto hooks = std::make_shared<std::atomic<int>>(0);
     auto deferred_seen = std::make_shared<std::atomic<bool>>(false);

@@ -12,6 +12,16 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Changed
+- An asynchronous call outlives its channel without reading through it (#190). The
+  future returned by `RpcChannel::call_async` was a deferred lambda over a raw `this`,
+  so a channel destroyed before somebody collected its answer left that collector
+  calling `await_result` on freed memory -- a use-after-free on the ordinary path, with
+  no error code and no assertion anywhere between the two. The channel's state is now
+  shared and the future holds it weakly: collecting after the channel is gone answers
+  `CONNECTION_CLOSED` (the teardown already failed the call) and still runs the
+  completion hooks an admission link registered, exactly once. The connection still
+  dies with the channel -- what outlives it is the state a late collector reads, not
+  the socket -- and the synchronous path is unchanged.
 - A shared channel lends a reserved slot instead of promising one (#190). `SharedChannelPool`
   chose the channel with the fewest submitted calls and let the channel refuse the overflow
   afterwards, so every caller in a burst read the same idle channel and was handed it: the count

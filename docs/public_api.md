@@ -141,6 +141,12 @@ architecture and limit numbers live in [`design.md`](design.md),
   Decoded frame views borrow the caller's input buffer and must not outlive it.
 - Asynchronous request contexts own the copied service/method/request data they need, so
   handlers may return after the connection's read buffer is reused.
+- A future returned by `RpcChannel::call_async` owns its call, not its channel: it holds
+  the channel's state weakly, so destroying the channel fails the calls still in flight
+  (`CONNECTION_CLOSED`) and collecting those futures afterwards returns that error
+  instead of reaching into a connection that is gone. An answer already read into the
+  call before the channel went away is still delivered. The completion hooks an
+  admission link registered run once on every path, including both of these.
 - A call settles exactly once, at its terminal state, whichever exit wins: the handler's
   answer, a refusal, a cancel, a peer close, a `shutdown(grace)` retirement or the
   deadline. Hooks, metrics, audit and limiter slots are released there, so a handler that
