@@ -77,6 +77,13 @@ numbers themselves are written down once, in
   is refused rather than read through a struct whose fields moved.
 
 ### Added
+- `call_async` repeats on the same terms as `call` (#190). A repeat cannot start before the attempt
+  it repeats failed, so the attempts are made by whoever collects the future rather than by
+  `call_async` itself, which would then block. The collector uses the same decision, the same
+  budget and the same pause as the synchronous loop, and one span per attempt keeps a repeated
+  asynchronous call readable. Because a repeat re-reads the request, a facade that may repeat keeps
+  its own copy of the request bytes for the life of the future; `max_attempts = 1` copies nothing
+  and leaves the caller's buffer free as soon as `call_async` returns, as before.
 - The facade repeats an attempt that failed (#190). `RpcClientOptions::retry` takes the same
   `RetryPolicy` the channel-level retry link does -- three attempts by default, `max_attempts = 1`
   to turn it off -- and the loop sits around the whole governance path, so a repeat re-runs the

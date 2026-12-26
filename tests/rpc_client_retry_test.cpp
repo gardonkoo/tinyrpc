@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -267,6 +268,78 @@ TEST_F(RpcClientRetryTest, OneAttemptTurnsTheRepeatOff) {
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(spans_->count(), 1U);
+}
+
+// The asynchronous path is the same promise, so it repeats on the same terms: the request never
+// left this process, and the collector -- not the caller -- runs the attempts it earned.
+TEST_F(RpcClientRetryTest, AnAsyncCallRepeatsADialThatFailed) {
+    make_client(quick_retry(3));
+    ASSERT_TRUE(client_->add_node("gone", "127.0.0.1", dead_port()).has_value());
+
+    const Buffer request;
+    const Expected<Buffer> result = client_->call_async("Echo", "Echo", request.view()).get();
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(spans_->count(), 3U) << "the collector makes the same attempts the call would";
+}
+
+// And the repeat moves to the node that is left, exactly as it does for a call that waited.
+TEST_F(RpcClientRetryTest, AnAsyncRepeatLandsOnTheNodeThatIsLeft) {
+    start_server();
+    make_client(quick_retry(3));
+    ASSERT_TRUE(client_->add_node("gone", "127.0.0.1", dead_port()).has_value());
+    ASSERT_TRUE(client_->add_node("live", "127.0.0.1", server_->port()).has_value());
+
+    const Buffer request;
+    for (int round = 0; round < 4; ++round) {
+        const Expected<Buffer> result = client_->call_async("Echo", "Echo", request.view()).get();
+        ASSERT_TRUE(result.has_value()) << "round " << round;
+    }
+}
+
+// The line is the same one: a frame that was read and answered with a status is not repeated
+// unless the call said a repeat was safe.
+TEST_F(RpcClientRetryTest, AnAsyncRepeatAfterTheFrameIsTheCallersToLicense) {
+    start_throttled_server(0.5, 1.0);
+    make_client(quick_retry(3));
+    ASSERT_TRUE(client_->add_node("live", "127.0.0.1", server_->port()).has_value());
+
+    const Buffer request;
+    ASSERT_TRUE(client_->call("Echo", "Echo", request.view()).has_value());
+    const std::size_t before = spans_->count();
+
+    const Expected<Buffer> refused = client_->call_async("Echo", "Echo", request.view()).get();
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(spans_->count(), before + 1U) << "no declaration, no repeat";
+
+    CallOptions declared;
+    declared.repeatable = true;
+    const Expected<Buffer> repeated =
+        client_->call_async("Echo", "Echo", request.view(), declared).get();
+    ASSERT_FALSE(repeated.has_value());
+    EXPECT_EQ(spans_->count(), before + 4U) << "the declaration licenses the attempts";
+}
+
+// What the facade kept the request for: a repeat cannot read the caller's buffer, which is free
+// as soon as call_async returned, so the bytes it sends are the copy it took.
+TEST_F(RpcClientRetryTest, AnAsyncRepeatSendsTheBytesItKept) {
+    start_server();
+    make_client(quick_retry(3));
+    ASSERT_TRUE(client_->add_node("gone", "127.0.0.1", dead_port()).has_value());
+    ASSERT_TRUE(client_->add_node("live", "127.0.0.1", server_->port()).has_value());
+
+    const std::string expected("the original bytes");
+    Buffer source;
+    source.append(tinyrpc::BufferView(expected));
+    std::future<Expected<Buffer>> answer = client_->call_async("Echo", "Echo", source.view());
+    source.clear();
+    source.append(tinyrpc::BufferView(std::string_view("overwritten")));
+
+    const Expected<Buffer> result = answer.get();
+    ASSERT_TRUE(result.has_value());
+    const tinyrpc::BufferView reply = result.value().view();
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(reply.data()), reply.size()), expected);
 }
 
 }  // namespace

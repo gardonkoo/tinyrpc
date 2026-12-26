@@ -96,10 +96,13 @@ public:
                                              BufferView request, std::uint32_t timeout_ms = 0);
 
     // The async twin of the carry overload above: the links see the metadata the caller brought
-    // before the frame is built from it.
+    // before the frame is built from it. The report says whether this attempt put its frame on
+    // the wire, which is what decides if a caller may repeat it; it is filled before the future
+    // is returned, because the submit happens on this thread even though the wait does not.
     std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
                                              BufferView request, std::uint32_t timeout_ms,
-                                             const codec::FrameMetadata& carry);
+                                             const codec::FrameMetadata& carry,
+                                             AttemptReport* report = nullptr);
 
     // Span pipeline of this channel. The exporter is the switch.
     void set_trace_pipeline(std::shared_ptr<trace::Sampler> sampler,

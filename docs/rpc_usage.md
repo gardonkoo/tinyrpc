@@ -904,6 +904,14 @@ retry cannot make one call take three times the timeout that was asked for. That
 timed-out attempt leaves nothing to retry with, which is why `DEADLINE_EXCEEDED` and a full-budget
 timeout end the call.
 
+`call_async` repeats on the same terms, one step later: the first attempt is on the wire before
+it returns, and the attempts it earned are made by whoever collects the future, because an
+attempt cannot be repeated before it failed and waiting for that here would make an asynchronous
+call block. Two consequences follow. A repeat re-reads the request, so a facade that is allowed to
+repeat keeps its own copy of the request bytes for the life of the future -- which is why a caller
+whose buffer goes away immediately should ask for one attempt. And a repeat on the collector's
+thread is still a blocking dial, so collecting a future is work, not a no-op.
+
 `options.retry_budget` is what a repeat is paid for with. A `RetryBudget` shared by every facade in
 a process charges one token per repeat and earns a fraction back per successful call, so a client
 whose calls work keeps the ability to repeat and one that is failing everywhere stops amplifying

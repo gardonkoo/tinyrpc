@@ -294,48 +294,20 @@ public:
 
         std::optional<ErrorCode> reached_node_error;
         std::chrono::milliseconds ceiling = retry_.initial_backoff;
-        for (std::uint32_t attempt = 1;; ++attempt) {
-            // A fresh span id per attempt, never taken from the context: a caller that retries
-            // a failed call then shows up as several attempts under one trace instead of one
-            // span that hides where the time went.
-            const std::uint64_t span_id = traced ? trace::new_span_id() : 0;
-            const trace::Span span = begin_span(pipeline, trace_id, span_id);
-
-            // Filled in once a backend was chosen, so the span can name the node even when
-            // the call was rejected after the choice instead of on the wire.
+        for (std::uint32_t attempt_number = 1;; ++attempt_number) {
             const BackendNode* node = nullptr;
             AttemptReport report;
             Expected<Buffer> result =
-                call_once(service, method, request, attempt_budget(deadline, call_budget_ms),
-                          trace_id, span_id, routing_key, options, node, &report);
-            export_span(pipeline, span, service, method, result, node);
+                one_attempt(service, method, request, attempt_budget(deadline, call_budget_ms),
+                            pipeline, trace_id, traced, routing_key, options, node, report);
             if (result) {
                 if (retry_budget_) {
                     retry_budget_->record_success();
                 }
                 return result;
             }
-            // The line a repeat must not cross blind, decided on what this attempt did. Nothing
-            // was written, so the peer cannot have run anything: a failure that blames the backend
-            // is free to repeat, which is what makes a dial that failed or a node with no local
-            // capacity worth another node. Once the frame is on the wire the failure may be the
-            // peer's answer already being spent, and only a call that said a repeat was safe may
-            // send it again -- the caller is the only one that knows what a second run would cost.
-            const bool may_repeat =
-                attempt < retry_.max_attempts &&
-                (report.frame_written ? declared_repeatable && is_retryable(result.error())
-                                      : worth_another_node(result.error()));
-            // The answer as the caller should see it. An attempt the facade refused before it
-            // started says nothing about the peer, so it must not replace what the last attempt
-            // that reached a node said: CIRCUIT_OPEN reported after a SOCKET_IO_ERROR would tell
-            // the caller the node was fine and merely busy.
-            const bool refused_here = !report.frame_written && !is_backend_failure(result.error());
-            if (refused_here && reached_node_error.has_value()) {
-                result = Expected<Buffer>(*reached_node_error);
-            } else if (!refused_here && node != nullptr) {
-                reached_node_error = result.error();
-            }
-            if (!may_repeat) {
+            if (!repeat_after(attempt_number, declared_repeatable, node != nullptr, report, result,
+                              reached_node_error)) {
                 return result;
             }
             if (retry_budget_ && !retry_budget_->try_acquire()) {
@@ -360,11 +332,65 @@ public:
         }
     }
 
+    // One attempt and the span that records it, from a fresh id to the exported record. Both
+    // paths come through here -- the loop above and the collector of an asynchronous call --
+    // so a repeat is the same work whichever way the caller asked for it. The node pointer is
+    // used as soon as the attempt returns and never held, the discipline call_once keeps.
+    Expected<Buffer> one_attempt(std::string_view service, std::string_view method,
+                                 BufferView request, std::uint32_t budget_ms,
+                                 const TracePipeline* pipeline, const codec::TraceId& trace_id,
+                                 bool traced, std::string_view routing_key,
+                                 const CallOptions& options, const BackendNode*& node,
+                                 AttemptReport& report) {
+        // A fresh span id per attempt, never taken from the context: a caller that retries a
+        // failed call then shows up as several attempts under one trace instead of one span
+        // that hides where the time went.
+        const std::uint64_t span_id = traced ? trace::new_span_id() : 0;
+        const trace::Span span = begin_span(pipeline, trace_id, span_id);
+        node = nullptr;
+        Expected<Buffer> result = call_once(service, method, request, budget_ms, trace_id, span_id,
+                                            routing_key, options, node, &report);
+        export_span(pipeline, span, service, method, result, node);
+        return result;
+    }
+
+    // Whether another node is worth trying, and what the caller sees if it is not -- written
+    // back into `result`, because the two answers differ.
+    bool repeat_after(std::uint32_t attempt_number, bool declared_repeatable, bool reached_a_node,
+                      const AttemptReport& report, Expected<Buffer>& result,
+                      std::optional<ErrorCode>& reached_node_error) const {
+        // The line a repeat must not cross blind, decided on what this attempt did. Nothing
+        // was written, so the peer cannot have run anything: a failure that blames the backend
+        // is free to repeat, which is what makes a dial that failed or a node with no local
+        // capacity worth another node. Once the frame is on the wire the failure may be the
+        // peer's answer already being spent, and only a call that said a repeat was safe may
+        // send it again -- the caller is the only one that knows what a second run would cost.
+        const bool may_repeat =
+            attempt_number < retry_.max_attempts &&
+            (report.frame_written ? declared_repeatable && is_retryable(result.error())
+                                  : worth_another_node(result.error()));
+        const bool refused_here = !report.frame_written && !is_backend_failure(result.error());
+        if (refused_here && reached_node_error.has_value()) {
+            result = Expected<Buffer>(*reached_node_error);
+        } else if (!refused_here && reached_a_node) {
+            reached_node_error = result.error();
+        }
+        return may_repeat;
+    }
+
     // The same attempt the synchronous call makes, split at the point where the frame is on
     // the wire. Everything up to that point -- the bucket, the choice of node, the lease, the
     // breaker, the ids on the wire -- runs here, on the caller's thread, so a refusal is a
     // refusal the caller sees and not something buried in a deferred wait. What is deferred is
     // the answer, the verdict it carries for the balancer and the breaker, and the span record.
+    //
+    // A repeat is deferred with the answer, and for the same reason: an attempt cannot be
+    // repeated before it failed, and waiting for that failure here would make call_async a
+    // blocking call. So the collector runs the attempts the first one earned, through the same
+    // decision, the same budget and the same pause as the synchronous loop. It reads the request
+    // again, which is why a facade that may repeat keeps its own copy of the request bytes for
+    // the life of the future; with max_attempts = 1 nothing is copied and the caller's buffer is
+    // free the moment this returns, as it always was.
     //
     // The connection is borrowed from the shared pool and held by the future until the answer
     // for its request id has been read: the channel keys answers by id, so a second call on the
@@ -384,6 +410,13 @@ public:
         const codec::TraceId trace_id = call_trace_id(traced);
         const std::uint64_t span_id = traced ? trace::new_span_id() : 0;
         const trace::Span span = begin_span(pipeline, trace_id, span_id);
+        // The same two decisions the synchronous path makes, for the same reasons: the caller's
+        // timeout bounds the call rather than each attempt, and a repeat after the frame went
+        // out is the caller's to license.
+        const std::uint32_t call_budget_ms =
+            timeout_ms == 0 ? options_.pool.request_timeout_ms : timeout_ms;
+        const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(call_budget_ms);
+        const bool declared_repeatable = options.repeatable || options.idempotency_key.has_value();
 
         const std::uint64_t now_ms = now_millis();
         if (limiter_enabled_ && !limiter_.try_acquire(now_ms)) {
@@ -425,32 +458,101 @@ public:
             channel->clear_trace_context();
         }
 
+        // The request as the repeats will find it. An attempt that repeats resubmits these bytes,
+        // so a facade that may repeat owns them rather than pointing into the caller's buffer,
+        // which today is free as soon as this returns.
+        Buffer held;
+        if (retry_.max_attempts > 1) {
+            held = Buffer(request);
+        }
+        const BufferView repeatable_request = retry_.max_attempts > 1 ? held.view() : request;
+
+        // One report, filled by the submit below and read by the collector: the write happens
+        // before this future exists, so the object has to outlive both halves.
+        auto first_report = std::make_shared<AttemptReport>();
         std::future<Expected<Buffer>> inner =
-            channel->call_async(service, method, request, timeout_ms, carry_metadata(options));
+            channel->call_async(service, method, request, attempt_budget(deadline, call_budget_ms),
+                                carry_metadata(options), first_report.get());
         // The names are copied and the node pointer is dropped for the same reason the lease
         // is kept: the lambda runs when somebody collects, which may be long after the node
         // table changed.
         const std::string service_name(service);
         const std::string method_name(method);
-        return std::async(std::launch::deferred,
-                          [this, pipeline, span, node_name, service_name, method_name,
-                           attempt = std::move(attempt), channel = std::move(channel),
-                           inner = std::move(inner)]() mutable -> Expected<Buffer> {
-                              // Held only so the connection is not retired while its answer
-                              // is still being read; the pool keeps its own reference.
-                              (void)channel;
-                              Expected<Buffer> result = inner.get();
-                              if (result) {
-                                  attempt.succeed();
-                                  breaker_.on_success();
-                              } else if (is_backend_failure(result.error())) {
-                                  attempt.fail(now_millis());
-                                  breaker_.on_failure(now_millis());
-                              }
-                              export_span_record(pipeline, span, service_name, method_name, result,
-                                                 node_name);
-                              return result;
-                          });
+        const std::string routing_key_copy(routing_key);
+        return std::async(
+            std::launch::deferred,
+            [this, pipeline, trace_id, traced, span, node_name, service_name, method_name,
+             routing_key_copy, options, deadline, call_budget_ms, declared_repeatable,
+             held = std::move(held), repeatable_request, first_report, attempt = std::move(attempt),
+             channel = std::move(channel), inner = std::move(inner)]() mutable -> Expected<Buffer> {
+                // Held only so the connection is not retired while its answer
+                // is still being read; the pool keeps its own reference.
+                (void)channel;
+                (void)held;
+                Expected<Buffer> result = inner.get();
+                if (result) {
+                    attempt.succeed();
+                    breaker_.on_success();
+                    if (retry_budget_) {
+                        retry_budget_->record_success();
+                    }
+                } else if (is_backend_failure(result.error())) {
+                    attempt.fail(now_millis());
+                    breaker_.on_failure(now_millis());
+                }
+                export_span_record(pipeline, span, service_name, method_name, result, node_name);
+                if (result) {
+                    return result;
+                }
+
+                // What the first attempt earned, decided here because only now is there an
+                // answer to decide on. Its report says whether the frame went out; a node was
+                // reached if one was named, which is what the sticky rule below needs and what
+                // the pointer must not be used for.
+                std::optional<ErrorCode> reached_node_error;
+                AttemptReport report = *first_report;
+                bool reached_a_node = !node_name.empty();
+                std::chrono::milliseconds ceiling = retry_.initial_backoff;
+                for (std::uint32_t attempt_number = 1;; ++attempt_number) {
+                    if (!repeat_after(attempt_number, declared_repeatable, reached_a_node, report,
+                                      result, reached_node_error)) {
+                        return result;
+                    }
+                    if (retry_budget_ && !retry_budget_->try_acquire()) {
+                        return result;
+                    }
+                    const std::chrono::milliseconds pause = retry_hooks_.backoff(ceiling);
+                    if (retry_.wait == WaitMode::sleep && pause.count() > 0) {
+                        if (!pause_fits(deadline, pause)) {
+                            return result;
+                        }
+                        if (::tinyrpc::util::internal::blocking_forbidden()) {
+                            TINYRPC_LOG_DEBUG(
+                                "repeating without a wait: this thread must not block");
+                        } else {
+                            retry_hooks_.sleep(pause);
+                        }
+                    }
+                    const auto grown =
+                        static_cast<std::int64_t>(ceiling.count()) * retry_.multiplier;
+                    ceiling = std::chrono::milliseconds(
+                        std::min<std::int64_t>(grown, retry_.max_backoff.count()));
+
+                    const BackendNode* node = nullptr;
+                    AttemptReport next;
+                    result = one_attempt(service_name, method_name, repeatable_request,
+                                         attempt_budget(deadline, call_budget_ms), pipeline,
+                                         trace_id, traced, routing_key_copy, options, node, next);
+                    report = next;
+                    reached_a_node = node != nullptr;
+                    if (result) {
+                        if (retry_budget_) {
+                            retry_budget_->record_success();
+                        }
+                        return result;
+                    }
+                }
+            });
     }
 
     // Whether a failure that never reached a node is worth another one. Only the failures that

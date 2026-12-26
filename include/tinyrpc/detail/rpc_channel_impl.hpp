@@ -329,7 +329,8 @@ public:
     // once when the call ends.
     std::future<Expected<Buffer>> call_async(std::string_view service, std::string_view method,
                                              BufferView request, std::uint32_t timeout_ms,
-                                             const codec::FrameMetadata& carry = {}) {
+                                             const codec::FrameMetadata& carry = {},
+                                             AttemptReport* report = nullptr) {
         if (service.empty() || method.empty()) {
             return ready_future(ErrorCode::INVALID_ARGUMENT);
         }
@@ -377,7 +378,7 @@ public:
         // link that took a resource on admission still has to give it back.
         std::vector<CompletionHook> unhooked = hooks;
         Expected<Submitted> submitted = submit_multiplexed(service, method, request, chain_metadata,
-                                                           deadline, std::move(hooks));
+                                                           deadline, std::move(hooks), report);
         if (!submitted) {
             run_completion_hooks(std::move(unhooked), Expected<Buffer>(submitted.error()));
             return ready_future(submitted.error());
@@ -1837,8 +1838,8 @@ TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcChannel::call_async(std::st
 }
 TINYRPC_CORE_INLINE std::future<Expected<Buffer>> RpcChannel::call_async(
     std::string_view service, std::string_view method, BufferView request, std::uint32_t timeout_ms,
-    const codec::FrameMetadata& carry) {
-    return core_->call_async(service, method, request, timeout_ms, carry);
+    const codec::FrameMetadata& carry, AttemptReport* report) {
+    return core_->call_async(service, method, request, timeout_ms, carry, report);
 }
 TINYRPC_CORE_INLINE void RpcChannel::set_trace_pipeline(
     std::shared_ptr<trace::Sampler> sampler, std::shared_ptr<trace::Exporter> exporter) noexcept {
