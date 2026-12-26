@@ -114,6 +114,23 @@ TEST_F(Http2KeepaliveProbeTest, KeepsAQuietConnectionOffTheIdleSweep) {
     EXPECT_GE(server().probes_sent(), 3U);
 }
 
+TEST_F(Http2KeepaliveProbeTest, LetsTheProbeSettleAConnectionBeforeTheSweepDoes) {
+    // The sweep and the probe are two verdicts about the same silence and must not race for it. A
+    // connection with a probe in flight is waiting on evidence, and the answer may already be in
+    // the socket with the reactor only late in reading it; closing it at the idle deadline would
+    // report a dead peer on evidence nobody waited for. The idle timeout is shorter than the probe
+    // deadline on purpose: a peer that never answers is then closed by the deadline this case is
+    // about, and probe_timeouts() says which verdict ran.
+    start_server(100, 900, 300);
+    auto socket = connect_raw();
+    ASSERT_TRUE(socket.valid());
+
+    RawH2Peer peer(socket.get());
+    EXPECT_TRUE(eventually([this] { return server().connection_count() == 0; }));
+    EXPECT_GE(server().probes_sent(), 1U);
+    EXPECT_EQ(server().probe_timeouts(), 1U);
+}
+
 TEST_F(Http2KeepaliveProbeTest, LeavesTheIdleSweepToItselfWhenProbingIsOff) {
     // The default: no probe at all, and the idle sweep keeps exactly the reach it always had.
     start_server(0, 100, 200);
