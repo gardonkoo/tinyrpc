@@ -144,7 +144,9 @@ event loops:
 - The task queue is a bounded lock-free MPSC ring of
   `THREAD_POOL_MAX_PENDING_TASK_COUNT = 65536` slots. `submit()` never blocks:
   a full queue fails fast with `RESOURCE_EXHAUSTED` so IO threads are not
-  stalled by slow consumers.
+  stalled by slow consumers. Its consumer side is single by contract: one pop
+  at a time, which the pool serialises under its state lock, so every worker
+  may pop without the ring itself being multi-consumer.
 - A task exception is contained per task: it is counted in `failed_count()`
   and does not kill the worker.
 - A worker that cannot be started is not an error a submitter has to handle:
