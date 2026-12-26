@@ -77,10 +77,14 @@ public:
         start_workers();
     }
 
-    // Waits for the lookups already inside the kernel, not for the queue: a request that no
-    // worker has started is dropped. The wait is bounded by the resolver's own timeout,
-    // which is the price of not detaching a thread that is still holding a pointer to this
-    // object.
+    // Waits for the lookups already inside the kernel, not for the queue: a request no worker
+    // has started is dropped. That wait has no deadline here, and this class cannot give it
+    // one -- the default lookup is a single `getaddrinfo`, and `Resolver` keeps a cache TTL
+    // and no per-call timeout, so how long a worker sits inside the resolver is the
+    // platform's retry budget rather than a number the framework sets. A caller that has to
+    // bound its own shutdown passes a `LookupFn` that has a deadline. The alternative, the
+    // destructor walking away from a worker, means detaching a thread that is still holding a
+    // pointer to this object.
     ~AsyncResolver() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
