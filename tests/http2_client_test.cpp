@@ -80,10 +80,12 @@ class ScriptedServer {
 public:
     explicit ScriptedServer(std::vector<std::string> frames,
                             std::vector<std::string> later_frames = {},
-                            std::uint32_t later_stream_id = 3)
+                            std::uint32_t later_stream_id = 3,
+                            std::vector<tinyrpc::http2::Setting> settings = {})
         : frames_(std::move(frames)),
           later_frames_(std::move(later_frames)),
-          later_stream_id_(later_stream_id) {
+          later_stream_id_(later_stream_id),
+          settings_(std::move(settings)) {
         auto listener = tinyrpc::create_tcp_listener("127.0.0.1", 0);
         if (!listener.has_value()) {
             return;
@@ -108,6 +110,35 @@ public:
     ScriptedServer& operator=(const ScriptedServer&) = delete;
 
     std::uint16_t port() const noexcept { return port_; }
+
+    // Diagnosis: the frame types this end has read, in order.
+    std::string frame_types() const {
+        std::string types;
+        const std::size_t header_size = tinyrpc::http2::internal::FRAME_HEADER_SIZE;
+        const BufferView view(from_client_);
+        std::size_t offset = tinyrpc::http2::internal::CLIENT_PREFACE.size();
+        while (offset + header_size <= view.size()) {
+            const auto header = tinyrpc::http2::internal::parse_frame_header(view.drop(offset));
+            if (!header.has_value()) {
+                types.append("!");
+                return types;
+            }
+            types.push_back(static_cast<char>('0' + static_cast<int>(header.value().type)));
+            types.push_back(
+                static_cast<char>('a' + static_cast<int>(header.value().stream_id % 26)));
+            const std::size_t total = header_size + header.value().length;
+            if (offset + total > view.size()) {
+                types.append("?");
+                return types;
+            }
+            offset += total;
+        }
+        return types;
+    }
+
+    // Diagnosis: what this end has read, and whether it got past the client's SETTINGS ack.
+    std::size_t received_bytes() const noexcept { return received_bytes_.load(); }
+    bool acked() const noexcept { return acked_.load(); }
 
     // What the client said about a stream it is finished with, in the form it said it.
     struct Reset {
@@ -157,30 +188,31 @@ private:
         return true;
     }
 
-    // Reads whatever has arrived into `into`; false means the client hung up or nothing came in
-    // time.
-    bool read_chunk(tinyrpc::NativeSocket fd, int timeout_ms, std::string& into) {
+    enum class ReadOutcome {
+        // The client wrote something, and it is in the buffer.
+        Bytes,
+        // Nothing arrived in time. Not the end of anything: a test may be waiting on a write the
+        // client has not made yet.
+        Quiet,
+        // The client hung up, or the read failed.
+        Closed,
+    };
+
+    ReadOutcome read_chunk(tinyrpc::NativeSocket fd, int timeout_ms, std::string& into) {
         if (!wait_ready(fd, false, timeout_ms)) {
-            return false;
+            return ReadOutcome::Quiet;
         }
         std::uint8_t chunk[4096];
         const std::ptrdiff_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk));
         if (received <= 0) {
-            return false;
+            return ReadOutcome::Closed;
         }
         into.append(reinterpret_cast<const char*>(chunk), static_cast<std::size_t>(received));
-        return true;
-    }
-
-    // Reads one chunk of what the client wrote and records any reset in it. Everything the
-    // server reads goes through here, so a reset that arrives beside the frames of a request is
-    // not lost to whichever read happened to take the chunk.
-    bool pump_client(tinyrpc::NativeSocket fd, int timeout_ms) {
-        if (!read_chunk(fd, timeout_ms, from_client_)) {
-            return false;
-        }
+        received_bytes_ += static_cast<std::size_t>(received);
+        // Scanned here rather than by each caller: what a caller is looking for may arrive in the
+        // same segment as the bytes some earlier read of this connection was after.
         note_reset();
-        return true;
+        return ReadOutcome::Bytes;
     }
 
     // Records the first reset the client writes, which is how a test gets at what it said about a
@@ -189,7 +221,7 @@ private:
     void note_reset() {
         const std::size_t header_size = tinyrpc::http2::internal::FRAME_HEADER_SIZE;
         const BufferView view(from_client_);
-        std::size_t offset = 0;
+        std::size_t offset = tinyrpc::http2::internal::CLIENT_PREFACE.size();
         while (offset + header_size <= view.size()) {
             const auto header = tinyrpc::http2::internal::parse_frame_header(view.drop(offset));
             if (!header.has_value()) {
@@ -219,7 +251,7 @@ private:
     bool seen_headers(std::uint32_t stream_id) const {
         const std::size_t header_size = tinyrpc::http2::internal::FRAME_HEADER_SIZE;
         const BufferView view(from_client_);
-        std::size_t offset = 0;
+        std::size_t offset = tinyrpc::http2::internal::CLIENT_PREFACE.size();
         while (offset + header_size <= view.size()) {
             const auto header = tinyrpc::http2::internal::parse_frame_header(view.drop(offset));
             if (!header.has_value()) {
@@ -238,15 +270,15 @@ private:
         return false;
     }
 
-    // Reads past the client's preface until it has acknowledged our SETTINGS, which it does
-    // only once its connection setup has read ours. A frame written before that would be read
-    // by the setup rather than by the call.
-    static bool wait_for_settings_ack(tinyrpc::NativeSocket fd) {
-        std::string bytes;
+    // Reads past the client's preface until it has acknowledged our SETTINGS, which it does only
+    // once its connection setup has read ours. What it read stays in `from_client_`: a client fast
+    // enough to put its first request in the same segment would otherwise lose it to this read,
+    // and that request is what the test is about.
+    bool wait_for_settings_ack(tinyrpc::NativeSocket fd) {
         const std::size_t preface = tinyrpc::http2::internal::CLIENT_PREFACE.size();
         const std::size_t header_size = tinyrpc::http2::internal::FRAME_HEADER_SIZE;
         for (;;) {
-            const BufferView view(bytes);
+            const BufferView view(from_client_);
             std::size_t offset = preface;
             while (offset + header_size <= view.size()) {
                 const auto header = tinyrpc::http2::internal::parse_frame_header(view.drop(offset));
@@ -259,19 +291,14 @@ private:
                 }
                 if (header.value().type == FrameType::Settings &&
                     tinyrpc::http2::internal::has_flag(header.value(), FLAG_ACK)) {
+                    acked_ = true;
                     return true;
                 }
                 offset += total;
             }
-            if (!wait_ready(fd, false, 2000)) {
+            if (read_chunk(fd, 2000, from_client_) == ReadOutcome::Closed) {
                 return false;
             }
-            std::uint8_t chunk[4096];
-            const std::ptrdiff_t received = tinyrpc::test::recv_bytes(fd, chunk, sizeof(chunk));
-            if (received <= 0) {
-                return false;
-            }
-            bytes.append(reinterpret_cast<const char*>(chunk), static_cast<std::size_t>(received));
         }
     }
 
@@ -279,7 +306,7 @@ private:
     // a reply can be answered to it.
     bool wait_for_headers(tinyrpc::NativeSocket fd, std::uint32_t stream_id) {
         while (!seen_headers(stream_id)) {
-            if (!pump_client(fd, 2000)) {
+            if (read_chunk(fd, 2000, from_client_) == ReadOutcome::Closed) {
                 return false;
             }
         }
@@ -297,7 +324,7 @@ private:
             return;
         }
         const tinyrpc::NativeSocket fd = peer->get();
-        if (!write_all(fd, tinyrpc::http2::internal::make_settings_frame({}, 0)) ||
+        if (!write_all(fd, tinyrpc::http2::internal::make_settings_frame(settings_, 0)) ||
             !wait_for_settings_ack(fd)) {
             return;
         }
@@ -318,7 +345,13 @@ private:
                 }
             }
         }
-        while (!stopping_ && pump_client(fd, 100)) {
+        // Reads until the test is done with this connection, not until a quiet interval: what the
+        // client writes is what a test may be waiting for, so no read here decides that the
+        // connection has nothing left to say.
+        while (!stopping_) {
+            if (read_chunk(fd, 50, from_client_) == ReadOutcome::Closed) {
+                return;
+            }
         }
     }
 
@@ -330,9 +363,13 @@ private:
     // Everything the client wrote to this connection, kept because the reset a test waits for
     // can arrive in the same chunk as the frames of the request around it.
     std::string from_client_;
+    std::atomic<std::size_t> received_bytes_{0};
+    std::atomic<bool> acked_{false};
     std::mutex reset_mutex_;
     std::condition_variable reset_cv_;
     std::optional<Reset> reset_;
+    // What this peer says it accepts, sent as its connection SETTINGS.
+    std::vector<tinyrpc::http2::Setting> settings_;
     std::thread thread_;
     std::atomic<bool> stopping_{false};
     std::uint16_t port_ = 0;
@@ -895,6 +932,75 @@ TEST(Http2ClientWireTest, AnswersAFrameAboutAClosedStreamAndKeepsTheConnection) 
     ASSERT_TRUE(reset.has_value()) << "the closed stream was never answered";
     EXPECT_EQ(reset->error,
               static_cast<std::uint32_t>(tinyrpc::http2::internal::FrameError::StreamClosed));
+}
+
+// RFC 9113 section 6.5.2: MAX_CONCURRENT_STREAMS is a ceiling the peer enforces by resetting the
+// excess, so opening past it spends a round trip and a reset to learn what the peer already said.
+TEST(Http2ClientWireTest, RefusesAStreamBeyondWhatThePeerWillCarry) {
+    ScriptedServer server({}, {}, 3,
+                          {{tinyrpc::http2::internal::SETTING_MAX_CONCURRENT_STREAMS, 1}});
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    auto first = client.open_stream("/echo/Echo");
+    ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
+    const auto second = client.open_stream("/echo/Echo");
+    ASSERT_FALSE(second.has_value());
+    EXPECT_EQ(second.error(), tinyrpc::ErrorCode::RESOURCE_EXHAUSTED);
+
+    // Cancelling releases the slot: the peer's ceiling counts streams, not ids.
+    ASSERT_TRUE(first.value().cancel().has_value());
+    const auto third = client.open_stream("/echo/Echo");
+    EXPECT_TRUE(third.has_value()) << tinyrpc::to_string(third.error());
+}
+
+// Cancelling is a reset the peer reads, and the slot is back before the write is even attempted:
+// the caller has said it does not want the answer.
+TEST(Http2ClientWireTest, CancellingAStreamSendsResetCancel) {
+    ScriptedServer server({});
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    auto opened = client.open_stream("/echo/Echo");
+    ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
+    const std::uint32_t stream_id = opened.value().id();
+    const Expected<void> cancelled = opened.value().cancel();
+    ASSERT_TRUE(cancelled.has_value()) << tinyrpc::to_string(cancelled.error());
+    EXPECT_FALSE(static_cast<bool>(opened.value()));
+
+    const std::optional<ScriptedServer::Reset> reset = server.wait_for_reset(stream_id, 2000);
+    ASSERT_TRUE(reset.has_value()) << "the cancelled stream was never reset";
+    EXPECT_EQ(reset->error,
+              static_cast<std::uint32_t>(tinyrpc::http2::internal::FrameError::Cancel));
+}
+
+// A stream whose handle went away is one nobody will read: the slot comes back at once, and the
+// peer is told on the next write, because a destructor is not a place to wait on a socket.
+TEST(Http2ClientWireTest, AbandonsAStreamWhoseHandleWentAway) {
+    ScriptedServer server({}, {}, 3,
+                          {{tinyrpc::http2::internal::SETTING_MAX_CONCURRENT_STREAMS, 1}});
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+
+    std::uint32_t abandoned = 0;
+    {
+        const auto opened = client.open_stream("/echo/Echo");
+        ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
+        abandoned = opened.value().id();
+    }
+    const auto again = client.open_stream("/echo/Echo");
+    ASSERT_TRUE(again.has_value()) << tinyrpc::to_string(again.error());
+    EXPECT_EQ(again.value().id(), abandoned + 2U);
+
+    const std::optional<ScriptedServer::Reset> reset = server.wait_for_reset(abandoned, 2000);
+    ASSERT_TRUE(reset.has_value())
+        << "the abandoned stream was never reset (acked " << server.acked() << ", read "
+        << server.received_bytes() << " bytes, frames " << server.frame_types() << ")";
+    EXPECT_EQ(reset->error,
+              static_cast<std::uint32_t>(tinyrpc::http2::internal::FrameError::Cancel));
 }
 
 }  // namespace

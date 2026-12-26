@@ -111,6 +111,67 @@ struct CallResult {
 
 class Client {
 public:
+    // A handle to one stream: move only, one owner, driven from the thread that drives this
+    // client. It carries the id and nothing else yet -- the body and the answer join it as the
+    // streaming paths land -- but it is the thing that decides when a stream is released.
+    class StreamHandle {
+    public:
+        StreamHandle() noexcept = default;
+        StreamHandle(StreamHandle&& other) noexcept
+            : client_(other.client_), stream_id_(other.stream_id_) {
+            other.client_ = nullptr;
+            other.stream_id_ = 0;
+        }
+        StreamHandle& operator=(StreamHandle&& other) noexcept {
+            if (this != &other) {
+                abandon();
+                client_ = other.client_;
+                stream_id_ = other.stream_id_;
+                other.client_ = nullptr;
+                other.stream_id_ = 0;
+            }
+            return *this;
+        }
+        StreamHandle(const StreamHandle&) = delete;
+        StreamHandle& operator=(const StreamHandle&) = delete;
+        ~StreamHandle() { abandon(); }
+
+        std::uint32_t id() const noexcept { return stream_id_; }
+        explicit operator bool() const noexcept { return client_ != nullptr; }
+
+        // Tells the peer to stop and takes the stream out of the table here: an answer already on
+        // the wire is dropped, which is what cancelling means.
+        Expected<void> cancel() {
+            if (client_ == nullptr) {
+                return ErrorCode::INVALID_ARGUMENT;
+            }
+            Client* const client = client_;
+            const std::uint32_t stream_id = stream_id_;
+            client_ = nullptr;
+            stream_id_ = 0;
+            return client->cancel_stream(stream_id);
+        }
+
+    private:
+        friend class Client;
+        StreamHandle(Client* client, std::uint32_t stream_id) noexcept
+            : client_(client), stream_id_(stream_id) {}
+
+        // A stream whose handle went away is one nobody will read, so the peer is told so. The
+        // reset is queued rather than written: a destructor is not a place to wait on a socket,
+        // and a write that only partly lands would desync the connection.
+        void abandon() noexcept {
+            if (client_ != nullptr) {
+                client_->abandon_stream(stream_id_);
+                client_ = nullptr;
+                stream_id_ = 0;
+            }
+        }
+
+        Client* client_ = nullptr;
+        std::uint32_t stream_id_ = 0;
+    };
+
     using Clock = std::chrono::steady_clock;
 
     explicit Client(ClientOptions options = {}) : options_(std::move(options)) {}
@@ -236,58 +297,19 @@ public:
         }
         const std::uint32_t budget_ms = timeout_ms == 0 ? options_.request_timeout_ms : timeout_ms;
         const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget_ms);
+        const auto opened = start_stream(request_headers(path, extra_headers, budget_ms), deadline);
+        if (!opened) {
+            // A ceiling the peer set is this call's failure, not the connection's; anything else
+            // means the head never went out, and the connection cannot be relied on afterwards.
+            if (opened.error() != ErrorCode::RESOURCE_EXHAUSTED) {
+                close();
+            }
+            return opened.error();
+        }
         // The record comes before the request, not after it: the pump finds a stream by its id,
         // and a frame that arrives while the request is still being written has to land in the
         // record that is waiting for it.
-        const std::uint32_t stream_id = open_stream_record();
-
-        std::string wire;
-        std::vector<std::pair<std::string, std::string>> headers{
-            {":method", "POST"},
-            {":scheme", tls_active() ? "https" : "http"},
-            {":path", std::string(path)},
-            {":authority", authority_},
-            {"content-type", std::string(GRPC_CONTENT_TYPE)},
-            {"te", "trailers"},
-            {"grpc-timeout", ::tinyrpc::http2::internal::format_grpc_timeout(budget_ms)},
-        };
-        if (!options_.accept_encodings.empty()) {
-            std::string advertising;
-            for (const AcceptedEncoding& encoding : options_.accept_encodings) {
-                if (!advertising.empty()) {
-                    advertising.push_back(',');
-                }
-                advertising.append(encoding.name);
-            }
-            headers.emplace_back("grpc-accept-encoding", std::move(advertising));
-        }
-        if (options_.request_compressor != nullptr && !options_.request_encoding.empty()) {
-            headers.emplace_back("grpc-encoding", options_.request_encoding);
-        }
-        for (const HeaderField& field : extra_headers) {
-            if (field.name.empty() || field.name.front() == ':') {
-                continue;
-            }
-            bool taken = false;
-            for (const auto& written : headers) {
-                if (written.first == field.name) {
-                    taken = true;
-                    break;
-                }
-            }
-            if (taken) {
-                continue;
-            }
-            headers.emplace_back(field.name, field.value);
-        }
-        ::tinyrpc::http2::internal::append_frame(
-            wire, ::tinyrpc::http2::internal::FrameType::Headers,
-            ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, encoder_.encode(headers));
-        const Expected<void> head = send_all(BufferView(wire), deadline);
-        if (!head) {
-            close();
-            return head.error();
-        }
+        const std::uint32_t stream_id = opened.value();
         // Compressed before it is framed, so the five byte prefix carries the flag the peer reads
         // before it decides how to decode. A payload the compressor refuses is a local failure and
         // never reaches the wire.
@@ -379,6 +401,21 @@ public:
         return std::move(answer.reply);
     }
 
+    // Opens a stream and writes its head. What the handle does with the stream -- its body, its
+    // answer -- comes with the streaming paths; what is fixed here is who owns the id and when
+    // opening is refused.
+    Expected<StreamHandle> open_stream(std::string_view path,
+                                       const std::vector<HeaderField>& extra_headers = {}) {
+        const Clock::time_point deadline =
+            Clock::now() + std::chrono::milliseconds(options_.request_timeout_ms);
+        // No `grpc-timeout`: a stream's lifetime is its caller's, not one call's.
+        const auto opened = start_stream(request_headers(path, extra_headers, 0), deadline);
+        if (!opened) {
+            return opened.error();
+        }
+        return StreamHandle(this, opened.value());
+    }
+
     void close() noexcept {
         transport_.reset();
         incoming_.clear();
@@ -399,6 +436,10 @@ public:
     std::string_view negotiated_protocol() const noexcept { return protocol_; }
 
 private:
+    // A control frame is small and has no deadline of its own: it is bounded by this so a peer
+    // that stopped reading cannot hold the caller that is answering it.
+    static constexpr std::uint32_t CONTROL_WRITE_TIMEOUT_MS = 1000;
+
     // One stream of this connection. A unary call owns one for its lifetime; what the pump needs
     // from it is the answer being assembled, and -- once the record is gone -- the fact that the
     // id is closed.
@@ -490,7 +531,24 @@ private:
         return make_ok();
     }
 
+    // Writes what a caller asked for, and first whatever a control path queued: a reset for a
+    // stream whose handle went away. Queueing it rather than writing it where it was decided keeps
+    // the frame whole -- a write on a non blocking socket may take part of it, and a truncated
+    // frame desyncs the connection -- so the queue leaves through the same loop as every other
+    // frame.
     Expected<void> send_all(BufferView bytes, Clock::time_point deadline) {
+        if (!reset_queue_.empty()) {
+            std::string queued;
+            queued.swap(reset_queue_);
+            const Expected<void> flushed = write_raw(BufferView(queued), deadline);
+            if (!flushed) {
+                return flushed.error();
+            }
+        }
+        return write_raw(bytes, deadline);
+    }
+
+    Expected<void> write_raw(BufferView bytes, Clock::time_point deadline) {
         std::size_t offset = 0;
         while (offset < bytes.size()) {
             const std::ptrdiff_t sent =
@@ -947,8 +1005,8 @@ private:
             frame.stream_id, static_cast<std::uint32_t>(payload.size()));
         credit += ::tinyrpc::http2::internal::make_window_update(
             0, static_cast<std::uint32_t>(payload.size()));
-        const Expected<void> sent =
-            send_all(BufferView(credit), Clock::now() + std::chrono::milliseconds(1000));
+        const Expected<void> sent = send_all(
+            BufferView(credit), Clock::now() + std::chrono::milliseconds(CONTROL_WRITE_TIMEOUT_MS));
         if (!sent) {
             // One stream's write failure is that stream's verdict, not another's.
             stream->send_error = sent.error();
@@ -1001,7 +1059,113 @@ private:
     Expected<void> refuse_closed_stream(const ::tinyrpc::http2::internal::FrameHeader& frame) {
         const std::string reset = ::tinyrpc::http2::internal::make_rst_stream(
             frame.stream_id, ::tinyrpc::http2::internal::FrameError::StreamClosed);
-        return send_all(BufferView(reset), Clock::now() + std::chrono::milliseconds(1000));
+        return send_all(BufferView(reset),
+                        Clock::now() + std::chrono::milliseconds(CONTROL_WRITE_TIMEOUT_MS));
+    }
+
+    // Writes the request head and hands back the id: the one place a stream starts, so the
+    // ceiling the peer set is judged where every opening goes through it.
+    Expected<std::uint32_t> start_stream(
+        const std::vector<std::pair<std::string, std::string>>& headers,
+        Clock::time_point deadline) {
+        if (transport_ == nullptr || !peer_ready_) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        // RFC 9113 section 6.5.2: MAX_CONCURRENT_STREAMS is a ceiling the peer will enforce by
+        // resetting the excess, so opening past it spends a round trip and a reset to learn what
+        // the peer already said. Refused here, before an id is claimed.
+        if (streams_.size() >= static_cast<std::size_t>(peer_.max_concurrent_streams)) {
+            return ErrorCode::RESOURCE_EXHAUSTED;
+        }
+        const std::uint32_t stream_id = open_stream_record();
+        std::string wire;
+        ::tinyrpc::http2::internal::append_frame(
+            wire, ::tinyrpc::http2::internal::FrameType::Headers,
+            ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, encoder_.encode(headers));
+        const Expected<void> sent = send_all(BufferView(wire), deadline);
+        if (!sent) {
+            streams_.erase(stream_id);
+            return sent.error();
+        }
+        return stream_id;
+    }
+
+    // The request head as gRPC writes it. A `budget_ms` of zero leaves `grpc-timeout` off: that is
+    // a stream whose deadline belongs to its caller rather than to one call.
+    std::vector<std::pair<std::string, std::string>> request_headers(
+        std::string_view path, const std::vector<HeaderField>& extra_headers,
+        std::uint32_t budget_ms) {
+        std::vector<std::pair<std::string, std::string>> headers{
+            {":method", "POST"},
+            {":scheme", tls_active() ? "https" : "http"},
+            {":path", std::string(path)},
+            {":authority", authority_},
+            {"content-type", std::string(GRPC_CONTENT_TYPE)},
+            {"te", "trailers"},
+        };
+        if (budget_ms != 0) {
+            headers.emplace_back("grpc-timeout",
+                                 ::tinyrpc::http2::internal::format_grpc_timeout(budget_ms));
+        }
+        if (!options_.accept_encodings.empty()) {
+            std::string advertising;
+            for (const AcceptedEncoding& encoding : options_.accept_encodings) {
+                if (!advertising.empty()) {
+                    advertising.push_back(',');
+                }
+                advertising.append(encoding.name);
+            }
+            headers.emplace_back("grpc-accept-encoding", std::move(advertising));
+        }
+        if (options_.request_compressor != nullptr && !options_.request_encoding.empty()) {
+            headers.emplace_back("grpc-encoding", options_.request_encoding);
+        }
+        for (const HeaderField& field : extra_headers) {
+            if (field.name.empty() || field.name.front() == ':') {
+                continue;
+            }
+            bool taken = false;
+            for (const auto& written : headers) {
+                if (written.first == field.name) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (taken) {
+                continue;
+            }
+            headers.emplace_back(field.name, field.value);
+        }
+        return headers;
+    }
+
+    // Tells the peer to stop and closes the stream here. The record goes even when the write
+    // fails: its caller has said it does not want the answer, so holding a slot for it would only
+    // spend the ceiling on a stream nobody reads.
+    Expected<void> cancel_stream(std::uint32_t stream_id) {
+        const auto found = streams_.find(stream_id);
+        if (found == streams_.end()) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        streams_.erase(found);
+        if (transport_ == nullptr) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        const std::string reset = ::tinyrpc::http2::internal::make_rst_stream(
+            stream_id, ::tinyrpc::http2::internal::FrameError::Cancel);
+        return send_all(BufferView(reset),
+                        Clock::now() + std::chrono::milliseconds(CONTROL_WRITE_TIMEOUT_MS));
+    }
+
+    // The same reset for the path that cannot wait: queued for the next write, and the record goes
+    // now, because the slot is what another stream is waiting for.
+    void abandon_stream(std::uint32_t stream_id) noexcept {
+        streams_.erase(stream_id);
+        if (transport_ == nullptr) {
+            return;
+        }
+        reset_queue_.append(::tinyrpc::http2::internal::make_rst_stream(
+            stream_id, ::tinyrpc::http2::internal::FrameError::Cancel));
     }
 
     static GrpcStatus status_from_text(std::string_view text) noexcept {
@@ -1050,6 +1214,9 @@ private:
     std::int64_t conn_send_window_ =
         static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
     std::uint32_t next_stream_id_ = 1;
+    // Resets decided where nothing may wait -- a stream whose handle went away -- written by the
+    // next call that writes anything.
+    std::string reset_queue_;
     bool peer_ready_ = false;
 };
 
