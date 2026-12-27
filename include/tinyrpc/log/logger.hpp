@@ -87,6 +87,13 @@ inline void format_timestamp(std::chrono::system_clock::time_point now, char* bu
 // The flag is the log layer's own and the network layer publishes it, so log/ keeps no
 // dependency on net/: a thread announces that it cannot block, instead of the logger asking
 // who the caller is.
+// Milliseconds that never run backwards: what a reporting window is measured in.
+inline std::uint64_t steady_milliseconds() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
 inline bool& thread_must_not_block_flag() noexcept {
     static thread_local bool flag = false;
     return flag;
@@ -264,9 +271,11 @@ public:
     // the sweep at a moment of its choosing asks for it here.
     void maybe_age() {
         std::lock_guard<std::mutex> lock(write_mutex_);
-        if (file_sink_ != nullptr) {
-            file_sink_->maybe_age();
+        if (file_sink_ == nullptr) {
+            return;
         }
+        file_sink_->maybe_age();
+        report_file_failures_locked();
     }
 
 private:
@@ -398,6 +407,52 @@ private:
         }
     }
 
+    // One line per window about a history that cannot be kept. The numbers are cumulative, so the
+    // line repeats the total rather than a delta, and is written straight to the sink: this runs
+    // on the writer thread's idle wake, where pushing a record onto the queue would wait on a
+    // consumer that is the caller itself.
+    void report_file_failures_locked() {
+        if (file_sink_ == nullptr || !enabled(Level::WARN)) {
+            return;
+        }
+        const std::uint64_t history = file_sink_->history_failures();
+        const std::uint64_t compression = file_sink_->compression_failures();
+        if (history == reported_history_failures_ &&
+            compression == reported_compression_failures_) {
+            return;
+        }
+        const std::uint64_t now = detail::steady_milliseconds();
+        if (last_failure_report_ms_ != 0 &&
+            now - last_failure_report_ms_ < DIAGNOSTIC_LOG_INTERVAL_MS) {
+            return;
+        }
+        reported_history_failures_ = history;
+        reported_compression_failures_ = compression;
+        last_failure_report_ms_ = now;
+
+        char timestamp[96];
+        detail::format_timestamp(std::chrono::system_clock::now(), timestamp, sizeof(timestamp));
+        char message[LOG_MAX_MESSAGE_LENGTH + 1];
+        std::snprintf(message, sizeof(message),
+                      "log file: %llu history step(s) could not be done and %llu generation(s) "
+                      "could not be compressed; writes keep landing and the sweep retries",
+                      static_cast<unsigned long long>(history),
+                      static_cast<unsigned long long>(compression));
+        std::string record;
+        record.reserve(LOG_MAX_MESSAGE_LENGTH + 96);
+        record.append(timestamp);
+        record.append(" [WARN ] tid=");
+        record.append(std::to_string(detail::current_thread_token()));
+        record.push_back(' ');
+        record.append(__FILE__);
+        record.push_back(':');
+        record.append(std::to_string(__LINE__));
+        record.push_back(' ');
+        record.append(message);
+        record.push_back('\n');
+        write_locked(record.data(), record.size());
+    }
+
     LogQueue queue_;
     std::size_t capacity_;
     std::atomic<Level> level_{Level::INFO};
@@ -419,6 +474,11 @@ private:
     // file sink owns its own history and outlives a rotation.
     std::FILE* console_ = stderr;
     std::unique_ptr<RotatingFileSink> file_sink_;
+    // What the last failure line already said. Zero on both is "nothing has been reported yet",
+    // which is also why a first failure is never held back by the window.
+    std::uint64_t reported_history_failures_ = 0;
+    std::uint64_t reported_compression_failures_ = 0;
+    std::uint64_t last_failure_report_ms_ = 0;
 };
 
 // Process wide logger. Intentionally never destroyed: worker threads and static

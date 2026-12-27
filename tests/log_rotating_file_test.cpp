@@ -535,6 +535,55 @@ TEST(LogRotatingFileSinkTest, KeepsWritingWhenTheHistoryCannotBeMoved) {
     EXPECT_EQ(read_all(numbered_path(path, 1)).find("first batch"), std::size_t{0});
 }
 
+// What the counter is for: a running logger turns a move in it into one line where the reader of
+// the log will see it -- written straight to the sink, not pushed through the queue its own writer
+// thread would then be waiting on.
+TEST(LogRotatingFileSinkTest, TheLoggerSaysSoWhenTheHistoryCouldNotBeKept) {
+    const std::string directory = temp_path("report_dir");
+    prepare_directory(directory);
+    ASSERT_TRUE(std::filesystem::create_directories(directory));
+    std::error_code error;
+    const std::string path = directory + "/app.log";
+
+    AsyncLogger log;
+    ASSERT_TRUE(log.set_file(path, LogFilePolicy{16, 2}).has_value());
+    ASSERT_TRUE(log.start());
+    log.logf(Level::WARN, __FILE__, __LINE__, "the line that fills the file");
+    log.flush();
+
+    // Read and search, no write: the classic read-only directory -- files inside stay readable
+    // and appendable, nothing new can be created, renamed or removed.
+    std::filesystem::permissions(
+        directory, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+        std::filesystem::perm_options::replace, error);
+    ASSERT_FALSE(error);
+    {
+        // Root ignores the mode, and a case that cannot make the move fail proves nothing.
+        std::ofstream probe(directory + "/probe");
+        probe << "x";
+        probe.close();
+        if (!probe.fail()) {
+            std::filesystem::permissions(directory, std::filesystem::perms::owner_all,
+                                         std::filesystem::perm_options::replace, error);
+            std::filesystem::remove(directory + "/probe", error);
+            log.stop();
+            GTEST_SKIP() << "the directory is still writable, so nothing can refuse the move";
+        }
+    }
+
+    for (int round = 0; round < 3; ++round) {
+        log.logf(Level::WARN, __FILE__, __LINE__, "a line that wants a rotation it cannot have");
+    }
+    log.flush();
+    log.maybe_age();
+    log.stop();
+    std::filesystem::permissions(directory, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, error);
+    ASSERT_FALSE(error);
+
+    const std::string text = read_all(path);
+    EXPECT_NE(text.find("history step(s) could not be done"), std::string::npos) << text;
+}
 #endif
 
 }  // namespace

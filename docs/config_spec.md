@@ -97,17 +97,27 @@ and never cuts a line, a generation that cannot be moved costs the answer to one
 write that cannot land is counted in `AsyncLogger::dropped_count()`.
 
 Two further bounds are off by default and belong to the same object, because all four are
-decided at a rotation on the thread that writes the log. `max_age` drops a generation older
-than it and rotates a live file that old even when it is nowhere near full, judged by the file's
-own last write -- so a service writing a line a day still gets a history instead of the same
-file forever. A rotation is the only moment the sink can act, and a quiet log reaches none, so
-`AsyncLogger` asks for the age check on every wake that found nothing to write, which is the
-flush interval it already wakes on. `compressor` names a `codec::Compressor` and compresses each
-generation as it rotates: the roll produces the plain file, the codec's block is written beside
-it under the codec's suffix (`.gz` for gzip), and only then is the plain one removed. The live
-file stays plain and appendable, a generation that cannot be compressed stays where the roll put
-it, and both outcomes are counted -- `RotatingFileSink::compressed()` and
-`compression_failures()`.
+decided at a rotation on the thread that writes the log: the writer while the logger runs, the
+caller while it does not, so a synchronous line written from a reactor does its rotation there.
+`max_age` drops a generation older than it and rotates a live file that old even when it is
+nowhere near full, judged by the file's own last write -- so a service writing a line a day still
+gets a history instead of the same file forever. A rotation is the only moment the sink can act,
+and a quiet log reaches none, so `AsyncLogger` asks for the age check on every wake that found
+nothing to write, which is the flush interval it already wakes on. `compressor` names a
+`codec::Compressor` and compresses each generation as it rotates: the roll produces the plain
+file, the codec's block is written beside it under the codec's suffix (`.gz` for gzip), and only
+then is the plain one removed. The live file stays plain and appendable, a generation that cannot
+be compressed stays where the roll put it, and both outcomes are counted --
+`RotatingFileSink::compressed()` and `compression_failures()`.
+
+A history the sink cannot keep is counted rather than fatal. A name that cannot be removed, a
+rename the volume refuses, a plain generation a successful compression could not clean up after,
+and a roll that did not land all go into `RotatingFileSink::history_failures()`, and `rotations()`
+counts only the rotations that landed. A rotation that did not land is not retried by the next
+batch -- every batch would pay the whole failed shift again -- but by the age sweep, which runs
+when the log has no line to write; writes keep landing in the live file meanwhile, past the size
+bound. `AsyncLogger` writes one `WARN` line about it when one of those counts moves, at most once
+per `DIAGNOSTIC_LOG_INTERVAL_MS`, straight to the sink rather than through its own queue.
 
 ### 2.4 Client section `[client]`
 
