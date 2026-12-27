@@ -118,6 +118,10 @@ tinyrpc_tls_config_v1 to_abi(const Options& options, std::vector<const char*>& a
         options.min_version == Version::Tls13 ? TINYRPC_TLS_VERSION_13 : TINYRPC_TLS_VERSION_12;
     config.server_name = options.server_name.c_str();
     config.verify_hostname = options.verify_hostname ? 1 : 0;
+    // NULL rather than "" so a provider can tell "not configured" from a path it failed to
+    // read, which are different answers: one is the engine's own key, the other is a startup
+    // failure.
+    config.ticket_key = options.ticket_key.empty() ? nullptr : options.ticket_key.c_str();
     alpn.clear();
     alpn.reserve(options.alpn.size() + 1);
     for (const std::string& name : options.alpn) {
@@ -160,6 +164,7 @@ const Capabilities* find_capabilities(std::string_view name) {
     capabilities.alpn = caps.alpn != 0;
     capabilities.sni = caps.sni != 0;
     capabilities.session_reuse = caps.session_reuse != 0;
+    capabilities.session_ticket_key = caps.session_ticket_key != 0;
     cache.emplace_back(provider, capabilities);
     return &cache.back().second;
 }
@@ -189,6 +194,18 @@ Expected<std::shared_ptr<Context>> make_context(const TlsSettings& settings) {
         return ErrorCode::NOT_SUPPORTED;
     }
     if (!settings.options.server_name.empty() && provider->caps.sni == 0) {
+        return ErrorCode::NOT_SUPPORTED;
+    }
+    // A key belongs to the side that issues tickets. The INI reader refuses one under a client too,
+    // but settings can also be built by hand, and a client that carries a key it will never use
+    // reads as "my material is durable" while nothing is.
+    if (!settings.options.ticket_key.empty() && settings.options.role != Role::Server) {
+        return ErrorCode::INVALID_ARGUMENT;
+    }
+    // Asked here rather than left to the backend, so the answer is the same for every one of
+    // them: a section that names a key this build cannot install stops at startup instead of
+    // running with a per-process key the operator thinks they replaced.
+    if (!settings.options.ticket_key.empty() && provider->caps.session_ticket_key == 0) {
         return ErrorCode::NOT_SUPPORTED;
     }
 

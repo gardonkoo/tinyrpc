@@ -72,6 +72,9 @@ Capabilities mbedtls_capabilities() noexcept {
     // without that answer would put a number in the metrics that nothing observed, so the
     // provider keeps the honest zero and says so in the log rather than guessing.
     capabilities.session_reuse = false;
+    // Same answer for the deployment's key: installing one here would be a promise this file
+    // cannot keep, so `[tls] ticket_key` is refused rather than stored and forgotten.
+    capabilities.session_ticket_key = false;
     return capabilities;
 }
 
@@ -573,6 +576,14 @@ Expected<std::shared_ptr<Context>> build_context(const Options& options) {
     if (options.require_client_certificate && options.trusted_ca.empty()) {
         return ErrorCode::INVALID_ARGUMENT;
     }
+    // A path this backend would accept and ignore is worse than a refusal: the operator would
+    // believe tickets outlive the process while every restart still costs a full handshake.
+    if (!options.ticket_key.empty()) {
+        TINYRPC_LOG_WARN(
+            "tls: ticket_key is not implemented by the mbedtls backend; either drop the key and "
+            "accept that a restart costs a full handshake, or name provider = openssl");
+        return ErrorCode::NOT_SUPPORTED;
+    }
 
     auto context = std::make_shared<MbedTlsContext>(options);
     if (!context->valid()) {
@@ -605,6 +616,8 @@ Options options_from(const tinyrpc_tls_config_v1& config) {
     options.server_name = config.server_name != nullptr ? config.server_name : "";
     // Absent means "compare": that is what every provider did before the field existed.
     options.verify_hostname = config.verify_hostname != 0;
+    // Read so the refusal in build_context can name it; nothing below uses it.
+    options.ticket_key = config.ticket_key != nullptr ? config.ticket_key : "";
     if (config.alpn != nullptr) {
         for (const char* const* name = config.alpn; *name != nullptr; ++name) {
             options.alpn.emplace_back(*name);
@@ -747,7 +760,9 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_mbedtls_v1(void) 
 #else
          0U,
 #endif
-         1U, 1U, 1U, 0U},
+         1U, 1U, 1U, 0U,
+         // No deployment key: this backend has no call that would make one effective.
+         0U},
         &tinyrpc::tls::abi_context_new,
         &tinyrpc::tls::abi_context_free,
         &tinyrpc::tls::abi_session_new,

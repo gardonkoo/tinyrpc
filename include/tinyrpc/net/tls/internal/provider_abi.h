@@ -64,6 +64,13 @@ typedef struct tinyrpc_tls_caps_v1 {
     unsigned int alpn;
     unsigned int sni;
     unsigned int session_reuse;
+    /*
+     * Whether a context from this provider can wrap tickets in a key the deployment supplies
+     * (`ticket_key`), so a ticket outlives the process. Appended for the same reason the field
+     * above it was: a provider that never read it is one that cannot install such a key, which
+     * is exactly what 0 says.
+     */
+    unsigned int session_ticket_key;
 } tinyrpc_tls_caps_v1;
 
 // NOLINTNEXTLINE(modernize-use-using)
@@ -86,6 +93,14 @@ typedef struct tinyrpc_tls_config_v1 {
      * than accept an unchecked one.
      */
     int verify_hostname;
+    /*
+     * Server side: a file holding one 80-byte ticket key written as one line of 160 hex
+     * characters (16-byte name, 32-byte AES key, 32-byte HMAC key). Appended for the same
+     * reason the field above was: a provider that never reads it keeps the engine's own
+     * per-process key, which is what it did before the field existed. An engine that cannot
+     * install such a key must say so rather than accept the path and ignore it.
+     */
+    const char* ticket_key;
 } tinyrpc_tls_config_v1;
 
 /*

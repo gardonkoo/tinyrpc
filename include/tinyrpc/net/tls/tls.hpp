@@ -59,6 +59,10 @@ struct Capabilities {
     // describes what a caller can do with this context rather than what the library under it
     // is capable of -- the difference is the whole reason the field exists.
     bool session_reuse = false;
+    // This context can wrap and unwrap tickets in a key the deployment supplies, so its tickets
+    // outlive the process instead of dying with the per-process key. Server side only: a client
+    // stores what the server wrapped and holds no key of its own.
+    bool session_ticket_key = false;
 };
 
 // One process wide TLS configuration. Paths are PEM files; the empty string means "not
@@ -84,6 +88,10 @@ struct Options {
     std::vector<std::string> alpn;
     // Client side only: the name sent in SNI and checked against the certificate.
     std::string server_name;
+    // Server side only: a file holding one 80-byte ticket key written as one line of 160 hex
+    // characters -- 16-byte name, 32-byte AES key, 32-byte HMAC key. Empty leaves the engine's
+    // per-process random key, which is also what a restart throws away.
+    std::string ticket_key;
 };
 
 // One connection's record layer. The session owns the descriptor it was built from, the

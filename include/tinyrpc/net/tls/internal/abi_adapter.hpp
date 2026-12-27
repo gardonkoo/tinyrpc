@@ -116,9 +116,9 @@ public:
         if (provider_->session_import == nullptr || material.empty()) {
             return false;
         }
-        return provider_->session_import(
-                   handle_, reinterpret_cast<const unsigned char*>(material.data()),
-                   material.size()) != 0;
+        return provider_->session_import(handle_,
+                                         reinterpret_cast<const unsigned char*>(material.data()),
+                                         material.size()) != 0;
     }
 
     bool resumed() const noexcept override {
@@ -145,6 +145,7 @@ public:
         capabilities_.alpn = caps.alpn != 0;
         capabilities_.sni = caps.sni != 0;
         capabilities_.session_reuse = caps.session_reuse != 0;
+        capabilities_.session_ticket_key = caps.session_ticket_key != 0;
     }
 
     ~AbiContext() override {

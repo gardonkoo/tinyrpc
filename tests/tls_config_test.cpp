@@ -46,6 +46,7 @@ certificate_chain = /etc/tinyrpc/server.pem
 private_key = /etc/tinyrpc/server.key
 min_version = 1.3
 alpn = h2,rpc
+ticket_key = /etc/tinyrpc/ticket.key
 )ini";
 
 TEST(TlsConfigTest, ResolvesEveryDocumentedKey) {
@@ -57,9 +58,24 @@ TEST(TlsConfigTest, ResolvesEveryDocumentedKey) {
     EXPECT_EQ(settings.options.certificate_chain, "/etc/tinyrpc/server.pem");
     EXPECT_EQ(settings.options.private_key, "/etc/tinyrpc/server.key");
     EXPECT_EQ(settings.options.min_version, Version::Tls13);
+    EXPECT_EQ(settings.options.ticket_key, "/etc/tinyrpc/ticket.key");
     ASSERT_EQ(settings.options.alpn.size(), 2U);
     EXPECT_EQ(settings.options.alpn[0], "h2");
     EXPECT_EQ(settings.options.alpn[1], "rpc");
+}
+
+// A ticket key belongs to the side that issues tickets. Under a client it would read as
+// "this client's material is durable", which it is not: the client stores what the server
+// wrapped and holds no key of its own.
+TEST(TlsConfigTest, RefusesATicketKeyOnAClient) {
+    const auto document = IniDocument::parse(
+        "[tls]\nenabled = true\nrole = client\ntrusted_ca = ca.pem\n"
+        "server_name = rpc.example.com\nticket_key = /etc/tinyrpc/ticket.key\n");
+    ASSERT_TRUE(document.has_value()) << tinyrpc::to_string(document.error());
+
+    const auto settings = parse_tls_settings(document.value());
+    ASSERT_FALSE(settings.has_value());
+    EXPECT_EQ(settings.error(), ErrorCode::CONFIG_VALUE_OUT_OF_RANGE);
 }
 
 TEST(TlsConfigTest, KeepsTheProgrammaticDefaultsWhenTheSectionIsAbsent) {
@@ -254,7 +270,7 @@ TEST(TlsConfigTest, KnowsExactlyTheKeysItResolves) {
     const auto document = IniDocument::parse(DOCUMENTED_SERVER);
     ASSERT_TRUE(document.has_value());
     const std::vector<std::string> names = document->key_names(tinyrpc::tls::keys::SECTION);
-    EXPECT_EQ(names.size(), 7U);
+    EXPECT_EQ(names.size(), 8U);
     for (const std::string& name : names) {
         EXPECT_NE(std::find(tinyrpc::tls::keys::KNOWN_KEYS.begin(),
                             tinyrpc::tls::keys::KNOWN_KEYS.end(), name),

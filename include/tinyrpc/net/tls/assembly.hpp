@@ -45,16 +45,28 @@ inline Expected<std::shared_ptr<const Snapshot>> make_snapshot(const TlsSettings
     if (!context) {
         if (context.error() == ErrorCode::NOT_SUPPORTED) {
             std::string carried;
+            bool present = false;
             for (std::string_view name : available_providers()) {
+                present = present || name == settings.provider;
                 if (!carried.empty()) {
                     carried += ", ";
                 }
                 carried += name;
             }
-            TINYRPC_LOG_ERROR(
-                "[tls] provider '%s' is not in this binary (carried: %s); refusing to start "
-                "without the encryption the configuration asked for",
-                settings.provider.c_str(), carried.empty() ? "none" : carried.c_str());
+            if (present) {
+                // Carried, but not with the part of the configuration it cannot honour -- a
+                // deployment key, say. Saying "not in this binary" here would send the operator
+                // looking at their build for a setting they are just not allowed to use.
+                TINYRPC_LOG_ERROR(
+                    "[tls] provider '%s' cannot honour the [tls] configuration in this build; "
+                    "refusing to start without the encryption the configuration asked for",
+                    settings.provider.c_str());
+            } else {
+                TINYRPC_LOG_ERROR(
+                    "[tls] provider '%s' is not in this binary (carried: %s); refusing to start "
+                    "without the encryption the configuration asked for",
+                    settings.provider.c_str(), carried.empty() ? "none" : carried.c_str());
+            }
         } else {
             const std::string_view reason = to_string(context.error());
             TINYRPC_LOG_ERROR("[tls] provider '%s' refused the [tls] configuration: %.*s",

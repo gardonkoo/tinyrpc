@@ -186,7 +186,8 @@ if(TARGET tinyrpc_tls)
                                       admin_tls_reload_test.cpp
                                      
                                       http_client_tls_wiring_test.cpp tls_ipv6_test.cpp
-                                      tls_session_store_test.cpp tls_resumption_test.cpp)
+                                      tls_session_store_test.cpp tls_resumption_test.cpp
+                                      tls_ticket_key_test.cpp)
 endif()
 
 tinyrpc_apply_build_options(tinyrpc_tests)
