@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "tinyrpc/constants.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 #include "tinyrpc/net/tls/session_store.hpp"
 
 namespace tinyrpc::tls {
@@ -27,6 +28,31 @@ PeerKey key_of(std::string host, std::uint16_t port = 443, std::string name = "p
     key.server_name = std::move(name);
     key.alpn_offer = "h2";
     return key;
+}
+
+// Reads one labeled counter out of a snapshot, so the assertions do not depend on the help text
+// a family was created with -- and do not create the series they are asking about.
+std::uint64_t labeled(const metrics::Registry& registry, std::string_view name,
+                      std::string_view label, std::string_view value) {
+    for (const auto& sample : registry.snapshot()) {
+        if (sample.name != name) {
+            continue;
+        }
+        for (const auto& pair : sample.labels) {
+            if (pair.first == label && pair.second == value) {
+                return sample.counter;
+            }
+        }
+    }
+    return 0;
+}
+
+std::uint64_t handshakes(const metrics::Registry& registry, std::string_view result) {
+    return labeled(registry, TLS_SESSION_HANDSHAKES_TOTAL, "result", result);
+}
+
+std::uint64_t events(const metrics::Registry& registry, std::string_view event) {
+    return labeled(registry, TLS_SESSION_CACHE_EVENTS_TOTAL, "event", event);
 }
 
 TEST(TlsSessionStoreTest, HandsOutMaterialOnceAndThenForgetsIt) {
@@ -123,6 +149,41 @@ TEST(TlsSessionStoreTest, CountsFinishedHandshakesRatherThanLookups) {
 
     EXPECT_EQ(store.counters().resumed, 1U);
     EXPECT_EQ(store.counters().full, 2U);
+}
+
+// What `/metrics` gets from the store: every outcome present, so a ratio between two lines of
+// one query works from the first scrape, and only the increments between two calls, because a
+// snapshot written into a counter would go backwards the next time the store counted.
+TEST(TlsSessionStoreTest, PublishesTheIncrementsBetweenTwoCalls) {
+    metrics::Registry registry;
+    SessionStore store;
+    const PeerKey key = key_of("a.test");
+
+    store.put(key, "material");
+    store.note_handshake(false);
+    store.publish_to(registry);
+
+    EXPECT_EQ(handshakes(registry, "resumed"), 0U)
+        << "a family that only appears once something resumes is a gap, not a zero";
+    EXPECT_EQ(handshakes(registry, "full"), 1U);
+    EXPECT_EQ(events(registry, "stored"), 1U);
+    EXPECT_DOUBLE_EQ(registry.gauge("tinyrpc_tls_session_cache_entries"), 1.0);
+
+    (void)store.take(key);
+    store.note_handshake(true);
+    store.publish_to(registry);
+
+    EXPECT_EQ(handshakes(registry, "resumed"), 1U);
+    EXPECT_EQ(handshakes(registry, "full"), 1U)
+        << "the first call's handshake is not counted twice";
+    EXPECT_EQ(events(registry, "hit"), 1U);
+    EXPECT_EQ(events(registry, "miss"), 0U);
+    EXPECT_DOUBLE_EQ(registry.gauge("tinyrpc_tls_session_cache_entries"), 0.0);
+
+    // A third call with nothing in between publishes nothing and leaves the totals alone.
+    store.publish_to(registry);
+    EXPECT_EQ(handshakes(registry, "resumed"), 1U);
+    EXPECT_EQ(events(registry, "hit"), 1U);
 }
 
 }  // namespace

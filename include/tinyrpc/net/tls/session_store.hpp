@@ -11,8 +11,19 @@
 #include <utility>
 
 #include "tinyrpc/constants.hpp"
+#include "tinyrpc/metrics/registry.hpp"
 
 namespace tinyrpc::tls {
+
+// The metric names this store publishes. Spelled once so a dashboard, the code and a test agree:
+// `result` on the handshake family tells a resumption from a full handshake, `event` on the cache
+// family says where an entry went, and the gauge is how many peers the process is holding
+// material for right now.
+inline constexpr std::string_view TLS_SESSION_HANDSHAKES_TOTAL =
+    "tinyrpc_tls_session_handshakes_total";
+inline constexpr std::string_view TLS_SESSION_CACHE_EVENTS_TOTAL =
+    "tinyrpc_tls_session_cache_events_total";
+inline constexpr std::string_view TLS_SESSION_CACHE_ENTRIES = "tinyrpc_tls_session_cache_entries";
 
 // What identifies a peer for the purpose of reusing one of its sessions.
 //
@@ -62,8 +73,8 @@ struct PeerKeyHash {
 // Both bounds matter, for different reasons. Entries are unbounded by nature (one per peer a
 // process ever dialed) and a process talking to an autoscaled fleet dials thousands, so the
 // entry bound is what keeps the map finite. Age matters because material outlives the ticket
-// key behind it: a session older than the rotation window may be refused by the server anyway,
-// and keeping it only means asking for a resumption that cannot happen. Eviction is by oldest
+// behind it: a session older than the server's ticket lifetime may be refused anyway, and
+// keeping it only means asking for a resumption that cannot happen. Eviction is by oldest
 // deadline -- the entry closest to being useless goes first.
 class SessionStore {
 public:
@@ -161,7 +172,66 @@ public:
         return counters_;
     }
 
+    // Publishes what this store has counted since the last call, so the numbers a deployment
+    // reads on `/metrics` and the ones this store keeps cannot drift apart and cannot go backwards
+    // on a restart-free process. Deltas rather than snapshots because the registry's counters are
+    // monotonic and `result="resumed"` has to be usable in a ratio against `result="full"` even
+    // when one of the two never happened -- a family that only appears once something resumes is
+    // a dashboard with "no data" where it means zero.
+    //
+    // Call it from the seam that renders the scrape: `AdminServer::set_metrics_refresher` exists
+    // for exactly this, and an application that pushes OTLP on its own timer calls it there.
+    void publish_to(metrics::Registry& registry) {
+        Counters totals;
+        Counters delta;
+        std::size_t entries = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            totals = counters_;
+            entries = entries_.size();
+            delta.hits = totals.hits - published_.hits;
+            delta.misses = totals.misses - published_.misses;
+            delta.stored = totals.stored - published_.stored;
+            delta.expired = totals.expired - published_.expired;
+            delta.evicted = totals.evicted - published_.evicted;
+            delta.resumed = totals.resumed - published_.resumed;
+            delta.full = totals.full - published_.full;
+            published_ = totals;
+        }
+        note_counter(registry, "resumed", delta.resumed);
+        note_counter(registry, "full", delta.full);
+        note_event(registry, "hit", delta.hits);
+        note_event(registry, "miss", delta.misses);
+        note_event(registry, "stored", delta.stored);
+        note_event(registry, "expired", delta.expired);
+        note_event(registry, "evicted", delta.evicted);
+        (void)registry.set_gauge(std::string(TLS_SESSION_CACHE_ENTRIES),
+                                 "TLS client sessions held for a later dial, by this process",
+                                 static_cast<double>(entries));
+    }
+
 private:
+    static void note_counter(metrics::Registry& registry, std::string_view result,
+                             std::uint64_t delta) {
+        const auto sample =
+            registry.series(std::string(TLS_SESSION_HANDSHAKES_TOTAL),
+                            "TLS handshakes this process completed, by outcome",
+                            metrics::Registry::Type::Counter, {{"result", std::string(result)}});
+        if (sample) {
+            sample.value()->add(delta);
+        }
+    }
+
+    static void note_event(metrics::Registry& registry, std::string_view event,
+                           std::uint64_t delta) {
+        const auto sample = registry.series(
+            std::string(TLS_SESSION_CACHE_EVENTS_TOTAL), "TLS client session cache events, by kind",
+            metrics::Registry::Type::Counter, {{"event", std::string(event)}});
+        if (sample) {
+            sample.value()->add(delta);
+        }
+    }
+
     void drop_expired_locked(std::chrono::steady_clock::time_point now) {
         for (auto it = entries_.begin(); it != entries_.end();) {
             if (it->second.deadline <= now) {
@@ -190,6 +260,10 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<PeerKey, Entry, PeerKeyHash> entries_;
     Counters counters_;
+    // What `publish_to` last handed out, so the next call adds only what happened since: the
+    // registry's counters are monotonic, and a snapshot written into one would jump backwards the
+    // moment the store kept counting.
+    Counters published_;
 };
 
 }  // namespace tinyrpc::tls
