@@ -881,8 +881,9 @@ whichever server owns the connection, and gets out of the way.
 
 ALPN had to become visible first. `tls::Session::negotiated_alpn()` reports what
 the handshake agreed on and `Transport::negotiated_protocol()` reports it for a
-connection. The unreleased TLS provider ABI remains a single-schema version 1
-with `negotiated_alpn` included; the loader requires exact `abi_version`
+connection. The unreleased TLS provider ABI remains a single shape -- version 3,
+with `negotiated_alpn` and the session material calls appended before anything
+shipped, so appending costs no new number; the loader requires exact `abi_version`
 equality and has no legacy descriptor fallback.
 
 ### A gRPC client

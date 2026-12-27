@@ -202,6 +202,11 @@ inline constexpr std::size_t RPC_TLS_MAX_PEER_IDENTITY = 256;
 // magnitude; a longer one is truncated, because the value is read to choose a protocol and
 // compared against a list this layer wrote in the first place.
 inline constexpr std::size_t RPC_TLS_MAX_PROTOCOL_NAME = 64;
+// Bytes of session material this layer moves between two connections. Sized for a whole TLS
+// 1.2 session rather than for a ticket: that shape carries the peer's certificate chain, so
+// the bound has to fit a chain and a ticket, not the ticket alone. Material larger than this
+// is dropped with a log line rather than truncated, because half a session is not a session.
+inline constexpr std::size_t RPC_TLS_MAX_SESSION_MATERIAL = 8'192;
 // Bounds on `[tls] reload_interval`, the periodic re-read of the material files. A second is
 // the shortest interval that is not a busy loop, and a day is the longest that still counts as
 // "periodic" -- a certificate that rotates less often than that has a restart in its future

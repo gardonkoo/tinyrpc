@@ -289,8 +289,8 @@ tree and what it does not cover — so neither half is mistaken for the other:
    cannot be compared cannot pass -- but a deployment that reaches v6 endpoints by
    address needs the OpenSSL provider, or `verify_hostname = false` with the chain kept.
    Teaching mbedTLS to compare iPAddress entries changes what `tls::Capabilities` has to
-   report, which is a new `TINYRPC_TLS_ABI_VERSION`, so it is a separate change rather
-   than a quiet one. What is still missing: a connection with
+   report; while the provider ABI is unreleased that is an appended field rather than a new
+   version number, and it stays a separate change rather than a quiet one. What is still missing: a connection with
    no TLS context speaks plaintext; nothing ties the certificate subject to the
    credential a call carries, so an authenticated transport and an authenticated
    call are two independent facts. Rotating the material no longer needs a restart:

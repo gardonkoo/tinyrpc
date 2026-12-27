@@ -66,8 +66,11 @@ Capabilities mbedtls_capabilities() noexcept {
     capabilities.client_certificate = true;
     capabilities.alpn = true;
     capabilities.sni = true;
-    // Tickets exist, but this layer does not persist or resume a session yet, and claiming
-    // a capability the seam cannot exercise would make the registry's gate a lie.
+    // Tickets exist and a session can be exported, offered back and resumed -- but this
+    // version of the library offers no way to ask a finished handshake whether it resumed, so
+    // the seam could export material it cannot then account for. Claiming the capability
+    // without that answer would put a number in the metrics that nothing observed, so the
+    // provider keeps the honest zero and says so in the log rather than guessing.
     capabilities.session_reuse = false;
     return capabilities;
 }
@@ -704,6 +707,33 @@ size_t abi_negotiated_alpn(void* session, char* out, size_t length) {
     return copied;
 }
 
+// The three session-material calls below answer "nothing" rather than being absent: the ABI
+// shape is the same for every provider, and a session that cannot resume is a session whose
+// material is empty. mbedTLS is here because it cannot report whether a finished handshake
+// resumed, not because the functions were left unwritten.
+size_t abi_session_export(void* session, unsigned char* out, size_t length) {
+    const std::string material = static_cast<Session*>(session)->export_session();
+    if (material.empty()) {
+        return 0;
+    }
+    if (out != nullptr && length >= material.size()) {
+        std::memcpy(out, material.data(), material.size());
+    }
+    return material.size();
+}
+
+int abi_session_import(void* session, const unsigned char* source, size_t length) {
+    if (source == nullptr || length == 0) {
+        return 0;
+    }
+    const std::string_view material(reinterpret_cast<const char*>(source), length);
+    return static_cast<Session*>(session)->offer_session(material) ? 1 : 0;
+}
+
+int abi_session_reused(void* session) {
+    return static_cast<Session*>(session)->resumed() ? 1 : 0;
+}
+
 }  // namespace
 }  // namespace tinyrpc::tls
 
@@ -730,6 +760,9 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_mbedtls_v1(void) 
         &tinyrpc::tls::abi_peer_identity,
         &tinyrpc::tls::abi_shutdown,
         &tinyrpc::tls::abi_negotiated_alpn,
+        &tinyrpc::tls::abi_session_export,
+        &tinyrpc::tls::abi_session_import,
+        &tinyrpc::tls::abi_session_reused,
     };
     return &provider;
 }

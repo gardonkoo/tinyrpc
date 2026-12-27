@@ -53,6 +53,11 @@ struct Capabilities {
     bool client_certificate = false;  // can be demanded from the peer
     bool alpn = false;
     bool sni = false;
+    // This context can take part in resumption in the role it was built for: it exports
+    // material a later connection can carry, accepts material from an earlier one, and can
+    // say whether the handshake that finished resumed. All three have to hold, so the flag
+    // describes what a caller can do with this context rather than what the library under it
+    // is capable of -- the difference is the whole reason the field exists.
     bool session_reuse = false;
 };
 
@@ -123,6 +128,28 @@ public:
     // same socket cannot, because before the first byte arrives this is the only thing that
     // says which one the peer expects.
     virtual std::string negotiated_alpn() const { return {}; }
+
+    // Session material: the bytes one finished handshake produced that let a later connection
+    // to the same peer skip the asymmetric part of the next one. Empty when this engine kept
+    // nothing to reuse, which is also the answer for a context whose capabilities do not claim
+    // session_reuse.
+    //
+    // Material is not a verdict. Handing it to a peer other than the one it came from breaks
+    // the identity rules, and no engine can notice on the caller's behalf: that is why the
+    // store in this tree keys it by (host, port, SNI, ALPN) and by nothing else, and why the
+    // material carries no name, no address and no "this peer is trusted" of its own.
+    virtual std::string export_session() { return {}; }
+
+    // Offers material from an earlier handshake to this one, before the first handshake()
+    // call. False means the engine refused it -- wrong role, material from another version, a
+    // server that no longer holds the ticket key, or an engine that cannot resume at all --
+    // and the handshake then runs in full instead of failing, because "the shortcut is gone"
+    // is not a reason to refuse a peer.
+    virtual bool offer_session(std::string_view /*material*/) { return false; }
+
+    // Whether the handshake that finished was a resumption. False while it has not finished,
+    // and false for an engine that cannot tell a resumed handshake from a full one.
+    virtual bool resumed() const noexcept { return false; }
 
     // Best effort close_notify. Never throws and never blocks; a failure here is not worth
     // a log line, because the connection is being torn down anyway.

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -90,7 +91,7 @@ std::string last_error_text() {
 class OpenSslSession final : public Session {
 public:
     OpenSslSession(SSL_CTX* context, const Options* options, FdGuard socket)
-        : socket_(std::move(socket)) {
+        : socket_(std::move(socket)), role_(options->role) {
         ssl_.reset(SSL_new(context));
         if (ssl_ == nullptr) {
             failed_ = true;
@@ -335,6 +336,61 @@ public:
         (void)drain();
     }
 
+    // The session as the wire form OpenSSL itself serializes: one blob, no private fields
+    // re-declared here.
+    std::string export_session() override {
+        if (ssl_ == nullptr || !done_ || failed_) {
+            return {};
+        }
+        SSL_SESSION* session = SSL_get1_session(ssl_.get());
+        if (session == nullptr) {
+            return {};
+        }
+        const int length = i2d_SSL_SESSION(session, nullptr);
+        if (length <= 0) {
+            SSL_SESSION_free(session);
+            return {};
+        }
+        std::string material(static_cast<std::size_t>(length), '\0');
+        auto* cursor = reinterpret_cast<unsigned char*>(material.data());
+        const int written = i2d_SSL_SESSION(session, &cursor);
+        SSL_SESSION_free(session);
+        if (written != length) {
+            return {};
+        }
+        return material;
+    }
+
+    // Only a client resumes through material: what makes a later connection short is the
+    // session it presents, and a server has nothing to present. A refusal here -- material
+    // OpenSSL cannot parse, or a server policy that no longer holds the master key -- leaves
+    // the handshake to run in full.
+    bool offer_session(std::string_view material) override {
+        if (ssl_ == nullptr || done_ || failed_ || material.empty()) {
+            return false;
+        }
+        if (role_ != Role::Client) {
+            return false;
+        }
+        const auto* source = reinterpret_cast<const unsigned char*>(material.data());
+        SSL_SESSION* session = d2i_SSL_SESSION(nullptr, &source, static_cast<long>(material.size()));
+        if (session == nullptr) {
+            ERR_clear_error();
+            return false;
+        }
+        const int accepted = SSL_set_session(ssl_.get(), session);
+        SSL_SESSION_free(session);
+        if (accepted != 1) {
+            ERR_clear_error();
+            return false;
+        }
+        return true;
+    }
+
+    bool resumed() const noexcept override {
+        return done_ && !failed_ && ssl_ != nullptr && SSL_session_reused(ssl_.get()) == 1;
+    }
+
 private:
     static std::vector<std::uint8_t> encode_alpn(const std::vector<std::string>& names) {
         std::vector<std::uint8_t> wire;
@@ -451,6 +507,10 @@ private:
 
     FdGuard socket_;
     std::unique_ptr<SSL, SslDeleter> ssl_;
+    // The role this engine was built for. Only a client can be handed material to resume, and
+    // asking the SSL object instead would mean trusting a state flag to answer a question the
+    // configuration already answered.
+    Role role_ = Role::Server;
     // Owned by ssl_ from the SSL_set_bio call onwards.
     BIO* read_bio_ = nullptr;
     BIO* write_bio_ = nullptr;
@@ -720,6 +780,29 @@ size_t abi_negotiated_alpn(void* session, char* out, size_t length) {
     return copied;
 }
 
+size_t abi_session_export(void* session, unsigned char* out, size_t length) {
+    const std::string material = static_cast<Session*>(session)->export_session();
+    if (material.empty()) {
+        return 0;
+    }
+    if (out != nullptr && length >= material.size()) {
+        std::memcpy(out, material.data(), material.size());
+    }
+    return material.size();
+}
+
+int abi_session_import(void* session, const unsigned char* source, size_t length) {
+    if (source == nullptr || length == 0) {
+        return 0;
+    }
+    const std::string_view material(reinterpret_cast<const char*>(source), length);
+    return static_cast<Session*>(session)->offer_session(material) ? 1 : 0;
+}
+
+int abi_session_reused(void* session) {
+    return static_cast<Session*>(session)->resumed() ? 1 : 0;
+}
+
 }  // namespace
 }  // namespace tinyrpc::tls
 
@@ -741,6 +824,9 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_openssl_v1(void) 
         &tinyrpc::tls::abi_peer_identity,
         &tinyrpc::tls::abi_shutdown,
         &tinyrpc::tls::abi_negotiated_alpn,
+        &tinyrpc::tls::abi_session_export,
+        &tinyrpc::tls::abi_session_import,
+        &tinyrpc::tls::abi_session_reused,
     };
     return &provider;
 }
