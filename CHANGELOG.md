@@ -170,6 +170,18 @@ numbers themselves are written down once, in
   appendable and counting a compression that fails.
 
 ### Fixed
+- A log history that cannot be kept now says so instead of failing silently (#176). The sink
+  counted a generation it could not compress and nothing else: `shift_numbered_history` and
+  `prune_aged` threw every `rename` and `remove` failure away, the plain file a successful
+  compression leaves behind when its removal fails was not counted at all, `rotations()` counted
+  a rotation whose roll had not landed, and a read-only volume, a foreign owner or a full disk
+  therefore turned the history into one growing file with nothing said about it -- while every
+  later batch paid the whole failed shift again. Those steps now land in
+  `RotatingFileSink::history_failures()`, a rotation that did not land is retried by the age
+  sweep instead of by every batch, and `AsyncLogger` writes one bounded `WARN` line when the
+  number moves. The thread promise in `LogFilePolicy` is corrected with it: the codec runs on the
+  writer thread while the logger runs, and on the caller -- possibly a reactor -- while it does
+  not.
 - A reply is a JSON document whatever the value inside it (#190). The admin server kept its own
   escaper that handled `"`, `\\`, `\n`, `\r` and `\t` and passed every other control byte
   through, so an echoed key or a read-back value holding `0x08` or `0x1f` produced a body no

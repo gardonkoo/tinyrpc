@@ -18,9 +18,7 @@ namespace tinyrpc::log {
 using WindowClock = std::uint64_t (*)() noexcept;
 
 inline std::uint64_t steady_window_ms() noexcept {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                          std::chrono::steady_clock::now().time_since_epoch())
-                                          .count());
+    return detail::steady_milliseconds();
 }
 
 // Lets one line of a repeating diagnostic through per window and keeps the rest as a count.
