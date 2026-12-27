@@ -443,4 +443,98 @@ TEST(LogRotatingFileSinkTest, CompressedHistoryIsPrunedByCount) {
     EXPECT_EQ(read_all(numbered_path(path, 2)), "");
 }
 
+// A history that switches to compression probes the plain names once per rotation and expects to
+// find none. That probe must not read as a failure: a counter moving on every healthy rotation
+// would make the line the logger writes about it worthless.
+TEST(LogRotatingFileSinkTest, DoesNotCountAPlainTailTheHistoryNeverHad) {
+    const std::string path = temp_path("no_plain_tail.log");
+    remove_if_present(path);
+    for (std::uint32_t index = 1; index <= 3; ++index) {
+        remove_if_present(numbered_path(path, index));
+        remove_if_present(numbered_path(path, index, ".rev"));
+    }
+
+    RotatingFileSink sink(path, LogFilePolicy{8, 2, std::chrono::seconds{0},
+                                              std::make_shared<ReversingCompressor>()});
+    ASSERT_TRUE(sink.open().has_value());
+    ASSERT_TRUE(sink.write("12345"));
+    for (int round = 0; round < 6; ++round) {
+        ASSERT_TRUE(sink.write("1234"));
+    }
+    EXPECT_EQ(sink.rotations(), 3U);
+    EXPECT_EQ(sink.history_failures(), 0U);
+}
+
+#if !defined(_WIN32)
+// A directory of its own with nothing left in it: a case that leaves the mode read-only must not
+// make the next run unable to build its fixture, and every answer about it is asked with an
+// error_code, because a directory without the search bit fails a plain stat instead of saying no.
+void prepare_directory(const std::string& directory) {
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    if (std::filesystem::exists(directory, error)) {
+        std::filesystem::permissions(directory, std::filesystem::perms::owner_all,
+                                     std::filesystem::perm_options::replace, error);
+        std::filesystem::remove_all(directory, error);
+    }
+}
+
+// A volume that refuses the move is the case the sink has to survive: the line still lands, the
+// steps of the history that did not happen are counted, and the next batch does not pay the whole
+// failed shift again. Cygwin reports POSIX permissions, so it takes this path too.
+TEST(LogRotatingFileSinkTest, KeepsWritingWhenTheHistoryCannotBeMoved) {
+    const std::string directory = temp_path("readonly_dir");
+    prepare_directory(directory);
+    ASSERT_TRUE(std::filesystem::create_directories(directory));
+    std::error_code error;
+    const std::string path = directory + "/app.log";
+
+    RotatingFileSink sink(path, LogFilePolicy{16, 3});
+    ASSERT_TRUE(sink.open().has_value());
+    ASSERT_TRUE(sink.write("first batch\n"));
+
+    // Read and search, no write: the classic read-only directory -- files inside stay readable
+    // and appendable, nothing new can be created, renamed or removed.
+    std::filesystem::permissions(
+        directory, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+        std::filesystem::perm_options::replace, error);
+    ASSERT_FALSE(error);
+    {
+        // Root ignores the mode, and a case that cannot make the move fail proves nothing.
+        std::ofstream probe(directory + "/probe");
+        probe << "x";
+        probe.close();
+        if (!probe.fail()) {
+            std::filesystem::permissions(directory, std::filesystem::perms::owner_all,
+                                         std::filesystem::perm_options::replace, error);
+            std::filesystem::remove(directory + "/probe", error);
+            GTEST_SKIP() << "the directory is still writable, so nothing can refuse the move";
+        }
+    }
+
+    // This batch wants a rotation the directory will not give it, and still lands.
+    EXPECT_TRUE(sink.write("second batch\n"));
+    EXPECT_GT(sink.history_failures(), 0U);
+    EXPECT_EQ(sink.rotations(), 0U);
+    EXPECT_FALSE(std::filesystem::exists(numbered_path(path, 1), error));
+
+    // And the next batches do not retry it: ten more lines cost no further failed shift.
+    const std::uint64_t stuck_at = sink.history_failures();
+    for (int round = 0; round < 10; ++round) {
+        ASSERT_TRUE(sink.write("more\n"));
+    }
+    EXPECT_EQ(sink.history_failures(), stuck_at);
+
+    // Given the directory back, the rotation lands where the sweep asked for it.
+    std::filesystem::permissions(directory, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, error);
+    ASSERT_FALSE(error);
+    sink.maybe_age();
+    EXPECT_EQ(sink.rotations(), 1U);
+    ASSERT_TRUE(std::filesystem::exists(numbered_path(path, 1)));
+    EXPECT_EQ(read_all(numbered_path(path, 1)).find("first batch"), std::size_t{0});
+}
+
+#endif
+
 }  // namespace

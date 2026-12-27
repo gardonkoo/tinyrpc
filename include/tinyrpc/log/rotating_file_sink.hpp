@@ -1,9 +1,11 @@
 #ifndef TINYRPC_LOG_ROTATING_FILE_SINK_HPP
 #define TINYRPC_LOG_ROTATING_FILE_SINK_HPP
 
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -73,6 +75,12 @@ struct LogFilePolicy {
 // else -- the bytes are still in the live file, which is the difference between a diagnostic
 // that lost a rotation and an audit trail that lost evidence.
 //
+// A rotation that could not land is not retried by the next batch either, because every batch
+// would then pay the whole failed shift again: the age sweep retries it, on the wake that has no
+// line to write. The steps that did not happen are counted in history_failures() -- a read-only
+// volume, a foreign owner, a full disk -- so the log says so instead of quietly keeping no
+// history.
+//
 // Ages are the files' own last write, read back from the filesystem. That stamp is what a
 // logrotate rule means by "daily", and it needs no injected clock here: a caller holding a clock
 // can set a file's time instead, which is exactly what the tests do.
@@ -103,6 +111,7 @@ public:
         if (!live_.open()) {
             return ErrorCode::LOG_SINK_OPEN_FAILED;
         }
+        rotation_blocked_ = false;
         trim_history();
         return make_ok();
     }
@@ -127,7 +136,8 @@ public:
             ++dropped_;
             return false;
         }
-        if (live_.bytes() != 0 && live_.bytes() + block.size() > policy_.max_bytes) {
+        if (!rotation_blocked_ && live_.bytes() != 0 &&
+            live_.bytes() + block.size() > policy_.max_bytes) {
             rotate();
         }
         if (!live_.append(block)) {
@@ -145,6 +155,8 @@ public:
     // AsyncLogger reports as its dropped count.
     std::uint64_t dropped() const noexcept { return dropped_; }
 
+    // Rotations that landed: a generation was moved. One the volume refused is not a rotation,
+    // and shows up in history_failures() instead.
     std::uint32_t rotations() const noexcept { return rotations_; }
 
     // Generations this sink compressed, and rotations where compressing one failed. A failed
@@ -153,11 +165,24 @@ public:
 
     std::uint32_t compression_failures() const noexcept { return compression_failures_; }
 
+    // Steps of keeping the history that could not be done: a generation that could not be
+    // removed or moved, a plain generation a successful compression could not clean up after
+    // itself. Cumulative, and what a caller holding the sink directly reads -- AsyncLogger turns
+    // a move in this number into one bounded line of its own.
+    std::uint64_t history_failures() const noexcept { return history_failures_; }
+
     // Rotates the live file and drops generations older than `max_age`, both judged by the file's
     // own last write. A no-op when `max_age` is zero. AsyncLogger calls this on every wake that
     // had nothing to write, so a quiet log still moves at the granularity of the flush interval;
     // a caller using the sink directly calls it when it likes.
     void maybe_age() {
+        if (rotation_blocked_ && live_.is_open() && live_.bytes() != 0) {
+            // The one moment a rotation that could not land is attempted again. The sweep runs
+            // when the log has no line to write, so a volume that refuses a rename costs one
+            // attempt per sweep instead of one per batch -- which is what the batch path would
+            // otherwise pay, the whole failed shift, on every line.
+            rotate();
+        }
         if (policy_.max_age.count() <= 0) {
             return;
         }
@@ -176,19 +201,34 @@ private:
     }
 
     void rotate() {
-        ++rotations_;
         const std::string_view suffix = generation_suffix();
         if (policy_.max_files <= 1) {
-            (void)live_.roll_to(std::string_view{});
+            if (!live_.roll_to(std::string_view{})) {
+                ++history_failures_;
+                rotation_blocked_ = true;
+                return;
+            }
+            ++rotations_;
+            rotation_blocked_ = false;
             trim_history();
             return;
         }
-        util::internal::shift_numbered_history(path_, policy_.max_files, suffix);
+        history_failures_ +=
+            util::internal::shift_numbered_history(path_, policy_.max_files, suffix);
         // The roll produces the plain file first, because that is what the live handle becomes;
         // compressing it is a step after the bytes are safely on disk, and if it fails they stay
         // there.
         const std::string plain = util::internal::numbered_path(path_, 1);
-        (void)live_.roll_to(plain);
+        if (!live_.roll_to(plain)) {
+            // Nothing moved, so there is no generation to compress and no history to trim, and
+            // the live file still holds its bytes. The batch that asked for this rotation lands
+            // anyway; the sweep owns the next attempt.
+            ++history_failures_;
+            rotation_blocked_ = true;
+            return;
+        }
+        ++rotations_;
+        rotation_blocked_ = false;
         if (!suffix.empty()) {
             compress_generation(plain, plain + std::string(suffix));
         }
@@ -227,20 +267,27 @@ private:
             }
         }
         ++compressed_;
-        // Only now, with the compressed block on disk, is the plain generation redundant.
+        // Only now, with the compressed block on disk, is the plain generation redundant. A plain
+        // file that survives this leaves both copies on disk, which is what the count below
+        // says; it is not a compression failure, because the bytes are written and readable.
         std::filesystem::remove(plain, error);
+        if (error) {
+            ++history_failures_;
+        }
     }
 
     // Drops the generations above the count this policy keeps. They are what an operator
     // lowering `max_files` leaves behind, and a rotation only ever reaches below `max_files`,
     // so without this they would stay on disk for good.
     void trim_history() {
-        util::internal::drop_numbered_tail(path_, policy_.max_files, generation_suffix());
+        history_failures_ +=
+            util::internal::drop_numbered_tail(path_, policy_.max_files, generation_suffix());
         if (!generation_suffix().empty()) {
             // A history written before this policy started compressing is plain, and a rotation
-            // from now on only reaches the compressed names. One probe drops the plain tail, and
-            // it costs a single failing remove() when there is none.
-            util::internal::drop_numbered_tail(path_, policy_.max_files, std::string_view{});
+            // from now on only reaches the compressed names. One probe drops the plain tail; when
+            // there is none it finds nothing, which is not a failure and is not counted.
+            history_failures_ +=
+                util::internal::drop_numbered_tail(path_, policy_.max_files, std::string_view{});
         }
     }
 
@@ -262,7 +309,13 @@ private:
         for (std::uint32_t index = policy_.max_files - 1; index > 0; --index) {
             const std::string generation =
                 util::internal::numbered_path(path_, index, generation_suffix());
-            if (!file_older_than(generation, now) || std::remove(generation.c_str()) != 0) {
+            if (!file_older_than(generation, now)) {
+                return;
+            }
+            if (std::remove(generation.c_str()) != 0) {
+                if (errno != ENOENT) {
+                    ++history_failures_;
+                }
                 return;
             }
         }
@@ -275,6 +328,11 @@ private:
     std::uint32_t rotations_ = 0;
     std::uint32_t compressed_ = 0;
     std::uint32_t compression_failures_ = 0;
+    std::uint64_t history_failures_ = 0;
+    // Set when a rotation was attempted and did not land. While it holds, the batch path appends
+    // past `max_bytes` instead of paying the whole failed shift again; maybe_age() clears it by
+    // getting a rotation through.
+    bool rotation_blocked_ = false;
 };
 
 }  // namespace tinyrpc::log

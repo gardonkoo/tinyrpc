@@ -1,6 +1,7 @@
 #ifndef TINYRPC_UTIL_INTERNAL_ROTATING_FILE_HPP
 #define TINYRPC_UTIL_INTERNAL_ROTATING_FILE_HPP
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -141,16 +142,28 @@ inline std::string numbered_path(std::string_view path, std::uint32_t index,
 // removed and everything older than `.1` moves up by one. The live path is not touched, so the
 // caller rolls it into `.1` afterwards -- which is the order that never leaves a hole where the
 // live file used to be.
-inline void shift_numbered_history(std::string_view path, std::uint32_t files,
-                                   std::string_view suffix = {}) {
+//
+// Returns the steps that did not happen for a reason other than "there was nothing there": a
+// name that could not be removed, a rename the volume refused. A missing source is how the shift
+// finds the end of a history that has not filled up yet, so it is not a failure -- counting it
+// would report a problem on every rotation of a young log.
+inline std::uint32_t shift_numbered_history(std::string_view path, std::uint32_t files,
+                                            std::string_view suffix = {}) {
     if (files <= 1) {
-        return;
+        return 0;
     }
-    std::remove(numbered_path(path, files - 1, suffix).c_str());
+    std::uint32_t failures = 0;
+    if (std::remove(numbered_path(path, files - 1, suffix).c_str()) != 0 && errno != ENOENT) {
+        ++failures;
+    }
     for (std::uint32_t index = files - 1; index > 1; --index) {
-        std::rename(numbered_path(path, index - 1, suffix).c_str(),
-                    numbered_path(path, index, suffix).c_str());
+        if (std::rename(numbered_path(path, index - 1, suffix).c_str(),
+                        numbered_path(path, index, suffix).c_str()) != 0 &&
+            errno != ENOENT) {
+            ++failures;
+        }
     }
+    return failures;
 }
 
 // Caps a numbered history at `files`: whatever sits at `.files` and above is removed. That is
@@ -158,15 +171,21 @@ inline void shift_numbered_history(std::string_view path, std::uint32_t files,
 // reaches, because a rotation only ever looks below `.files`. Removal stops at the first number
 // that is not there, so the cost is the tail that exists rather than a directory scan; the probe
 // limit only bounds a directory somebody else filled with our names.
-inline void drop_numbered_tail(std::string_view path, std::uint32_t files,
-                               std::string_view suffix = {}) {
+//
+// Returns 1 when a name was there and could not be removed, 0 otherwise. A name that is not
+// there ends the walk and is not a failure: that is how the end of the tail is found, and a
+// history that switches to compression probes the plain names once expecting to find none.
+inline std::uint32_t drop_numbered_tail(std::string_view path, std::uint32_t files,
+                                        std::string_view suffix = {}) {
     constexpr std::uint32_t PROBE_LIMIT = 64;
     const std::uint32_t first = files == 0 ? 1 : files;
     for (std::uint32_t index = first; index < first + PROBE_LIMIT; ++index) {
-        if (std::remove(numbered_path(path, index, suffix).c_str()) != 0) {
-            return;
+        if (std::remove(numbered_path(path, index, suffix).c_str()) == 0) {
+            continue;
         }
+        return errno == ENOENT ? 0 : 1;
     }
+    return 0;
 }
 
 }  // namespace tinyrpc::util::internal
