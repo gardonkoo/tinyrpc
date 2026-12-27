@@ -207,6 +207,16 @@ inline constexpr std::size_t RPC_TLS_MAX_PROTOCOL_NAME = 64;
 // the bound has to fit a chain and a ticket, not the ticket alone. Material larger than this
 // is dropped with a log line rather than truncated, because half a session is not a session.
 inline constexpr std::size_t RPC_TLS_MAX_SESSION_MATERIAL = 8'192;
+// Peers whose session material one process keeps. One entry is one peer, so this is the width
+// of the fleet a process can remember; it is also the bound that keeps the store from growing
+// with every address ever dialed. Big enough that a healthy client fleet is remembered whole,
+// small enough that the map is a rounding error next to a connection.
+inline constexpr std::size_t RPC_TLS_SESSION_CACHE_MAX_ENTRIES = 256;
+// How long session material is offered for. A server rotates its ticket key on a schedule, and
+// material older than the window in which the previous key is still accepted can only produce
+// a handshake that falls back to the full one -- so this is the point where keeping it stops
+// being a shortcut and starts being a wasted attempt.
+inline constexpr std::uint32_t RPC_TLS_SESSION_MAX_AGE_SECONDS = 3'600;
 // Bounds on `[tls] reload_interval`, the periodic re-read of the material files. A second is
 // the shortest interval that is not a busy loop, and a day is the longest that still counts as
 // "periodic" -- a certificate that rotates less often than that has a restart in its future
