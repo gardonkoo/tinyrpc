@@ -25,9 +25,11 @@ namespace tinyrpc::log {
 // generation may be, and whether generations are compressed.
 //
 // Every one of these is decided at a rotation, on the thread that writes the log, so none of
-// them needs a timer of its own and none of them runs on a caller or a reactor. Age is the one
-// that needs help from outside: a quiet service may not rotate for days, so AsyncLogger's write
-// loop -- which already wakes on a flush interval -- asks the sink to check ages on the way past.
+// them needs a timer of its own. That thread is the logger's writer while the logger runs, and
+// the caller while it does not -- AsyncLogger writes synchronously before start() and after
+// stop(), and the caller there may be a reactor. Age is the one bound that needs help from
+// outside: a quiet service may not rotate for days, so AsyncLogger's write loop -- which already
+// wakes on a flush interval -- asks the sink to check ages on the way past.
 struct LogFilePolicy {
     LogFilePolicy() = default;
 
@@ -54,9 +56,10 @@ struct LogFilePolicy {
     // only then is the plain one removed. Null, the default, keeps generations in the clear.
     //
     // This costs the whole generation in memory once per rotation, which `max_bytes` bounds, and
-    // it runs on the thread that writes the log, never on a caller or a reactor. The codec is the
-    // same one the frame path uses, so a build without a compression backend simply leaves this
-    // null instead of carrying a second implementation.
+    // it runs on the thread that writes the log: the writer while the logger runs, the caller
+    // otherwise -- a synchronous line written from a reactor does compress on that reactor. The
+    // codec is the same one the frame path uses, so a build without a compression backend simply
+    // leaves this null instead of carrying a second implementation.
     std::shared_ptr<const codec::Compressor> compressor;
 };
 
