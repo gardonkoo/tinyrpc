@@ -9,6 +9,7 @@
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/net/tls/session_store.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_options.hpp"
 #include "tinyrpc/net/transport.hpp"
@@ -49,6 +50,13 @@ struct Snapshot {
 // one per server, one per client -- observes the same swap.
 struct State {
     std::shared_ptr<const Snapshot> current;
+    // Client side session material for every peer this assembly dials. It lives beside the
+    // snapshot rather than inside one because a reload replaces the engine, not the peers: a
+    // rotated certificate does not make the far end a different server, and the ticket key a
+    // session was issued under belongs to that server. Copies of an assembly share this node,
+    // so two components handed one configuration also share one store -- which is the point of
+    // sharing a handle at all.
+    std::shared_ptr<SessionStore> client_store = std::make_shared<SessionStore>();
 };
 
 // The snapshot a process that never configured TLS holds. One shared instance: it is immutable
@@ -131,6 +139,15 @@ public:
     // The factory as a shared, immutable value: taking it costs one reference, not one
     // `std::function` copy. Null when disabled.
     std::shared_ptr<const Factory> factory() const { return snapshot()->factory; }
+
+    // Where this assembly files the session material its dials produce. Shared by every copy of
+    // the handle, and kept across reloads. Null only for a moved-from assembly.
+    std::shared_ptr<SessionStore> client_store() const {
+        if (state_ == nullptr) {
+            return nullptr;
+        }
+        return state_->client_store;
+    }
 
     // One line for the startup log and for every successful reload, the same sentence
     // `describe(TlsSettings)` prints.

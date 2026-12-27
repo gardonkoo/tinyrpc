@@ -33,10 +33,22 @@ namespace tinyrpc::tls {
 //     the call that retries it.
 class TlsTransport final : public Transport {
 public:
-    explicit TlsTransport(std::unique_ptr<Session> session) : session_(std::move(session)) {}
+    explicit TlsTransport(std::unique_ptr<Session> session,
+                          std::function<void(Session&)> on_handshake_done = {},
+                          std::function<void(Session&)> on_close = {})
+        : session_(std::move(session)),
+          on_handshake_done_(std::move(on_handshake_done)),
+          on_close_(std::move(on_close)) {}
 
     ~TlsTransport() override {
         if (session_ != nullptr) {
+            // The last chance to take material off the engine, before the close_notify and the
+            // teardown make it unreadable. TLS 1.3 hands the ticket over *after* the handshake
+            // finished, so a client that only looked at that moment would store a session it
+            // cannot resume from -- the second hook is what makes the first one useful there.
+            if (on_close_ && handshake_ == HandshakeStatus::Done) {
+                on_close_(*session_);
+            }
             session_->shutdown();
         }
     }
@@ -191,6 +203,12 @@ private:
         handshake_ = session_->handshake();
         if (handshake_ == HandshakeStatus::Done) {
             protocol_ = session_->negotiated_alpn();
+            // Once, at the moment the answer exists: whether this handshake resumed, and what
+            // material it produced, are both decisions no later call can improve on -- the
+            // material itself can, which is what the close-time hook is for.
+            if (on_handshake_done_) {
+                on_handshake_done_(*session_);
+            }
         }
         if (!flush_owed()) {
             // The socket died while the handshake was producing bytes. Keep the verdict so
@@ -258,6 +276,10 @@ private:
     }
 
     std::unique_ptr<Session> session_;
+    // Optional hooks the client path installs to keep its session material. A server passes
+    // neither: it issues the ticket, it does not carry one.
+    std::function<void(Session&)> on_handshake_done_;
+    std::function<void(Session&)> on_close_;
     // Reused across calls so a merged record does not allocate per frame.
     Buffer scratch_;
     // What ALPN settled on, captured once when the handshake finished.

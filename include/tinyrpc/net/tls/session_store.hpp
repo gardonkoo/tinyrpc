@@ -36,6 +36,8 @@ struct PeerKey {
         return host == other.host && port == other.port && server_name == other.server_name &&
                alpn_offer == other.alpn_offer;
     }
+
+    bool operator!=(const PeerKey& other) const noexcept { return !(*this == other); }
 };
 
 struct PeerKeyHash {

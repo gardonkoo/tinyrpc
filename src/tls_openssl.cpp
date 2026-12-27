@@ -69,11 +69,13 @@ Capabilities openssl_capabilities() noexcept {
     capabilities.client_certificate = true;
     capabilities.alpn = true;
     capabilities.sni = true;
-    // OpenSSL can resume a session, but this layer keeps no cache, stores no ticket material
-    // and never calls SSL_set_session or SSL_session_reused, so nothing it builds is ever
-    // resumed. Reporting the library's ability as this seam's ability would make the
-    // registry's gate a lie; #191 is what turns this back on.
-    capabilities.session_reuse = false;
+    // Both halves exist here now: a server context leaves OpenSSL's session cache and ticket
+    // issuing on (the default), and a client exports the session it gets, offers it back on the
+    // next connection to the same peer, and can say whether the handshake that finished resumed
+    // (SSL_session_reused). The ticket material is OpenSSL's own per-process choice, so a
+    // restart makes the sessions issued before it unusable; `[tls] ticket_key` is what moves
+    // that material to a file.
+    capabilities.session_reuse = true;
     return capabilities;
 }
 
