@@ -185,6 +185,13 @@ public:
         });
     }
 
+    // Loop thread, from the ready callback on: what the handshake settled on. Empty on a
+    // plaintext connection, and empty until the connection is up -- the value is the record
+    // layer's, which does not exist before then.
+    std::string_view negotiated_protocol() const noexcept {
+        return connection_ != nullptr ? connection_->negotiated_protocol() : std::string_view{};
+    }
+
     bool in_loop() const noexcept {
         ClientLoop* loop = loop_live_.load(std::memory_order_acquire);
         return loop != nullptr && loop->in_loop();
@@ -210,6 +217,32 @@ public:
             return;
         }
         (void)loop->run_on_loop([this]() { release_on_loop(); });
+    }
+
+    // Any thread but the loop's own. Ends the loop and answers once its thread is gone, leaving
+    // the endpoint unusable.
+    //
+    // An owner holding the endpoint behind a pointer has to call this before clearing that
+    // pointer. The loop reads the pointer while it runs, so clearing it first races with a read
+    // on the very thread this call joins -- and the reader would then be naming an endpoint its
+    // last reference is already destroying. Stopping first, clearing second, closes that window.
+    //
+    // False when the caller is the loop thread: a thread cannot join itself, so such a caller
+    // keeps the endpoint alive and leaves the destruction to whoever owns it.
+    bool stop() noexcept {
+        std::lock_guard<std::mutex> lock(loop_mutex_);
+        if (loop_ == nullptr) {
+            return true;
+        }
+        if (loop_->in_loop()) {
+            return false;
+        }
+        // Nulled before the join so a concurrent post() from another thread is refused instead of
+        // landing in a reactor that is being torn down.
+        loop_live_.store(nullptr, std::memory_order_release);
+        loop_->stop();
+        loop_.reset();
+        return true;
     }
 
     // Any thread. Runs `task` on the loop, in order with everything else the endpoint owns.

@@ -381,6 +381,60 @@ private:
         return true;
     }
 
+    // Whether the client has written any request head at all: the first moment a scripted frame
+    // about a stream has one to be the answer to.
+    bool seen_request_head() const {
+        const std::size_t header_size = tinyrpc::http2::internal::FRAME_HEADER_SIZE;
+        const BufferView view(from_client_);
+        std::size_t offset = tinyrpc::http2::internal::CLIENT_PREFACE.size();
+        while (offset + header_size <= view.size()) {
+            const auto header = tinyrpc::http2::internal::parse_frame_header(view.drop(offset));
+            if (!header.has_value()) {
+                return false;
+            }
+            const std::size_t total = header_size + header.value().length;
+            if (offset + total > view.size()) {
+                return false;
+            }
+            if (header.value().type == FrameType::Headers && header.value().stream_id != 0) {
+                return true;
+            }
+            offset += total;
+        }
+        return false;
+    }
+
+    // Whether the first phase of the script carries a frame about a stream. Those are answers, and
+    // an answer cannot precede the request it answers: this client reads the wire as it arrives
+    // rather than when a call gets round to it, so a frame about a stream it has not opened would
+    // be refused as a protocol error before the case it is written for is reached.
+    bool script_answers_a_stream() const {
+        const std::size_t header_size = tinyrpc::http2::internal::FRAME_HEADER_SIZE;
+        for (const std::string& frame : frames_) {
+            if (frame.size() < header_size) {
+                continue;
+            }
+            const BufferView view(frame);
+            const auto header = tinyrpc::http2::internal::parse_frame_header(view);
+            if (!header.has_value()) {
+                continue;
+            }
+            if (header.value().stream_id != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool wait_for_request_head(tinyrpc::NativeSocket fd) {
+        while (!seen_request_head()) {
+            if (read_chunk(fd, 2000, from_client_) == ReadOutcome::Closed) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void serve() {
         // The listener is non blocking like every socket in this tree, so a connection
         // that has not arrived yet is waited for rather than reported as a failure.
@@ -394,6 +448,9 @@ private:
         const tinyrpc::NativeSocket fd = peer->get();
         if (!write_all(fd, tinyrpc::http2::internal::make_settings_frame(settings_, 0)) ||
             !wait_for_settings_ack(fd)) {
+            return;
+        }
+        if (script_answers_a_stream() && !wait_for_request_head(fd)) {
             return;
         }
         for (const std::string& frame : frames_) {
@@ -726,7 +783,8 @@ TEST(Http2ClientWireTest, ReassemblesAResponseHeaderBlockSplitAcrossContinuation
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
     EXPECT_EQ(result.value().status, GrpcStatus::Ok);
@@ -745,7 +803,8 @@ TEST(Http2ClientWireTest, RefusesAContinuationThatBelongsToAnotherStream) {
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
@@ -761,7 +820,8 @@ TEST(Http2ClientWireTest, RefusesAFrameInsideAnOpenHeaderBlock) {
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
@@ -779,7 +839,8 @@ TEST(Http2ClientWireTest, RefusesAResponseHeaderBlockSplitIntoTooManyFragments) 
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
@@ -798,7 +859,8 @@ TEST(Http2ClientWireTest, DecodesAPercentEncodedStatusMessage) {
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
     EXPECT_EQ(result.value().status, GrpcStatus::InvalidArgument);
@@ -817,7 +879,8 @@ TEST(Http2ClientWireTest, StripsPaddingFromAReplyBody) {
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
     EXPECT_EQ(result.value().status, GrpcStatus::Ok);
@@ -835,7 +898,13 @@ TEST(Http2ClientWireTest, RefusesAPaddingLengthLongerThanItsFrame) {
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    if (!h2_connected.has_value()) {
+        // The client reads on its own loop now, so the peer's bad frame can land before
+        // connect() returns and the refusal is reported here instead of on the call below.
+        EXPECT_EQ(h2_connected.error(), tinyrpc::ErrorCode::HTTP2_MALFORMED_FRAME);
+        return;
+    }
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_MALFORMED_FRAME);
@@ -849,7 +918,13 @@ TEST(Http2ClientWireTest, RefusesAWindowUpdateThatWouldOverflowTheSendWindow) {
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    if (!h2_connected.has_value()) {
+        // The client reads on its own loop now, so the peer's bad frame can land before
+        // connect() returns and the refusal is reported here instead of on the call below.
+        EXPECT_EQ(h2_connected.error(), tinyrpc::ErrorCode::HTTP2_STREAM_ERROR);
+        return;
+    }
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_STREAM_ERROR);
@@ -865,7 +940,13 @@ TEST(Http2ClientWireTest, RefusesDataOnAStreamTheClientDidNotOpen) {
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    if (!h2_connected.has_value()) {
+        // The client reads on its own loop now, so the peer's bad frame can land before
+        // connect() returns and the refusal is reported here instead of on the call below.
+        EXPECT_EQ(h2_connected.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
+        return;
+    }
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), tinyrpc::ErrorCode::HTTP2_PROTOCOL_ERROR);
@@ -964,7 +1045,8 @@ TEST(Http2ClientWireTest, RefusesAReplyWhoseCompressionFlagIsNeitherValue) {
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), tinyrpc::ErrorCode::GRPC_INVALID_MESSAGE);
@@ -993,7 +1075,8 @@ TEST(Http2ClientWireTest, AnswersAFrameAboutAClosedStreamAndKeepsTheConnection) 
     ScriptedServer server(std::move(frames), std::move(later));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     const auto first = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
@@ -1017,7 +1100,8 @@ TEST(Http2ClientWireTest, RefusesAStreamBeyondWhatThePeerWillCarry) {
                           {{tinyrpc::http2::internal::SETTING_MAX_CONCURRENT_STREAMS, 1}});
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     auto first = client.open_stream("/echo/Echo");
     ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
@@ -1039,7 +1123,8 @@ TEST(Http2ClientWireTest, CancellingAStreamSendsResetCancel) {
     ScriptedServer server({});
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     auto opened = client.open_stream("/echo/Echo");
     ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
@@ -1064,7 +1149,8 @@ TEST(Http2ClientWireTest, AbandonsAStreamWhoseHandleWentAway) {
                           {{tinyrpc::http2::internal::SETTING_MAX_CONCURRENT_STREAMS, 1}});
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     std::uint32_t abandoned = 0;
     {
@@ -1093,7 +1179,8 @@ TEST(Http2ClientWireTest, SendsABodyInPiecesAndEndsTheStream) {
     ScriptedServer server({});
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     auto opened = client.open_stream("/echo/Echo");
     ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
@@ -1123,7 +1210,8 @@ TEST(Http2ClientWireTest, EndsABodyWithTrailersInASecondHeaderBlock) {
     ScriptedServer server({});
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     auto opened = client.open_stream("/echo/Echo");
     ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
@@ -1155,7 +1243,8 @@ TEST(Http2ClientWireTest, RefusesAWriteAfterTheBodyWasEnded) {
     ScriptedServer server({});
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     auto opened = client.open_stream("/echo/Echo");
     ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
@@ -1187,7 +1276,8 @@ TEST(Http2ClientWireTest, AnswersTheStreamsThePeerPromisedBeforeGoingAway) {
     ScriptedServer server({}, std::move(after), 1);
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
@@ -1203,7 +1293,8 @@ TEST(Http2ClientWireTest, FailsTheStreamsAboveThePeerGoawayLine) {
     ScriptedServer server({}, std::move(after), 1);
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     const auto result = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_TRUE(result.has_value()) << tinyrpc::to_string(result.error());
@@ -1263,7 +1354,8 @@ TEST(Http2ClientWireTest, ReturnsConnectionCreditForABodyItThrowsAway) {
     ScriptedServer server(std::move(frames), std::move(later));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     const auto first = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
@@ -1296,7 +1388,8 @@ TEST(Http2ClientWireTest, ReadsTheAnswerThroughTheStreamHandle) {
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     auto opened = client.open_stream("/echo/Echo");
     ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
@@ -1337,7 +1430,8 @@ TEST(Http2ClientWireTest, RefusesAnAnswerThatCarriesTwoMessages) {
     ScriptedServer server(std::move(frames));
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     const auto answered = client.unary("/echo/Echo", BufferView(std::string_view("x")));
     ASSERT_FALSE(answered.has_value()) << "an answer of two messages was read as one";
@@ -1356,10 +1450,13 @@ TEST(Http2ClientWireTest, AnswersTwoStreamsWhoseFramesInterleave) {
                     tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("three")))));
     frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1,
                                  encoder.encode({{"grpc-status", "0"}})));
-    ScriptedServer server(std::move(frames));
+    // Written once stream 3's own request is in: an answer cannot precede the request it answers,
+    // and this client now reads the wire as it arrives rather than when a call gets round to it.
+    ScriptedServer server({}, std::move(frames), 3);
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     auto first = client.open_stream("/echo/One");
     ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());
@@ -1392,10 +1489,14 @@ TEST(Http2ClientWireTest, RefusesAFrameThatInterruptsAHeaderBlock) {
         frame_bytes(FrameType::Data, FLAG_END_STREAM, 3,
                     tinyrpc::http2::encode_grpc_message(BufferView(std::string_view("three")))));
     frames.push_back(frame_bytes(FrameType::Continuation, FLAG_END_HEADERS, 1, head.substr(split)));
-    ScriptedServer server(std::move(frames));
+    // Written once stream 3's own request is in: the interruption has to be a frame the peer could
+    // have sent, and a frame on a stream the client has not opened yet is refused before the block
+    // it interrupts is looked at.
+    ScriptedServer server({}, std::move(frames), 3);
     ASSERT_NE(server.port(), 0U);
     Client client;
-    ASSERT_TRUE(client.connect("127.0.0.1", server.port()).has_value());
+    const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
 
     auto first = client.open_stream("/echo/One");
     ASSERT_TRUE(first.has_value()) << tinyrpc::to_string(first.error());

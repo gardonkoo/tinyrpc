@@ -433,8 +433,8 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   the caller hands over, and `net/internal/client_connection.hpp` is the connection itself.
   `request()` still returns the answer synchronously -- the caller asked for one -- but the
   waiting happens on a condition variable with a deadline instead of inside `poll()`.
-- The endpoint is the same part both clients need, so it is written once. `Http2Client` will
-  drive its frames through the same object; a client that speaks one request at a time needs
+- The endpoint is the same part both clients need, so it is written once. `Http2Client` drives
+  its frames through the same object; a client that speaks one request at a time needs
   no slot table, and the channel's four-state machine is not reused here. The channel keeps its
   own loop management for now: its state machine is written against a slot table and moving it
   to the endpoint would be a second refactor inside a refactor. That duplication is a known
@@ -466,6 +466,26 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   number is its own. Without the number, a reason left behind by the request before -- a close
   the caller itself asked for, a refused port already reported -- is indistinguishable from this
   one's, and the caller would return it without waiting for anything.
+- `Http2Client` runs on the same endpoint, and its verbs are split the same way: a public call
+  posts one task to the loop and waits on its own condition variable with that stream's budget,
+  while the loop owns the frame parser, the window accounting and the writes. `StreamHandle`'s
+  `send()` and `finish()` return once the bytes are scheduled rather than once they are on the
+  wire -- what the windows will not take waits inside the stream for the grant that resumes it --
+  which is the reading `HttpClient::send()` already had.
+- A finished stream's record stays in the table until its caller collects the answer. The id is
+  closed by the collection, not by the last frame: a peer that answers before a body has finished
+  would otherwise have its answer erased under the write that is still looking for the stream, and
+  the caller would be told its own opening was invalid.
+- What ended a connection is recorded once and read by everyone. A verb that finds the wire gone
+  answers with that reason rather than a bare `CONNECTION_CLOSED`, so an error the peer's own
+  frames produced stays that error instead of a plain close; a stream that is simply not this
+  client's -- one it never opened, or one it already collected -- is `INVALID_ARGUMENT` only while
+  the connection is still up.
+- The ALPN verdict belongs to the client, not to the endpoint. The endpoint reports the connection
+  up with nothing written, which is the one moment both facts hold: a protocol was agreed, and not
+  one application byte has left. `Http2Client` refuses there (`TLS_ALPN_MISMATCH`, before the
+  preface), and a handshake that settled on nothing is refused the same way, because RFC 9113
+  section 3.2 makes ALPN part of speaking h2 over `https`.
 - What ends an exchange is the reader's verdict when it has one. A peer that closes mid-response
   is `HTTP_PARTIAL_RESPONSE` from the reader, and the close callback that follows does not
   overwrite it; a close the reader cannot conclude -- a broken transport, a handshake that never

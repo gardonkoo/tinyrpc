@@ -44,6 +44,16 @@ numbers themselves are written down once, in
   out still sends the cancel. A channel that installed a compressor still waits for the handshake
   before it builds a frame, because a compressed frame's flag depends on the answer; a plain
   channel, which is the default, never waits.
+- `Http2Client` runs on the same endpoint as `HttpClient` (#195). Its name resolution, dial,
+  handshake, reads and writes belong to the loop the client starts with its first call, and every
+  call posts one task and waits on its own budget instead of reading the socket on the caller's
+  thread. Two consequences are worth naming. `StreamHandle::send()` and `finish()` return once the
+  bytes are scheduled rather than once they are on the wire, and what the peer's windows will not
+  take waits inside the stream for the grant that resumes it. A verb that finds the connection gone
+  answers with the reason it ended rather than a flat `CONNECTION_CLOSED`, so a protocol error the
+  peer's own frames produced is still reported as `HTTP2_PROTOCOL_ERROR`. An answer that arrives
+  before its own body has finished is no longer lost: a finished stream's record leaves the table
+  when its caller collects it, not when the last frame lands.
 - An answer that arrived whole just before the peer closed is delivered instead of ending the call
   as a broken connection (#195). The loop sees the end of a socket in the same readable turn as
   the bytes that preceded it, so what was already read is parsed and handed to its owner before
