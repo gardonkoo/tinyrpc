@@ -99,6 +99,17 @@ public:
         }
     }
 
+    // Caller thread. Brings the loop up without starting an attempt: an owner whose first unit of
+    // work is posted to the loop and only then decides to dial needs the loop before that
+    // decision, and open() is the wrong door for it because an open() already on its way must not
+    // be restarted. Idempotent, and the whole of what open() does before it hands the attempt over.
+    Expected<void> start() {
+        if (ensure_loop() == nullptr) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        return make_ok();
+    }
+
     // Caller thread. Starts one attempt and returns as soon as it is handed to the loop: the
     // resolve, the dial and the handshake all complete there or at the deadline.
     Expected<void> open(tinyrpc::tls::Assembly tls, tinyrpc::tls::Custom custom,

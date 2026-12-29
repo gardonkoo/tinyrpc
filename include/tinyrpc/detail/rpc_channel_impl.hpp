@@ -4,11 +4,11 @@
 // the socket, pending-call and trace machinery lives here, compiled once by
 // src/rpc/rpc_channel.cpp for the archive build and inlined in header-only mode.
 //
-// Since #195 the channel has no blocking path left: the connection is an event-loop object on a
-// thread the channel starts on its first call (net/internal/client_loop.hpp), the frame of a call
-// leaves through that thread, and the caller's own thread only builds the frame, registers its
-// slot and waits for the answer to land in it. Nothing here resolves a name, dials, shakes a
-// handshake or waits for writability on the caller.
+// Since #195 the channel has no blocking path left: the loop and the connection on it are the
+// same two objects the HTTP clients drive (net/internal/client_endpoint.hpp), the frame of a call
+// leaves through that loop, and the caller's own thread only builds the frame, registers its slot
+// and waits for the answer to land in it. Nothing here resolves a name, dials, shakes a handshake
+// or waits for writability on the caller.
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -35,7 +35,7 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/internal/client_connection.hpp"
-#include "tinyrpc/net/internal/client_loop.hpp"
+#include "tinyrpc/net/internal/client_endpoint.hpp"
 #include "tinyrpc/net/io_status.hpp"
 #include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/tls/resolve.hpp"
@@ -87,11 +87,13 @@ namespace detail {
 // object it was issued on, and both ends of that wait -- the collector and the abandon
 // path -- have to know whether this state still exists rather than assume it.
 //
-// It is also the handler of its own connection: the loop calls back into these four methods
-// with the connection it drives, which is why the handler half is inherited privately -- no
-// caller of the channel ever sees that seam.
+// It is also the owner of its own endpoint: the endpoint calls back into these four methods for
+// the connection it drives, which is why the owner half is inherited privately -- no caller of
+// the channel ever sees that seam. What the channel adds on top of the endpoint is the slot table
+// and the protocol stage above the stream: an endpoint says when bytes are up, and everything
+// about request ids, versions and answers stays here.
 class RpcChannelCore : public std::enable_shared_from_this<RpcChannelCore>,
-                       private ::tinyrpc::net::internal::ClientConnection::Handler {
+                       private ::tinyrpc::net::internal::EndpointOwner {
 public:
     using Clock = RpcChannel::Clock;
     using Stream = RpcChannel::Stream;
@@ -104,18 +106,16 @@ public:
     RpcChannelCore(const RpcChannelCore&) = delete;
     RpcChannelCore& operator=(const RpcChannelCore&) = delete;
 
-    ~RpcChannelCore() {
+    ~RpcChannelCore() override {
         // A future still out there finds nothing to upgrade rather than a flag beside a
         // pointer that may already be freed: the state is shared, and both the collector
         // and the abandon path upgrade a weak reference to it.
         close();
-        // Last, and only if this channel ever dialled: the thread is joined here, after the
-        // connection it drove is gone, because the driver that connection was built on is
-        // destroyed inside that thread.
-        if (loop_ != nullptr) {
-            loop_->stop();
-            loop_live_.store(nullptr, std::memory_order_release);
-            loop_.reset();
+        // Last: the endpoint destroys the driver its connection was built on inside the loop's
+        // own thread, and joins it, which is why it outlives every use above.
+        if (endpoint_ != nullptr) {
+            endpoint_live_.store(nullptr, std::memory_order_release);
+            endpoint_.reset();
         }
     }
 
@@ -173,12 +173,16 @@ public:
         // are failed here rather than each discovering it at its own deadline.
         fail_all(ErrorCode::CONNECTION_CLOSED);
         // Read through the flag rather than the owning pointer: a first call on another thread
-        // may be creating the loop right now, and the flag is what that path publishes.
-        ::tinyrpc::net::internal::ClientLoop* loop = loop_live_.load(std::memory_order_acquire);
-        if (loop == nullptr) {
+        // may be building the endpoint right now, and the flag is what that path publishes.
+        ::tinyrpc::net::internal::ClientEndpoint* endpoint =
+            endpoint_live_.load(std::memory_order_acquire);
+        if (endpoint == nullptr) {
             return;
         }
-        (void)loop->run_on_loop([this]() { release_on_loop(); });
+        // The endpoint's close is the blocking twin: it hands the release to the loop and returns
+        // once the connection is given back, so the frame staging this channel keeps is cleared
+        // before close() answers rather than racing the next caller that posts into it.
+        endpoint->close();
     }
 
     // Trace context this connection sends for a call that names none of its own. The ids
@@ -1238,31 +1242,27 @@ private:
         Buffer frame;
     };
 
-    // The channel's own thread, started on the first frame a caller hands over. Null when the
-    // loop could not be built, which the caller reports as a closed connection: there is no
-    // socket to reach without it.
-    ::tinyrpc::net::internal::ClientLoop* ensure_loop() {
-        std::lock_guard<std::mutex> lock(loop_mutex_);
-        if (loop_ != nullptr) {
-            return loop_.get();
+    // The endpoint this channel drives, built on first use. Its loop is started by the caller that
+    // needs it (`start()` before a first frame, `open()` to dial), so this path only owns the
+    // lifetime -- the same shape the HTTP clients have, minus their per-request state.
+    ::tinyrpc::net::internal::ClientEndpoint* ensure_endpoint() {
+        ::tinyrpc::net::internal::ClientEndpoint* live =
+            endpoint_live_.load(std::memory_order_acquire);
+        if (live != nullptr) {
+            return live;
         }
-        auto loop = std::make_unique<::tinyrpc::net::internal::ClientLoop>(resolver_);
-        // The tick is the only clock a connection has: it is where a name that is still being
-        // resolved, an address still being dialed or a handshake still in progress ends.
-        loop->set_tick([this](std::uint64_t now) {
-            if (connection_ != nullptr) {
-                (void)connection_->expire(now);
-            }
-        });
-        const Expected<void> started = loop->start();
-        if (!started) {
-            TINYRPC_LOG_ERROR("channel %s:%u cannot start its event loop: %s", host_.c_str(), port_,
-                              std::string(tinyrpc::to_string(started.error())).c_str());
-            return nullptr;
+        std::lock_guard<std::mutex> lock(endpoint_mutex_);
+        if (endpoint_ == nullptr) {
+            // Constructed here rather than through make_unique: the owner half is inherited
+            // privately, and the conversion to it has to happen in this class's own scope, which
+            // is where this assignment is written.
+            // NOLINTNEXTLINE(modernize-make-unique)
+            auto endpoint = std::unique_ptr<::tinyrpc::net::internal::ClientEndpoint>(
+                new ::tinyrpc::net::internal::ClientEndpoint(*this, resolver_, host_, port_));
+            endpoint_live_.store(endpoint.get(), std::memory_order_release);
+            endpoint_ = std::move(endpoint);
         }
-        loop_live_.store(loop.get(), std::memory_order_release);
-        loop_ = std::move(loop);
-        return loop_.get();
+        return endpoint_.get();
     }
 
     std::uint64_t mint_request_id() noexcept {
@@ -1281,19 +1281,19 @@ private:
     // stream already learns from its own state, and queueing a frame for a connection that may
     // be a different one by the time it comes up would put bytes where nothing asked for them.
     Expected<void> post_frame(Buffer frame) {
-        ::tinyrpc::net::internal::ClientLoop* loop = ensure_loop();
-        if (loop == nullptr) {
-            return ErrorCode::CONNECTION_CLOSED;
+        ::tinyrpc::net::internal::ClientEndpoint* endpoint =
+            endpoint_live_.load(std::memory_order_acquire);
+        if (endpoint == nullptr) {
+            // No attempt has ever run on this channel, so there is no wire for this frame to
+            // follow: the answer is the one a frame dropped by a loop with no connection got.
+            return make_ok();
         }
-        if (!loop->post([this, frame = std::move(frame)]() mutable {
-                if (connection_ == nullptr || wire_ != WireState::Ready) {
-                    return;
-                }
-                write_on_loop(frame.view(), nullptr);
-            })) {
-            return ErrorCode::CONNECTION_CLOSED;
-        }
-        return make_ok();
+        return endpoint->run([this, endpoint, frame = std::move(frame)]() mutable {
+            if (wire_ != WireState::Ready) {
+                return;
+            }
+            write_on_loop(*endpoint, frame.view(), nullptr);
+        });
     }
 
     // Caller thread: hands one unary frame over, with the slot its answer is expected in. The
@@ -1301,33 +1301,37 @@ private:
     // channel does not wait here for a dial to finish.
     Expected<void> post_unary_frame(std::uint64_t request_id, const std::shared_ptr<Pending>& slot,
                                     Buffer frame) {
-        ::tinyrpc::net::internal::ClientLoop* loop = ensure_loop();
-        if (loop == nullptr) {
+        ::tinyrpc::net::internal::ClientEndpoint* endpoint = ensure_endpoint();
+        if (endpoint == nullptr) {
             return ErrorCode::CONNECTION_CLOSED;
         }
-        if (!loop->post([this, request_id, slot, frame = std::move(frame)]() mutable {
+        // The loop first, and only then the work: a frame posted before the loop ran would be a
+        // task nothing executes.
+        const Expected<void> started = endpoint->start();
+        if (!started) {
+            return started.error();
+        }
+        return endpoint->run(
+            [this, endpoint, request_id, slot, frame = std::move(frame)]() mutable {
                 if (!is_pending(request_id)) {
                     // Given up on between the post and this turn of the loop.
                     return;
                 }
-                if (connection_ != nullptr && wire_ == WireState::Ready) {
-                    write_on_loop(frame.view(), slot);
+                if (wire_ == WireState::Ready) {
+                    write_on_loop(*endpoint, frame.view(), slot);
                     return;
                 }
                 staged_.push_back(Staged{request_id, slot, std::move(frame)});
-                start_connect_on_loop();
-            })) {
-            return ErrorCode::CONNECTION_CLOSED;
-        }
-        return make_ok();
+                start_connect(*endpoint);
+            });
     }
 
-    void write_on_loop(BufferView bytes, const std::shared_ptr<Pending>& slot) {
-        if (connection_ == nullptr) {
-            fail_wire(ErrorCode::CONNECTION_CLOSED);
-            return;
-        }
-        const Expected<void> written = connection_->write(bytes);
+    // Loop thread. One frame, written with the answer the connection gave it: a refusal here is
+    // not retried inside the channel, because a backlog that is full or a stream that broke both
+    // mean the calls riding on this connection cannot be answered on it.
+    void write_on_loop(::tinyrpc::net::internal::ClientEndpoint& endpoint, BufferView bytes,
+                       const std::shared_ptr<Pending>& slot) {
+        const Expected<void> written = endpoint.write(bytes);
         if (!written) {
             // The backlog's own refusal, or a stream the write broke: either way this frame is
             // not going out, and the calls it belonged to cannot be answered on this connection.
@@ -1339,54 +1343,47 @@ private:
         }
     }
 
-    // Brings a connection up if none is on its way. One object per attempt: a failure ends it and
-    // the next frame starts a new one, which is what makes a retry reach a fresh socket.
-    void start_connect_on_loop() {
+    // Loop thread. Brings a connection up if none is on its way. One attempt per endpoint at a
+    // time: the endpoint numbers it and reports a failure by that number, and the next frame
+    // starts a new one, which is what makes a retry reach a fresh socket.
+    //
+    // The channel's own budget is the deadline for reaching a peer: a caller's deadline is what
+    // bounds its own wait, and this is what bounds the attempt when no caller is left waiting.
+    void start_connect(::tinyrpc::net::internal::ClientEndpoint& endpoint) {
         if (wire_ != WireState::Idle) {
             return;
         }
-        ::tinyrpc::net::internal::ClientLoop* loop = loop_live_.load(std::memory_order_acquire);
-        if (loop == nullptr) {
-            return;
-        }
-        ::tinyrpc::net::internal::ClientConnection::Target target;
-        target.host = host_;
-        target.port = port_;
+        tinyrpc::tls::Assembly tls;
+        tinyrpc::tls::Custom custom;
         {
             std::lock_guard<std::mutex> guard(setup_mutex_);
-            target.tls = tls_;
-            target.custom = custom_layer_;
+            tls = tls_;
+            custom = custom_layer_;
         }
-        // The channel's own budget is the deadline for reaching a peer: a caller's deadline is
-        // what bounds its own wait, and this is what bounds the connection's attempt when no
-        // caller is left waiting on it.
-        const std::uint64_t deadline = ::tinyrpc::net::internal::ClientLoop::now_ms() + timeout_ms_;
-        // Constructed here rather than through make_unique: the handler half is inherited
-        // privately, and the conversion to it has to happen in this class's own scope.
-        connection_ = std::unique_ptr<::tinyrpc::net::internal::ClientConnection>(
-            new ::tinyrpc::net::internal::ClientConnection(loop->driver(), *this,
-                                                           ++connection_ids_));
         wire_ = WireState::Connecting;
         ready_.store(false, std::memory_order_release);
         wire_down_.store(false, std::memory_order_release);
         wire_error_.store(static_cast<int>(ErrorCode::OK), std::memory_order_release);
-        const Expected<void> started = connection_->start(std::move(target), deadline);
+        const Expected<void> started =
+            endpoint.open(std::move(tls), std::move(custom), timeout_ms_);
         if (!started) {
             fail_wire(started.error());
         }
     }
 
-    // Writes what was staged while there was no connection, in the order the callers handed it
-    // over. A call that gave up in the meantime is skipped: its frame would be answered with an
-    // id nobody expects, which the peer would rightly call a protocol error.
+    // Loop thread. Writes what was staged while there was no connection, in the order the callers
+    // handed it over. A call that gave up in the meantime is skipped: its frame would be answered
+    // with an id nobody expects, which the peer would rightly call a protocol error.
     void flush_staged_on_loop() {
         std::deque<Staged> staged;
         staged.swap(staged_);
+        ::tinyrpc::net::internal::ClientEndpoint* endpoint =
+            endpoint_live_.load(std::memory_order_acquire);
         for (Staged& entry : staged) {
             if (!is_pending(entry.request_id)) {
                 continue;
             }
-            if (connection_ == nullptr || wire_ != WireState::Ready) {
+            if (endpoint == nullptr || wire_ != WireState::Ready) {
                 // The connection went away mid-flush: put back what is still wanted so the next
                 // one carries it.
                 if (is_pending(entry.request_id)) {
@@ -1394,7 +1391,7 @@ private:
                 }
                 continue;
             }
-            const Expected<void> written = connection_->write(entry.frame.view());
+            const Expected<void> written = endpoint->write(entry.frame.view());
             if (!written) {
                 fail_wire(written.error());
                 return;
@@ -1405,31 +1402,30 @@ private:
 
     // Lets go of the connection without destroying it on its own stack: a ClientConnection calls
     // its handler from inside itself, so a callback that ends the connection hands the object to
-    // the next turn of the loop instead of deleting the ground it is standing on.
-    void retire_on_loop() {
-        if (connection_ == nullptr) {
+    // Loop thread. Ends the endpoint's attempt if it is still live. The connection itself is the
+    // endpoint's to give back -- it unregisters the descriptor now and destroys the object on a
+    // later turn of the loop -- so what is left here is only the decision: no attempt may be left
+    // standing after the channel has walked away from it.
+    void retire_wire_on_loop() {
+        ::tinyrpc::net::internal::ClientEndpoint* endpoint =
+            endpoint_live_.load(std::memory_order_acquire);
+        if (endpoint == nullptr) {
             return;
         }
-        // The descriptor leaves the reactor before the object leaves this thread. A connection
-        // that is destroyed while still registered stays a tag in epoll, and the next readable
-        // event goes to memory that no longer holds it.
-        connection_->close();
-        retired_.push_back(std::move(connection_));
-        ::tinyrpc::net::internal::ClientLoop* loop = loop_live_.load(std::memory_order_acquire);
-        if (loop == nullptr) {
-            retired_.clear();
+        if (endpoint->state() == ::tinyrpc::net::internal::ClientConnection::State::Closed) {
             return;
         }
-        (void)loop->post([this]() { retired_.clear(); });
+        endpoint->close();
     }
 
-    // Ends the current attempt. The connection is given back, what waited on it is failed with
-    // the reason, and the channel is Idle again, which is what lets the next frame dial.
+    // Loop thread. Ends the current attempt. What waited on it is failed with the reason, and the
+    // channel is Idle again, which is what lets the next frame dial.
     void fail_wire(ErrorCode reason) {
         const ErrorCode reported = reason == ErrorCode::OK ? ErrorCode::CONNECTION_CLOSED : reason;
         TINYRPC_LOG_WARN("channel %s:%u ended its connection: %s", host_.c_str(), port_,
                          std::string(tinyrpc::to_string(reported)).c_str());
-        retire_on_loop();
+        // Idle first: closing the endpoint below reports the ending back through
+        // on_endpoint_closed(), and that report has to find the channel already past this attempt.
         wire_ = WireState::Idle;
         staged_.clear();
         inbound_.clear();
@@ -1443,36 +1439,26 @@ private:
             // The features were negotiated with the connection that just went away.
             peer_features_ = 0;
         }
+        retire_wire_on_loop();
         fail_all(reported);
-    }
-
-    // close()'s teardown, on the loop. Unlike a callback path this one is not standing on the
-    // connection it releases, so the object is destroyed in place.
-    // close()'s teardown, on the loop. The connection goes through the same retirement as a
-    // failed one: close() may be reached from inside a callback, and no path here may delete the
-    // object whose stack the call is running on.
-    void release_on_loop() {
-        retire_on_loop();
-        staged_.clear();
-        inbound_.clear();
-        ping_id_ = 0;
-        wire_ = WireState::Idle;
-        ready_.store(false, std::memory_order_release);
-        fail_all(ErrorCode::CONNECTION_CLOSED);
     }
 
     // Caller thread. Only a stream needs this: a unary call hands its frame over and lets its own
     // slot deadline bound the wait, so its submit never blocks on a dial.
     Expected<void> await_ready(Clock::time_point deadline) {
-        ::tinyrpc::net::internal::ClientLoop* loop = ensure_loop();
-        if (loop == nullptr) {
+        ::tinyrpc::net::internal::ClientEndpoint* endpoint = ensure_endpoint();
+        if (endpoint == nullptr) {
             return ErrorCode::CONNECTION_CLOSED;
         }
-        // A channel whose first act is a stream has no frame to post, and the loop only dials
-        // when there is something to carry.
-        (void)loop->post([this]() {
-            if (connection_ == nullptr && wire_ == WireState::Idle) {
-                start_connect_on_loop();
+        const Expected<void> started = endpoint->start();
+        if (!started) {
+            return started.error();
+        }
+        // A channel whose first act is a stream has no frame to post, and the endpoint only dials
+        // when it is told to.
+        (void)endpoint->run([this, endpoint]() {
+            if (wire_ == WireState::Idle) {
+                start_connect(*endpoint);
             }
         });
         std::unique_lock<std::mutex> lock(pending_mutex_);
@@ -1494,8 +1480,10 @@ private:
 
     // The handshake finished: the PING goes out immediately, because nothing may travel before
     // the version is known and the answer is what every caller is waiting for.
-    void on_client_connected(::tinyrpc::net::internal::ClientConnection& connection) override {
-        if (connection_ == nullptr || &connection != connection_.get()) {
+    void on_endpoint_ready(::tinyrpc::net::internal::ClientEndpoint& endpoint) override {
+        if (wire_ != WireState::Connecting) {
+            // An attempt this channel has already walked away from: nothing may travel on it, and
+            // the offer below would be answering a connection that is not this channel's any more.
             return;
         }
         wire_ = WireState::Negotiating;
@@ -1522,19 +1510,19 @@ private:
             return;
         }
         ping_id_ = request_id;
-        const Expected<void> written = connection_->write(encoded.view());
+        const Expected<void> written = endpoint.write(encoded.view());
         if (!written) {
             fail_wire(written.error());
         }
     }
 
-    void on_client_readable(::tinyrpc::net::internal::ClientConnection& connection) override {
-        if (connection_ == nullptr || &connection != connection_.get()) {
+    void on_endpoint_readable(::tinyrpc::net::internal::ClientEndpoint& endpoint) override {
+        if (wire_ == WireState::Idle) {
             return;
         }
         std::uint8_t chunk[4096];
         for (;;) {
-            const IoResult got = connection.read(MutableBufferView(chunk, sizeof(chunk)));
+            const IoResult got = endpoint.read(MutableBufferView(chunk, sizeof(chunk)));
             if (got.ok() && got.bytes > 0) {
                 inbound_.append(chunk, static_cast<std::size_t>(got.bytes));
                 continue;
@@ -1562,16 +1550,21 @@ private:
         drain_on_loop();
     }
 
-    void on_client_writable(::tinyrpc::net::internal::ClientConnection& connection) override {
-        // The connection holds its own backlog and writes what the socket takes, so a drain is
-        // nothing this side has to do; the hook exists for owners that feed it lazily.
-        (void)connection;
+    // The endpoint's own deadline check, on its clock: it already expired the connection before
+    // asking, so the channel has nothing of its own to end here. A call's budget is the caller's,
+    // and it is what bounds the wait in await_ready() rather than anything on this thread.
+    void on_endpoint_tick(::tinyrpc::net::internal::ClientEndpoint& endpoint,
+                          std::uint64_t now_ms) override {
+        (void)endpoint;
+        (void)now_ms;
     }
 
-    void on_client_closed(::tinyrpc::net::internal::ClientConnection& connection,
-                          ErrorCode reason) override {
-        if (connection_ == nullptr || &connection != connection_.get()) {
-            // Already retired by fail_wire or close().
+    void on_endpoint_closed(::tinyrpc::net::internal::ClientEndpoint& endpoint,
+                            ErrorCode reason) override {
+        (void)endpoint;
+        if (wire_ == WireState::Idle) {
+            // The channel ended this attempt itself -- fail_wire() or close() -- and this is the
+            // endpoint reporting the same ending back. Everything it would do here is done.
             return;
         }
         fail_wire(reason);
@@ -1682,12 +1675,13 @@ private:
     // loop, on its workers.
     tinyrpc::Resolver resolver_;
 
-    // The thread the connections live on, started on first use and joined after the last one is
-    // released. loop_live_ is the same pointer for the paths that run on that thread and cannot
-    // take loop_mutex_ to ask.
-    std::mutex loop_mutex_;
-    std::unique_ptr<::tinyrpc::net::internal::ClientLoop> loop_;
-    std::atomic<::tinyrpc::net::internal::ClientLoop*> loop_live_{nullptr};
+    // The endpoint this channel drives: its loop, its one connection per attempt, and the rule
+    // for giving a connection back from inside its own callback. Built on first use and joined
+    // after the last connection is released. endpoint_live_ is the same pointer for the paths that
+    // run on that thread and cannot take endpoint_mutex_ to ask.
+    std::mutex endpoint_mutex_;
+    std::unique_ptr<::tinyrpc::net::internal::ClientEndpoint> endpoint_;
+    std::atomic<::tinyrpc::net::internal::ClientEndpoint*> endpoint_live_{nullptr};
 
     // ---- written by the loop, read from wherever the flag is asked ----
     std::atomic<bool> ready_{false};
@@ -1696,13 +1690,9 @@ private:
 
     // ---- loop thread only ----
     WireState wire_ = WireState::Idle;
-    std::unique_ptr<::tinyrpc::net::internal::ClientConnection> connection_;
-    // Connections retired from a callback: destroyed on the next turn of the loop.
-    std::vector<std::unique_ptr<::tinyrpc::net::internal::ClientConnection>> retired_;
     std::deque<Staged> staged_;
     Buffer inbound_;
     std::uint64_t ping_id_ = 0;
-    std::uint64_t connection_ids_ = 0;
 
     // ---- shared with the caller threads ----
     std::atomic<std::uint64_t> next_request_id_{1};
