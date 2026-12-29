@@ -128,6 +128,7 @@ internal tinyrpc/http2/internal/hpack.hpp
 public tinyrpc/idl/field_type.hpp
 internal tinyrpc/idl/internal/generator.hpp
 internal tinyrpc/net/internal/accept_dispatcher.hpp
+internal tinyrpc/net/internal/async_lookup.hpp
 internal tinyrpc/net/internal/default_event_loop.hpp
 internal tinyrpc/net/internal/epoll_reactor.hpp
 internal tinyrpc/net/internal/event_loop.hpp
