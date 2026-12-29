@@ -393,20 +393,22 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
 
 ### 4.4 The client's event loop
 
-- Every connection of a channel lives on one thread the channel starts on its first
-  frame: `net/internal/client_loop.hpp` builds the `IoDriver`, one `ClientDriver` over
-  the channel's `Resolver` and a `PeriodicTimer`, then runs that driver's reactor. Those
-  are event-loop objects, so they are created inside the thread and destroyed there:
-  `stop()` posts the destruction and joins, and the channel's destructor never destroys
-  an object another thread is inside.
+- Every client connection lives on one thread the client starts on its first use, and that
+  thread, its driver, the connection it drives and the rule for giving that connection back are
+  the endpoint's (`net/internal/client_endpoint.hpp`). `RpcChannel`, `HttpClient` and
+  `Http2Client` all drive that one object, so the three of them reach the wire the same way: the
+  loop builds the `IoDriver`, one `ClientDriver` over the client's `Resolver` and a
+  `PeriodicTimer`, then runs that driver's reactor. Those are event-loop objects, so they are
+  created inside the thread and destroyed there: the endpoint's destructor posts the destruction
+  and joins, so no client destroys an object another thread is inside.
 - The timer is the connection's only clock. A name still being resolved, an address still
   being dialed and a handshake still in progress all end at the deadline the attempt was
   given, which is what lets an unreachable peer cost the caller nothing but the frame it
   built.
-- The channel's side is a four-state machine over that connection -- `Idle`, `Connecting`,
-  `Negotiating`, `Ready` -- and every transition happens on the loop. A frame handed over
-  while the state is short of `Ready` is staged with the id its slot is registered under
-  and written when the negotiation finishes; one whose call gave up in the meantime is
+- The channel's side is a four-state machine over the endpoint's connection -- `Idle`,
+  `Connecting`, `Negotiating`, `Ready` -- and every transition happens on the loop. A frame
+  handed over while the state is short of `Ready` is staged with the id its slot is registered
+  under and written when the negotiation finishes; one whose call gave up in the meantime is
   skipped, because sending an id nobody expects an answer for is a protocol error. A
   connection that ends puts the machine back to `Idle`, so the next frame dials: that is
   what makes a retried attempt a fresh attempt instead of a write into a dead socket.
@@ -416,14 +418,14 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   negotiation, and a channel with a compressor waits for the same reason -- a compressed
   frame's flag depends on that answer.
 - A connection retired from one of its own callbacks is destroyed on the next turn of the
-  loop rather than where the callback stands. That is the handler contract, and the
-  channel keeps the retired objects in one container the loop drains. Retiring a connection
-  closes it first, so its descriptor leaves the reactor before the object leaves the loop: a
-  handler that is destroyed while still registered stays a tag in `epoll` and the next
-  readable event is dispatched to memory that no longer holds it. The reactor guards the
-  other half of the same window: the array `epoll_wait()` returns is a snapshot, and a wakeup
-  inside it runs the tasks -- including the one that destroys a retired connection -- so a tag
-  whose handler is no longer registered is skipped rather than dispatched.
+  loop rather than where the callback stands. That is the endpoint's rule, and every client
+  above it inherits it rather than restating it: retiring closes the connection first, so its
+  descriptor leaves the reactor before the object leaves the loop, because a handler that is
+  destroyed while still registered stays a tag in `epoll` and the next readable event is
+  dispatched to memory that no longer holds it. The reactor guards the other half of the same
+  window: the array `epoll_wait()` returns is a snapshot, and a wakeup inside it runs the tasks
+  -- including the one that destroys a retired connection -- so a tag whose handler is no longer
+  registered is skipped rather than dispatched.
 
 ### 4.5 The HTTP client's endpoint
 
@@ -433,12 +435,20 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   the caller hands over, and `net/internal/client_connection.hpp` is the connection itself.
   `request()` still returns the answer synchronously -- the caller asked for one -- but the
   waiting happens on a condition variable with a deadline instead of inside `poll()`.
-- The endpoint is the same part both clients need, so it is written once. `Http2Client` drives
-  its frames through the same object; a client that speaks one request at a time needs
-  no slot table, and the channel's four-state machine is not reused here. The channel keeps its
-  own loop management for now: its state machine is written against a slot table and moving it
-  to the endpoint would be a second refactor inside a refactor. That duplication is a known
-  cost, named here rather than left for a reader to find.
+- The endpoint is the same part every client needs, so it is written once. `Http2Client` drives
+  its frames through the same object; a client that speaks one request at a time needs no slot
+  table. `RpcChannel` drives it too, and what it adds above the endpoint is the slot table and the
+  protocol stage over the transport -- request ids, the version offer, the answers -- not a second
+  loop: it opens an attempt when a frame needs one (`start()` brings the loop up before the
+  decision), reads through the endpoint's readable callback, and lets the endpoint give the
+  connection back. The four-state machine stays the channel's because `Ready` is stricter than
+  "the stream is up": it means the PING was answered.
+- Bytes reach the socket through one of two doors, and which one a client uses says what it knows
+  about them. `send()` takes whole units from the caller's thread, queues them and slices whatever
+  the socket takes, which is the shape of a request with nothing riding on one write's answer --
+  the two HTTP clients. `write()` runs on the loop and answers what the connection answered, which
+  is what the channel needs: a frame belongs to a request id, and a backlog that refuses it has to
+  end the attempt rather than queue the frame behind bytes the peer is not taking.
 - The write backlog is the caller's bytes and the loop's writes. `send()` hands a whole request
   over and returns once the endpoint owns it; the connection writes what the socket takes and
   asks for more through `on_client_writable()` when it has room. A caller therefore never waits

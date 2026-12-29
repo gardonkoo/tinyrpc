@@ -30,8 +30,8 @@ numbers themselves are written down once, in
   `RpcChannel` used to resolve, connect, shake the handshake and write on whichever thread called
   it, so a call to an unreachable peer held that thread for the whole connect timeout and one
   thread could not serve two backends at once. Every connection of a channel now lives on a loop
-  the channel starts with its first frame (`net/internal/client_loop.hpp`: one thread per channel,
-  started lazily, joined with the channel), and the caller only builds the frame, registers its
+  the channel starts with its first frame (`net/internal/client_endpoint.hpp`: one thread per
+  channel, started lazily, joined with the channel), and the caller only builds the frame, registers its
   slot and waits for the answer: `call_async` returns without a socket in hand, the dial is
   `AsyncDial` on that loop, names are resolved off it, the handshake and the answer to the PING
   are driven by it, and arriving frames are dispatched to their slots from there. A frame handed
@@ -58,6 +58,17 @@ numbers themselves are written down once, in
   as a broken connection (#195). The loop sees the end of a socket in the same readable turn as
   the bytes that preceded it, so what was already read is parsed and handed to its owner before
   the connection is declared over.
+- `RpcChannel` drives the endpoint its two HTTP siblings already drive, instead of a second copy of
+  the same loop (#195). The lazily started loop, the one connection per attempt, the retirement of
+  a connection that ends inside its own callback and the attempt numbering were written twice --
+  once in the channel and once in the endpoint -- after the HTTP clients moved onto the endpoint.
+  The channel is now an `EndpointOwner`: it keeps the slot table and the four-state protocol stage,
+  and hands everything below them to the endpoint. Two doors on the endpoint say what each client
+  knows about its bytes: an HTTP client hands whole requests over through `send()` and lets the
+  endpoint slice them, while the channel writes one frame at a time through `write()` and acts on
+  the backlog's refusal. No behaviour changes with it: `close()` still answers only after the
+  connection was given back, a frame still waits for the PING to be answered before it travels, and
+  a channel that never dialled still answers a cancel without starting a thread.
 - A TLS handshake that failed stays failed instead of being retried (#195). `TlsTransport` reported
   a failed handshake as "nothing to do yet" (`WOULD_BLOCK`), so a caller looping on readiness kept
   re-entering the handshake until its deadline; the failure is now terminal: `read()` and `write()`
