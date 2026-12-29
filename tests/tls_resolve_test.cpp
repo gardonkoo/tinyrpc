@@ -21,6 +21,7 @@
 #include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_options.hpp"
+#include "tinyrpc/util/internal/blocking.hpp"
 
 namespace {
 
@@ -200,6 +201,69 @@ TEST(TlsResolveTest, AssociatesADialedAddressWithTheNameItBelongsTo) {
     const auto other_peer = resolve_tls(assembly.value(), Custom{}, Endpoint::connect("192.0.2.1"));
     ASSERT_FALSE(other_peer.has_value());
     EXPECT_EQ(other_peer.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+// An event-loop client cannot let the check resolve: resolution is a blocking call. The two
+// answers it obtained off the loop are handed in, and the rule -- a common address is the same
+// peer -- is applied to them with no lookup at all.
+TEST(TlsResolveTest, DecidesTheAssociationFromAnswersWithoutResolving) {
+    const std::string_view provider = first_provider();
+    if (provider.empty()) {
+        GTEST_SKIP() << "this build carries no TLS provider";
+    }
+    TlsSettings settings = unnamed_client(provider);
+    settings.options.server_name = "peer.example";
+    auto assembly = make_assembly(settings);
+    ASSERT_TRUE(assembly.has_value()) << tinyrpc::to_string(assembly.error());
+    const std::shared_ptr<const tinyrpc::tls::Snapshot> snapshot = assembly->snapshot();
+
+    // Under the loop's rule a lookup is refused outright: a call that tried to resolve either
+    // name would answer INVALID_ARGUMENT instead of deciding from the answers given.
+    const ::tinyrpc::util::internal::BlockingForbiddenScope no_blocking;
+
+    tinyrpc::tls::Association reaches;
+    reaches.dialed = {tinyrpc::Endpoint{"10.0.0.7", 0}};
+    reaches.named = {tinyrpc::Endpoint{"10.0.0.9", 0}, tinyrpc::Endpoint{"10.0.0.7", 0}};
+    const auto wired = resolve_tls(snapshot, Custom{}, Endpoint::connect("10.0.0.7"), &reaches);
+    ASSERT_TRUE(wired.has_value()) << tinyrpc::to_string(wired.error());
+    EXPECT_NE(wired.value(), nullptr);
+
+    tinyrpc::tls::Association elsewhere;
+    elsewhere.dialed = {tinyrpc::Endpoint{"10.0.0.7", 0}};
+    elsewhere.named = {tinyrpc::Endpoint{"10.0.0.9", 0}};
+    const auto refused = resolve_tls(snapshot, Custom{}, Endpoint::connect("10.0.0.7"), &elsewhere);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), ErrorCode::INVALID_ARGUMENT);
+}
+
+TEST(TlsResolveTest, NamesWhatTheAssociationCheckNeedsResolved) {
+    const std::string_view provider = first_provider();
+    if (provider.empty()) {
+        GTEST_SKIP() << "this build carries no TLS provider";
+    }
+    TlsSettings settings = unnamed_client(provider);
+    settings.options.server_name = "peer.example";
+    auto assembly = make_assembly(settings);
+    ASSERT_TRUE(assembly.has_value()) << tinyrpc::to_string(assembly.error());
+    const std::shared_ptr<const tinyrpc::tls::Snapshot> snapshot = assembly->snapshot();
+
+    // Dialing an address against a configuration built for a name: the name has to be resolved
+    // too, or the check has nothing to compare the address with.
+    EXPECT_EQ(tinyrpc::tls::association_name(*snapshot, Endpoint::connect("10.0.0.7")),
+              std::string_view("peer.example"));
+    // Dialing the name itself, accepting, or carrying no configuration: nothing to ask for.
+    EXPECT_EQ(tinyrpc::tls::association_name(*snapshot, Endpoint::connect("peer.example")),
+              std::string_view{});
+    EXPECT_EQ(tinyrpc::tls::association_name(*snapshot, Endpoint::accept()), std::string_view{});
+
+    auto unnamed = make_assembly(unnamed_client(provider));
+    ASSERT_TRUE(unnamed.has_value());
+    EXPECT_EQ(tinyrpc::tls::association_name(*unnamed->snapshot(), Endpoint::connect("10.0.0.7")),
+              std::string_view{});
+
+    const Assembly disabled;
+    EXPECT_EQ(tinyrpc::tls::association_name(*disabled.snapshot(), Endpoint::connect("10.0.0.7")),
+              std::string_view{});
 }
 
 }  // namespace

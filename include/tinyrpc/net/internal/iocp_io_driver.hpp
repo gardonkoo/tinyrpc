@@ -2,6 +2,7 @@
 #define TINYRPC_NET_IOCP_IO_DRIVER_HPP
 
 #include "tinyrpc/net/internal/io_backend.hpp"
+#include "tinyrpc/net/internal/transport_status.hpp"
 
 #if defined(TINYRPC_IO_IOCP)
 
@@ -11,7 +12,6 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -26,16 +26,6 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/net/internal/iocp_driver.hpp"
 
-#if defined(TINYRPC_IO_WINSOCK)
-// Temporary: names the step each completion takes on the driver.
-#define TINYRPC_IOCP_TRACE(...)                                      \
-    do {                                                             \
-        std::fprintf(stderr, "[IOCP %lld] ", iocp_trace_stamp_ms()); \
-        std::fprintf(stderr, __VA_ARGS__);                           \
-    } while (false)
-#else
-#define TINYRPC_IOCP_TRACE(...) ((void)0)
-#endif
 #include "tinyrpc/net/internal/iocp_event_loop.hpp"
 #include "tinyrpc/net/internal/socket_error.hpp"
 #include "tinyrpc/net/internal/tls_socket_io_hook.hpp"
@@ -45,14 +35,6 @@
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc::net::internal {
-
-// Temporary: every trace carries a monotonic stamp, so a stage that stalls shows up as a gap
-// between two lines rather than as an absence we have to guess at.
-inline long long iocp_trace_stamp_ms() {
-    return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      std::chrono::steady_clock::now().time_since_epoch())
-                                      .count());
-}
 
 // Completion-backed IoDriver for native Windows.
 //
@@ -525,21 +507,16 @@ private:
         return -1;
     }
 
-    static IoResult classify_transport_errno() noexcept {
+    static IoResult classify_transport_errno(const Transport& transport) noexcept {
         const int code = errno;
-        if (code == EINTR) {
-            return IoResult::status_only(IoStatus::INTERRUPTED);
-        }
-        if (code == EAGAIN || code == EWOULDBLOCK || code == EINPROGRESS) {
-            return IoResult::status_only(IoStatus::WOULD_BLOCK);
-        }
-        if (code == ECONNRESET || code == ECONNABORTED || code == EPIPE || code == ENOTCONN) {
-            return IoResult::status_only(IoStatus::PEER_CLOSED);
-        }
-        return IoResult::status_only(IoStatus::FAILED);
+        // A record layer answers for itself: a handshake that ended in failure reports EPIPE,
+        // which says nothing about the socket. Ask it first, the same way the readiness driver
+        // does, so both backends hand the state machine one verdict.
+        return IoResult::status_only(io_status_after(transport, code));
     }
 
-    static IoResult classify_transport_write(std::ptrdiff_t accepted) noexcept {
+    static IoResult classify_transport_write(const Transport& transport,
+                                             std::ptrdiff_t accepted) noexcept {
         if (accepted > 0) {
             return IoResult::success(accepted);
         }
@@ -549,7 +526,7 @@ private:
             }
             return IoResult::success(0);
         }
-        return classify_transport_errno();
+        return classify_transport_errno(transport);
     }
 
     IoResult read_tls_transport(Transport& transport, const std::shared_ptr<SocketState>& state,
@@ -572,7 +549,7 @@ private:
         if (received == 0) {
             return IoResult::status_only(IoStatus::PEER_CLOSED);
         }
-        return classify_transport_errno();
+        return classify_transport_errno(transport);
     }
 
     IoResult read_impl(Transport& transport, MutableBufferView destination, bool arm_when_empty) {
@@ -630,7 +607,7 @@ private:
         const TlsSocketIoHookScope scope(hook);
         errno = 0;
         const std::ptrdiff_t accepted = transport.write(source);
-        return classify_transport_write(accepted);
+        return classify_transport_write(transport, accepted);
     }
 
     IoResult write_scatter_tls_transport(Transport& transport, const BufferView* parts,
@@ -648,7 +625,7 @@ private:
         const TlsSocketIoHookScope scope(hook);
         errno = 0;
         const std::ptrdiff_t accepted = transport.write_scatter(parts, count);
-        return classify_transport_write(accepted);
+        return classify_transport_write(transport, accepted);
     }
 
     static std::size_t queued_write_bytes(const SocketState& state) noexcept {
@@ -808,9 +785,6 @@ private:
             state->read_bytes = 0;
             state->read_offset = 0;
         }
-        TINYRPC_IOCP_TRACE("read done bytes=%llu err=%d status=%d\n",
-                           static_cast<unsigned long long>(bytes), static_cast<int>(error),
-                           static_cast<int>(state->read_status));
         const bool readable = has_event(state->events, EventMask::READABLE);
         const bool hangup = has_event(state->events, EventMask::HANGUP);
         const bool deliver = (state->read_status == ReadStatus::DATA && readable) ||
@@ -824,14 +798,9 @@ private:
         if (!state || !state->registered || state->handler == nullptr || state->in_callback) {
             return;
         }
-        TINYRPC_IOCP_TRACE("dispatch read fd=%llu status=%d bytes=%llu\n",
-                           static_cast<unsigned long long>(state->fd),
-                           static_cast<int>(state->read_status),
-                           static_cast<unsigned long long>(state->read_bytes));
         EventHandler* handler = state->handler;
         state->in_callback = true;
         const bool keep = handler->handle_read();
-        TINYRPC_IOCP_TRACE("handle_read returned keep=%d\n", keep ? 1 : 0);
         if (!keep) {
             (void)remove(state->fd);
             return;
@@ -851,9 +820,6 @@ private:
                     has_event(current->events, EventMask::HANGUP))) {
             (void)arm_read(current);
         }
-        TINYRPC_IOCP_TRACE("after read status=%d pending=%d events=%d\n",
-                           static_cast<int>(current->read_status), current->read_pending ? 1 : 0,
-                           static_cast<int>(mask_bits(current->events)));
     }
 
     // A connect settles here, and the answer is delivered the way a readiness reactor would
@@ -899,10 +865,6 @@ private:
             return;
         }
         state->write_pending = false;
-        TINYRPC_IOCP_TRACE("write done bytes=%llu err=%d offset=%llu total=%llu\n",
-                           static_cast<unsigned long long>(bytes), static_cast<int>(error),
-                           static_cast<unsigned long long>(buffer->offset),
-                           static_cast<unsigned long long>(buffer->bytes.size()));
         const bool short_zero = bytes == 0 && buffer->offset < buffer->bytes.size();
         if (error != ErrorCode::OK || short_zero) {
             state->write_error = true;

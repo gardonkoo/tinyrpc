@@ -87,22 +87,27 @@ TEST(TlsTransportTest, AFinishedHandshakeHandsOverPlaintext) {
     EXPECT_EQ(counters.handshake_calls, 1) << "a finished handshake is not driven again";
 }
 
-TEST(TlsTransportTest, AFailedHandshakeIsNotRetried) {
+TEST(TlsTransportTest, AFailedHandshakeIsFatalAndNotRetried) {
     SessionCounters counters;
     auto session = std::make_unique<FakeSession>(counters);
     session->handshake_result = HandshakeStatus::Failed;
     TlsTransport transport(std::move(session));
 
+    // A failed handshake is a verdict, not a wait: the engine will not try again, so reporting
+    // "try later" would leave the peer waiting for an event that never comes. Transport's
+    // vocabulary calls a negative answer what it is -- the stream is broken.
     std::uint8_t buffer[4];
     errno = 0;
     EXPECT_EQ(transport.read(MutableBufferView(buffer, sizeof(buffer))), -1);
-    EXPECT_EQ(errno, EAGAIN);
+    EXPECT_EQ(errno, EPIPE);
+    EXPECT_EQ(transport.last_status(), IoStatus::FAILED);
     EXPECT_TRUE(transport.handshake_failed());
     EXPECT_FALSE(transport.handshake_done());
 
     errno = 0;
-    EXPECT_EQ(transport.write(BufferView("abc")), 0);
-    EXPECT_EQ(errno, EAGAIN);
+    EXPECT_EQ(transport.write(BufferView("abc")), -1);
+    EXPECT_EQ(errno, EPIPE);
+    EXPECT_EQ(transport.last_status(), IoStatus::FAILED);
     EXPECT_EQ(counters.handshake_calls, 1) << "a failed handshake stays failed";
 }
 

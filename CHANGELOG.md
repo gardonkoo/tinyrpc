@@ -17,8 +17,20 @@ numbers themselves are written down once, in
   last address refused; `IoDriver` grew the two-step `connect()` / `connect_settled()` seam it
   is built on, implemented by the readiness drivers (a non-blocking `connect()` then `SO_ERROR`)
   and by the completion driver (one `ConnectEx`, settled by its completion).
+- `tls::resolve_tls` accepts the address sets a client already resolved (#195). The association
+  check -- a configuration built for one peer name may dial another host only when the two resolve
+  to a common address -- used to resolve both names inside `resolve_tls`, a blocking call the loop
+  thread never makes. The two answers now travel in a `tls::Association`, the rule itself stays in
+  one place (`shares_address`), and `association_name()` names the peer a dial has to resolve
+  besides the host it dials. The existing `resolve_tls(Assembly, Custom, Endpoint)` forwards with
+  no answer supplied, so synchronous callers are unchanged.
 
 ### Changed
+- A TLS handshake that failed stays failed instead of being retried (#195). `TlsTransport` reported
+  a failed handshake as "nothing to do yet" (`WOULD_BLOCK`), so a caller looping on readiness kept
+  re-entering the handshake until its deadline; the failure is now terminal: `read()` and `write()`
+  answer -1 with `EPIPE` and `last_status()` is `FAILED`, which is what lets a connection driven
+  from the event loop close as soon as the handshake is refused.
 - `TimerWheel` is handed its time origin instead of assuming zero (#190). It computed
   `deadline = now_ms_ + delay` with `now_ms_` still 0 until the first `advance()`, so every
   timer armed before that tick was already overdue when the tick landed and fired immediately,
