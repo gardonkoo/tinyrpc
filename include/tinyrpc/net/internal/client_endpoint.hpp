@@ -17,6 +17,10 @@
 //  * `read()` is a loop-thread call and belongs to the owner's readable callback: it is what
 //    that callback drains the socket with. Everything the owner decides from those bytes --
 //    which stage of a protocol it is in -- stays in the owner.
+//  * Bytes reach the socket through one of two doors, and which one an owner uses says what it
+//    knows about them: `send()` takes whole units from the caller's thread, queues them and
+//    slices whatever the socket takes; `write()` runs on the loop and answers what the
+//    connection answered, for an owner whose unit of work has a record behind it.
 //  * Handlers run on the loop's thread, never from inside `open()`, and never after
 //    `on_endpoint_closed()`. A handler may close the endpoint from any callback; it must not
 //    destroy it there, because the callback is still on the stack.
@@ -52,9 +56,7 @@
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
 
-namespace tinyrpc {
-namespace net {
-namespace internal {
+namespace tinyrpc::net::internal {
 
 class ClientEndpoint;
 
@@ -88,7 +90,7 @@ public:
     ClientEndpoint(const ClientEndpoint&) = delete;
     ClientEndpoint& operator=(const ClientEndpoint&) = delete;
 
-    ~ClientEndpoint() {
+    ~ClientEndpoint() override {
         close();
         if (loop_ != nullptr) {
             loop_->stop();
@@ -164,6 +166,21 @@ public:
             return IoResult::status_only(IoStatus::FAILED);
         }
         return connection_->read(into);
+    }
+
+    // Loop thread. One unit of work, written now, with the connection's own verdict: bytes that
+    // would push its backlog past its bound come back RESOURCE_EXHAUSTED, and an attempt that
+    // ended between the caller handing this over and this turn of the loop comes back
+    // CONNECTION_CLOSED. `send()` is the other door on the same call -- it takes whole units from
+    // the caller's thread and slices them, because an HTTP client has nothing riding on one
+    // write's answer; an owner with a record behind each write (a request id waiting to be
+    // answered) needs the answer here, so both doors stand on the same `ClientConnection::write`
+    // rather than on a queue of their own.
+    Expected<void> write(BufferView bytes) {
+        if (connection_ == nullptr) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        return connection_->write(bytes);
     }
 
     // Loop thread: the owner has something for the waiting caller.
@@ -317,7 +334,9 @@ private:
         close_reason_.store(static_cast<int>(ErrorCode::OK), std::memory_order_release);
         socket_error_.store(0, std::memory_order_release);
         // The handler half is inherited privately, so the conversion to it happens here rather
-        // than through make_unique.
+        // than through make_unique: that helper is a free function and cannot name the private
+        // base, while this assignment is written in a scope that can.
+        // NOLINTNEXTLINE(modernize-make-unique)
         connection_ = std::unique_ptr<ClientConnection>(
             new ClientConnection(loop->driver(), *this, ++connection_ids_));
         dead_.store(false, std::memory_order_release);
@@ -495,8 +514,6 @@ private:
     std::atomic<int> socket_error_{0};
 };
 
-}  // namespace internal
-}  // namespace net
-}  // namespace tinyrpc
+}  // namespace tinyrpc::net::internal
 
 #endif  // TINYRPC_NET_INTERNAL_CLIENT_ENDPOINT_HPP

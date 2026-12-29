@@ -55,6 +55,7 @@ add_executable(tinyrpc_tests
     async_dial_test.cpp
     async_lookup_test.cpp
     client_connection_test.cpp
+    client_endpoint_test.cpp
     client_loop_test.cpp
     socket_platform_test.cpp
     iocp_event_loop_test.cpp
