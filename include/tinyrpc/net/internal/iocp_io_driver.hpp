@@ -11,6 +11,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -24,6 +25,17 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/net/internal/iocp_driver.hpp"
+
+#if defined(TINYRPC_IO_WINSOCK)
+// Temporary: names the step each completion takes on the driver.
+#define TINYRPC_IOCP_TRACE(...)                                      \
+    do {                                                             \
+        std::fprintf(stderr, "[IOCP %lld] ", iocp_trace_stamp_ms()); \
+        std::fprintf(stderr, __VA_ARGS__);                           \
+    } while (false)
+#else
+#define TINYRPC_IOCP_TRACE(...) ((void)0)
+#endif
 #include "tinyrpc/net/internal/iocp_event_loop.hpp"
 #include "tinyrpc/net/internal/socket_error.hpp"
 #include "tinyrpc/net/internal/tls_socket_io_hook.hpp"
@@ -33,6 +45,14 @@
 #include "tinyrpc/util/fd_guard.hpp"
 
 namespace tinyrpc::net::internal {
+
+// Temporary: every trace carries a monotonic stamp, so a stage that stalls shows up as a gap
+// between two lines rather than as an absence we have to guess at.
+inline long long iocp_trace_stamp_ms() {
+    return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count());
+}
 
 // Completion-backed IoDriver for native Windows.
 //
@@ -72,6 +92,9 @@ public:
             }
             if (state->accept_pending) {
                 completion_.cancel(state->accept_request);
+            }
+            if (state->connect_pending) {
+                completion_.cancel(state->connect_request);
             }
         }
     }
@@ -134,6 +157,54 @@ public:
         }
         (void)arm_accept(state);
         return IoResult::status_only(IoStatus::WOULD_BLOCK);
+    }
+
+    IoResult connect(NativeSocket fd, const SocketAddress& address) override {
+        const std::shared_ptr<SocketState> state = find_state(fd);
+        if (!state || !state->registered || state->listener || address.length == 0) {
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        if (state->connect_started) {
+            // One connect per descriptor: re-issuing would restart a handshake the caller is
+            // already waiting for, and the verdict it is owed would never be reported.
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        const Expected<void> bound = bind_for_connect(fd, address.family());
+        if (!bound.has_value()) {
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        const std::weak_ptr<SocketState> weak = state;
+        state->connect_started = true;
+        state->connect_pending = true;
+        state->connect_request.set_callback([this, weak](std::uint32_t /*bytes*/, ErrorCode error) {
+            on_connect_complete(weak, error);
+        });
+        const Expected<void> started = completion_.start_connect(
+            fd, address.sockaddr_ptr(), static_cast<int>(address.length), state->connect_request);
+        if (!started.has_value()) {
+            // ConnectEx can refuse a target without going pending (a loopback port that nothing
+            // listens on does this). The handler still learns "failed" now, and it learns why
+            // through IoResult::error, which is the seam's channel for the platform's number.
+            state->connect_started = false;
+            state->connect_pending = false;
+            IoResult failed = IoResult::status_only(IoStatus::FAILED);
+            failed.error = state->connect_request.platform_error();
+            return failed;
+        }
+        return IoResult::status_only(IoStatus::WOULD_BLOCK);
+    }
+
+    IoResult connect_settled(NativeSocket fd) override {
+        const std::shared_ptr<SocketState> state = find_state(fd);
+        if (!state || !state->registered || !state->connect_started) {
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        if (state->connect_pending) {
+            return IoResult::status_only(IoStatus::WOULD_BLOCK);
+        }
+        IoResult settled = IoResult::status_only(state->connect_status);
+        settled.error = state->connect_status == IoStatus::OK ? 0 : state->connect_socket_error;
+        return settled;
     }
 
     Expected<void> add(NativeSocket fd, EventHandler* handler, EventMask events) override {
@@ -243,6 +314,9 @@ public:
         if (state->accept_pending) {
             completion_.cancel(state->accept_request);
         }
+        if (state->connect_pending) {
+            completion_.cancel(state->connect_request);
+        }
         return make_ok();
     }
 
@@ -331,6 +405,17 @@ private:
         bool accept_pending = false;
         bool accept_error = false;
         IoRequest accept_request;
+
+        // A connect is one ConnectEx: armed once, settled by its completion, and answered to
+        // the handler through the writability callback a readiness reactor would use.
+        bool connect_started = false;
+        bool connect_pending = false;
+        IoStatus connect_status = IoStatus::WOULD_BLOCK;
+        // The platform's own code behind that verdict (a WSA code), kept because IoStatus alone
+        // says only "failed" and a caller has to tell a refused port from an unreachable host.
+        // 0 when the failure never reached a socket call.
+        int connect_socket_error = 0;
+        IoRequest connect_request;
     };
 
     struct TimerState {
@@ -355,6 +440,35 @@ private:
             return nullptr;
         }
         return iterator->second;
+    }
+
+    // ConnectEx only completes on a bound socket, and a client that named no local address
+    // still has to pick one: wildcard port 0 lets the kernel choose, which is what an unbound
+    // connect() does on POSIX. bind_socket() is not reused because its options exist for
+    // listeners (exclusive use on Windows), not for an outgoing socket.
+    static Expected<void> bind_for_connect(NativeSocket fd, int family) {
+        sockaddr_storage storage{};
+        SocketLength length = 0;
+        if (family == AF_INET) {
+            auto* local = reinterpret_cast<sockaddr_in*>(&storage);
+            local->sin_family = AF_INET;
+            local->sin_addr.s_addr = htonl(INADDR_ANY);
+            local->sin_port = 0;
+            length = static_cast<SocketLength>(sizeof(sockaddr_in));
+        } else if (family == AF_INET6) {
+            auto* local = reinterpret_cast<sockaddr_in6*>(&storage);
+            local->sin6_family = AF_INET6;
+            local->sin6_addr = in6addr_any;
+            local->sin6_port = 0;
+            length = static_cast<SocketLength>(sizeof(sockaddr_in6));
+        } else {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        if (::bind(fd, reinterpret_cast<const sockaddr*>(&storage), static_cast<int>(length)) !=
+            0) {
+            return ErrorCode::SOCKET_IO_ERROR;
+        }
+        return make_ok();
     }
 
     struct TlsHookContext {
@@ -694,6 +808,9 @@ private:
             state->read_bytes = 0;
             state->read_offset = 0;
         }
+        TINYRPC_IOCP_TRACE("read done bytes=%llu err=%d status=%d\n",
+                           static_cast<unsigned long long>(bytes), static_cast<int>(error),
+                           static_cast<int>(state->read_status));
         const bool readable = has_event(state->events, EventMask::READABLE);
         const bool hangup = has_event(state->events, EventMask::HANGUP);
         const bool deliver = (state->read_status == ReadStatus::DATA && readable) ||
@@ -707,9 +824,14 @@ private:
         if (!state || !state->registered || state->handler == nullptr || state->in_callback) {
             return;
         }
+        TINYRPC_IOCP_TRACE("dispatch read fd=%llu status=%d bytes=%llu\n",
+                           static_cast<unsigned long long>(state->fd),
+                           static_cast<int>(state->read_status),
+                           static_cast<unsigned long long>(state->read_bytes));
         EventHandler* handler = state->handler;
         state->in_callback = true;
         const bool keep = handler->handle_read();
+        TINYRPC_IOCP_TRACE("handle_read returned keep=%d\n", keep ? 1 : 0);
         if (!keep) {
             (void)remove(state->fd);
             return;
@@ -729,6 +851,44 @@ private:
                     has_event(current->events, EventMask::HANGUP))) {
             (void)arm_read(current);
         }
+        TINYRPC_IOCP_TRACE("after read status=%d pending=%d events=%d\n",
+                           static_cast<int>(current->read_status), current->read_pending ? 1 : 0,
+                           static_cast<int>(mask_bits(current->events)));
+    }
+
+    // A connect settles here, and the answer is delivered the way a readiness reactor would
+    // deliver it: the handler is called for writability and asks connect_settled() for the
+    // verdict, so both backends leave the state machine exactly one shape to handle.
+    void on_connect_complete(const std::weak_ptr<SocketState>& weak, ErrorCode error) {
+        const std::shared_ptr<SocketState> state = weak.lock();
+        if (!state || !state->registered) {
+            return;
+        }
+        state->connect_pending = false;
+        state->connect_status = error == ErrorCode::OK ? IoStatus::OK : IoStatus::FAILED;
+        state->connect_socket_error =
+            error == ErrorCode::OK ? 0 : state->connect_request.platform_error();
+        dispatch_connect(state);
+    }
+
+    void dispatch_connect(const std::shared_ptr<SocketState>& state) {
+        if (!state || !state->registered || state->handler == nullptr || state->in_callback) {
+            return;
+        }
+        if (!has_event(state->events, EventMask::WRITABLE)) {
+            return;
+        }
+        EventHandler* handler = state->handler;
+        state->in_callback = true;
+        const bool keep = handler->handle_write();
+        const std::shared_ptr<SocketState> current = find_state(state->fd);
+        if (!current || current.get() != state.get()) {
+            return;
+        }
+        current->in_callback = false;
+        if (!keep) {
+            (void)remove(current->fd);
+        }
     }
 
     void on_write_complete(const std::weak_ptr<SocketState>& weak,
@@ -739,6 +899,10 @@ private:
             return;
         }
         state->write_pending = false;
+        TINYRPC_IOCP_TRACE("write done bytes=%llu err=%d offset=%llu total=%llu\n",
+                           static_cast<unsigned long long>(bytes), static_cast<int>(error),
+                           static_cast<unsigned long long>(buffer->offset),
+                           static_cast<unsigned long long>(buffer->bytes.size()));
         const bool short_zero = bytes == 0 && buffer->offset < buffer->bytes.size();
         if (error != ErrorCode::OK || short_zero) {
             state->write_error = true;

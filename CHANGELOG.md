@@ -11,6 +11,13 @@ numbers themselves are written down once, in
 
 ## [Unreleased]
 
+### Added
+- `AsyncDial` connects without a waiting thread (#195). It tries the addresses it is given in
+  order on the loop's thread and answers through one callback with either the socket or why the
+  last address refused; `IoDriver` grew the two-step `connect()` / `connect_settled()` seam it
+  is built on, implemented by the readiness drivers (a non-blocking `connect()` then `SO_ERROR`)
+  and by the completion driver (one `ConnectEx`, settled by its completion).
+
 ### Changed
 - `TimerWheel` is handed its time origin instead of assuming zero (#190). It computed
   `deadline = now_ms_ + delay` with `now_ms_` still 0 until the first `advance()`, so every

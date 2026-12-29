@@ -52,6 +52,7 @@ add_executable(tinyrpc_tests
     reactor_test.cpp
     event_loop_test.cpp
     io_driver_test.cpp
+    async_dial_test.cpp
     socket_platform_test.cpp
     iocp_event_loop_test.cpp
     connection_test.cpp
