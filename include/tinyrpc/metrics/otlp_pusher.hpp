@@ -249,10 +249,12 @@ struct OtlpMetricsOptions {
 
 // Posts one registry snapshot to an OTLP/HTTP collector.
 //
-// Blocking on purpose, like the trace exporter: `http::HttpClient` is a synchronous client,
-// and this class is meant to sit behind OtlpMetricsPusher, where the calling thread is the
-// pusher's own. Attaching it directly to a reactor would put a network round trip on an event
-// loop, and a scrape that hangs would stop the server instead of one export.
+// Blocking on purpose, like the trace exporter: `http::HttpClient` answers synchronously, and
+// this class is meant to sit behind OtlpMetricsPusher, where the calling thread is the pusher's
+// own. The socket itself is not worked here -- the dial, the writes and the reads happen on the
+// loop the client owns -- but the caller still waits for the answer, so attaching this to a
+// reactor would park that reactor for one round trip, and a scrape that hangs would stop it
+// instead of one export.
 //
 // A failed delivery is counted, never retried: the next interval carries the next snapshot,
 // and the whole point of a cumulative encoding is that the next snapshot is a complete answer.

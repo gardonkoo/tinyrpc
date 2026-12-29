@@ -138,8 +138,14 @@ private:
 class FakeContext final : public tls::Context {
 public:
     std::unique_ptr<tls::Session> create(FdGuard socket) override {
-        accepted.push_back(socket.release());
-        auto session = std::make_unique<FakeSession>(counters_, static_cast<NativeSocket>(9));
+        // The descriptor a transport reports is the session's, and an event loop registers exactly
+        // that one: a session that named a number of its own would have the client watching a
+        // descriptor nothing owns. It gets the socket it was handed, and this class keeps the
+        // socket open for as long as it lives -- the session never closes it, and the layers above
+        // still refer to it after the record layer is gone.
+        const NativeSocket descriptor = socket.release();
+        accepted.push_back(descriptor);
+        auto session = std::make_unique<FakeSession>(counters_, descriptor);
         if (script != nullptr) {
             script(*session);
         }

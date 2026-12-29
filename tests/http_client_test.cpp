@@ -265,7 +265,12 @@ TEST_F(HttpClientHttpServerTest, DialsAgainWhenKeepAliveIsOff) {
 // A name is resolved before the dial, and the answers are tried in order, so a client
 // configured with a service name works against a listener on one of its addresses.
 TEST_F(HttpClientHttpServerTest, ResolvesANameBeforeDialling) {
-    HttpClient client("localhost", server_.port());
+    // `localhost` answers with two addresses on some platforms (::1 before 127.0.0.1 on Windows),
+    // and an answer nothing listens on costs the platform's own refusal before the next one is
+    // tried: about two seconds on Windows, at once on Linux. The budget has to hold both answers.
+    HttpClientOptions options;
+    options.connect_timeout_ms = 8000;
+    HttpClient client("localhost", server_.port(), options);
     auto response = client.get("/health");
     ASSERT_TRUE(response.has_value()) << std::string(tinyrpc::to_string(response.error()));
     EXPECT_EQ(response->status, 200);
@@ -351,7 +356,12 @@ TEST(HttpClientConnectionTest, RefusedConnectionIsClassified) {
 // resolver's answer rather than on the address parser's: NOT_FOUND says "no such name",
 // which is a fact about the table, not about a socket that refused us.
 TEST(HttpClientConnectionTest, InvalidAddressIsClassified) {
-    HttpClient client("999.999.1.1", 80);
+    // Resolution is inside the connect budget, and a resolver with search domains configured can
+    // take a couple of seconds to answer "no such name". The budget is widened so the case is
+    // about the class of the answer, not about how fast this machine's resolver is.
+    HttpClientOptions options;
+    options.connect_timeout_ms = 10000;
+    HttpClient client("999.999.1.1", 80, options);
     auto response = client.get("/health");
     ASSERT_FALSE(response.has_value());
     EXPECT_EQ(response.error(), ErrorCode::NOT_FOUND);

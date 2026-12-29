@@ -425,7 +425,54 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   inside it runs the tasks -- including the one that destroys a retired connection -- so a tag
   whose handler is no longer registered is skipped rather than dispatched.
 
-### 4.5 Version negotiation
+### 4.5 The HTTP client's endpoint
+
+- `HttpClient` no longer owns a socket. Its connection, the name resolution before it and the
+  dial that opens it all belong to a loop the client starts with its first request:
+  `net/internal/client_endpoint.hpp` holds that loop, its one connection and the write backlog
+  the caller hands over, and `net/internal/client_connection.hpp` is the connection itself.
+  `request()` still returns the answer synchronously -- the caller asked for one -- but the
+  waiting happens on a condition variable with a deadline instead of inside `poll()`.
+- The endpoint is the same part both clients need, so it is written once. `Http2Client` will
+  drive its frames through the same object; a client that speaks one request at a time needs
+  no slot table, and the channel's four-state machine is not reused here. The channel keeps its
+  own loop management for now: its state machine is written against a slot table and moving it
+  to the endpoint would be a second refactor inside a refactor. That duplication is a known
+  cost, named here rather than left for a reader to find.
+- The write backlog is the caller's bytes and the loop's writes. `send()` hands a whole request
+  over and returns once the endpoint owns it; the connection writes what the socket takes and
+  asks for more through `on_client_writable()` when it has room. A caller therefore never waits
+  for the socket to accept the frame, and the bound on what is buffered stays the connection's
+  (8 MiB), not a second limit invented here.
+- The response is a state machine as well
+  (`http/internal/response_reader.hpp`). The head, the framing decision, the length-delimited
+  body, the chunked body with its trailers and the close-delimited body are one `advance()` that
+  answers `NeedBytes` or `Done`; the readable callback appends and steps, and a close feeds the
+  same machine one last time because a close is how a body without a length ends. The reader owns
+  no socket, so any slicing of the same bytes must produce the same answer, and the cases in
+  `tests/http_response_reader_test.cpp` say so byte by byte.
+- The reader lives on the loop from the moment a request is installed, and dies there. The
+  caller builds the request and the mailbox, then never touches the reader again: that is what
+  lets a timeout close the endpoint while a readable callback is in the middle of a body, which
+  is the one thing a shutdown path must not race.
+- A connect that ended before the stream was up keeps the socket's own error, so the caller
+  still learns `HTTP_CONNECTION_REFUSED` for a closed port and `ADDRESS_INVALID` for a host it
+  cannot reach, rather than the flat `SOCKET_IO_ERROR` a completion callback alone would carry.
+  `connect_timeout_ms` bounds the whole attempt, name resolution included -- the same reading
+  curl gives `--connect-timeout` -- so a resolver that takes longer than the budget to answer
+  "no such name" reports the timeout, not the answer it eventually found.
+- An attempt is numbered. `open()` hands the loop a number, the loop stamps the number of the
+  attempt it ends onto the failure it publishes, and the caller only reads that failure when the
+  number is its own. Without the number, a reason left behind by the request before -- a close
+  the caller itself asked for, a refused port already reported -- is indistinguishable from this
+  one's, and the caller would return it without waiting for anything.
+- What ends an exchange is the reader's verdict when it has one. A peer that closes mid-response
+  is `HTTP_PARTIAL_RESPONSE` from the reader, and the close callback that follows does not
+  overwrite it; a close the reader cannot conclude -- a broken transport, a handshake that never
+  completed -- is `IO_ERROR`, which is what the same failure reported when this client read its
+  own socket.
+
+### 4.6 Version negotiation
 
 - `PING` is the control frame that settles the protocol version before the
   first request. Its payload is exactly four bytes, `{min u16, max u16}` little
@@ -480,7 +527,7 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   by passing `codec::child_metadata(context.metadata(), new_span_id)` to
   `RpcChannel::set_trace_context` — same trace, new span, no schema involvement.
 
-### 4.6 Sampling and export
+### 4.7 Sampling and export
 
 - An attached exporter is the switch. With none set, a request produces no span,
   reads no extra clock and does no id work: the ids keep being logged and
@@ -576,7 +623,7 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   means a pooled channel has to be told when an attempt is *not* traced: it clears
   the context instead of inheriting the ids of its previous call.
 
-### 4.7 Configuring the pipeline
+### 4.8 Configuring the pipeline
 
 - `trace::parse_trace_options` reads one `[trace]` section into `TraceOptions`, and
   `trace::make_trace_pipeline` turns those options into the pair the server and the

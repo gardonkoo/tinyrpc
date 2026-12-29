@@ -2,10 +2,14 @@
 #define TINYRPC_HTTP_HTTP_CLIENT_HPP
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -18,14 +22,12 @@
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/http/http_message.hpp"
 #include "tinyrpc/http/internal/content_coding.hpp"
-#include "tinyrpc/net/internal/transport_status.hpp"
+#include "tinyrpc/http/internal/response_reader.hpp"
+#include "tinyrpc/net/internal/client_endpoint.hpp"
 #include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/handle.hpp"
-#include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
-#include "tinyrpc/net/tls/tls_transport.hpp"
-#include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/trace/context.hpp"
 #include "tinyrpc/util/buffer.hpp"
 #include "tinyrpc/util/buffer_view.hpp"
@@ -71,26 +73,6 @@ struct HttpClientOptions {
     bool chunked_upload = false;
     // What this client advertises about codings, and what it undoes. See `ContentDecoding`.
     ContentDecoding content_coding{};
-};
-
-// One parsed HTTP response handed back to the caller.
-struct HttpResponseMessage {
-    int status = 0;
-    std::string reason_phrase;
-    std::vector<std::pair<std::string, std::string>> headers;
-    std::string body;
-    // The trailer section of a chunked body, in the order the peer sent it. Empty for any
-    // other framing: there is nowhere to put a field after a body that had no terminator.
-    std::vector<std::pair<std::string, std::string>> trailers;
-
-    const std::string* header(std::string_view name) const {
-        for (const auto& entry : headers) {
-            if (HttpRequest::equals_ignore_case(entry.first, name)) {
-                return &entry.second;
-            }
-        }
-        return nullptr;
-    }
 };
 
 namespace detail {
@@ -142,10 +124,18 @@ inline ErrorCode classify_connect_errno(int err) noexcept {
 // One request owns one connection by default: the socket is dialed, the request is
 // written, the response is read to completion, then the descriptor is closed -- unless
 // the peer and the framing both allow reuse, in which case the next request on this
-// object skips the dial. A host may be a name (resolved through the bounded cache, IPv4
-// answers only, each tried in order) or an IPv4 literal. A TLS context, when given,
-// drives the record layer underneath; the parser above never sees a difference. All
+// object skips the dial. A host may be a name (resolved off the loop through the bounded
+// cache, IPv4 answers only, each tried in order) or an IPv4 literal. A TLS context, when
+// given, drives the record layer underneath; the parser above never sees a difference. All
 // failures travel through `Expected<T, ErrorCode>`, the client never throws.
+//
+// The socket is not this object's: it belongs to a loop thread (`net::internal::ClientLoop`)
+// that dials, writes and reads on its own, and the calling thread hands work over and waits
+// on a completion counter. That is what lets a client be used from a thread that must not
+// block in a socket call -- a reactor, an accept loop, a metrics pusher -- and it is what
+// makes a name resolution, a dial and a response all meet the same deadline. `request()`
+// still returns the answer synchronously, because the caller asked for one; the difference
+// is where the waiting happens.
 //
 // Supported request shapes: any method token with an optional Content-Length
 // body; `get`, `post` and the other standard methods are conveniences over the
@@ -154,9 +144,10 @@ inline ErrorCode classify_connect_errno(int err) noexcept {
 // Supported response shapes: status line + headers + a Content-Length or
 // chunked framed body. HTTP/1.1 upgrades (101 Switching Protocols) are rejected
 // with HTTP_PROTOCOL_UNSUPPORTED instead of being silently truncated.
-class HttpClient {
+class HttpClient : private net::internal::EndpointOwner {
 public:
     using Clock = std::chrono::steady_clock;
+    using ReaderStep = http::internal::ResponseReader::Step;
 
     HttpClient(std::string host, std::uint16_t port, HttpClientOptions options = {},
                std::shared_ptr<tls::Context> context = nullptr)
@@ -176,7 +167,7 @@ public:
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
 
-    ~HttpClient() { close(); }
+    ~HttpClient() override { close(); }
 
     // Adds or replaces a request header (case-insensitive match). A custom Host,
     // User-Agent or Connection entry overrides the matching default.
@@ -234,6 +225,12 @@ public:
         if (method.empty()) {
             return ErrorCode::INVALID_ARGUMENT;
         }
+        // This client waits for its answer on the thread it was called from. Called from its own
+        // loop -- a request built inside a callback -- that wait would be on itself, so it is
+        // refused instead of deadlocking.
+        if (endpoint_ != nullptr && endpoint_->in_loop()) {
+            return ErrorCode::WOULD_BLOCK;
+        }
         // The same classification the server parses with, so a target this client
         // sends is one the server would accept: origin, absolute, authority or asterisk.
         HttpRequest probe;
@@ -263,10 +260,13 @@ public:
         return follow_redirects(method, target, body, content_type);
     }
 
+    // Drops the connection, if one is open. The teardown happens on the loop, so this returns
+    // before the descriptor is gone; the next request that needs a socket dials again and gets
+    // one that exists.
     void close() noexcept {
-        transport_.reset();
-        incoming_.clear();
-        reusable_ = false;
+        if (endpoint_ != nullptr) {
+            endpoint_->close();
+        }
     }
 
     // Requests served on a socket that was already open. Zero after each close, and what
@@ -404,48 +404,142 @@ private:
         }
     }
 
-    // One exchange on this client's own endpoint: dial unless a socket is already
-    // reusable, write the request, read one response, and close when the framing says
-    // the socket must not be reused.
+    // One exchange on this client's own endpoint: open a connection unless the open one may
+    // still be used, hand the request over, and wait for the loop to publish the answer.
     Expected<HttpResponseMessage> send_once(HttpMethod method, std::string_view target,
                                             std::string_view body, std::string_view content_type) {
-        if (transport_ != nullptr && reusable_) {
+        Expected<std::string> built = build_request(method, target, body, content_type);
+        if (!built.has_value()) {
+            return built.error();
+        }
+
+        if (endpoint_ != nullptr && endpoint_->connected()) {
             ++reused_requests_;
         } else {
-            // Anything left over from an earlier connection is not this response's bytes.
-            close();
-            const Expected<void> connected = connect_transport();
+            const Expected<void> connected = open_endpoint();
             if (!connected.has_value()) {
                 return connected.error();
             }
         }
 
-        const Expected<std::string> built = build_request(method, target, body, content_type);
-        if (!built.has_value()) {
-            return built.error();
+        const Clock::time_point read_deadline =
+            Clock::now() + std::chrono::milliseconds(options_.read_timeout_ms);
+        stage_.store(static_cast<int>(Stage::Idle), std::memory_order_release);
+        // The reader is built here and installed on the loop before the request is, so the
+        // first readable callback already has somewhere to put the bytes. It belongs to the
+        // loop from then on: this thread never touches it again, which is what lets a timeout
+        // close the endpoint without racing a callback that is still feeding the reader.
+        const std::uint64_t deadline_ms =
+            net::internal::ClientLoop::now_ms() + options_.read_timeout_ms;
+        const Expected<void> installed = endpoint_->run([this, method, deadline_ms]() {
+            reader_ = std::make_unique<http::internal::ResponseReader>(options_.limits, method);
+            reading_deadline_ms_ = deadline_ms;
+            stage_.store(static_cast<int>(Stage::Reading), std::memory_order_release);
+        });
+        if (!installed.has_value()) {
+            return installed.error();
         }
-        const std::string& wire = built.value();
-        const Clock::time_point write_deadline =
-            Clock::now() + std::chrono::milliseconds(options_.write_timeout_ms);
-        const Expected<void> sent = send_all(BufferView(wire), write_deadline);
+        const Expected<void> sent = endpoint_->send(std::move(built.value()));
         if (!sent.has_value()) {
-            close();
+            endpoint_->close();
             return sent.error();
         }
 
-        Expected<HttpResponseMessage> response = receive_response(method);
-        if (!response.has_value()) {
-            close();
-            return response;
+        std::uint64_t seen = endpoint_->progress();
+        for (;;) {
+            if (stage_.load(std::memory_order_acquire) == static_cast<int>(Stage::Finished)) {
+                break;
+            }
+            if (!endpoint_->wait(seen, read_deadline)) {
+                // Out of time: the answer is not arriving inside the budget this client was
+                // given. The loop is told to drop the attempt, and the reader dies there,
+                // where it was last touched.
+                endpoint_->close();
+                return ErrorCode::CONNECTION_TIMEOUT;
+            }
+            seen = endpoint_->progress();
         }
-        // receive_response() decides reuse from the framing and the peer's own header;
-        // when it says no, the socket goes back right here rather than at the next request.
-        if (!reusable_) {
-            close();
+
+        HttpResponseMessage response;
+        std::string encoding;
+        bool reusable = false;
+        ErrorCode error = ErrorCode::OK;
+        {
+            std::lock_guard<std::mutex> guard(exchange_mutex_);
+            response = std::move(exchange_response_);
+            exchange_response_ = HttpResponseMessage{};
+            encoding = exchange_encoding_;
+            exchange_encoding_.clear();
+            reusable = exchange_reusable_;
+            error = exchange_error_;
+            exchange_error_ = ErrorCode::OK;
+        }
+        if (error != ErrorCode::OK) {
+            endpoint_->close();
+            return error;
+        }
+        // Reuse is decided from the bytes on the wire, before decoding rewrites the headers
+        // that say so; the loop already made that call and kept it in the mailbox.
+        if (!reusable) {
+            endpoint_->close();
+        }
+        const Expected<void> decoded = decode_body(response, encoding);
+        if (!decoded.has_value()) {
+            endpoint_->close();
+            return decoded.error();
         }
         return response;
     }
 
+    // Opens the endpoint's connection, dialling if it is not up. Returns once the stream is
+    // connected, or with the reason it never became one: the resolve, the dial and the
+    // handshake all ran on the loop against the same deadline, and none of them ran here.
+    Expected<void> open_endpoint() {
+        if (endpoint_ == nullptr) {
+            // The owner half is inherited privately, so the conversion to it happens here
+            // rather than through make_unique's own reach into the constructor.
+            auto& owner = static_cast<net::internal::EndpointOwner&>(*this);
+            endpoint_ =
+                std::make_unique<net::internal::ClientEndpoint>(owner, resolver_, host_, port_);
+        }
+        const Expected<void> opened =
+            endpoint_->open(tls_, custom_layer(), options_.connect_timeout_ms);
+        if (!opened.has_value()) {
+            return opened.error();
+        }
+        const std::uint64_t attempt = endpoint_->attempt();
+        const Clock::time_point deadline =
+            Clock::now() + std::chrono::milliseconds(options_.connect_timeout_ms);
+        std::uint64_t seen = endpoint_->progress();
+        for (;;) {
+            if (endpoint_->connected()) {
+                return make_ok();
+            }
+            if (endpoint_->failed_attempt() == attempt) {
+                const ErrorCode reason = endpoint_->close_reason();
+                // A refused port and an unreachable host answer a caller's "why did this
+                // fail" differently, and the socket's own error is the only thing that still
+                // knows which one it was.
+                const int socket_error = endpoint_->socket_error();
+                endpoint_->close();
+                if (reason != ErrorCode::SOCKET_IO_ERROR) {
+                    return reason;  // a deadline or a name the resolver had no answer for
+                }
+                if (socket_error != 0) {
+                    return detail::classify_connect_errno(socket_error);
+                }
+                // The attempt ended without a socket call saying why: the record layer broke
+                // between a socket that connected and a stream that never opened. That is the
+                // IO_ERROR this client reported for the same failure when it owned the socket.
+                return ErrorCode::IO_ERROR;
+            }
+            if (!endpoint_->wait(seen, deadline)) {
+                endpoint_->close();
+                return ErrorCode::CONNECTION_TIMEOUT;
+            }
+            seen = endpoint_->progress();
+        }
+    }
     bool has_custom_header(std::string_view name) const noexcept {
         for (const auto& entry : custom_headers_) {
             if (HttpRequest::equals_ignore_case(entry.first, name)) {
@@ -453,173 +547,6 @@ private:
             }
         }
         return false;
-    }
-
-    // Dials the host: a literal as-is, a name through the bounded cache. Every answer is
-    // tried in order, because one unreachable replica should not hide the ones behind it;
-    // an address the socket layer cannot use is skipped rather than dialled and failed.
-    Expected<void> connect_transport() {
-        if (can_dial(host_, port_)) {
-            return connect_one(host_, port_);
-        }
-        const Expected<EndpointSet> resolved = resolver_.resolve(host_, port_);
-        if (!resolved.has_value()) {
-            return resolved.error();
-        }
-        ErrorCode last = ErrorCode::ADDRESS_INVALID;
-        bool tried = false;
-        for (const Endpoint& endpoint : resolved.value()) {
-            if (!can_dial(endpoint.address, endpoint.port)) {
-                continue;
-            }
-            tried = true;
-            const Expected<void> attempt = connect_one(endpoint.address, endpoint.port);
-            if (attempt.has_value()) {
-                return attempt;
-            }
-            last = attempt.error();
-        }
-        return tried ? last : ErrorCode::ADDRESS_INVALID;
-    }
-
-    Expected<void> connect_one(std::string_view ip, std::uint16_t port) {
-        const auto address = make_socket_address(ip, port);
-        if (!address.has_value()) {
-            return ErrorCode::ADDRESS_INVALID;
-        }
-
-        auto socket = create_tcp_socket(address->family());
-        if (!socket.has_value()) {
-            return ErrorCode::SOCKET_IO_ERROR;
-        }
-        FdGuard guard = std::move(*socket);
-        const NativeSocket fd = guard.get();
-
-        // The dial is the transport's, the vocabulary is this client's: a refused port and an
-        // unreachable host are different answers to a caller asking why its request failed.
-        const DialResult dial = dial_socket(fd, *address, options_.connect_timeout_ms);
-        if (dial.status == DialResult::Status::TIMED_OUT) {
-            return ErrorCode::CONNECTION_TIMEOUT;
-        }
-        if (dial.status == DialResult::Status::FAILED) {
-            return detail::classify_connect_errno(dial.error);
-        }
-        (void)set_socket_option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
-        return adopt(std::move(guard));
-    }
-
-    // Wraps a connected descriptor in the byte stream this client talks through. The
-    // handshake a TLS context owes runs on the first read or write, driven by the same
-    // poll this client already does, so a dial that succeeds is still a dial that can
-    // fail later — and it fails through the same error path as any other write.
-    Expected<void> adopt(FdGuard socket) {
-        // Where the record layer comes from: the [tls] section this client carries, or a context
-        // handed over directly. Asked per connection, so a reload reaches the next dial, and
-        // refused here rather than mid-handshake when the two sources disagree.
-        const auto wired = resolve_tls(tls_, custom_layer(), tls::Endpoint::connect(host_));
-        if (!wired) {
-            return wired.error();
-        }
-        if (wired.value() != nullptr) {
-            transport_ = (*wired.value())(std::move(socket));
-        } else {
-            transport_ = std::make_unique<PlainTransport>(std::move(socket));
-        }
-        if (transport_ == nullptr || !is_valid_native_socket(transport_->fd())) {
-            transport_.reset();
-            return ErrorCode::SOCKET_IO_ERROR;
-        }
-        reusable_ = options_.keep_alive_enabled;
-        return make_ok();
-    }
-
-    bool wait_ready(short events, const Clock::time_point& deadline) {
-        for (;;) {
-            const auto remaining =
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
-                    .count();
-            if (remaining <= 0) {
-                return false;
-            }
-            const int timeout = remaining > 1000 ? 1000 : static_cast<int>(remaining);
-            const int ready =
-                wait_socket_ready(transport_->fd(), events == POLLIN, events == POLLOUT, timeout);
-            if (ready > 0) {
-                return true;
-            }
-            if (ready == 0) {
-                return false;
-            }
-            if (socket_error_interrupted(::tinyrpc::net::internal::last_socket_error())) {
-                continue;
-            }
-            return false;
-        }
-    }
-
-    Expected<void> send_all(BufferView data, const Clock::time_point& deadline) {
-        std::size_t offset = 0;
-        while (offset < data.size()) {
-            const std::ptrdiff_t sent =
-                transport_->write(BufferView(data.data() + offset, data.size() - offset));
-            if (sent > 0) {
-                offset += static_cast<std::size_t>(sent);
-                continue;
-            }
-            // 0 is "the stream cannot take more right now" (a record still being flushed, a
-            // handshake in progress) whatever a platform error about a call that never
-            // reached the socket would have said. A negative answer is classified by the
-            // transport first, and by the platform error only when it has no verdict of its own.
-            const IoStatus status =
-                sent == 0 ? IoStatus::WOULD_BLOCK
-                          : ::tinyrpc::net::internal::io_status_after(
-                                *transport_, ::tinyrpc::net::internal::last_socket_error());
-            if (status == IoStatus::INTERRUPTED) {
-                continue;
-            }
-            if (status == IoStatus::WOULD_BLOCK) {
-                if (!wait_ready(POLLOUT, deadline)) {
-                    return ErrorCode::CONNECTION_TIMEOUT;
-                }
-                continue;
-            }
-            return ErrorCode::IO_ERROR;
-        }
-        return make_ok();
-    }
-
-    Expected<void> recv_into(Buffer& incoming, bool& peer_closed,
-                             const Clock::time_point& deadline) {
-        peer_closed = false;
-        std::uint8_t chunk[4096];
-        for (;;) {
-            const std::ptrdiff_t received =
-                transport_->read(MutableBufferView(chunk, sizeof(chunk)));
-            if (received > 0) {
-                incoming.append(chunk, static_cast<std::size_t>(received));
-                return make_ok();
-            }
-            if (received == 0) {
-                peer_closed = true;
-                return make_ok();
-            }
-            const IoStatus status = ::tinyrpc::net::internal::io_status_after(
-                *transport_, ::tinyrpc::net::internal::last_socket_error());
-            if (status == IoStatus::INTERRUPTED) {
-                continue;
-            }
-            if (status == IoStatus::WOULD_BLOCK) {
-                if (!wait_ready(POLLIN, deadline)) {
-                    return ErrorCode::CONNECTION_TIMEOUT;
-                }
-                continue;
-            }
-            if (status == IoStatus::PEER_CLOSED) {
-                peer_closed = true;
-                return make_ok();
-            }
-            return ErrorCode::IO_ERROR;
-        }
     }
 
     Expected<std::string> build_request(HttpMethod method, std::string_view target,
@@ -733,261 +660,146 @@ private:
         return output;
     }
 
-    // The final answer, past any interim ones: a `100` while a body uploads, a `103` with
-    // hints. They are read and dropped rather than handed back, because a caller that received
-    // an interim answer as its answer would act on a document the peer never sent.
-    Expected<HttpResponseMessage> receive_response(HttpMethod method) {
-        for (std::size_t interim = 0; interim < HTTP_MAX_INTERIM_RESPONSES; ++interim) {
-            Expected<HttpResponseMessage> response = receive_one_response(method);
-            if (!response.has_value()) {
-                return response;
-            }
-            if (response.value().status >= 200 || response.value().status == 101) {
-                return response;
-            }
-        }
-        // A peer that kept answering "not yet" has not answered. Bounded so the wait ends.
-        return ErrorCode::HTTP_MALFORMED_RESPONSE;
+    // ---- the loop's side of one exchange -------------------------------------------------
+
+    void on_endpoint_ready(net::internal::ClientEndpoint& endpoint) override {
+        // Nothing to do: the caller sends once `connected()` says the stream is up, and the
+        // endpoint publishes this milestone itself.
+        (void)endpoint;
     }
 
-    // One head and the body it announces, interim or final.
-    Expected<HttpResponseMessage> receive_one_response(HttpMethod method) {
-        const Clock::time_point deadline =
-            Clock::now() + std::chrono::milliseconds(options_.read_timeout_ms);
-
+    void on_endpoint_readable(net::internal::ClientEndpoint& endpoint) override {
         for (;;) {
-            if (incoming_.as_string_view().find("\r\n\r\n") != std::string_view::npos) {
-                break;
+            http::internal::ResponseReader* reader = reader_.get();
+            if (reader == nullptr ||
+                stage_.load(std::memory_order_acquire) != static_cast<int>(Stage::Reading)) {
+                return;
             }
-            if (incoming_.size() > options_.limits.max_header_size) {
-                return ErrorCode::HTTP_HEADER_TOO_LARGE;
-            }
-            bool peer_closed = false;
-            const Expected<void> got = recv_into(incoming_, peer_closed, deadline);
-            if (!got.has_value()) {
-                return got.error();
-            }
-            if (peer_closed) {
-                return ErrorCode::HTTP_PARTIAL_RESPONSE;
-            }
-        }
-
-        const std::string_view text = incoming_.as_string_view();
-        const std::size_t header_end = text.find("\r\n\r\n");
-        // The peek in the loop above only bounds a head that has not finished arriving;
-        // one that did arrive whole still has to fit, or the limit would be advisory.
-        if (header_end + 4 > options_.limits.max_header_size) {
-            return ErrorCode::HTTP_HEADER_TOO_LARGE;
-        }
-        const std::string_view head = text.substr(0, header_end);
-
-        const std::size_t line_end = head.find("\r\n");
-        const std::string_view status_line = head.substr(0, line_end);
-        const std::size_t first_space = status_line.find(' ');
-        if (first_space == std::string_view::npos) {
-            return ErrorCode::HTTP_MALFORMED_RESPONSE;
-        }
-        const std::size_t second_space = status_line.find(' ', first_space + 1);
-        if (second_space == std::string_view::npos) {
-            return ErrorCode::HTTP_MALFORMED_RESPONSE;
-        }
-
-        const std::string_view version = status_line.substr(0, first_space);
-        if (version.size() != 8 || version.substr(0, 5) != "HTTP/" || version[6] != '.' ||
-            version[5] != '1' || (version[7] != '0' && version[7] != '1')) {
-            return ErrorCode::HTTP_MALFORMED_RESPONSE;
-        }
-        // Read out here, not later: every view into the buffer dies with the next read, and a
-        // body larger than the buffer takes several. The one bit the reuse rule needs from the
-        // version is copied now, while the bytes are still the ones that arrived.
-        const bool http_1_0 = version[7] == '0';
-
-        const std::string_view status_text =
-            status_line.substr(first_space + 1, second_space - first_space - 1);
-        if (status_text.size() != 3) {
-            return ErrorCode::HTTP_MALFORMED_RESPONSE;
-        }
-        int status = 0;
-        for (const char character : status_text) {
-            if (character < '0' || character > '9') {
-                return ErrorCode::HTTP_MALFORMED_RESPONSE;
-            }
-            status = status * 10 + (character - '0');
-        }
-        const std::string_view reason = trim(status_line.substr(second_space + 1));
-
-        HttpResponseMessage response;
-        response.status = status;
-        response.reason_phrase.assign(reason);
-
-        std::size_t content_length = 0;
-        bool has_content_length = false;
-        bool chunked = false;
-        bool unsupported_coding = false;
-        // Kept as text and parsed once the head is done: the codings were applied in the order
-        // the field lists them, so the order is part of the answer and cannot be flattened into
-        // "any coding at all".
-        std::string content_encoding;
-
-        std::size_t offset = line_end == std::string_view::npos ? head.size() : line_end + 2;
-        while (offset < head.size()) {
-            const std::size_t next = head.find("\r\n", offset);
-            const std::string_view line = head.substr(
-                offset, next == std::string_view::npos ? head.size() - offset : next - offset);
-            offset = next == std::string_view::npos ? head.size() : next + 2;
-            if (line.empty()) {
+            std::uint8_t chunk[16384];
+            const IoResult got = endpoint.read(MutableBufferView(chunk, sizeof(chunk)));
+            if (got.ok()) {
+                if (got.bytes <= 0) {
+                    return;
+                }
+                reader->incoming().append(chunk, static_cast<std::size_t>(got.bytes));
+                const Expected<ReaderStep> step = advance_reader();
+                if (!step.has_value() || step.value() == ReaderStep::Done) {
+                    return;  // published, one way or the other
+                }
                 continue;
             }
-            if (response.headers.size() >= options_.limits.max_header_count) {
-                return ErrorCode::HTTP_TOO_MANY_HEADERS;
+            if (got.interrupted()) {
+                continue;
             }
-            const std::size_t colon = line.find(':');
-            if (colon == std::string_view::npos) {
-                return ErrorCode::HTTP_MALFORMED_RESPONSE;
+            if (got.would_block()) {
+                return;
             }
-            const std::string_view name = line.substr(0, colon);
-            const std::string_view value = trim(line.substr(colon + 1));
-            if (!is_http_token(name) || !is_http_field_value(value)) {
-                return ErrorCode::HTTP_MALFORMED_RESPONSE;
+            if (got.peer_closed()) {
+                // The peer's end terminates a body framed by it, and leaves every other
+                // framing short: the reader knows which one this was.
+                if (reader_ != nullptr) {
+                    reader_->note_peer_closed();
+                }
+                (void)advance_reader();
+                return;
             }
-            if (HttpRequest::equals_ignore_case(name, "transfer-encoding")) {
-                // Chunked is decoded below. Any other coding (gzip, deflate, ...) is a
-                // layer this client does not undo, and handing the caller a body it thinks
-                // is plain while it is still compressed is worse than saying so.
-                std::size_t cursor = 0;
-                while (cursor < value.size()) {
-                    const std::size_t comma = value.find(',', cursor);
-                    const std::string_view token = trim(
-                        value.substr(cursor, comma == std::string_view::npos ? value.size() - cursor
-                                                                             : comma - cursor));
-                    if (HttpRequest::equals_ignore_case(token, "chunked")) {
-                        chunked = true;
-                    } else if (!token.empty() &&
-                               !HttpRequest::equals_ignore_case(token, "identity")) {
-                        unsupported_coding = true;
-                    }
-                    if (comma == std::string_view::npos) {
-                        break;
-                    }
-                    cursor = comma + 1;
-                }
-            } else if (HttpRequest::equals_ignore_case(name, "content-length")) {
-                if (has_content_length || value.empty()) {
-                    return ErrorCode::HTTP_MALFORMED_RESPONSE;
-                }
-                std::size_t parsed = 0;
-                for (const char character : value) {
-                    if (character < '0' || character > '9') {
-                        return ErrorCode::HTTP_MALFORMED_RESPONSE;
-                    }
-                    parsed = parsed * 10 + static_cast<std::size_t>(character - '0');
-                    if (parsed > HTTP_MAX_RESPONSE_SIZE) {
-                        return ErrorCode::HTTP_BODY_TOO_LARGE;
-                    }
-                }
-                content_length = parsed;
-                has_content_length = true;
-            } else if (HttpRequest::equals_ignore_case(name, "content-encoding")) {
-                if (!content_encoding.empty()) {
-                    content_encoding.append(", ");
-                }
-                content_encoding.append(value);
-            }
-            response.headers.emplace_back(std::string(name), std::string(value));
+            // Not a peer close and not a wait: the transport itself broke. That is the same
+            // IO_ERROR the blocking client reported from its own read loop.
+            fail_exchange(ErrorCode::IO_ERROR);
+            return;
         }
+    }
 
-        // A `101` answer upgrades the connection to another protocol; the client has no
-        // handshake to continue with, so refuse it explicitly. Anything else in the 1xx range
-        // says the final answer is still coming: read past it, because handing an interim
-        // document back as the answer would describe a response the peer never meant as its last.
-        if (status == 101) {
-            return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
+    void on_endpoint_closed(net::internal::ClientEndpoint& endpoint, ErrorCode reason) override {
+        (void)endpoint;
+        if (stage_.load(std::memory_order_acquire) != static_cast<int>(Stage::Reading)) {
+            return;  // a teardown after a finished exchange, or one nobody is waiting on
         }
-        if (status >= 100 && status < 200) {
-            incoming_.consume(header_end + 4);
-            response.body.clear();
-            return response;
+        // Last chance for an answer that arrived whole just before the close was reported.
+        if (reader_ != nullptr) {
+            reader_->note_peer_closed();
+            (void)advance_reader();
+            // The reader concluded -- an answer, or its own verdict on a truncated one -- and
+            // that verdict is the exchange's: it is not overwritten by the close that follows.
+            if (stage_.load(std::memory_order_acquire) == static_cast<int>(Stage::Finished)) {
+                return;
+            }
         }
-        if (unsupported_coding) {
-            return ErrorCode::HTTP_PROTOCOL_UNSUPPORTED;
+        // The reader could not conclude, so the close is what the exchange ended with. A broken
+        // transport is IO_ERROR, as it was from the blocking read loop; anything the connection
+        // named for itself (a timeout, a refusal) is passed through unchanged.
+        ErrorCode mapped = reason;
+        if (reason == ErrorCode::OK) {
+            mapped = ErrorCode::CONNECTION_CLOSED;
+        } else if (reason == ErrorCode::SOCKET_IO_ERROR) {
+            mapped = ErrorCode::IO_ERROR;
         }
+        fail_exchange(mapped);
+    }
 
-        // 204, 205 and 304 carry no body whatever their headers say, and reading one would
-        // block on bytes that are never coming -- 205 only names a length of zero. A HEAD
-        // response is bodyless by definition, even when it advertises the Content-Length of
-        // the body it did not send.
-        const bool bodyless = status == codes::NO_CONTENT.code ||
-                              status == codes::RESET_CONTENT.code ||
-                              status == codes::NOT_MODIFIED.code || method == HttpMethod::HEAD;
-        // Neither bodyless nor length-delimited: RFC 9112 reads such a body until the peer
-        // closes. That is the HTTP/1.0 shape and the shape of anything written by hand, and
-        // refusing it dropped bytes the peer did send.
-        if (!bodyless && !chunked && !has_content_length) {
-            const std::size_t body_start = header_end + 4;
-            for (;;) {
-                if (incoming_.size() > body_start + options_.limits.max_body_size) {
-                    return ErrorCode::HTTP_BODY_TOO_LARGE;
-                }
-                bool peer_closed = false;
-                const Expected<void> got = recv_into(incoming_, peer_closed, deadline);
-                if (!got.has_value()) {
-                    return got.error();
-                }
-                if (peer_closed) {
-                    break;
-                }
-            }
-            response.body = incoming_.as_string_view().substr(body_start);
-            incoming_.clear();
-            // The body ended where the peer closed, so there is no socket left to reuse.
-            reusable_ = false;
-            const Expected<void> decoded = decode_body(response, content_encoding);
-            if (!decoded.has_value()) {
-                return decoded.error();
-            }
-            return response;
+    void on_endpoint_tick(net::internal::ClientEndpoint& endpoint, std::uint64_t now) override {
+        (void)endpoint;
+        if (stage_.load(std::memory_order_acquire) != static_cast<int>(Stage::Reading)) {
+            return;
         }
-        const std::size_t body_start = header_end + 4;
-        if (bodyless) {
-            response.body.clear();
-            incoming_.consume(body_start);
-        } else if (chunked) {
-            HttpTrailerList trailers;
-            Expected<std::string> decoded = decode_chunked(body_start, deadline, trailers);
-            if (!decoded.has_value()) {
-                return decoded.error();
-            }
-            response.body = std::move(decoded.value());
-            response.trailers.reserve(trailers.size());
-            for (auto& field : trailers) {
-                response.trailers.emplace_back(std::move(field.first), std::move(field.second));
-            }
-        } else {
-            while (incoming_.size() - body_start < content_length) {
-                bool peer_closed = false;
-                const Expected<void> got = recv_into(incoming_, peer_closed, deadline);
-                if (!got.has_value()) {
-                    return got.error();
-                }
-                if (peer_closed) {
-                    return ErrorCode::HTTP_PARTIAL_RESPONSE;
-                }
-            }
-            response.body = incoming_.as_string_view().substr(body_start, content_length);
-            incoming_.consume(body_start + content_length);
+        if (now < reading_deadline_ms_) {
+            return;
         }
+        // A read that outlived its budget ends on the loop as well, so a caller that stopped
+        // waiting does not leave an exchange behind that keeps collecting bytes.
+        fail_exchange(ErrorCode::CONNECTION_TIMEOUT);
+    }
 
-        // Reuse needs both halves of the answer to agree: the client asked for it, the
-        // framing is length-delimited (chunked or Content-Length, not "read until the
-        // peer closes"), and the peer did not say close.
-        const bool framed = bodyless || chunked || has_content_length;
-        reusable_ = options_.keep_alive_enabled && framed &&
-                    connection_allows_reuse(http_1_0, response.headers);
-        const Expected<void> decoded = decode_body(response, content_encoding);
-        if (!decoded.has_value()) {
-            return decoded.error();
+    // Loop thread. One step of the response, whoever fed it the bytes.
+    Expected<ReaderStep> advance_reader() {
+        if (reader_ == nullptr) {
+            return ReaderStep::NeedBytes;
         }
-        return response;
+        const Expected<ReaderStep> step = reader_->advance();
+        if (!step.has_value()) {
+            fail_exchange(step.error());
+            return step;
+        }
+        if (step.value() == ReaderStep::Done) {
+            complete_exchange();
+        }
+        return step;
+    }
+
+    // Loop thread. The answer is whole: publish it and wake the caller.
+    void complete_exchange() {
+        bool reusable = false;
+        HttpResponseMessage response;
+        std::string encoding;
+        if (reader_ != nullptr) {
+            reusable = reader_->allows_reuse(options_.keep_alive_enabled);
+            response = std::move(reader_->response());
+            encoding = reader_->content_encoding();
+            reader_.reset();
+        }
+        {
+            std::lock_guard<std::mutex> guard(exchange_mutex_);
+            exchange_response_ = std::move(response);
+            exchange_encoding_ = std::move(encoding);
+            exchange_reusable_ = reusable;
+            exchange_error_ = ErrorCode::OK;
+        }
+        stage_.store(static_cast<int>(Stage::Finished), std::memory_order_release);
+        endpoint_->publish();
+    }
+
+    // Loop thread. The attempt ended without an answer.
+    void fail_exchange(ErrorCode error) {
+        reader_.reset();
+        {
+            std::lock_guard<std::mutex> guard(exchange_mutex_);
+            exchange_response_ = HttpResponseMessage{};
+            exchange_encoding_.clear();
+            exchange_reusable_ = false;
+            exchange_error_ = error;
+        }
+        stage_.store(static_cast<int>(Stage::Finished), std::memory_order_release);
+        endpoint_->publish();
     }
 
     // Undoes the codings a peer named, in the reverse of the order it applied them. A coding
@@ -1049,191 +861,48 @@ private:
         return nullptr;
     }
 
-    // Whether the peer's `Connection` header keeps the socket open, applying the two
-    // protocol defaults: HTTP/1.1 reuses unless told to close, HTTP/1.0 closes unless
-    // told to keep alive. The version arrives as the one bit this rule needs and not as the
-    // text it was read from: that text is a view into the read buffer, and a body larger than
-    // the buffer is read in several appends, each of which frees the bytes behind the view.
-    static bool connection_allows_reuse(
-        bool http_1_0, const std::vector<std::pair<std::string, std::string>>& headers) {
-        bool saw_keep_alive = false;
-        for (const auto& entry : headers) {
-            if (!HttpRequest::equals_ignore_case(entry.first, "connection")) {
-                continue;
-            }
-            std::size_t cursor = 0;
-            while (cursor < entry.second.size()) {
-                const std::size_t comma = entry.second.find(',', cursor);
-                const std::size_t end = comma == std::string::npos ? entry.second.size() : comma;
-                // Trim a view of the header value, not of a temporary `substr`: a
-                // `std::string` temporary would die at the end of this statement and the
-                // token would point into freed stack.
-                const std::string_view token =
-                    trim(std::string_view(entry.second).substr(cursor, end - cursor));
-                if (HttpRequest::equals_ignore_case(token, "close")) {
-                    return false;
-                }
-                if (HttpRequest::equals_ignore_case(token, "keep-alive")) {
-                    saw_keep_alive = true;
-                }
-                if (comma == std::string::npos) {
-                    break;
-                }
-                cursor = comma + 1;
-            }
-        }
-        if (http_1_0) {
-            return saw_keep_alive;
-        }
-        return true;
-    }
-
-    // Reads one CRLF-terminated line starting at `from`, pulling bytes until it is whole.
-    Expected<std::string_view> read_line(std::size_t from, const Clock::time_point& deadline) {
-        for (;;) {
-            const std::size_t end = incoming_.as_string_view().find("\r\n", from);
-            if (end != std::string_view::npos) {
-                return incoming_.as_string_view().substr(from, end - from);
-            }
-            if (incoming_.size() - from > options_.limits.max_header_size) {
-                return ErrorCode::HTTP_MALFORMED_RESPONSE;
-            }
-            bool peer_closed = false;
-            const Expected<void> got = recv_into(incoming_, peer_closed, deadline);
-            if (!got.has_value()) {
-                return got.error();
-            }
-            if (peer_closed) {
-                return ErrorCode::HTTP_PARTIAL_RESPONSE;
-            }
-        }
-    }
-
-    static Expected<std::size_t> parse_chunk_size(std::string_view line) {
-        // A chunk extension is legal and carries no meaning here.
-        const std::size_t semicolon = line.find(';');
-        if (semicolon != std::string_view::npos) {
-            line = line.substr(0, semicolon);
-        }
-        line = trim(line);
-        if (line.empty() || line.size() > 16) {
-            return ErrorCode::HTTP_MALFORMED_RESPONSE;
-        }
-        std::size_t value = 0;
-        for (const char character : line) {
-            std::size_t digit = 0;
-            if (character >= '0' && character <= '9') {
-                digit = static_cast<std::size_t>(character - '0');
-            } else if (character >= 'a' && character <= 'f') {
-                digit = static_cast<std::size_t>(character - 'a') + 10;
-            } else if (character >= 'A' && character <= 'F') {
-                digit = static_cast<std::size_t>(character - 'A') + 10;
-            } else {
-                return ErrorCode::HTTP_MALFORMED_RESPONSE;
-            }
-            value = value * 16 + digit;
-            if (value > HTTP_MAX_RESPONSE_SIZE) {
-                return ErrorCode::HTTP_BODY_TOO_LARGE;
-            }
-        }
-        return value;
-    }
-
-    // Decodes a chunked body that starts at `start`, reading as much as it needs. The trailers
-    // after the zero chunk are collected rather than dropped: they are not part of the body,
-    // but they are part of the answer, and leaving them in the buffer would corrupt the next
-    // response on a reused socket.
-    Expected<std::string> decode_chunked(std::size_t start, const Clock::time_point& deadline,
-                                         HttpTrailerList& trailers) {
-        std::string body;
-        std::size_t cursor = start;
-        for (;;) {
-            Expected<std::string_view> line = read_line(cursor, deadline);
-            if (!line.has_value()) {
-                return line.error();
-            }
-            Expected<std::size_t> size = parse_chunk_size(line.value());
-            if (!size.has_value()) {
-                return size.error();
-            }
-            cursor += line.value().size() + 2;
-            if (size.value() == 0) {
-                // Trailers: zero or more header lines, ended by an empty one.
-                std::size_t trailer_bytes = 0;
-                for (;;) {
-                    Expected<std::string_view> trailer = read_line(cursor, deadline);
-                    if (!trailer.has_value()) {
-                        return trailer.error();
-                    }
-                    cursor += trailer.value().size() + 2;
-                    trailer_bytes += trailer.value().size() + 2;
-                    if (trailer.value().empty()) {
-                        break;
-                    }
-                    if (trailer_bytes > HTTP_MAX_TRAILER_BYTES ||
-                        trailers.size() >= options_.limits.max_header_count) {
-                        return ErrorCode::HTTP_TOO_MANY_HEADERS;
-                    }
-                    const std::size_t colon = trailer.value().find(':');
-                    if (colon == std::string_view::npos) {
-                        return ErrorCode::HTTP_MALFORMED_RESPONSE;
-                    }
-                    const std::string_view name = trim(trailer.value().substr(0, colon));
-                    const std::string_view value = trim(trailer.value().substr(colon + 1));
-                    if (!is_http_token(name) || !is_http_field_value(value)) {
-                        return ErrorCode::HTTP_MALFORMED_RESPONSE;
-                    }
-                    trailers.emplace_back(std::string(name), std::string(value));
-                }
-                incoming_.consume(cursor);
-                return body;
-            }
-            if (body.size() + size.value() > HTTP_MAX_RESPONSE_SIZE) {
-                return ErrorCode::HTTP_BODY_TOO_LARGE;
-            }
-            // The chunk and the CRLF that terminates it.
-            const std::size_t need = cursor + size.value() + 2;
-            while (incoming_.size() < need) {
-                bool peer_closed = false;
-                const Expected<void> got = recv_into(incoming_, peer_closed, deadline);
-                if (!got.has_value()) {
-                    return got.error();
-                }
-                if (peer_closed) {
-                    return ErrorCode::HTTP_PARTIAL_RESPONSE;
-                }
-            }
-            const std::string_view text = incoming_.as_string_view();
-            if (text.substr(cursor + size.value(), 2) != "\r\n") {
-                return ErrorCode::HTTP_MALFORMED_RESPONSE;
-            }
-            body.append(text.substr(cursor, size.value()));
-            cursor = need;
-        }
-    }
-
     std::string host_;
     std::uint16_t port_ = 0;
     HttpClientOptions options_;
     std::vector<std::pair<std::string, std::string>> custom_headers_;
     std::shared_ptr<tls::Context> tls_context_;
-    // The [tls] section as handed over. At most one of it and `tls_context_` governs a dial, which
-    // `resolve_tls` enforces in `adopt()`.
+    // The [tls] section as handed over. At most one of it and `tls_context_` governs a dial,
+    // which the endpoint's connection refuses at start rather than mid-handshake.
     tinyrpc::tls::Assembly tls_;
 
-    // The context handed over directly, in the shape `resolve_tls` takes it.
+    // The context handed over directly, in the shape the connection takes it.
     tls::Custom custom_layer() const {
         return tls_context_ != nullptr ? tls::Custom::from_context(tls_context_) : tls::Custom{};
     }
     // Name answers are cached here, so a long-lived client does not call getaddrinfo per
     // request. The cache is this client's own: a second client with a different view of
-    // DNS is a legitimate case (a test, a blue/green deployment).
+    // DNS is a legitimate case (a test, a blue/green deployment). It is read on the loop,
+    // where a lookup runs, so the cache never competes with the caller for it.
     Resolver resolver_;
-    std::unique_ptr<Transport> transport_;
-    Buffer incoming_;
-    // Set per response: whether the socket may serve the next request. A framing we
-    // could not size, or a peer that said close, ends it.
-    bool reusable_ = false;
+
+    // The loop and its one connection, created on first use and kept for this object's
+    // lifetime: a client used for many requests should not pay a thread start per request.
+    std::unique_ptr<net::internal::ClientEndpoint> endpoint_;
+
+    // One exchange, written by the loop and read once by the caller. The stage is the
+    // handshake between the two; the mailbox behind it is only in play while the stage says
+    // the loop has finished with it.
+    enum class Stage {
+        Idle,
+        Reading,
+        Finished,
+    };
+    std::atomic<int> stage_{static_cast<int>(Stage::Idle)};
+    std::mutex exchange_mutex_;
+    HttpResponseMessage exchange_response_;
+    std::string exchange_encoding_;
+    bool exchange_reusable_ = false;
+    ErrorCode exchange_error_ = ErrorCode::OK;
+
+    // Loop-only from the moment the request is installed, and destroyed there.
+    std::unique_ptr<http::internal::ResponseReader> reader_;
+    std::uint64_t reading_deadline_ms_ = 0;
+
     std::uint64_t reused_requests_ = 0;
 };
 

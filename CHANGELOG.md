@@ -209,6 +209,23 @@ numbers themselves are written down once, in
   compresses each generation as it rotates and names the file after the suffix the codec
   reports -- `codec::Compressor::suffix()` is new for that -- leaving the live file plain and
   appendable and counting a compression that fails.
+- `HttpClient` hands its socket to a loop instead of working it itself (#195). The dial, the
+  name resolution before it, the write and every read used to happen on whichever thread called
+  `request()`: an unreachable peer held that thread for the whole connect timeout, a slow body
+  held it for the whole read timeout, and a client used from a reactor blocked the reactor. The
+  connection now lives on a loop the client starts with its first request
+  (`net/internal/client_endpoint.hpp`), the request is handed over as bytes rather than written
+  by the caller, and the response is parsed by a state machine that is fed instead of waiting
+  (`http/internal/response_reader.hpp`) -- one `advance()` that answers "more bytes" or "the
+  whole answer", so the same parser can be tested against any slicing of the same wire bytes
+  without a socket. `request()` still returns the answer synchronously; what changed is where
+  the waiting happens and who touches the descriptor. Framing, keep-alive decisions, redirect
+  following, decoding and the error codes a caller sees are unchanged, and a connect that a
+  closed port refused still reports `HTTP_CONNECTION_REFUSED` rather than a flat socket error.
+  `HttpResponseMessage` moved from `http_client.hpp` to `http_message.hpp` so the reader and the
+  client can share it without one including the other. `connect_timeout_ms` now bounds the whole
+  attempt including name resolution, as `--connect-timeout` does elsewhere: previously the
+  resolve ran before the timer started, so a slow resolver outlived the budget the caller set.
 
 ### Fixed
 - A descriptor that leaves the reactor while a batch of events is in flight is no longer

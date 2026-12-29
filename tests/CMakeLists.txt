@@ -100,6 +100,7 @@ add_executable(tinyrpc_tests
     http_message_test.cpp
     http_method_test.cpp
     http_client_test.cpp
+    http_response_reader_test.cpp
     http_server_route_test.cpp
     http_body_test.cpp
     http_content_coding_test.cpp

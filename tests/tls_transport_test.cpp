@@ -24,6 +24,10 @@
 namespace {
 
 using tinyrpc::BufferView;
+using tinyrpc::close_native_socket;
+using tinyrpc::create_tcp_listener;
+using tinyrpc::ErrorCode;
+using tinyrpc::Expected;
 using tinyrpc::FdGuard;
 using tinyrpc::INVALID_NATIVE_SOCKET;
 using tinyrpc::IoStatus;
@@ -284,13 +288,29 @@ TEST(TlsTransportTest, TheFactoryBuildsOneTransportPerAcceptedSocket) {
     const auto factory = make_transport_factory(context);
     ASSERT_TRUE(static_cast<bool>(factory));
 
-    const std::unique_ptr<Transport> first = factory(FdGuard(INVALID_NATIVE_SOCKET));
-    const std::unique_ptr<Transport> second = factory(FdGuard(INVALID_NATIVE_SOCKET));
+    // What the transport reports as its descriptor is the socket the factory was handed, so two
+    // accepted sockets are two descriptors, not one number the record layer made up: an event
+    // loop registers exactly what the transport reports.
+    Expected<FdGuard> first_socket = create_tcp_listener("127.0.0.1", 0);
+    Expected<FdGuard> second_socket = create_tcp_listener("127.0.0.1", 0);
+    ASSERT_TRUE(first_socket.has_value());
+    ASSERT_TRUE(second_socket.has_value());
+    const NativeSocket first_fd = first_socket->get();
+    const NativeSocket second_fd = second_socket->get();
+
+    const std::unique_ptr<Transport> first = factory(std::move(*first_socket));
+    const std::unique_ptr<Transport> second = factory(std::move(*second_socket));
     ASSERT_NE(first, nullptr);
     ASSERT_NE(second, nullptr);
-    EXPECT_EQ(first->fd(), static_cast<NativeSocket>(9));
+    EXPECT_EQ(first->fd(), first_fd);
+    EXPECT_EQ(second->fd(), second_fd);
     EXPECT_NE(first.get(), second.get());
-    EXPECT_EQ(context->accepted.size(), 2U);
+    ASSERT_EQ(context->accepted.size(), 2U);
+    // The context keeps the sockets it was handed, because the session never closes one; the
+    // test hands them back.
+    for (const NativeSocket handed : context->accepted) {
+        close_native_socket(handed);
+    }
 }
 
 struct FakeAbiState {

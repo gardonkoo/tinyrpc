@@ -283,7 +283,12 @@ TEST_F(ProtocolMuxTest, ChoosesByAlpnAcrossEveryProvider) {
         http1_settings.options.alpn = {"http/1.1"};
         const auto http1_tls = tinyrpc::tls::make_context(http1_settings);
         ASSERT_TRUE(http1_tls.has_value());
-        HttpClient http1_client("localhost", mux.port(), HttpClientOptions{}, http1_tls.value());
+        // The certificate names `localhost`, so the host stays a name; the budget is what has to
+        // hold every address the name came with. Windows refuses the ::1 answer only about two
+        // seconds after the SYN, where a Linux peer resets at once.
+        HttpClientOptions http1_options;
+        http1_options.connect_timeout_ms = 8000;
+        HttpClient http1_client("localhost", mux.port(), http1_options, http1_tls.value());
         const auto response = http1_client.get("/health");
         ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
         EXPECT_EQ(response.value().body, "http1-ok");
