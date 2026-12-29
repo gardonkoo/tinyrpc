@@ -26,6 +26,28 @@ numbers themselves are written down once, in
   no answer supplied, so synchronous callers are unchanged.
 
 ### Changed
+- The client channel is driven by its own event loop instead of waiting inside the call (#195).
+  `RpcChannel` used to resolve, connect, shake the handshake and write on whichever thread called
+  it, so a call to an unreachable peer held that thread for the whole connect timeout and one
+  thread could not serve two backends at once. Every connection of a channel now lives on a loop
+  the channel starts with its first frame (`net/internal/client_loop.hpp`: one thread per channel,
+  started lazily, joined with the channel), and the caller only builds the frame, registers its
+  slot and waits for the answer: `call_async` returns without a socket in hand, the dial is
+  `AsyncDial` on that loop, names are resolved off it, the handshake and the answer to the PING
+  are driven by it, and arriving frames are dispatched to their slots from there. A frame handed
+  over before the connection is up is staged and written once the negotiation finished, so a first
+  call pays for the connection once; `close()` is a task on the loop rather than a teardown on the
+  caller. Two consequences are worth naming. `AttemptReport::frame_written` now means the whole
+  frame was handed to the connection -- queued for the socket, not necessarily out of it -- and is
+  reported exactly when the attempt ends. A future destroyed before its frame left the wire sends
+  nothing, because there is no request for the peer to cancel; one destroyed after the frame went
+  out still sends the cancel. A channel that installed a compressor still waits for the handshake
+  before it builds a frame, because a compressed frame's flag depends on the answer; a plain
+  channel, which is the default, never waits.
+- An answer that arrived whole just before the peer closed is delivered instead of ending the call
+  as a broken connection (#195). The loop sees the end of a socket in the same readable turn as
+  the bytes that preceded it, so what was already read is parsed and handed to its owner before
+  the connection is declared over.
 - A TLS handshake that failed stays failed instead of being retried (#195). `TlsTransport` reported
   a failed handshake as "nothing to do yet" (`WOULD_BLOCK`), so a caller looping on readiness kept
   re-entering the handshake until its deadline; the failure is now terminal: `read()` and `write()`
@@ -189,6 +211,16 @@ numbers themselves are written down once, in
   appendable and counting a compression that fails.
 
 ### Fixed
+- A descriptor that leaves the reactor while a batch of events is in flight is no longer
+  dispatched (#195). `EpollReactor::dispatch()` walked the array a single `epoll_wait()` returned
+  and never asked whether the handler a tag named was still registered, but a wakeup in the middle
+  of that array runs the tasks the loop was given, and a task is where a released connection is
+  destroyed. The rest of the batch then called `handle_read()` on an object that was already gone:
+  the loop test suite hit it as a `SIGSEGV` two runs in twenty. Every registration, descriptors
+  and timers alike, is now recorded in one set the dispatcher checks before it calls anything, and
+  `remove()` forgets the descriptor whether or not `EPOLL_CTL_DEL` still knew it, because an fd
+  this reactor no longer watches must not keep a tag that a later reuse would dispatch to the
+  wrong object. The kqueue, poll and WinSock poll backends already tested their registry this way.
 - A log history that cannot be kept now says so instead of failing silently (#176). The sink
   counted a generation it could not compress and nothing else: `shift_numbered_history` and
   `prune_aged` threw every `rename` and `remove` failure away, the plain file a successful

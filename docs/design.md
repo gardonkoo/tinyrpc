@@ -300,8 +300,11 @@ The HTTP layer has two sides:
   (`in_`) and a write backlog `Buffer` (`write_`).
 - `close()` is idempotent: it marks the connection closed, removes the fd
   from the reactor before releasing the guard, and clears both buffers.
-- The client half, `RpcChannel`, owns its socket guard and incoming buffer;
-  its destructor calls `close()`.
+- The client half, `RpcChannel`, holds no descriptor at all: the one its connection
+  owns belongs to the channel's own loop thread, started with the first frame and
+  joined when the channel dies (see 4.4). `close()` therefore hands the teardown to
+  that thread instead of releasing anything here, and the destructor closes and then
+  joins it.
 
 ### 3.3 Buffers and views
 
@@ -388,7 +391,41 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   recovers from a peer that hung up without the caller repeating it, and a
   call with no retry link reconnects on its next call.
 
-### 4.4 Version negotiation
+### 4.4 The client's event loop
+
+- Every connection of a channel lives on one thread the channel starts on its first
+  frame: `net/internal/client_loop.hpp` builds the `IoDriver`, one `ClientDriver` over
+  the channel's `Resolver` and a `PeriodicTimer`, then runs that driver's reactor. Those
+  are event-loop objects, so they are created inside the thread and destroyed there:
+  `stop()` posts the destruction and joins, and the channel's destructor never destroys
+  an object another thread is inside.
+- The timer is the connection's only clock. A name still being resolved, an address still
+  being dialed and a handshake still in progress all end at the deadline the attempt was
+  given, which is what lets an unreachable peer cost the caller nothing but the frame it
+  built.
+- The channel's side is a four-state machine over that connection -- `Idle`, `Connecting`,
+  `Negotiating`, `Ready` -- and every transition happens on the loop. A frame handed over
+  while the state is short of `Ready` is staged with the id its slot is registered under
+  and written when the negotiation finishes; one whose call gave up in the meantime is
+  skipped, because sending an id nobody expects an answer for is a protocol error. A
+  connection that ends puts the machine back to `Idle`, so the next frame dials: that is
+  what makes a retried attempt a fresh attempt instead of a write into a dead socket.
+- The caller's thread only builds the frame, registers its slot and waits on the progress
+  counter the loop bumps. `call_async` never dials, shakes a handshake or reads;
+  `open_stream` waits for `Ready` because a stream's flow-control bit comes from the
+  negotiation, and a channel with a compressor waits for the same reason -- a compressed
+  frame's flag depends on that answer.
+- A connection retired from one of its own callbacks is destroyed on the next turn of the
+  loop rather than where the callback stands. That is the handler contract, and the
+  channel keeps the retired objects in one container the loop drains. Retiring a connection
+  closes it first, so its descriptor leaves the reactor before the object leaves the loop: a
+  handler that is destroyed while still registered stays a tag in `epoll` and the next
+  readable event is dispatched to memory that no longer holds it. The reactor guards the
+  other half of the same window: the array `epoll_wait()` returns is a snapshot, and a wakeup
+  inside it runs the tasks -- including the one that destroys a retired connection -- so a tag
+  whose handler is no longer registered is skipped rather than dispatched.
+
+### 4.5 Version negotiation
 
 - `PING` is the control frame that settles the protocol version before the
   first request. Its payload is exactly four bytes, `{min u16, max u16}` little
@@ -443,7 +480,7 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   by passing `codec::child_metadata(context.metadata(), new_span_id)` to
   `RpcChannel::set_trace_context` — same trace, new span, no schema involvement.
 
-### 4.5 Sampling and export
+### 4.6 Sampling and export
 
 - An attached exporter is the switch. With none set, a request produces no span,
   reads no extra clock and does no id work: the ids keep being logged and
@@ -539,7 +576,7 @@ maps every code to its name; unknown codes render as `UNKNOWN_ERROR`.
   means a pooled channel has to be told when an attempt is *not* traced: it clears
   the context instead of inheriting the ids of its previous call.
 
-### 4.6 Configuring the pipeline
+### 4.7 Configuring the pipeline
 
 - `trace::parse_trace_options` reads one `[trace]` section into `TraceOptions`, and
   `trace::make_trace_pipeline` turns those options into the pair the server and the

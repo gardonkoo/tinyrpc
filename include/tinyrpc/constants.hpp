@@ -301,6 +301,11 @@ inline constexpr std::uint32_t CLIENT_HEALTH_CHECK_INTERVAL_MS = 2000;
 inline constexpr std::uint32_t CLIENT_ISOLATION_WINDOW_MS = 5000;
 inline constexpr std::uint32_t CLIENT_FAILURE_THRESHOLD = 3;
 inline constexpr std::uint32_t CLIENT_MAX_REQUEST_ID = 0x7FFFFFFFU;
+// How often a client owner's loop wakes to expire what its connections are still waiting for:
+// a name being resolved, an address being dialed, a handshake in progress. The loop reads and
+// writes when a socket says so, so this interval only bounds how late a connect deadline is
+// noticed, and it is short enough to be invisible beside a call's own budget.
+inline constexpr std::uint32_t CLIENT_LOOP_TICK_MS = 20;
 
 // Load balancing state. The decay is the weight a new sample carries in the latency average,
 // in percent: 20 keeps roughly the last five observations, which is short enough to notice a

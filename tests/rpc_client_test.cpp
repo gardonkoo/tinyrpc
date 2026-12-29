@@ -172,6 +172,11 @@ TEST_F(RpcClientTest, RejectsWhenTheBucketIsDry) {
 TEST_F(RpcClientTest, OpensTheBreakerAfterBackendFailures) {
     RpcClientOptions options;
     options.breaker.failure_threshold = 2;
+    // A platform that answers a dead address with a refusal about two seconds after the SYN
+    // (Windows does; a Linux peer resets at once) needs a connect budget wider than that refusal,
+    // or the dial ends as a timeout and the breaker counts a different failure than the one under
+    // test.
+    options.pool.connect_timeout_ms = 3000;
     RpcClient client(options);
     ASSERT_TRUE(client.add_node("echo", "127.0.0.1", server_.port()).has_value());
     stop_server();
@@ -180,7 +185,7 @@ TEST_F(RpcClientTest, OpensTheBreakerAfterBackendFailures) {
     // The two failures the threshold needs happen inside this one call: the default policy tries
     // three times, so the repeat is what reaches the threshold. The answer the caller gets is the
     // socket error both attempts produced, not the CIRCUIT_OPEN the last try was refused with.
-    const auto failed = client.call("Echo", "Echo", request.view());
+    const auto failed = client.call("Echo", "Echo", request.view(), 20000);
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), ErrorCode::SOCKET_IO_ERROR);
 

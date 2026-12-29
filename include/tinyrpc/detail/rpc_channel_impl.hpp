@@ -3,7 +3,13 @@
 // The public header declares the surface and owns a pointer to RpcChannelCore;
 // the socket, pending-call and trace machinery lives here, compiled once by
 // src/rpc/rpc_channel.cpp for the archive build and inlined in header-only mode.
-#include <cerrno>
+//
+// Since #195 the channel has no blocking path left: the connection is an event-loop object on a
+// thread the channel starts on its first call (net/internal/client_loop.hpp), the frame of a call
+// leaves through that thread, and the caller's own thread only builds the frame, registers its
+// slot and waits for the answer to land in it. Nothing here resolves a name, dials, shakes a
+// handshake or waits for writability on the caller.
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -18,6 +24,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "tinyrpc/codec/compression.hpp"
 #include "tinyrpc/codec/frame.hpp"
@@ -27,7 +34,10 @@
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
 #include "tinyrpc/log/logger.hpp"
-#include "tinyrpc/net/socket.hpp"
+#include "tinyrpc/net/internal/client_connection.hpp"
+#include "tinyrpc/net/internal/client_loop.hpp"
+#include "tinyrpc/net/io_status.hpp"
+#include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/tls/resolve.hpp"
 #include "tinyrpc/net/transport.hpp"
 #include "tinyrpc/rpc/interceptor.hpp"
@@ -76,7 +86,12 @@ namespace detail {
 // Shared and weak-referenceable: an asynchronous call's future outlives the channel
 // object it was issued on, and both ends of that wait -- the collector and the abandon
 // path -- have to know whether this state still exists rather than assume it.
-class RpcChannelCore : public std::enable_shared_from_this<RpcChannelCore> {
+//
+// It is also the handler of its own connection: the loop calls back into these four methods
+// with the connection it drives, which is why the handler half is inherited privately -- no
+// caller of the channel ever sees that seam.
+class RpcChannelCore : public std::enable_shared_from_this<RpcChannelCore>,
+                       private ::tinyrpc::net::internal::ClientConnection::Handler {
 public:
     using Clock = RpcChannel::Clock;
     using Stream = RpcChannel::Stream;
@@ -94,6 +109,14 @@ public:
         // pointer that may already be freed: the state is shared, and both the collector
         // and the abandon path upgrade a weak reference to it.
         close();
+        // Last, and only if this channel ever dialled: the thread is joined here, after the
+        // connection it drove is gone, because the driver that connection was built on is
+        // destroyed inside that thread.
+        if (loop_ != nullptr) {
+            loop_->stop();
+            loop_live_.store(nullptr, std::memory_order_release);
+            loop_.reset();
+        }
     }
 
     Expected<Buffer> call(std::string_view service, std::string_view method, BufferView request,
@@ -131,28 +154,31 @@ public:
 
     bool tracing() const noexcept { return exporter_ != nullptr; }
 
-    // Tears the connection down. Safe to call from any thread and from any of the paths
-    // below: it takes only the connection's own lock, and never one that the caller might
-    // already hold, so a failure discovered mid-send or mid-read can close without
-    // unwinding first.
+    // Tears the connection down. Safe to call from any thread, and from any of the paths
+    // below: the descriptor belongs to the loop now, so the teardown is what is handed there
+    // rather than a lock taken here. A caller that already is the loop runs it inline, so a
+    // failure discovered mid-callback can close without waiting for itself.
     //
-    // The read buffer is deliberately left alone. It is owned by whoever holds the read
-    // role, and the next connect throws it away; clearing it here would put a second lock
-    // into a function that has to be callable from everywhere.
+    // Like every close in this tree it is not a retirement: a call made afterwards dials
+    // again, which is what makes a retry a retry.
     void close() noexcept {
+        ready_.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> guard(state_mutex_);
-            // The transport goes first: it owns the descriptor when a factory built one, and
-            // releasing it is what makes a reader blocked on the old stream come back.
-            transport_.reset();
-            socket_.reset();
             negotiated_version_.reset();
-            // The features were negotiated with the socket that just went away.
+            // The features were negotiated with the connection that is going away.
             peer_features_ = 0;
         }
-        // Everyone still waiting is waiting on a socket that no longer exists, so they
+        // Everyone still waiting is waiting on a connection that no longer exists, so they
         // are failed here rather than each discovering it at its own deadline.
         fail_all(ErrorCode::CONNECTION_CLOSED);
+        // Read through the flag rather than the owning pointer: a first call on another thread
+        // may be creating the loop right now, and the flag is what that path publishes.
+        ::tinyrpc::net::internal::ClientLoop* loop = loop_live_.load(std::memory_order_acquire);
+        if (loop == nullptr) {
+            return;
+        }
+        (void)loop->run_on_loop([this]() { release_on_loop(); });
     }
 
     // Trace context this connection sends for a call that names none of its own. The ids
@@ -198,7 +224,7 @@ public:
     // the stream it was carrying no longer matches the configuration.
     void set_transport_factory(std::function<std::unique_ptr<Transport>(FdGuard)> factory) {
         {
-            std::lock_guard<std::mutex> guard(connect_mutex_);
+            std::lock_guard<std::mutex> guard(setup_mutex_);
             if (transport_factory_ != nullptr || tls_.enabled()) {
                 close();
             }
@@ -213,38 +239,20 @@ public:
 
     // Installs the assembly this channel dials with. Takes effect on the next connection.
     void set_tls(tinyrpc::tls::Assembly assembly) {
-        std::lock_guard<std::mutex> guard(connect_mutex_);
+        std::lock_guard<std::mutex> guard(setup_mutex_);
         if (tls_.enabled() || transport_factory_ != nullptr) {
             close();
         }
         tls_ = std::move(assembly);
     }
 
-    bool connected() const noexcept { return is_valid_native_socket(connection().fd); }
+    bool connected() const noexcept { return ready_.load(std::memory_order_acquire); }
 
-    // Reads nothing and takes nothing, so it is safe on a channel another thread is using: a
-    // peek cannot consume a byte, and a readiness check with no timeout cannot wait. An empty
-    // answer that arrives as an error rather than as end of file means somebody else was faster
-    // (the byte is still there for them), and the peer is alive.
-    bool peer_closed() {
-        const Connection io = connection();
-        if (!is_valid_native_socket(io.fd)) {
-            return false;
-        }
-        if (wait_socket_ready(io.fd, true, false, 0) <= 0) {
-            return false;
-        }
-        std::uint8_t byte = 0;
-        const std::ptrdiff_t peeked = peek_socket(io.fd, &byte, 1);
-        if (peeked > 0) {
-            return false;
-        }
-        if (peeked == 0) {
-            return true;
-        }
-        const int error = ::tinyrpc::net::internal::last_socket_error();
-        return !socket_error_would_block(error) && !socket_error_interrupted(error);
-    }
+    // Whether the peer is gone. The loop reads every socket it drives, so the peer's end is
+    // noticed when it happens rather than when the next write finds out -- which is what this
+    // used to answer by peeking the descriptor itself. A channel that never dialled answers
+    // false, and a channel that is still connected answers false until the loop sees the end.
+    bool peer_closed() noexcept { return wire_down_.load(std::memory_order_acquire); }
 
     // Calls this channel is waiting on. Read by the pool that shares the connection, to
     // decide between lending this one again and opening another.
@@ -293,12 +301,6 @@ public:
 
     bool compression_active() const noexcept { return compression_agreed(); }
 
-    // One open stream, as the caller sees it. The same shape as the server's handle: shared
-    // state plus the channel that fills it, because the thread that receives a message is
-    // not the thread that waits for it in recv().
-    //
-    // A stream borrows its channel: it must not outlive it. Closing the channel fails every
-
     // Opens a stream. `first`, when it carries bytes, rides along with the START frame so a
     // caller that opens with a request needs one round trip instead of two. `timeout_ms` of
     // zero means the channel's default, and it bounds the whole stream: the server arms its
@@ -307,16 +309,12 @@ public:
                                  BufferView first = BufferView{}, std::uint32_t timeout_ms = 0) {
         const std::uint32_t budget = timeout_ms == 0 ? timeout_ms_ : timeout_ms;
         const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget);
-        {
-            std::lock_guard<std::mutex> connect(connect_mutex_);
-            const Expected<void> connected = ensure_connected(deadline);
-            if (!connected) {
-                return connected.error();
-            }
-            const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
-            if (!negotiated) {
-                return negotiated.error();
-            }
+        // The one thing a stream needs before it opens is the negotiated feature bits, because
+        // they decide whether it is flow controlled. It is the only caller that waits for the
+        // connection: a unary call hands its frame over and lets its own deadline bound that.
+        const Expected<void> ready = await_ready(deadline);
+        if (!ready) {
+            return ready.error();
         }
 
         auto state = std::make_shared<Stream::State>();
@@ -331,7 +329,7 @@ public:
             if (stream_count() >= RPC_STREAM_MAX_PER_CONNECTION) {
                 return ErrorCode::OVERLOADED;
             }
-            const std::uint64_t request_id = next_request_id_++;
+            const std::uint64_t request_id = mint_request_id();
             header.request_id = request_id;
             const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
                                                               BufferView(method), first, encoded);
@@ -343,13 +341,11 @@ public:
                 std::lock_guard<std::mutex> lock(pending_mutex_);
                 streams_.emplace(request_id, state);
             }
-            const Expected<void> sent = send_all(encoded.view(), deadline);
-            if (!sent) {
-                // A half written START leaves the connection unusable for everyone, which
-                // is what close() says: not just this stream is lost.
+            const Expected<void> posted = post_frame(std::move(encoded));
+            if (!posted) {
+                // Nothing was handed over, so the table entry would be a stream nobody drives.
                 forget_stream(request_id);
-                close();
-                return sent.error();
+                return posted.error();
             }
         }
         return Stream(this, std::move(state));
@@ -388,22 +384,10 @@ public:
             }
         }
 
-        // Connecting is still the caller's thread doing it: a channel that has never been
-        // used has no socket for a future to wait on, and a dial that fails has to fail where
-        // the caller can see it rather than inside a deferred wait.
-        {
-            std::lock_guard<std::mutex> connect(connect_mutex_);
-            const Expected<void> connected = ensure_connected(deadline);
-            if (!connected) {
-                run_completion_hooks(std::move(hooks), Expected<Buffer>(connected.error()));
-                return ready_future(connected.error());
-            }
-            const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
-            if (!negotiated) {
-                run_completion_hooks(std::move(hooks), Expected<Buffer>(negotiated.error()));
-                return ready_future(negotiated.error());
-            }
-        }
+        // No connection check in front of the frame: the frame is handed to the loop, which
+        // dials if nothing is up yet and holds the frame until the handshake finished. A dial
+        // that fails therefore fails this call's slot instead of being waited out here, which is
+        // what makes this method return without a socket in hand.
 
         // Kept aside because submit moves the originals into the slot: a submit that refuses
         // the call before publishing that slot leaves the hooks with nowhere to run, and a
@@ -422,13 +406,13 @@ public:
         lifetime->slot = slot;
         lifetime->request_id = request_id;
         // Deferred, not a thread of its own: the wait happens inside whichever thread
-        // collects the future, and a channel already reads for every call in flight, so the
-        // collector of one answer drives all the others. No pool, no detach, no thread to
-        // join -- the same reason the synchronous path has none.
-        // Weakly, so this future never keeps a socket alive for a reader nobody is waiting
-        // for: a channel that dies before its answer is collected fails the call, on the
-        // terms its teardown already applied to the slot, instead of being read through
-        // after it is gone.
+        // collects the future, and the answer is already on its way from the loop's thread, so
+        // there is nothing for a collector to drive. No pool, no detach, no thread to join --
+        // the same reason the synchronous path has none.
+        //
+        // Weakly, so this future never keeps a connection alive for a caller nobody is waiting
+        // for: a channel that dies before its answer is collected fails the call, on the terms
+        // its teardown already applied to the slot.
         return std::async(
             std::launch::deferred, [weak = weak_from_this(), request_id, slot, lifetime, report]() {
                 const std::shared_ptr<RpcChannelCore> core = weak.lock();
@@ -437,7 +421,7 @@ public:
                     return finish_orphaned(slot);
                 }
                 Expected<Buffer> outcome = core->await_result(Submitted{request_id, slot});
-                core->take_server_hint(slot, report);
+                core->settle_report(slot, report);
                 lifetime->settled.store(true, std::memory_order_release);
                 return outcome;
             });
@@ -492,19 +476,12 @@ private:
         // deadline -- also closes the connection, so the repeat has to be able to dial again;
         // above the chain, the second attempt would write into the socket the first one just
         // dropped and come back with a local error the retry policy would not even repeat.
+        // The connection is not brought up here: the frame is handed to the loop, which dials,
+        // negotiates and then writes it. Delaying the dial until the frame exists is also what
+        // makes a retry a retry -- everything that ends an attempt ends the connection with it,
+        // so the repeat submits again and reaches the loop's next dial instead of writing into
+        // a socket the previous attempt dropped.
         const auto transmit = [&](const codec::FrameMetadata& framed) -> Expected<Buffer> {
-            {
-                // One thread connects and negotiates; the rest wait and find both done.
-                std::lock_guard<std::mutex> connect(connect_mutex_);
-                const Expected<void> connected = ensure_connected(deadline);
-                if (!connected) {
-                    return connected.error();
-                }
-                const Expected<std::uint16_t> negotiated = ensure_negotiated(deadline);
-                if (!negotiated) {
-                    return negotiated.error();
-                }
-            }
             return call_multiplexed(service, method, request, framed, deadline, report);
         };
         if (chain == nullptr || chain->empty()) {
@@ -526,6 +503,10 @@ private:
         // The wait the server asked for before another attempt, in milliseconds; zero when the
         // answer carried no opinion, which is every answer but a capacity refusal.
         std::uint32_t server_hint_ms = 0;
+        // Whether the loop managed to hand this call's whole frame to the connection. Written on
+        // the loop, read when the attempt ends; atomic because the attempt can end before the
+        // loop got to it (a call that gave up while its frame was still staged).
+        std::atomic<bool> frame_written{false};
         Buffer payload;
         Clock::time_point deadline;
         // Completion hooks an asynchronous call's admission links left behind. They run
@@ -575,9 +556,9 @@ private:
         std::shared_ptr<Pending> slot;
     };
 
-    // Several calls share the connection: each registers its id, writes its frame and
-    // then waits for its own slot to be filled by whoever is reading. This half only
-    // registers and writes; the wait lives in await_result.
+    // Several calls share the connection: each registers its id, hands its frame to the loop and
+    // then waits for its own slot to be filled by that thread's reader. This half only registers
+    // and hands over; the wait lives in await_result.
     Expected<Submitted> submit_multiplexed(std::string_view service, std::string_view method,
                                            BufferView request, const codec::FrameMetadata& metadata,
                                            Clock::time_point deadline,
@@ -585,21 +566,34 @@ private:
                                            AttemptReport* report = nullptr) {
         auto slot = std::make_shared<Pending>();
         slot->deadline = deadline;
-        // Set before the slot is published: a reader may dispatch this id the moment the
-        // frame is on the wire, and a hook attached afterwards would be attached to a call
-        // that had already finished.
+        // Set before the slot is published: the loop may dispatch this id the moment the frame
+        // reaches it, and a hook attached afterwards would be attached to a call that had
+        // already finished.
         slot->hooks = std::move(hooks);
 
-        // The id is minted and registered inside the send lock, so no answer can be
-        // read for an id the table does not know yet, and two calls never interleave
-        // their bytes on the socket.
+        // A compressed frame says so in its flags, and that flag can only be set once the answer
+        // to the PING is in: a payload compressed for a server that never advertised the feature
+        // is a protocol error the peer closes the connection over. A channel that installed a
+        // compressor therefore waits for the handshake before it builds its frame, bounded by
+        // this call's own deadline. A plain channel -- the default -- never waits here.
+        if (compressor_ != nullptr) {
+            const Expected<void> negotiated = await_ready(deadline);
+            if (!negotiated) {
+                return negotiated.error();
+            }
+        }
+
+        // The id is minted and registered under the send lock, so the frame that carries it and
+        // the table entry that expects it never disagree, and two calls never hand the loop
+        // frames whose ids are out of order in the table.
         std::uint64_t request_id = 0;
+        Buffer encoded;
         {
             std::lock_guard<std::mutex> send(send_mutex_);
             if (inflight_count() >= CLIENT_MAX_INFLIGHT_PER_CONNECTION) {
                 return ErrorCode::RESOURCE_EXHAUSTED;
             }
-            request_id = next_request_id_++;
+            request_id = mint_request_id();
             codec::FrameHeader header;
             header.type = codec::MessageType::UNARY_REQUEST;
             header.request_id = request_id;
@@ -620,7 +614,6 @@ private:
                     header.flags |= static_cast<std::uint8_t>(codec::FrameFlags::COMPRESSED);
                 }
             }
-            Buffer encoded;
             const Expected<void> framed = codec::encode_frame(header, metadata, BufferView(service),
                                                               BufferView(method), payload, encoded);
             if (!framed) {
@@ -630,63 +623,59 @@ private:
                 std::lock_guard<std::mutex> lock(pending_mutex_);
                 pending_.emplace(request_id, slot);
             }
-            const Expected<void> sent = send_all(encoded.view(), deadline);
-            if (!sent) {
-                // A short write leaves a half frame on the wire: the stream is gone for
-                // every call on it, not just this one.
+            const Expected<void> posted = post_unary_frame(request_id, slot, std::move(encoded));
+            if (!posted) {
                 release(request_id);
-                close();
-                return sent.error();
-            }
-            // The whole frame is on the socket: from here the peer may run it, and only a
-            // caller that declared a repeat safe may send it again.
-            if (report != nullptr) {
-                report->frame_written = true;
+                return posted.error();
             }
         }
-
+        // Until the loop has handed the frame over, the caller has to assume it may have gone
+        // out: that is the answer that only ever narrows what a retry may do. The exact value
+        // lands in the report when the attempt ends (settle_report), which is when the retry
+        // policy asks.
+        if (report != nullptr) {
+            report->frame_written = true;
+        }
         return Submitted{request_id, std::move(slot)};
     }
 
-    // Waits for the slot submit_multiplexed registered, reading for every other call in
-    // flight while it does.
+    // Waits for the slot submit_multiplexed registered. Nothing is read here: the loop's reader
+    // fills slots and bumps the generation, so a waiter only has to sleep on that counter.
     Expected<Buffer> await_result(const Submitted& submitted) {
         const std::uint64_t request_id = submitted.request_id;
         const std::shared_ptr<Pending>& slot = submitted.slot;
         const Clock::time_point deadline = slot->deadline;
 
+        std::unique_lock<std::mutex> lock(pending_mutex_);
         for (;;) {
-            {
-                std::lock_guard<std::mutex> lock(slot->mutex);
-                if (slot->done) {
+            // Read before the slot is looked at: a bump between the two would otherwise be a
+            // wake-up this waiter never sees again.
+            const std::uint64_t observed = progress_generation_;
+            if (slot_done(slot)) {
+                break;
+            }
+            if (!progress_.wait_until(lock, deadline, [this, observed] {
+                    return progress_generation_ != observed;
+                })) {
+                if (slot_done(slot)) {
                     break;
                 }
-            }
-            if (Clock::now() >= deadline) {
+                lock.unlock();
                 if (!abandon(request_id)) {
-                    // The answer was taken off the wire while this call was giving up,
-                    // so there is a result after all.
-                    continue;
+                    // The answer was taken off the wire while this call was giving up, so there
+                    // is a result after all.
+                    return finish(slot, take(slot));
                 }
                 return finish(slot, Expected<Buffer>(ErrorCode::CONNECTION_TIMEOUT));
             }
-            // Whoever wins the read lock reads for everyone; the others wait on their
-            // own slot instead of polling the socket, which is what keeps a connection
-            // to one reader without a read thread of its own.
-            if (read_for_everyone()) {
-                continue;
-            }
-            // Any progress on the connection wakes the waiters, not just the answer of
-            // this call: the caller that held the read lock may have finished and
-            // returned, and an answer already sitting in the socket then needs somebody
-            // to take the lock. Waiting on a generation counter is what keeps the reader
-            // role moving between callers instead of dying with the first one to finish.
-            std::unique_lock<std::mutex> lock(pending_mutex_);
-            const std::uint64_t observed = progress_generation_;
-            progress_.wait_until(lock, deadline,
-                                 [this, observed] { return progress_generation_ != observed; });
         }
+        lock.unlock();
         return finish(slot, take(slot));
+    }
+
+    static bool slot_done(const std::shared_ptr<Pending>& slot) {
+        std::lock_guard<std::mutex> lock(slot->mutex);
+        return slot->done;
     }
 
     // The synchronous form: submit, then wait. It is what every existing caller and every
@@ -702,18 +691,21 @@ private:
         }
         const std::shared_ptr<Pending> slot = submitted.value().slot;
         Expected<Buffer> outcome = await_result(submitted.value());
-        take_server_hint(slot, report);
+        settle_report(slot, report);
         return outcome;
     }
 
-    // Hands the report what the answer suggested about waiting. Read once the answer is in, and
+    // Hands the report the two facts the attempt ended with: whether its frame reached the
+    // connection, and the wait the answer suggested. The first is exact here and only here --
+    // until the attempt ends the caller was told to assume the frame may have gone out. Read
     // under the slot's lock like every other field of it; a null report is the caller that does
     // not retry, which is most of them.
-    static void take_server_hint(const std::shared_ptr<Pending>& slot, AttemptReport* report) {
+    static void settle_report(const std::shared_ptr<Pending>& slot, AttemptReport* report) {
         if (report == nullptr) {
             return;
         }
         std::lock_guard<std::mutex> lock(slot->mutex);
+        report->frame_written = slot->frame_written.load(std::memory_order_acquire);
         report->server_hint_ms = slot->server_hint_ms;
     }
 
@@ -788,59 +780,6 @@ private:
         std::promise<Expected<Buffer>> promise;
         promise.set_value(Expected<Buffer>(error));
         return promise.get_future();
-    }
-
-    // Reads at most one frame and hands it to its waiter. OK means there is nothing
-    // left to do here: a frame was dispatched, or nothing arrived before the earliest
-    // deadline of the calls in flight. `handed_over` separates the two, because only the
-    // first one says the peer may have more to send right behind it. Anything but OK ends
-    // the stream for all of them.
-    ErrorCode pump_once(bool& handed_over) {
-        handed_over = false;
-        std::uint8_t chunk[4096];
-        for (;;) {
-            if (incoming_.size() >= RPC_FRAME_HEADER_SIZE) {
-                const Expected<codec::FrameHeader> header =
-                    codec::decode_frame_header(incoming_.view());
-                if (header.has_value() && incoming_.size() >= header->frame_size) {
-                    const Expected<codec::Frame> frame =
-                        codec::decode_frame(*header, incoming_.view());
-                    if (!frame.has_value()) {
-                        return frame.error();
-                    }
-                    const ErrorCode delivered = dispatch(frame.value());
-                    incoming_.consume(frame.value().header.frame_size);
-                    handed_over = true;
-                    return delivered;
-                }
-                // A header that carries a checksum is longer than the fixed part, so a read
-                // can leave it four bytes short: that is a frame still arriving, and the next
-                // read finishes it.
-                if (!header.has_value() && header.error() != ErrorCode::TRUNCATED) {
-                    return header.error();
-                }
-            }
-            const std::ptrdiff_t received = read_some(chunk, sizeof(chunk));
-            if (received > 0) {
-                incoming_.append(chunk, static_cast<std::size_t>(received));
-                continue;
-            }
-            if (received == 0) {
-                return ErrorCode::CONNECTION_CLOSED;
-            }
-            const int read_error = ::tinyrpc::net::internal::last_socket_error();
-            if (socket_error_interrupted(read_error)) {
-                continue;
-            }
-            if (socket_error_would_block(read_error)) {
-                if (!wait_for(POLLIN, wakeup_deadline())) {
-                    return ErrorCode::OK;
-                }
-                continue;
-            }
-            TINYRPC_LOG_DEBUG("channel read failed: socket_error=%d", read_error);
-            return ErrorCode::IO_ERROR;
-        }
     }
 
     bool compression_agreed() const noexcept {
@@ -979,15 +918,11 @@ private:
         return true;
     }
 
-    // Tells the peer to stop working on a request nobody is waiting for. Best effort on
-    // the writing side, fatal on the failing side: a cancel that half fits into the
-    // socket leaves the stream unusable for everyone else, and a silently corrupted
-    // connection is worse than a closed one the pool can replace.
+    // Tells the peer to stop working on a request nobody is waiting for. Best effort, and it
+    // no longer has a failing side worth acting on: the frame goes through the loop, which
+    // fails the whole connection if the write breaks, so a cancel that does not fit is a cancel
+    // that ends here rather than a teardown the caller has to perform.
     void cancel(std::uint64_t request_id) noexcept {
-        std::lock_guard<std::mutex> send(send_mutex_);
-        if (!connected()) {
-            return;
-        }
         codec::FrameHeader header;
         header.type = codec::MessageType::STREAM_CANCEL;
         header.request_id = request_id;
@@ -997,12 +932,9 @@ private:
         if (!framed) {
             return;
         }
-        const Expected<void> sent =
-            send_all(encoded.view(), Clock::now() + std::chrono::milliseconds(timeout_ms_));
-        if (!sent) {
-            TINYRPC_LOG_WARN("cannot cancel request id=%llu: %s", request_id,
-                             std::string(tinyrpc::to_string(sent.error())).c_str());
-            close();
+        if (!post_frame(std::move(encoded))) {
+            TINYRPC_LOG_DEBUG("cannot cancel request id=%llu: the channel has no loop",
+                              static_cast<unsigned long long>(request_id));
         }
     }
 
@@ -1112,11 +1044,19 @@ private:
         cancel(request_id);
     }
 
-    // Sends one frame of a stream: a message or the END that half closes it. Same rule as
-    // every other write on this channel: one frame at a time, under the send lock.
+    // Sends one frame of a stream: a message or the END that half closes it. The frame is handed
+    // to the loop in one piece, which is what keeps the ordering of a stream and the frames of
+    // every other call on the same connection from interleaving their bytes.
+    //
+    // It answers whether the frame was handed over, not whether the peer has it: a stream whose
+    // connection broke under it learns that from its own state, on the terms fail_all applies.
     Expected<void> send_stream_frame(codec::MessageType type, std::uint64_t request_id,
                                      BufferView payload, Clock::time_point deadline,
                                      std::uint8_t flags = 0) {
+        (void)deadline;
+        if (!connected()) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
         codec::FrameHeader header;
         header.type = type;
         header.flags = flags;
@@ -1127,67 +1067,17 @@ private:
         if (!framed) {
             return framed.error();
         }
-        std::lock_guard<std::mutex> send(send_mutex_);
-        if (!connected()) {
-            return ErrorCode::CONNECTION_CLOSED;
-        }
-        return send_all(encoded.view(), deadline);
+        return post_frame(std::move(encoded));
     }
 
-    // Reads for whoever is waiting, or waits for the thread that holds the read lock to make
-    // progress. One connection has one reader at a time, the same rule the blocking calls
-    // follow, so a stream needs no reader thread of its own.
-    void pump_or_wait(Clock::time_point deadline) {
-        std::unique_lock<std::mutex> reader(read_mutex_, std::try_to_lock);
-        if (reader.owns_lock()) {
-            bool handed_over = false;
-            const ErrorCode outcome = pump_once(handed_over);
-            reader.unlock();
-            if (outcome != ErrorCode::OK) {
-                fail_all(outcome);
-                close();
-            }
-            return;
-        }
+    // Waits for the connection to make progress, without reading for anyone: the loop's reader
+    // appends to a stream's queue and bumps the generation, so a stream's caller only has to be
+    // asleep on that counter when it happens.
+    void wait_progress(Clock::time_point deadline) {
         std::unique_lock<std::mutex> lock(pending_mutex_);
         const std::uint64_t observed = progress_generation_;
-        progress_.wait_until(lock, deadline,
-                             [this, observed] { return progress_generation_ != observed; });
-    }
-
-    // True while some call is still waiting for its answer. Streams are left out on purpose:
-    // their caller is the reader, so it gets the lock back as soon as it has one frame to
-    // look at, and keeping it longer would only stop it from sending.
-    bool calls_are_waiting() {
-        std::lock_guard<std::mutex> lock(pending_mutex_);
-        return !pending_.empty();
-    }
-
-    // Reads for everyone, and reports whether this caller got the reader role at all. Unlike
-    // a stream, a caller that waits has nobody to hand the socket to: its answer arrives on
-    // a thread it does not control, and the callers still waiting are asleep on the
-    // generation counter. The role is therefore kept across a run of handed-over frames
-    // while other calls are waiting -- a reader that walked away right after handing one
-    // answer over left the next one sitting in the socket until a deadline expired.
-    bool read_for_everyone() {
-        std::unique_lock<std::mutex> reader(read_mutex_, std::try_to_lock);
-        if (!reader.owns_lock()) {
-            return false;
-        }
-        ErrorCode outcome = ErrorCode::OK;
-        for (;;) {
-            bool handed_over = false;
-            outcome = pump_once(handed_over);
-            if (outcome != ErrorCode::OK || !handed_over || !calls_are_waiting()) {
-                break;
-            }
-        }
-        reader.unlock();
-        if (outcome != ErrorCode::OK) {
-            fail_all(outcome);
-            close();
-        }
-        return true;
+        (void)progress_.wait_until(lock, deadline,
+                                   [this, observed] { return progress_generation_ != observed; });
     }
 
     void fail_all(ErrorCode error) noexcept {
@@ -1222,25 +1112,6 @@ private:
             ++progress_generation_;
         }
         progress_.notify_all();
-    }
-
-    // The latest moment the reader has to be back: the first deadline of the calls it
-    // is reading for, capped at the default budget so an idle connection still checks
-    // in. Deadlines already in the past are skipped, because the call they belong to is
-    // waking up to abandon itself and polling for it here would only spin.
-    Clock::time_point wakeup_deadline() {
-        const auto now = Clock::now();
-        Clock::time_point earliest = now + std::chrono::milliseconds(timeout_ms_);
-        {
-            std::lock_guard<std::mutex> lock(pending_mutex_);
-            for (const auto& entry : pending_) {
-                const Clock::time_point deadline = entry.second->deadline;
-                if (deadline > now && deadline < earliest) {
-                    earliest = deadline;
-                }
-            }
-        }
-        return earliest;
     }
 
     // Inactive unless an exporter is attached, and inactive when the sampler drops
@@ -1309,13 +1180,6 @@ private:
         return metadata;
     }
 
-    // One frame read off the socket: the status the peer answered with and the
-    // payload, already copied out of the receive buffer.
-    struct Incoming {
-        codec::RpcStatus status = codec::RpcStatus::OK;
-        Buffer payload;
-    };
-
     static Expected<void> check_status(codec::RpcStatus status) {
         switch (status) {
             case codec::RpcStatus::OK:
@@ -1346,355 +1210,502 @@ private:
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    static int remaining_ms(Clock::time_point deadline) noexcept {
-        const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-        if (remaining <= 0) {
-            return 0;
-        }
-        return remaining > 1000 ? 1000 : static_cast<int>(remaining);
-    }
-
-    // What the next syscall on this connection should use: the stream that owns the
-    // descriptor, or the descriptor itself when no factory is installed.
-    //
-    // Copied out under the connection's lock and used after it is released, because the
-    // caller is about to block in a read or a write and `close()` may run meanwhile on
-    // another thread. The shared_ptr is what keeps the stream alive for the duration of
-    // that syscall: resetting the member no longer frees anything a caller is standing on,
-    // which is the whole reason it is not a unique_ptr.
-    struct Connection {
-        std::shared_ptr<Transport> transport;
-        NativeSocket fd = INVALID_NATIVE_SOCKET;
-    };
-
-    Connection connection() const noexcept {
-        std::lock_guard<std::mutex> guard(state_mutex_);
-        Connection snapshot;
-        snapshot.transport = transport_;
-        snapshot.fd = transport_ != nullptr ? transport_->fd() : socket_.get();
-        return snapshot;
-    }
-
-    // The descriptor the stream reads from: the socket itself until a transport owns it.
-    NativeSocket channel_fd() const noexcept { return connection().fd; }
-
+    // Feature bits the server advertised in the same answer as the version.
     std::uint32_t peer_features() const noexcept {
         std::lock_guard<std::mutex> guard(state_mutex_);
         return peer_features_;
     }
 
-    std::ptrdiff_t read_some(std::uint8_t* destination, std::size_t capacity) {
-        const Connection io = connection();
-        if (io.transport != nullptr) {
-            return io.transport->read(MutableBufferView(destination, capacity));
+    // ---------------------------------------------------------------------------------
+    // The loop's side of the channel.
+    //
+    // Everything below runs on the channel's own thread, with two exceptions that say so where
+    // they are defined: post_frame() and post_unary_frame() are called by a caller and only hand
+    // a frame over, and await_ready() is the one wait a caller performs. The connection they
+    // drive is an event-loop object; the channel never touches a descriptor itself.
+    // ---------------------------------------------------------------------------------
+
+    // Where the connection is, as the loop sees it. Ready is the only state in which a frame may
+    // be written; a state short of it either stages the frame or holds it back.
+    enum class WireState { Idle, Connecting, Negotiating, Ready };
+
+    // One frame a caller built that the loop has not written yet, because there was no
+    // connection to write it on. The slot is what lets a flush skip a call that gave up while
+    // its frame waited here.
+    struct Staged {
+        std::uint64_t request_id = 0;
+        std::shared_ptr<Pending> slot;
+        Buffer frame;
+    };
+
+    // The channel's own thread, started on the first frame a caller hands over. Null when the
+    // loop could not be built, which the caller reports as a closed connection: there is no
+    // socket to reach without it.
+    ::tinyrpc::net::internal::ClientLoop* ensure_loop() {
+        std::lock_guard<std::mutex> lock(loop_mutex_);
+        if (loop_ != nullptr) {
+            return loop_.get();
         }
-        return recv_socket(io.fd, destination, capacity);
+        auto loop = std::make_unique<::tinyrpc::net::internal::ClientLoop>(resolver_);
+        // The tick is the only clock a connection has: it is where a name that is still being
+        // resolved, an address still being dialed or a handshake still in progress ends.
+        loop->set_tick([this](std::uint64_t now) {
+            if (connection_ != nullptr) {
+                (void)connection_->expire(now);
+            }
+        });
+        const Expected<void> started = loop->start();
+        if (!started) {
+            TINYRPC_LOG_ERROR("channel %s:%u cannot start its event loop: %s", host_.c_str(), port_,
+                              std::string(tinyrpc::to_string(started.error())).c_str());
+            return nullptr;
+        }
+        loop_live_.store(loop.get(), std::memory_order_release);
+        loop_ = std::move(loop);
+        return loop_.get();
     }
 
-    std::ptrdiff_t write_some(BufferView data) {
-        const Connection io = connection();
-        if (io.transport != nullptr) {
-            return io.transport->write(data);
-        }
-        return send_socket(io.fd, data.data(), data.size());
+    std::uint64_t mint_request_id() noexcept {
+        return next_request_id_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // Waits briefly for anything that could move a record layer: readable (a handshake
-    // flight or a record) or writable (room for a held record). False means the deadline
-    // ran out or the socket is broken.
-    bool wait_for_progress(Clock::time_point deadline) {
-        if (remaining_ms(deadline) == 0) {
-            return false;
-        }
-        const int ready = wait_socket_ready(channel_fd(), true, true, 5);
-        if (ready < 0) {
-            return false;
-        }
-        return remaining_ms(deadline) != 0;
+    bool is_pending(std::uint64_t request_id) {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        return pending_.find(request_id) != pending_.end();
     }
 
-    bool wait_for(short events, Clock::time_point deadline) {
-        for (;;) {
-            const int timeout = remaining_ms(deadline);
-            if (timeout == 0) {
-                return false;
-            }
-            const int ready =
-                wait_socket_ready(channel_fd(), events == POLLIN, events == POLLOUT, timeout);
-            if (ready > 0) {
-                return true;
-            }
-            if (ready == 0 ||
-                !socket_error_interrupted(::tinyrpc::net::internal::last_socket_error())) {
-                return false;
-            }
+    // Caller thread: hands one whole frame of a stream or a cancel over. False means there is no
+    // loop to hand it to, which is the closed answer.
+    //
+    // A frame with no slot behind it is not staged: a connection that is not up is something the
+    // stream already learns from its own state, and queueing a frame for a connection that may
+    // be a different one by the time it comes up would put bytes where nothing asked for them.
+    Expected<void> post_frame(Buffer frame) {
+        ::tinyrpc::net::internal::ClientLoop* loop = ensure_loop();
+        if (loop == nullptr) {
+            return ErrorCode::CONNECTION_CLOSED;
         }
-    }
-
-    Expected<void> ensure_connected(Clock::time_point deadline) {
-        if (connected()) {
-            return make_ok();
+        if (!loop->post([this, frame = std::move(frame)]() mutable {
+                if (connection_ == nullptr || wire_ != WireState::Ready) {
+                    return;
+                }
+                write_on_loop(frame.view(), nullptr);
+            })) {
+            return ErrorCode::CONNECTION_CLOSED;
         }
-        const int timeout = remaining_ms(deadline);
-        if (timeout == 0) {
-            return ErrorCode::CONNECTION_TIMEOUT;
-        }
-        auto connected_socket = connect_tcp(host_, port_, static_cast<std::uint32_t>(timeout));
-        if (!connected_socket) {
-            TINYRPC_LOG_WARN("cannot connect to %s:%u: %s", host_.c_str(), port_,
-                             std::string(tinyrpc::to_string(connected_socket.error())).c_str());
-            return connected_socket.error();
-        }
-        socket_ = std::move(connected_socket.value());
-        incoming_.clear();
-        // Where this connection's record layer comes from: the assembly installed on the channel,
-        // or a factory handed over directly. Asked per connect rather than cached, so a reload
-        // reaches the next connection -- and refused before anything is sent when the two sources
-        // disagree or the assembly was built for another peer.
-        const auto wired = resolve_tls(tls_, custom_layer_, tls::Endpoint::connect(host_));
-        if (!wired) {
-            TINYRPC_LOG_ERROR("channel cannot dial %s:%u: %s", host_.c_str(), port_,
-                              std::string(tinyrpc::to_string(wired.error())).c_str());
-            return wired.error();
-        }
-        if (wired.value() != nullptr) {
-            // Ownership of the descriptor moves into the stream. A factory that cannot build
-            // one has already closed it, so the channel reports the connection as failed
-            // rather than retrying a socket that no longer exists.
-            //
-            // Built before the connection lock is taken: a factory performs a handshake, and
-            // a teardown on another thread must not wait behind it to release a stream it is
-            // about to replace anyway.
-            std::shared_ptr<Transport> built = (*wired.value())(std::move(socket_));
-            if (built == nullptr || !is_valid_native_socket(built->fd())) {
-                TINYRPC_LOG_WARN("the transport factory returned no stream for %s:%u",
-                                 host_.c_str(), port_);
-                return ErrorCode::CONNECTION_CLOSED;
-            }
-            std::lock_guard<std::mutex> guard(state_mutex_);
-            transport_ = std::move(built);
-        }
-        TINYRPC_LOG_DEBUG("channel connected to %s:%u", host_.c_str(), port_);
         return make_ok();
     }
 
-    Expected<void> send_all(BufferView data, Clock::time_point deadline) {
-        std::size_t offset = 0;
-        // The stream this frame travels on, held for the whole write: the sender is the
-        // only writer, but a read failure on another thread may close the connection
-        // between two chunks, and the snapshot is what makes the rest of this frame a
-        // short write on a stream that is still alive rather than a use of one that is not.
-        const Connection io = connection();
-        while (offset < data.size()) {
-            const std::ptrdiff_t sent = write_some(data.subview(offset));
-            if (sent > 0) {
-                offset += static_cast<std::size_t>(sent);
-                continue;
-            }
-            if (sent == 0 && io.transport == nullptr) {
-                return ErrorCode::IO_ERROR;  // send() returning 0 on a socket means the peer is
-                                             // gone
-            }
-            const int send_error = sent < 0 ? ::tinyrpc::net::internal::last_socket_error() : 0;
-            if (sent < 0 && socket_error_interrupted(send_error)) {
-                continue;
-            }
-            if (sent == 0 || (sent < 0 && socket_error_would_block(send_error))) {
-                if (io.transport != nullptr) {
-                    // A record layer accepts nothing until its handshake finished, and what
-                    // it needs then is the peer's flight, not writability. Waiting on
-                    // POLLOUT alone would return instantly every time and burn the whole
-                    // deadline spinning; waiting on both with a short cap keeps the loop
-                    // moving without turning it into a busy wait.
-                    if (!wait_for_progress(deadline)) {
-                        return ErrorCode::CONNECTION_TIMEOUT;
-                    }
-                    continue;
-                }
-                if (!wait_for(POLLOUT, deadline)) {
-                    return ErrorCode::CONNECTION_TIMEOUT;
-                }
-                continue;
-            }
-            TINYRPC_LOG_DEBUG("channel write failed: socket_error=%d pending=%zu", send_error,
-                              data.size() - offset);
-            return ErrorCode::IO_ERROR;
+    // Caller thread: hands one unary frame over, with the slot its answer is expected in. The
+    // loop writes it if the connection is up and stages it otherwise, so a call made on a fresh
+    // channel does not wait here for a dial to finish.
+    Expected<void> post_unary_frame(std::uint64_t request_id, const std::shared_ptr<Pending>& slot,
+                                    Buffer frame) {
+        ::tinyrpc::net::internal::ClientLoop* loop = ensure_loop();
+        if (loop == nullptr) {
+            return ErrorCode::CONNECTION_CLOSED;
         }
-        // The backlog is empty, but a record layer may still hold ciphertext. write(empty)
-        // is how the seam asks it to flush, and waiting on POLLOUT is what makes progress
-        // when the socket is full.
+        if (!loop->post([this, request_id, slot, frame = std::move(frame)]() mutable {
+                if (!is_pending(request_id)) {
+                    // Given up on between the post and this turn of the loop.
+                    return;
+                }
+                if (connection_ != nullptr && wire_ == WireState::Ready) {
+                    write_on_loop(frame.view(), slot);
+                    return;
+                }
+                staged_.push_back(Staged{request_id, slot, std::move(frame)});
+                start_connect_on_loop();
+            })) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        return make_ok();
+    }
+
+    void write_on_loop(BufferView bytes, const std::shared_ptr<Pending>& slot) {
+        if (connection_ == nullptr) {
+            fail_wire(ErrorCode::CONNECTION_CLOSED);
+            return;
+        }
+        const Expected<void> written = connection_->write(bytes);
+        if (!written) {
+            // The backlog's own refusal, or a stream the write broke: either way this frame is
+            // not going out, and the calls it belonged to cannot be answered on this connection.
+            fail_wire(written.error());
+            return;
+        }
+        if (slot != nullptr) {
+            slot->frame_written.store(true, std::memory_order_release);
+        }
+    }
+
+    // Brings a connection up if none is on its way. One object per attempt: a failure ends it and
+    // the next frame starts a new one, which is what makes a retry reach a fresh socket.
+    void start_connect_on_loop() {
+        if (wire_ != WireState::Idle) {
+            return;
+        }
+        ::tinyrpc::net::internal::ClientLoop* loop = loop_live_.load(std::memory_order_acquire);
+        if (loop == nullptr) {
+            return;
+        }
+        ::tinyrpc::net::internal::ClientConnection::Target target;
+        target.host = host_;
+        target.port = port_;
+        {
+            std::lock_guard<std::mutex> guard(setup_mutex_);
+            target.tls = tls_;
+            target.custom = custom_layer_;
+        }
+        // The channel's own budget is the deadline for reaching a peer: a caller's deadline is
+        // what bounds its own wait, and this is what bounds the connection's attempt when no
+        // caller is left waiting on it.
+        const std::uint64_t deadline = ::tinyrpc::net::internal::ClientLoop::now_ms() + timeout_ms_;
+        // Constructed here rather than through make_unique: the handler half is inherited
+        // privately, and the conversion to it has to happen in this class's own scope.
+        connection_ = std::unique_ptr<::tinyrpc::net::internal::ClientConnection>(
+            new ::tinyrpc::net::internal::ClientConnection(loop->driver(), *this,
+                                                           ++connection_ids_));
+        wire_ = WireState::Connecting;
+        ready_.store(false, std::memory_order_release);
+        wire_down_.store(false, std::memory_order_release);
+        wire_error_.store(static_cast<int>(ErrorCode::OK), std::memory_order_release);
+        const Expected<void> started = connection_->start(std::move(target), deadline);
+        if (!started) {
+            fail_wire(started.error());
+        }
+    }
+
+    // Writes what was staged while there was no connection, in the order the callers handed it
+    // over. A call that gave up in the meantime is skipped: its frame would be answered with an
+    // id nobody expects, which the peer would rightly call a protocol error.
+    void flush_staged_on_loop() {
+        std::deque<Staged> staged;
+        staged.swap(staged_);
+        for (Staged& entry : staged) {
+            if (!is_pending(entry.request_id)) {
+                continue;
+            }
+            if (connection_ == nullptr || wire_ != WireState::Ready) {
+                // The connection went away mid-flush: put back what is still wanted so the next
+                // one carries it.
+                if (is_pending(entry.request_id)) {
+                    staged_.push_back(std::move(entry));
+                }
+                continue;
+            }
+            const Expected<void> written = connection_->write(entry.frame.view());
+            if (!written) {
+                fail_wire(written.error());
+                return;
+            }
+            entry.slot->frame_written.store(true, std::memory_order_release);
+        }
+    }
+
+    // Lets go of the connection without destroying it on its own stack: a ClientConnection calls
+    // its handler from inside itself, so a callback that ends the connection hands the object to
+    // the next turn of the loop instead of deleting the ground it is standing on.
+    void retire_on_loop() {
+        if (connection_ == nullptr) {
+            return;
+        }
+        // The descriptor leaves the reactor before the object leaves this thread. A connection
+        // that is destroyed while still registered stays a tag in epoll, and the next readable
+        // event goes to memory that no longer holds it.
+        connection_->close();
+        retired_.push_back(std::move(connection_));
+        ::tinyrpc::net::internal::ClientLoop* loop = loop_live_.load(std::memory_order_acquire);
+        if (loop == nullptr) {
+            retired_.clear();
+            return;
+        }
+        (void)loop->post([this]() { retired_.clear(); });
+    }
+
+    // Ends the current attempt. The connection is given back, what waited on it is failed with
+    // the reason, and the channel is Idle again, which is what lets the next frame dial.
+    void fail_wire(ErrorCode reason) {
+        const ErrorCode reported = reason == ErrorCode::OK ? ErrorCode::CONNECTION_CLOSED : reason;
+        TINYRPC_LOG_WARN("channel %s:%u ended its connection: %s", host_.c_str(), port_,
+                         std::string(tinyrpc::to_string(reported)).c_str());
+        retire_on_loop();
+        wire_ = WireState::Idle;
+        staged_.clear();
+        inbound_.clear();
+        ping_id_ = 0;
+        ready_.store(false, std::memory_order_release);
+        wire_down_.store(true, std::memory_order_release);
+        wire_error_.store(static_cast<int>(reported), std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            negotiated_version_.reset();
+            // The features were negotiated with the connection that just went away.
+            peer_features_ = 0;
+        }
+        fail_all(reported);
+    }
+
+    // close()'s teardown, on the loop. Unlike a callback path this one is not standing on the
+    // connection it releases, so the object is destroyed in place.
+    // close()'s teardown, on the loop. The connection goes through the same retirement as a
+    // failed one: close() may be reached from inside a callback, and no path here may delete the
+    // object whose stack the call is running on.
+    void release_on_loop() {
+        retire_on_loop();
+        staged_.clear();
+        inbound_.clear();
+        ping_id_ = 0;
+        wire_ = WireState::Idle;
+        ready_.store(false, std::memory_order_release);
+        fail_all(ErrorCode::CONNECTION_CLOSED);
+    }
+
+    // Caller thread. Only a stream needs this: a unary call hands its frame over and lets its own
+    // slot deadline bound the wait, so its submit never blocks on a dial.
+    Expected<void> await_ready(Clock::time_point deadline) {
+        ::tinyrpc::net::internal::ClientLoop* loop = ensure_loop();
+        if (loop == nullptr) {
+            return ErrorCode::CONNECTION_CLOSED;
+        }
+        // A channel whose first act is a stream has no frame to post, and the loop only dials
+        // when there is something to carry.
+        (void)loop->post([this]() {
+            if (connection_ == nullptr && wire_ == WireState::Idle) {
+                start_connect_on_loop();
+            }
+        });
+        std::unique_lock<std::mutex> lock(pending_mutex_);
         for (;;) {
-            if (io.transport == nullptr || io.transport->pending_output() == 0) {
+            const std::uint64_t observed = progress_generation_;
+            if (ready_.load(std::memory_order_acquire)) {
                 return make_ok();
             }
-            const std::ptrdiff_t flushed = io.transport->write(BufferView{});
-            if (flushed > 0) {
-                continue;
+            if (wire_down_.load(std::memory_order_acquire)) {
+                return static_cast<ErrorCode>(wire_error_.load(std::memory_order_acquire));
             }
-            const int flush_error = flushed < 0 ? ::tinyrpc::net::internal::last_socket_error() : 0;
-            if (flushed < 0 && socket_error_interrupted(flush_error)) {
-                continue;
-            }
-            if (flushed < 0 && !socket_error_would_block(flush_error)) {
-                return ErrorCode::IO_ERROR;
-            }
-            if (!wait_for(POLLOUT, deadline)) {
+            if (!progress_.wait_until(lock, deadline, [this, observed] {
+                    return progress_generation_ != observed;
+                })) {
                 return ErrorCode::CONNECTION_TIMEOUT;
             }
         }
     }
 
-    // One PING per connection: the client offers the range it speaks and the
-    // server answers with its own. Both sides derive the version from the ranges,
-    // so the answer stays valid if either side later speaks several versions.
-    // Every failure here closes the socket: nothing can be sent before the
-    // version is known.
-    Expected<std::uint16_t> ensure_negotiated(Clock::time_point deadline) {
-        if (const std::optional<std::uint16_t> agreed = negotiated_version(); agreed.has_value()) {
-            return *agreed;
+    // The handshake finished: the PING goes out immediately, because nothing may travel before
+    // the version is known and the answer is what every caller is waiting for.
+    void on_client_connected(::tinyrpc::net::internal::ClientConnection& connection) override {
+        if (connection_ == nullptr || &connection != connection_.get()) {
+            return;
         }
+        wire_ = WireState::Negotiating;
         constexpr codec::ProtocolVersionRange local{RPC_PROTOCOL_VERSION_MIN,
                                                     RPC_PROTOCOL_VERSION_MAX};
-        // The offer carries the feature bits this channel can handle, so the server knows
-        // before it writes an answer which payloads will be readable. A channel with no
-        // compressor advertises nothing and receives plain payloads.
+        // The offer carries the feature bits this channel can handle, so the server knows before
+        // it writes an answer which payloads will be readable. A channel with no compressor
+        // advertises nothing and receives plain payloads.
         codec::Negotiation proposal;
         proposal.range = local;
         proposal.features = compressor_ != nullptr ? compressor_->feature() : 0U;
         std::uint8_t offer[RPC_PING_PAYLOAD_SIZE];
         codec::encode_negotiation(proposal, offer);
 
-        const std::uint64_t request_id = next_request_id_++;
+        const std::uint64_t request_id = mint_request_id();
         codec::FrameHeader header;
         header.type = codec::MessageType::PING;
         header.request_id = request_id;
-
         Buffer encoded;
         const Expected<void> framed = codec::encode_frame(
             header, BufferView{}, BufferView{}, BufferView(offer, sizeof(offer)), encoded);
         if (!framed) {
-            return framed.error();
+            fail_wire(framed.error());
+            return;
         }
-        const Expected<void> sent = send_all(encoded.view(), deadline);
-        if (!sent) {
-            close();
-            return sent.error();
+        ping_id_ = request_id;
+        const Expected<void> written = connection_->write(encoded.view());
+        if (!written) {
+            fail_wire(written.error());
         }
-
-        Expected<Incoming> answer = receive_frame(codec::MessageType::PING, request_id, deadline);
-        if (!answer) {
-            close();
-            return answer.error();
-        }
-        if (answer->status != codec::RpcStatus::OK) {
-            TINYRPC_LOG_WARN("server %s:%u rejected protocol %u..%u (status=%u)", host_.c_str(),
-                             port_, local.min, local.max, static_cast<unsigned>(answer->status));
-            close();
-            return ErrorCode::UNSUPPORTED_VERSION;
-        }
-        const Expected<codec::Negotiation> remote =
-            codec::decode_negotiation(answer->payload.view());
-        if (!remote) {
-            close();
-            return remote.error();
-        }
-        if (!codec::ranges_overlap(remote->range, local)) {
-            close();
-            return ErrorCode::UNSUPPORTED_VERSION;
-        }
-        std::uint16_t agreed = 0;
-        {
-            // Published under the connection lock: close() clears both from another thread,
-            // and a reader must see the version and the feature bits as one answer.
-            std::lock_guard<std::mutex> guard(state_mutex_);
-            negotiated_version_ = codec::negotiated_version(remote->range, local);
-            // Kept even when this channel has no compressor: the bits describe the peer, and
-            // a later set_compressor() on a reconnect reads them again from a fresh answer.
-            peer_features_ = remote->features;
-            agreed = *negotiated_version_;
-        }
-        TINYRPC_LOG_DEBUG("channel negotiated protocol version %u with %s:%u", agreed,
-                          host_.c_str(), port_);
-        return agreed;
     }
 
-    Expected<Incoming> receive_frame(codec::MessageType expected, std::uint64_t request_id,
-                                     Clock::time_point deadline) {
+    void on_client_readable(::tinyrpc::net::internal::ClientConnection& connection) override {
+        if (connection_ == nullptr || &connection != connection_.get()) {
+            return;
+        }
         std::uint8_t chunk[4096];
         for (;;) {
-            const auto decoded = codec::decode_frame(incoming_.view());
-            if (decoded.has_value()) {
-                const codec::Frame& frame = decoded.value();
-                if (frame.header.type != expected) {
-                    return ErrorCode::MALFORMED_FRAME;
-                }
-                if (frame.header.request_id != request_id) {
-                    TINYRPC_LOG_WARN("response request id=%llu does not match %llu",
-                                     frame.header.request_id, request_id);
-                    return ErrorCode::MALFORMED_FRAME;
-                }
-                Incoming incoming;
-                incoming.status = frame.header.status;
-                incoming.payload.append(frame.payload);
-                incoming_.consume(frame.encoded.size());
-                return incoming;
-            }
-            if (decoded.error() != ErrorCode::TRUNCATED) {
-                return decoded.error();
-            }
-
-            const std::ptrdiff_t received = read_some(chunk, sizeof(chunk));
-            if (received > 0) {
-                incoming_.append(chunk, static_cast<std::size_t>(received));
+            const IoResult got = connection.read(MutableBufferView(chunk, sizeof(chunk)));
+            if (got.ok() && got.bytes > 0) {
+                inbound_.append(chunk, static_cast<std::size_t>(got.bytes));
                 continue;
             }
-            if (received == 0) {
-                return ErrorCode::CONNECTION_CLOSED;
-            }
-            const int read_error = ::tinyrpc::net::internal::last_socket_error();
-            if (socket_error_interrupted(read_error)) {
+            if (got.interrupted()) {
                 continue;
             }
-            if (socket_error_would_block(read_error)) {
-                if (!wait_for(POLLIN, deadline)) {
-                    return ErrorCode::CONNECTION_TIMEOUT;
+            if (got.peer_closed()) {
+                // Everything the peer wrote is already in inbound_, and a close can be seen in
+                // the same readable turn as the last bytes of an answer: a frame that arrived
+                // whole just before the close is still an answer, so it is handed over before
+                // the connection is declared over.
+                drain_on_loop();
+                if (wire_ != WireState::Idle) {
+                    fail_wire(ErrorCode::CONNECTION_CLOSED);
                 }
-                continue;
+                return;
             }
-            TINYRPC_LOG_DEBUG("channel frame read failed: socket_error=%d", read_error);
-            return ErrorCode::IO_ERROR;
+            if (got.would_block() || (got.ok() && got.bytes == 0)) {
+                break;
+            }
+            fail_wire(ErrorCode::IO_ERROR);
+            return;
         }
+        drain_on_loop();
+    }
+
+    void on_client_writable(::tinyrpc::net::internal::ClientConnection& connection) override {
+        // The connection holds its own backlog and writes what the socket takes, so a drain is
+        // nothing this side has to do; the hook exists for owners that feed it lazily.
+        (void)connection;
+    }
+
+    void on_client_closed(::tinyrpc::net::internal::ClientConnection& connection,
+                          ErrorCode reason) override {
+        if (connection_ == nullptr || &connection != connection_.get()) {
+            // Already retired by fail_wire or close().
+            return;
+        }
+        fail_wire(reason);
+    }
+
+    // Reads every whole frame the socket has handed over, in order, and hands each to its owner.
+    void drain_on_loop() {
+        for (;;) {
+            if (inbound_.size() < RPC_FRAME_HEADER_SIZE) {
+                return;
+            }
+            const Expected<codec::FrameHeader> header = codec::decode_frame_header(inbound_.view());
+            if (!header.has_value()) {
+                if (header.error() == ErrorCode::TRUNCATED) {
+                    // A header that carries a checksum is longer than the fixed part, so a read
+                    // can leave it a few bytes short: that is a frame still arriving.
+                    return;
+                }
+                fail_wire(header.error());
+                return;
+            }
+            if (inbound_.size() < header->frame_size) {
+                return;
+            }
+            const Expected<codec::Frame> frame = codec::decode_frame(*header, inbound_.view());
+            if (!frame.has_value()) {
+                fail_wire(frame.error());
+                return;
+            }
+            inbound_.consume(frame->header.frame_size);
+            const ErrorCode outcome = frame->header.type == codec::MessageType::PING
+                                          ? accept_negotiation(*frame)
+                                          : dispatch(*frame);
+            if (outcome != ErrorCode::OK) {
+                fail_wire(outcome);
+                return;
+            }
+        }
+    }
+
+    // The answer to this connection's PING: the peer's range, and what both sides derive from it.
+    ErrorCode accept_negotiation(const codec::Frame& frame) {
+        if (wire_ != WireState::Negotiating || frame.header.request_id != ping_id_) {
+            TINYRPC_LOG_WARN("channel %s:%u answered a protocol offer it was not given",
+                             host_.c_str(), port_);
+            return ErrorCode::MALFORMED_FRAME;
+        }
+        ping_id_ = 0;
+        if (frame.header.status != codec::RpcStatus::OK) {
+            TINYRPC_LOG_WARN("server %s:%u rejected protocol %u..%u (status=%u)", host_.c_str(),
+                             port_, RPC_PROTOCOL_VERSION_MIN, RPC_PROTOCOL_VERSION_MAX,
+                             static_cast<unsigned>(frame.header.status));
+            return ErrorCode::UNSUPPORTED_VERSION;
+        }
+        const Expected<codec::Negotiation> remote = codec::decode_negotiation(frame.payload);
+        if (!remote) {
+            return remote.error();
+        }
+        constexpr codec::ProtocolVersionRange local{RPC_PROTOCOL_VERSION_MIN,
+                                                    RPC_PROTOCOL_VERSION_MAX};
+        if (!codec::ranges_overlap(remote->range, local)) {
+            return ErrorCode::UNSUPPORTED_VERSION;
+        }
+        {
+            std::lock_guard<std::mutex> guard(state_mutex_);
+            negotiated_version_ = codec::negotiated_version(remote->range, local);
+            // Kept even when this channel has no compressor: the bits describe the peer, and a
+            // later set_compressor() on a reconnect reads them again from a fresh answer.
+            peer_features_ = remote->features;
+        }
+        wire_ = WireState::Ready;
+        ready_.store(true, std::memory_order_release);
+        wire_down_.store(false, std::memory_order_release);
+        bump_progress();
+        TINYRPC_LOG_DEBUG("channel negotiated protocol version %u with %s:%u",
+                          static_cast<unsigned>(negotiated_version().value_or(0)), host_.c_str(),
+                          port_);
+        flush_staged_on_loop();
+        return ErrorCode::OK;
+    }
+
+    void bump_progress() {
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            ++progress_generation_;
+        }
+        progress_.notify_all();
     }
 
     std::string host_;
     std::uint16_t port_ = 0;
     std::uint32_t timeout_ms_ = CLIENT_DEFAULT_REQUEST_TIMEOUT_MS;
-    // Guards what is true of the connection as a whole: the descriptor, the stream that owns
-    // it, and what the handshake agreed. Held for a pointer copy, never across a syscall, so
-    // a teardown on one thread does not wait for a read on another -- and a read does not
-    // wait for a teardown. The I/O itself is serialized by send_mutex_ and read_mutex_; this
-    // one answers the different question of what the connection *is* at the moment a path
-    // picks it up.
+    // Guards what the negotiation agreed. Held for a copy, never across a call into the loop.
     mutable std::mutex state_mutex_;
-    FdGuard socket_;
-    // When a factory is installed it takes the descriptor at connect time and every read
-    // and write below goes through it; with none the socket itself is the stream.
+    std::optional<std::uint16_t> negotiated_version_;
+    // Feature bits the server advertised in the same answer.
+    std::uint32_t peer_features_ = 0;
+    // When a factory is installed it builds the stream a connection crosses; with none the
+    // socket itself is the stream. Guarded by setup_mutex_ and read once per attempt, so a
+    // change reaches the next connection rather than the one in flight.
+    std::mutex setup_mutex_;
     std::function<std::unique_ptr<Transport>(FdGuard)> transport_factory_;
-
     // The [tls] section as handed over, and the record layer handed over directly. At most one of
     // them governs a connection, which `resolve_tls` enforces when the connection is attempted.
     tinyrpc::tls::Assembly tls_;
     tinyrpc::tls::Custom custom_layer_;
-    // Shared rather than unique: a read or a write takes a reference and blocks in a syscall
-    // with it, while another thread may already be tearing the connection down. Ownership
-    // alone would make that teardown a use-after-free waiting for a slow peer.
-    std::shared_ptr<Transport> transport_;
-    Buffer incoming_;
-    std::uint64_t next_request_id_ = 1;
-    std::optional<std::uint16_t> negotiated_version_;
-    // Feature bits the server advertised in the same answer.
-    std::uint32_t peer_features_ = 0;
+    // One resolution table for every connection this channel opens; AsyncLookup asks it off the
+    // loop, on its workers.
+    tinyrpc::Resolver resolver_;
+
+    // The thread the connections live on, started on first use and joined after the last one is
+    // released. loop_live_ is the same pointer for the paths that run on that thread and cannot
+    // take loop_mutex_ to ask.
+    std::mutex loop_mutex_;
+    std::unique_ptr<::tinyrpc::net::internal::ClientLoop> loop_;
+    std::atomic<::tinyrpc::net::internal::ClientLoop*> loop_live_{nullptr};
+
+    // ---- written by the loop, read from wherever the flag is asked ----
+    std::atomic<bool> ready_{false};
+    std::atomic<bool> wire_down_{false};
+    std::atomic<int> wire_error_{static_cast<int>(ErrorCode::OK)};
+
+    // ---- loop thread only ----
+    WireState wire_ = WireState::Idle;
+    std::unique_ptr<::tinyrpc::net::internal::ClientConnection> connection_;
+    // Connections retired from a callback: destroyed on the next turn of the loop.
+    std::vector<std::unique_ptr<::tinyrpc::net::internal::ClientConnection>> retired_;
+    std::deque<Staged> staged_;
+    Buffer inbound_;
+    std::uint64_t ping_id_ = 0;
+    std::uint64_t connection_ids_ = 0;
+
+    // ---- shared with the caller threads ----
+    std::atomic<std::uint64_t> next_request_id_{1};
     // Payload compressor, null when this channel travels plain. Shared because a process
     // keeps one for every channel it opens.
     std::shared_ptr<const codec::Compressor> compressor_;
@@ -1703,15 +1714,14 @@ private:
     std::shared_ptr<trace::Sampler> sampler_;
     std::shared_ptr<trace::Exporter> exporter_;
 
-    // Guards a whole frame on the socket together with the id it carries, so an id is
-    // never published before its bytes are written whole. Always taken before
-    // pending_mutex_, never after it.
+    // Guards the id a frame carries together with the table entry that expects the answer, so
+    // neither exists without the other. Always taken before pending_mutex_, never after it.
     std::mutex send_mutex_;
     // The calls in flight, and the ids that were given up on recently enough that their
     // answer is expected to arrive anyway.
     mutable std::mutex pending_mutex_;
-    // Bumped whenever the connection makes progress, so a waiter re-checks the read lock
-    // instead of sleeping until its deadline with an answer already in the socket.
+    // Bumped whenever the loop fills a slot or ends a connection, so a waiter re-checks its slot
+    // instead of sleeping until its deadline with an answer already in hand.
     std::condition_variable progress_;
     std::uint64_t progress_generation_ = 0;
     std::unordered_map<std::uint64_t, std::shared_ptr<Pending>> pending_;
@@ -1719,12 +1729,6 @@ private:
     // space: one call, one id, one entry in exactly one of the two tables.
     std::unordered_map<std::uint64_t, std::shared_ptr<Stream::State>> streams_;
     std::unordered_map<std::uint64_t, Clock::time_point> cancelled_;
-    // Elects the single reader of incoming_ per frame. Held only while that reader is
-    // inside pump_once, so it is a turnstile rather than a gate on the connection.
-    std::mutex read_mutex_;
-    // Keeps one thread in connect and negotiation, so a burst of first calls on a fresh
-    // channel does not send one PING per caller.
-    std::mutex connect_mutex_;
     // The links every call runs through, replaced whole rather than edited in place so a
     // call reads one consistent chain.
     mutable std::mutex interceptors_mutex_;
@@ -1800,7 +1804,7 @@ TINYRPC_CORE_INLINE Expected<bool> RpcChannel::Stream::recv(Buffer& out) {
         if (Clock::now() >= state_->deadline) {
             return ErrorCode::DEADLINE_EXCEEDED;
         }
-        channel_->pump_or_wait(state_->deadline);
+        channel_->wait_progress(state_->deadline);
     }
 }
 TINYRPC_CORE_INLINE void RpcChannel::Stream::cancel() {
@@ -1860,7 +1864,7 @@ TINYRPC_CORE_INLINE Expected<void> RpcChannel::Stream::push(codec::MessageType t
         request_id = state_->request_id;
         deadline = state_->deadline;
         // Wait for credit instead of handing the server more than it said it can
-        // take. Reading continues while this waits, because pump_or_wait serves
+        // take. Reading continues while this waits, because the loop serves
         // whoever is holding the reader: that is how the credit arrives.
         while (type == codec::MessageType::STREAM_MESSAGE && state_->flow_controlled &&
                payload.size() > state_->credit_out &&
@@ -1870,7 +1874,7 @@ TINYRPC_CORE_INLINE Expected<void> RpcChannel::Stream::push(codec::MessageType t
             if (Clock::now() >= deadline) {
                 return ErrorCode::DEADLINE_EXCEEDED;
             }
-            channel_->pump_or_wait(deadline);
+            channel_->wait_progress(deadline);
             lock.lock();
             const std::optional<ErrorCode> failure = state_->failure;
             if (failure.has_value()) {
