@@ -13,9 +13,10 @@
 
 #include "tls_fixture.hpp"
 
-#include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
