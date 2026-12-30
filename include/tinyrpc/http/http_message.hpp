@@ -160,6 +160,28 @@ struct HttpRequest {
     }
 };
 
+// One parsed HTTP response handed back to a client caller. It lives beside the request it
+// answers rather than beside the client that read it: the response reader and the state
+// machine that drives it are two layers, and only one of them may own the type.
+struct HttpResponseMessage {
+    int status = 0;
+    std::string reason_phrase;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string body;
+    // The trailer section of a chunked body, in the order the peer sent it. Empty for any
+    // other framing: there is nowhere to put a field after a body that had no terminator.
+    std::vector<std::pair<std::string, std::string>> trailers;
+
+    const std::string* header(std::string_view name) const {
+        for (const auto& entry : headers) {
+            if (HttpRequest::equals_ignore_case(entry.first, name)) {
+                return &entry.second;
+            }
+        }
+        return nullptr;
+    }
+};
+
 // A status code with the reason phrase that goes with it: one name carries both, so a call
 // site reads `codes::NO_CONTENT` instead of spelling 204, and the status line, the bodyless
 // rules and the default error body cannot drift apart.

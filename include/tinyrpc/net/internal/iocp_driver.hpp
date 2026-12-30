@@ -24,6 +24,34 @@
 
 namespace tinyrpc::net::internal {
 
+// Windows reports an overlapped operation's status in the Win32 numbering (1225 =
+// ERROR_CONNECTION_REFUSED), while the socket layer and every caller of this seam speak the
+// Winsock one (10061 = WSAECONNREFUSED). A completion's code is translated here so a refused
+// connect is recognisable downstream instead of arriving as an anonymous failure.
+inline int winsock_error_from_completion(int code) noexcept {
+    if (code >= 10000 && code <= 11999) {
+        return code;
+    }
+    switch (code) {
+        case ERROR_CONNECTION_REFUSED:
+            return WSAECONNREFUSED;
+        case ERROR_HOST_UNREACHABLE:
+            return WSAEHOSTUNREACH;
+        case ERROR_NETWORK_UNREACHABLE:
+            return WSAENETUNREACH;
+        case ERROR_TIMEOUT:
+            return WSAETIMEDOUT;
+        case ERROR_NETNAME_DELETED:
+            return WSAECONNRESET;
+        case ERROR_CONNECTION_ABORTED:
+            return WSAECONNABORTED;
+        case ERROR_OPERATION_ABORTED:
+            return WSA_OPERATION_ABORTED;
+        default:
+            return code;
+    }
+}
+
 enum class IoOperation : std::uint8_t {
     Read,
     Write,
@@ -68,6 +96,11 @@ public:
         return state_ ? state_->bytes_transferred : 0;
     }
     ErrorCode error() const noexcept { return state_ ? state_->error : ErrorCode::OK; }
+    // The platform's own code behind a failed operation (a WSA code), 0 when the kernel reported
+    // none. A connect that the completion backend had to classify keeps its number this way: the
+    // mapped ErrorCode is too coarse to tell a refused port from an unreachable host, and
+    // IoResult::error is where the seam's callers look for it.
+    int platform_error() const noexcept { return state_ ? state_->platform_error : 0; }
 
 private:
     friend class IocpCompletionDriver;
@@ -79,6 +112,7 @@ private:
         NativeSocket socket = INVALID_NATIVE_SOCKET;
         std::uint32_t bytes_transferred = 0;
         ErrorCode error = ErrorCode::OK;
+        int platform_error = 0;
         bool pending = false;
         bool completed = false;
         bool canceled = false;
@@ -214,6 +248,7 @@ inline Expected<void> IocpCompletionDriver::begin(IoRequest& request, NativeSock
         state->socket = socket;
         state->bytes_transferred = 0;
         state->error = ErrorCode::OK;
+        state->platform_error = 0;
         state->pending = true;
         state->completed = false;
         state->canceled = false;
@@ -375,6 +410,12 @@ inline Expected<void> IocpCompletionDriver::start_connect(NativeSocket socket,
     if (ok == FALSE) {
         const int error = ::WSAGetLastError();
         if (error != WSA_IO_PENDING) {
+            // A refusal on loopback can come back here, synchronously, instead of through the
+            // completion port. Its number is what separates a refused port from an unreachable
+            // one, so it travels with the request even though nothing went pending.
+            if (request.state_) {
+                request.state_->platform_error = error;
+            }
             rollback(request);
             return map_socket_error(error);
         }
@@ -423,7 +464,14 @@ inline void IocpCompletionDriver::on_iocp_completion(const IocpCompletionPacket&
     state->completed = true;
     state->socket = INVALID_NATIVE_SOCKET;
     state->bytes_transferred = packet.bytes_transferred;
-    state->error = packet.error == 0 ? ErrorCode::OK : map_socket_error(packet.error);
+    {
+        // A completion carries its status in the Win32 numbering (1225 = ERROR_CONNECTION_REFUSED),
+        // while every caller compares against the Winsock one (10061 = WSAECONNREFUSED). Translate
+        // before mapping, or a refused connect arrives as an anonymous failure.
+        const int code = winsock_error_from_completion(packet.error);
+        state->error = code == 0 ? ErrorCode::OK : map_socket_error(code);
+        state->platform_error = code;
+    }
     IoRequest::Callback callback;
     if (!state->canceled) {
         callback = std::move(state->callback);

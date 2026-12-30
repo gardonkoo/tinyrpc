@@ -43,9 +43,10 @@ class RpcChannelCore;
 
 // What one attempt can say about itself when it comes back failed, for a caller that has to
 // decide whether repeating it is safe. `frame_written` turns true once the whole frame was handed
-// to the socket: before that the peer cannot have run anything, and after it the caller has to
-// assume it might have. A partial write leaves it false -- the frame never arrived whole, so the
-// peer dropped it with the connection.
+// to the connection -- queued for the socket, not necessarily out of it: before that the peer
+// cannot have run anything, and after it the caller has to assume it might have. While an
+// attempt is still travelling it is told the cautious value (true), and the exact one is
+// written when the attempt ends. A frame that never left the channel leaves it false.
 //
 // `server_hint_ms` is the other half: a peer that refused on capacity knows when the capacity
 // comes back, and says so in the reply's metadata. Zero means the answer carried no opinion,
@@ -89,11 +90,13 @@ public:
                           std::uint32_t timeout_ms, const codec::FrameMetadata& carry,
                           AttemptReport* report = nullptr);
 
-    // Issues a unary call without waiting for its answer: the request bytes are on the socket
-    // when this returns, and the future becomes ready once the answer has been read. A channel
-    // reads for every call in flight, so collecting one future also drives the others; a future
-    // that is destroyed without being collected cancels its call instead of holding an
-    // in-flight slot until the connection ends.
+    // Issues a unary call without waiting for its answer: the frame is handed to the channel's
+    // loop when this returns, which writes it as soon as the connection is up, and the future
+    // becomes ready once that loop has read the answer into the call's slot. No dial, handshake
+    // or read happens on the calling thread, so an unreachable peer costs this thread nothing
+    // but the frame it built. A future that is destroyed without being collected gives its call
+    // up: a frame that never reached the wire is simply not written, and one that did is
+    // cancelled to the peer.
     //
     // The future may outlive this object. It holds the channel's state weakly, so
     // destroying the channel fails the calls still in flight and collecting their futures

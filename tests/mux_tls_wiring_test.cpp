@@ -123,7 +123,12 @@ TEST(MuxTlsWiringTest, ServesBothVersionsFromTheAssemblyAlone) {
 
     const auto h1_tls = client_context(files, provider, {"http/1.1"});
     ASSERT_NE(h1_tls, nullptr);
-    HttpClient h1_client("localhost", mux.port(), HttpClientOptions{}, h1_tls);
+    // `localhost` answers with both ::1 and 127.0.0.1 on some platforms, and an answer nothing
+    // listens on costs the platform's own refusal before the next is tried: about two seconds on
+    // Windows. The budget has to hold every answer the name came with.
+    HttpClientOptions h1_options;
+    h1_options.connect_timeout_ms = 8000;
+    HttpClient h1_client("localhost", mux.port(), h1_options, h1_tls);
     const auto response = h1_client.get("/health");
     ASSERT_TRUE(response.has_value()) << tinyrpc::to_string(response.error());
     EXPECT_EQ(response.value().body, "http1-ok");

@@ -104,6 +104,49 @@ private:
 // value instead of filling in an options block is what keeps a reload reachable: the caller asks
 // per connection, so the next connection sees the newest snapshot.
 //
+// The two address sets the association check needs, when the caller already resolved them.
+//
+// A synchronous dialer lets `resolve_tls` resolve both names itself (see `dial_reaches`). An
+// event-loop client cannot: resolution is a blocking call and the loop thread never makes one. So
+// the check is split into its facts and its rule -- the client resolves the dialed host and the
+// configured peer name off the loop and hands the two answers here, and the rule (a common
+// address means "the same peer") still lives in exactly one place.
+struct Association {
+    // What the dialed host resolved to.
+    ::tinyrpc::EndpointSet dialed;
+    // What the configuration's server_name resolved to.
+    ::tinyrpc::EndpointSet named;
+};
+
+// Whether two address sets name the same peer: they share at least one address.
+inline bool shares_address(const ::tinyrpc::EndpointSet& one, const ::tinyrpc::EndpointSet& other) {
+    for (const ::tinyrpc::Endpoint& left : one) {
+        for (const ::tinyrpc::Endpoint& right : other) {
+            if (left.address == right.address) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Which name a dial with this snapshot must have resolved besides what it dials, or empty when
+// the association check has nothing to compare. True of a client configuration whose server_name
+// is set and differs from what is dialed -- the case `resolve_tls` decides by resolving both
+// names, unless the caller supplies the answers through an `Association`.
+//
+// The returned view is borrowed from `snapshot`, which the caller already owns.
+inline std::string_view association_name(const Snapshot& snapshot, Endpoint endpoint) {
+    if (endpoint.is_accept() || snapshot.context == nullptr) {
+        return {};
+    }
+    const std::string& name = snapshot.settings.options.server_name;
+    if (name.empty() || std::string_view(name) == endpoint.host()) {
+        return {};
+    }
+    return name;
+}
+
 // Whether dialing `host` can be reaching the peer this configuration names.
 //
 // "The strings match" is too strict to be right: a certificate names a peer, and reaching that peer
@@ -133,23 +176,21 @@ inline bool dial_reaches(const std::string& host, const std::string& name) {
                           name.c_str(), static_cast<int>(named.error()));
         return false;
     }
-    for (const ::tinyrpc::Endpoint& one : dialed.value()) {
-        for (const ::tinyrpc::Endpoint& other : named.value()) {
-            if (one.address == other.address) {
-                return true;
-            }
-        }
-    }
-    return false;
+    return shares_address(dialed.value(), named.value());
 }
 
 // The three refusals come before a provider is asked for anything, and each names what the
 // operator has to change. They are errors rather than handshake failures because all three are
 // configuration bugs that a first connection would otherwise surface as an unexplained alert.
-inline Expected<std::shared_ptr<const Factory>> resolve_tls(const Assembly& assembly, Custom custom,
-                                                            Endpoint endpoint) {
-    const std::shared_ptr<const Snapshot> snapshot = assembly.snapshot();
-    const bool configured = snapshot->context != nullptr;
+//
+// `known` is the association check's answer when the caller already resolved both names -- what
+// an event-loop client does, so that this function makes no blocking call on the loop's thread.
+// With `known == nullptr` the check resolves for itself, which is what every synchronous caller
+// has always done. `snapshot` null reads as "nothing configured", the same as a disabled assembly.
+inline Expected<std::shared_ptr<const Factory>> resolve_tls(
+    const std::shared_ptr<const Snapshot>& snapshot, Custom custom, Endpoint endpoint,
+    const Association* known = nullptr) {
+    const bool configured = snapshot != nullptr && snapshot->context != nullptr;
 
     if (configured && custom.given()) {
         const std::string shown = describe(snapshot->settings);
@@ -179,17 +220,28 @@ inline Expected<std::shared_ptr<const Factory>> resolve_tls(const Assembly& asse
     // names instead of leaving an operator with a verification failure after the handshake. A
     // configuration that configured no name promised nothing, so anything may be dialed.
     if (!endpoint.is_accept() && !options.server_name.empty() &&
-        !dial_reaches(std::string(endpoint.host()), options.server_name)) {
-        const std::string dialed(endpoint.host());
-        TINYRPC_LOG_ERROR(
-            "[tls] dialing '%s' with a configuration built for '%s': the address does not belong "
-            "to "
-            "that name, so this assembly cannot serve that peer",
-            dialed.c_str(), options.server_name.c_str());
-        return ErrorCode::INVALID_ARGUMENT;
+        std::string_view(options.server_name) != endpoint.host()) {
+        const bool reaches = known != nullptr
+                                 ? shares_address(known->dialed, known->named)
+                                 : dial_reaches(std::string(endpoint.host()), options.server_name);
+        if (!reaches) {
+            const std::string dialed(endpoint.host());
+            TINYRPC_LOG_ERROR(
+                "[tls] dialing '%s' with a configuration built for '%s': the address does not "
+                "belong to that name, so this assembly cannot serve that peer",
+                dialed.c_str(), options.server_name.c_str());
+            return ErrorCode::INVALID_ARGUMENT;
+        }
     }
 
     return snapshot->factory;
+}
+
+// The assembly-shaped entry point every surface already calls: one atomic snapshot, then the
+// function above. Kept as a separate overload so those call sites do not change.
+inline Expected<std::shared_ptr<const Factory>> resolve_tls(const Assembly& assembly, Custom custom,
+                                                            Endpoint endpoint) {
+    return resolve_tls(assembly.snapshot(), std::move(custom), endpoint, nullptr);
 }
 
 }  // namespace tinyrpc::tls

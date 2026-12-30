@@ -697,9 +697,51 @@ TEST(RpcChannelAsyncTest, SubmitsTwoCallsBeforeCollectingEither) {
     EXPECT_TRUE(overlapped->load(std::memory_order_acquire));
 }
 
-TEST(RpcChannelAsyncTest, CancelsTheCallWhenTheFutureIsDestroyed) {
+// A future destroyed before its frame left leaves the peer nothing to stop, and nothing behind in
+// the table either. The frame of a call waits for the handshake, and a handshake needs two turns
+// of the loop plus the peer's answer, so a caller that drops the future straight after
+// call_async returns always drops it before its bytes could be written.
+TEST(RpcChannelAsyncTest, DropsACallThatNeverReachedTheWireWithoutTellingThePeer) {
+    auto requests_seen = std::make_shared<std::atomic<int>>(0);
+    ScriptedPeer peer([requests_seen](tinyrpc::NativeSocket fd) {
+        if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
+            return;
+        }
+        // The only request this peer reads is the second call's: a call nobody waits for
+        // never puts its bytes on the wire, so there is no id to cancel either.
+        Buffer incoming;
+        PeerFrame request;
+        if (!read_frame(fd, incoming, request)) {
+            return;
+        }
+        requests_seen->fetch_add(1, std::memory_order_acq_rel);
+        (void)answer(fd, request.header.request_id, text(request.payload));
+    });
+    RpcChannel channel("127.0.0.1", peer.port(), 4000);
+
+    {
+        std::future<Expected<Buffer>> dropped =
+            channel.call_async("Echo", "Call", BufferView(std::string_view("gone")), 4000);
+        EXPECT_TRUE(dropped.valid());
+    }
+    // Nobody is waiting, so the id leaves the in-flight table with the future rather than
+    // holding a slot until the connection ends.
+    EXPECT_EQ(channel.inflight_count(), 0U);
+
+    std::future<Expected<Buffer>> kept =
+        channel.call_async("Echo", "Call", BufferView(std::string_view("kept")), 4000);
+    const Expected<Buffer> answer_of_kept = kept.get();
+    ASSERT_TRUE(answer_of_kept.has_value()) << static_cast<int>(answer_of_kept.error());
+    EXPECT_EQ(text(answer_of_kept.value()), "kept");
+    EXPECT_EQ(requests_seen->load(std::memory_order_acquire), 1);
+}
+
+// A call that already reached the peer is a different matter: the peer may be working on it, so
+// dropping the future sends the cancel that says nobody is waiting any more.
+TEST(RpcChannelAsyncTest, CancelsTheCallThatReachedThePeerWhenTheFutureIsDestroyed) {
+    auto request_seen = std::make_shared<std::atomic<bool>>(false);
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
-    ScriptedPeer peer([cancelled](tinyrpc::NativeSocket fd) {
+    ScriptedPeer peer([request_seen, cancelled](tinyrpc::NativeSocket fd) {
         if (!answer_ping(fd, tinyrpc::RPC_PROTOCOL_VERSION_MIN, tinyrpc::RPC_PROTOCOL_VERSION)) {
             return;
         }
@@ -708,6 +750,7 @@ TEST(RpcChannelAsyncTest, CancelsTheCallWhenTheFutureIsDestroyed) {
         if (!read_frame(fd, incoming, request)) {
             return;
         }
+        request_seen->store(true, std::memory_order_release);
         // The answer is never written: the only frame this peer expects next is the cancel
         // that says nobody is waiting any more.
         PeerFrame next_frame;
@@ -720,19 +763,23 @@ TEST(RpcChannelAsyncTest, CancelsTheCallWhenTheFutureIsDestroyed) {
     });
     RpcChannel channel("127.0.0.1", peer.port(), 4000);
 
-    {
-        // Collected by nobody and destroyed here, which is the moment the id has to leave
-        // the in-flight table instead of waiting for an answer that has nowhere to go.
-        std::future<Expected<Buffer>> dropped =
-            channel.call_async("Echo", "Call", BufferView(std::string_view("gone")), 4000);
-        EXPECT_TRUE(dropped.valid());
+    std::future<Expected<Buffer>> dropped =
+        channel.call_async("Echo", "Call", BufferView(std::string_view("gone")), 4000);
+    // Gives the frame time to reach the peer, which is the case this test is about: a request
+    // the peer may already be working on.
+    for (int attempt = 0; attempt < 4000 && !request_seen->load(std::memory_order_acquire);
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    ASSERT_TRUE(request_seen->load(std::memory_order_acquire));
 
-    for (int attempt = 0; attempt < 2000 && !cancelled->load(std::memory_order_acquire);
+    dropped = std::future<Expected<Buffer>>{};
+    for (int attempt = 0; attempt < 4000 && !cancelled->load(std::memory_order_acquire);
          ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_TRUE(cancelled->load(std::memory_order_acquire));
+    EXPECT_EQ(channel.inflight_count(), 0U);
 }
 
 // A future that outlives its channel is answered, not walked into. The future holds a weak

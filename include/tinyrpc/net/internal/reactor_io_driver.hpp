@@ -73,6 +73,46 @@ public:
         return IoResult::status_only(IoStatus::FAILED);
     }
 
+    IoResult connect(NativeSocket fd, const SocketAddress& address) override {
+        if (address.length == 0) {
+            return IoResult::status_only(IoStatus::FAILED);
+        }
+        if (::connect(fd, address.sockaddr_ptr(), address.length) == 0) {
+            return IoResult::success(1);
+        }
+        const int code = last_socket_error();
+#if defined(TINYRPC_IO_WINSOCK)
+        constexpr int kAlreadyConnected = WSAEISCONN;
+#else
+        constexpr int kAlreadyConnected = EISCONN;
+#endif
+        if (code == kAlreadyConnected) {
+            // A caller that lost track of a descriptor which already finished gets the truth
+            // instead of a failure it would try the next address over.
+            return IoResult::success(1);
+        }
+        if (socket_error_would_block(code)) {
+            return IoResult::status_only(IoStatus::WOULD_BLOCK);
+        }
+        if (socket_error_interrupted(code)) {
+            return IoResult::status_only(IoStatus::INTERRUPTED);
+        }
+        return IoResult{0, IoStatus::FAILED, code};
+    }
+
+    IoResult connect_settled(NativeSocket fd) override {
+        // Readiness said "writable"; only SO_ERROR knows whether the handshake succeeded, and
+        // reading it also clears it, which is why this is the one place that reads it.
+        const Expected<int> pending = socket_option(fd, SOL_SOCKET, SO_ERROR);
+        if (!pending.has_value()) {
+            return IoResult{0, IoStatus::FAILED, last_socket_error()};
+        }
+        if (pending.value() == 0) {
+            return IoResult::success(1);
+        }
+        return IoResult{0, IoStatus::FAILED, pending.value()};
+    }
+
     Expected<void> add(NativeSocket fd, EventHandler* handler, EventMask events) override {
         return reactor_->add(fd, handler, events);
     }

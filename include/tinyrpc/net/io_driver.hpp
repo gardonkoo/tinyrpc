@@ -15,10 +15,15 @@ namespace tinyrpc {
 
 class FdGuard;
 class Transport;
+struct SocketAddress;
 
 struct IoResult {
     std::ptrdiff_t bytes = 0;
     IoStatus status = IoStatus::FAILED;
+    // The socket error behind a failed connect, in the platform's own numbering (an errno or a
+    // WSA code); 0 when the operation never reached a socket call. Nothing else sets it, and a
+    // caller that only reads bytes and status behaves exactly as before.
+    int error = 0;
 
     constexpr bool ok() const noexcept { return status == IoStatus::OK; }
     constexpr bool would_block() const noexcept { return status == IoStatus::WOULD_BLOCK; }
@@ -67,6 +72,27 @@ public:
     virtual IoResult accept(NativeSocket fd, FdGuard& accepted) {
         (void)fd;
         (void)accepted;
+        return IoResult::status_only(IoStatus::FAILED);
+    }
+
+    // Issues one non-blocking connect and returns without waiting. An OK result means the
+    // handshake finished inside the call; WOULD_BLOCK means it is running and the registered
+    // handler will be woken for writability. An address is issued once per descriptor: the
+    // wake-up reports what the kernel decided through connect_settled() instead of issuing a
+    // second connect. A backend that cannot connect asynchronously answers FAILED rather than
+    // pretending, so nothing above this seam mistakes "not implemented" for "refused".
+    virtual IoResult connect(NativeSocket fd, const SocketAddress& address) {
+        (void)fd;
+        (void)address;
+        return IoResult::status_only(IoStatus::FAILED);
+    }
+
+    // The verdict of a connect() that answered WOULD_BLOCK, once the driver has woken the
+    // handler for that descriptor. A readiness backend reads SO_ERROR here; a completion
+    // backend reports what the kernel said when the overlapped connect completed. WOULD_BLOCK
+    // means the operation is still in flight.
+    virtual IoResult connect_settled(NativeSocket fd) {
+        (void)fd;
         return IoResult::status_only(IoStatus::FAILED);
     }
 

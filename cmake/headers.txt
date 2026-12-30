@@ -54,6 +54,7 @@ public tinyrpc/metrics/otlp_pusher.hpp
 public tinyrpc/metrics/registry.hpp
 public tinyrpc/net/admission.hpp
 public tinyrpc/net/acceptor.hpp
+public tinyrpc/net/async_dial.hpp
 public tinyrpc/net/async_resolver.hpp
 public tinyrpc/net/connection.hpp
 public tinyrpc/net/connection_manager.hpp
@@ -119,6 +120,7 @@ internal tinyrpc/governance/internal/config_apply.hpp
 internal tinyrpc/http/internal/auth_throttle.hpp
 internal tinyrpc/http/internal/content_coding.hpp
 internal tinyrpc/http/internal/csrf_guard.hpp
+internal tinyrpc/http/internal/response_reader.hpp
 internal tinyrpc/http2/internal/frame.hpp
 internal tinyrpc/http2/internal/grpc_compression.hpp
 internal tinyrpc/http2/internal/grpc_timeout.hpp
@@ -127,6 +129,10 @@ internal tinyrpc/http2/internal/hpack.hpp
 public tinyrpc/idl/field_type.hpp
 internal tinyrpc/idl/internal/generator.hpp
 internal tinyrpc/net/internal/accept_dispatcher.hpp
+internal tinyrpc/net/internal/async_lookup.hpp
+internal tinyrpc/net/internal/client_connection.hpp
+internal tinyrpc/net/internal/client_endpoint.hpp
+internal tinyrpc/net/internal/client_loop.hpp
 internal tinyrpc/net/internal/default_event_loop.hpp
 internal tinyrpc/net/internal/epoll_reactor.hpp
 internal tinyrpc/net/internal/event_loop.hpp

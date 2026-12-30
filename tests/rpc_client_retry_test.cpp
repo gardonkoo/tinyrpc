@@ -71,12 +71,23 @@ std::uint16_t dead_port() {
     return port;
 }
 
+// A dial to an address nothing listens on is not answered instantly on every platform. Windows
+// reports the refusal about two seconds after the SYN went out -- measured 2.02 to 2.05 seconds on
+// loopback -- where a Linux peer resets the connection at once. A budget shorter than that turns
+// a refusal into a timeout, and a call that spends three attempts on refused addresses therefore
+// needs a budget wide enough to hold all three.
+constexpr std::uint32_t kRefusalLatencyMs = 3000;
+constexpr std::uint32_t kDeadNodeCallTimeoutMs = 20000;
+
 // Fast backoffs: the schedule is not the subject, only how many attempts it allows.
 RpcClientOptions quick_retry(std::uint32_t attempts) {
     RpcClientOptions options;
     options.retry.max_attempts = attempts;
     options.retry.initial_backoff = std::chrono::milliseconds(1);
     options.retry.max_backoff = std::chrono::milliseconds(2);
+    // Long enough for the platform's own verdict on a dead address to arrive and be counted as
+    // the refusal it is, rather than as a connect timeout.
+    options.pool.connect_timeout_ms = kRefusalLatencyMs;
     return options;
 }
 
@@ -239,7 +250,8 @@ TEST_F(RpcClientRetryTest, ADialThatFailedRepeatsWithoutADeclaration) {
     ASSERT_TRUE(client_->add_node("gone", "127.0.0.1", dead_port()).has_value());
 
     const Buffer request;
-    const Expected<Buffer> result = client_->call("Echo", "Echo", request.view());
+    const Expected<Buffer> result =
+        client_->call("Echo", "Echo", request.view(), kDeadNodeCallTimeoutMs);
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(spans_->count(), 3U) << "one attempt per try, all of them before any byte was sent";
@@ -377,7 +389,8 @@ TEST_F(RpcClientRetryTest, AnAsyncCallRepeatsADialThatFailed) {
     ASSERT_TRUE(client_->add_node("gone", "127.0.0.1", dead_port()).has_value());
 
     const Buffer request;
-    const Expected<Buffer> result = client_->call_async("Echo", "Echo", request.view()).get();
+    const Expected<Buffer> result =
+        client_->call_async("Echo", "Echo", request.view(), kDeadNodeCallTimeoutMs).get();
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(spans_->count(), 3U) << "the collector makes the same attempts the call would";
@@ -449,7 +462,7 @@ TEST_F(RpcClientRetryTest, PublishesTheAttemptsItTook) {
     ASSERT_TRUE(client_->add_node("gone", "127.0.0.1", dead_port()).has_value());
 
     const Buffer request;
-    (void)client_->call("Echo", "Echo", request.view());
+    (void)client_->call("Echo", "Echo", request.view(), kDeadNodeCallTimeoutMs);
 
     tinyrpc::metrics::Registry registry;
     client_->publish_metrics(registry);
@@ -471,7 +484,7 @@ TEST_F(RpcClientRetryTest, PublishesTheRepeatsTheBudgetRefused) {
     ASSERT_TRUE(client_->add_node("gone", "127.0.0.1", dead_port()).has_value());
 
     const Buffer request;
-    (void)client_->call("Echo", "Echo", request.view());
+    (void)client_->call("Echo", "Echo", request.view(), kDeadNodeCallTimeoutMs);
 
     tinyrpc::metrics::Registry registry;
     client_->publish_metrics(registry);

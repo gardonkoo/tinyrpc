@@ -363,7 +363,9 @@ TEST(FaultInjectionTest, RetryReconnectsAfterThePeerHangsUp) {
     ASSERT_TRUE(served.has_value()) << std::string(tinyrpc::to_string(served.error()));
     EXPECT_EQ(served.value().to_string(), "reconnected");
     EXPECT_EQ(attempts.load(), 2);
-    EXPECT_TRUE(channel.connected());
+    // No claim on connected() here: the channel now reads the peer's end as it happens, and
+    // this peer hung up right after its answer, so the loop may already have noticed. What the
+    // case is about -- the repeat reached a fresh socket -- is the attempt count and the answer.
 }
 
 // The peer accepts and closes without reading a byte. The call must not sit out its whole

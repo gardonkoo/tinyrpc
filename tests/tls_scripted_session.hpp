@@ -118,7 +118,11 @@ public:
 
     tls::HandshakeStatus handshake_result = tls::HandshakeStatus::Done;
     std::string plaintext;
-    std::ptrdiff_t read_result = 0;
+    // A session with nothing to hand over says "try later", not "closed": zero is EOF at the
+    // record layer (TlsTransport says so, and its own case pins it), and a scripted peer that has
+    // finished its handshake and gone quiet has not hung up. A script that means a hung-up peer
+    // sets this to zero, which is what the cases about a dead stream do.
+    std::ptrdiff_t read_result = -1;
     int read_error = 0;
     std::size_t owed = 0;
     std::string identity = "peer.example";
@@ -138,8 +142,14 @@ private:
 class FakeContext final : public tls::Context {
 public:
     std::unique_ptr<tls::Session> create(FdGuard socket) override {
-        accepted.push_back(socket.release());
-        auto session = std::make_unique<FakeSession>(counters_, static_cast<NativeSocket>(9));
+        // The descriptor a transport reports is the session's, and an event loop registers exactly
+        // that one: a session that named a number of its own would have the client watching a
+        // descriptor nothing owns. It gets the socket it was handed, and this class keeps the
+        // socket open for as long as it lives -- the session never closes it, and the layers above
+        // still refer to it after the record layer is gone.
+        const NativeSocket descriptor = socket.release();
+        accepted.push_back(descriptor);
+        auto session = std::make_unique<FakeSession>(counters_, descriptor);
         if (script != nullptr) {
             script(*session);
         }

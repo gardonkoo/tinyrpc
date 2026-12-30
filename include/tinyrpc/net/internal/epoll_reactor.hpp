@@ -14,6 +14,7 @@
 #include <functional>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "tinyrpc/constants.hpp"
@@ -90,7 +91,12 @@ public:
         }
         // EPOLL_CTL_MOD replaces the whole event, tag included, so the handler has to be
         // remembered here for modify() to put it back.
+        const auto previous = handlers_.find(fd);
+        if (previous != handlers_.end()) {
+            registered_.erase(previous->second);
+        }
         handlers_[fd] = handler;
+        registered_.insert(handler);
         return make_ok();
     }
 
@@ -117,10 +123,18 @@ public:
         if (!is_open() || fd < 0) {
             return ErrorCode::INVALID_ARGUMENT;
         }
-        if (::epoll_ctl(epoll_.get(), EPOLL_CTL_DEL, fd, nullptr) < 0) {
+        const int outcome = ::epoll_ctl(epoll_.get(), EPOLL_CTL_DEL, fd, nullptr);
+        // The registry forgets the descriptor whether or not the kernel still knew it: an fd
+        // this reactor no longer watches is one whose events must not reach anything, and a
+        // control call that fails because the descriptor is already gone is exactly that case.
+        const auto known = handlers_.find(fd);
+        if (known != handlers_.end()) {
+            registered_.erase(known->second);
+            handlers_.erase(known);
+        }
+        if (outcome < 0) {
             return ErrorCode::SOCKET_IO_ERROR;
         }
-        handlers_.erase(fd);
         return make_ok();
     }
 
@@ -151,6 +165,7 @@ public:
             return ErrorCode::SOCKET_IO_ERROR;
         }
         timers_.emplace(handler, std::move(timer));
+        registered_.insert(handler);
         return make_ok();
     }
 
@@ -159,6 +174,7 @@ public:
         if (found == timers_.end()) {
             return;
         }
+        registered_.erase(handler);
         (void)::epoll_ctl(epoll_.get(), EPOLL_CTL_DEL, found->second.get(), nullptr);
         timers_.erase(found);
     }
@@ -259,6 +275,13 @@ private:
                 continue;
             }
             auto* handler = static_cast<EventHandler*>(events[index].data.ptr);
+            // The batch is a snapshot taken before this loop ran its own tasks: a wakeup above
+            // may have released an object whose descriptor (or timer) has left the reactor
+            // since, and its tag is still in the array. Dispatching it would call into memory
+            // the reactor no longer owns.
+            if (registered_.find(handler) == registered_.end()) {
+                continue;
+            }
             const auto timer = timers_.find(handler);
             const bool is_timer = timer != timers_.end();
             if (is_timer) {
@@ -296,6 +319,10 @@ private:
     // pointing at it. Only descriptors registered through add() are here; timer descriptors carry
     // their handler in the tag alone and are never modified.
     std::unordered_map<int, EventHandler*> handlers_;
+    // Every handler this reactor may dispatch to, descriptors and timers alike, keyed by the
+    // tag an event carries. Checked against each event so a tag left behind by a removal cannot
+    // reach an object that is already gone.
+    std::unordered_set<EventHandler*> registered_;
     Wakeup wake_;
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> dispatched_{0};

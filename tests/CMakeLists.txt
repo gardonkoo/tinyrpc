@@ -52,6 +52,11 @@ add_executable(tinyrpc_tests
     reactor_test.cpp
     event_loop_test.cpp
     io_driver_test.cpp
+    async_dial_test.cpp
+    async_lookup_test.cpp
+    client_connection_test.cpp
+    client_endpoint_test.cpp
+    client_loop_test.cpp
     socket_platform_test.cpp
     iocp_event_loop_test.cpp
     connection_test.cpp
@@ -96,6 +101,7 @@ add_executable(tinyrpc_tests
     http_message_test.cpp
     http_method_test.cpp
     http_client_test.cpp
+    http_response_reader_test.cpp
     http_server_route_test.cpp
     http_body_test.cpp
     http_content_coding_test.cpp

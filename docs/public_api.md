@@ -58,8 +58,8 @@ level building block.
 | RPC | `rpc/rpc_server.hpp`, `rpc/rpc_client.hpp`, `rpc/rpc_channel.hpp`, `rpc/connection_pool.hpp`, `rpc/interceptor.hpp`, `rpc/retry.hpp`, `rpc/reflection.hpp`, `rpc/grpc_bridge.hpp`, `rpc/authorization.hpp`, `rpc/idempotency.hpp`, `rpc/identity_limit.hpp`, `rpc/peer_limit.hpp` | Server/client facades, channels, governance integration, interception, retry and authorization helpers |
 | HTTP/1 | `http/http_message.hpp`, `http/http_server.hpp`, `http/http_client.hpp`, `http/admin_server.hpp`, `http/protocol_mux.hpp` | Bounded HTTP/1.x messages, servers, client and protocol selection |
 | HTTP/2 and gRPC | `http2/server.hpp`, `http2/client.hpp`, `http2/grpc.hpp`, `http2/grpc_encoding.hpp` | HTTP/2 server/client and gRPC-facing bridge |
-| Transport and I/O | `net/transport.hpp`, `net/io_driver.hpp`, `net/reactor.hpp`, `net/default_reactor.hpp`, `net/socket.hpp`, `net/socket_handle.hpp`, `net/connection.hpp`, `net/connection_manager.hpp`, `net/resolver.hpp`, `net/async_resolver.hpp` | Stream seam, I/O driver and reactor contracts, sockets, connections and name resolution |
-| TLS | `net/tls/tls.hpp`, `net/tls/tls_options.hpp`, `net/tls/config.hpp`, `net/tls/tls_transport.hpp`, `net/tls/registry.hpp` | TLS context/session API, options, transport adapter and backend registry |
+| Transport and I/O | `net/transport.hpp`, `net/io_driver.hpp`, `net/reactor.hpp`, `net/default_reactor.hpp`, `net/socket.hpp`, `net/socket_handle.hpp`, `net/async_dial.hpp`, `net/connection.hpp`, `net/connection_manager.hpp`, `net/resolver.hpp`, `net/async_resolver.hpp` | Stream seam, I/O driver and reactor contracts, sockets, connections and name resolution |
+| TLS | `net/tls/tls.hpp`, `net/tls/tls_options.hpp`, `net/tls/config.hpp`, `net/tls/tls_transport.hpp`, `net/tls/resolve.hpp`, `net/tls/registry.hpp` | TLS context/session API, options, transport adapter, per-connection resolution (including the association check) and backend registry |
 | Codec and compression | `codec/frame.hpp`, `codec/compression.hpp`, `compress/compression_options.hpp`, `compress/registry.hpp` | Framing, payload compression interface, options and codec registry |
 | Governance | `governance/circuit_breaker.hpp`, `governance/rate_limiter.hpp`, `governance/load_balancer.hpp`, `governance/peer_limiter.hpp`, `governance/identity_limiter.hpp` | Health isolation, load balancing and traffic limits |
 | Discovery | `registry/registry.hpp` | Service registry and discovery subscription contract |
@@ -146,10 +146,11 @@ architecture and limit numbers live in [`design.md`](design.md),
   (`CONNECTION_CLOSED`) and collecting those futures afterwards returns that error
   instead of reaching into a connection that is gone. An answer already read into the
   call before the channel went away is still delivered. A future destroyed without being
-  collected cancels its call while the channel is still there to be told; with the channel gone,
-  the one thing left to do is run that call's completion hooks, which it does from the state the
-  future owns. The hooks an admission link registered therefore run once on every path,
-  including both of these.
+  collected cancels its call while the channel is still there to be told, and a call whose frame
+  has not reached the wire yet is simply dropped: the channel writes nothing, so the peer never
+  learns of a call the caller walked away from. With the channel gone, the one thing left to do is
+  run that call's completion hooks, which it does from the state the future owns. The hooks an
+  admission link registered therefore run once on every path, including all of these.
 - A call settles exactly once, at its terminal state, whichever exit wins: the handler's
   answer, a refusal, a cancel, a peer close, a `shutdown(grace)` retirement or the
   deadline. Hooks, metrics, audit and limiter slots are released there, so a handler that

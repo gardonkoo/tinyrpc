@@ -203,11 +203,17 @@ private:
         return handshake_ == HandshakeStatus::Done;
     }
 
-    // The answer while plaintext cannot flow: a socket that died is an error that reaches the
-    // connection, a handshake still in progress is "try later". `waiting` is that second answer.
+    // The answer while plaintext cannot flow: a socket that died, or a handshake that ended in
+    // failure, is an error that reaches the connection; a handshake still in progress is "try
+    // later". `waiting` is that second answer.
+    //
+    // A failed handshake belongs on the fatal side: the engine will not try again, so reporting
+    // "try later" would leave the peer waiting for an event that never comes -- a listener until
+    // its handshake timeout, a client until its connect deadline. Transport's contract calls a
+    // negative answer what it is: the stream is broken.
     std::ptrdiff_t cannot_flow(std::ptrdiff_t waiting) {
-        if (broken_) {
-            errno = broken_errno_;
+        if (broken_ || handshake_ == HandshakeStatus::Failed) {
+            errno = broken_ && broken_errno_ != 0 ? broken_errno_ : EPIPE;
             last_status_ = IoStatus::FAILED;
             return -1;
         }

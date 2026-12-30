@@ -3,12 +3,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,7 +30,9 @@
 #include "tinyrpc/http2/internal/headers.hpp"
 #include "tinyrpc/http2/internal/hpack.hpp"
 #include "tinyrpc/metrics/registry.hpp"
+#include "tinyrpc/net/internal/client_endpoint.hpp"
 #include "tinyrpc/net/internal/transport_status.hpp"
+#include "tinyrpc/net/resolver.hpp"
 #include "tinyrpc/net/socket.hpp"
 #include "tinyrpc/net/tls/alpn.hpp"
 #include "tinyrpc/net/tls/handle.hpp"
@@ -58,13 +63,17 @@ namespace tinyrpc::http2 {
 // and the per-stream resets are for -- and GOAWAY drains the connection rather than ending it, so
 // the answers the peer promised still arrive.
 //
-// What it does not do is decide which thread drives that. There is no lock in here: every verb
-// reads and writes this one connection, so one thread at a time has to be inside it. The contract
-// is a single driver -- one thread per connection, or a pool that lends a connection to one caller
-// at a time, which is what rpc::RpcClient does. Two threads inside the same Client is a data race,
-// not a queue, and the way to run more calls than one connection can carry is more connections.
-// Passing a connection between threads is fine as long as the pool's handover is the
-// happens-before edge between them.
+// What it does not do is decide which thread drives that socket either -- it starts the thread
+// itself. The resolve, the dial, the handshake, every read and every write run on one loop this
+// client owns (`net::internal::ClientEndpoint`), and a verb called from outside waits on a
+// mailbox rather than in `poll()`. That is what makes an h2 client callable from a thread that
+// must not block, and what lets several streams of one connection make progress while a caller
+// is still assembling the next request.
+//
+// The verbs may be called from any thread except the loop; each one hands its work over and
+// waits for the answer to that work alone, so two callers do not read each other's failures. A
+// write that does not fit the peer's flow-control window is scheduled and returns -- "enqueued",
+// not "on the wire" -- and the frame goes out when the grant arrives.
 //
 // What it deliberately leaves out: server push (a client that advertised ENABLE_PUSH=0 cannot be
 // sent any), and the extension frames this tree has no use for (PRIORITY hints are read and
@@ -122,7 +131,7 @@ struct CallResult {
     std::vector<std::pair<std::string, std::string>> trailers;
 };
 
-class Client {
+class Client : private net::internal::EndpointOwner {
 public:
     // A handle to one stream: move only, one owner, driven from the thread that drives this
     // client. It carries the id and nothing else yet -- the body and the answer join it as the
@@ -220,7 +229,7 @@ public:
 
     explicit Client(ClientOptions options = {}) : options_(std::move(options)) {}
 
-    ~Client() { close(); }
+    ~Client() override { close(); }
 
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
@@ -238,85 +247,70 @@ public:
 
     // Dials and completes the preface exchange: our SETTINGS out, the peer's SETTINGS in and
     // acknowledged. A connection that gets this far can be called on.
+    //
+    // The socket is not this object's. A loop this client starts here owns the resolve, the dial,
+    // the handshake, every read and every write; this call waits on the client's mailbox instead
+    // of in `poll()`. The name, the dial and the preface share one budget between them, and the
+    // preface goes out on the loop at the only moment it may: connection up, nothing written.
     Expected<void> connect(std::string_view ip, std::uint16_t port) {
         close();
         const auto address = make_socket_address(ip, port);
         if (!address.has_value()) {
             return ErrorCode::ADDRESS_INVALID;
         }
-        auto socket = create_tcp_socket(address->family());
-        if (!socket.has_value()) {
-            return ErrorCode::SOCKET_IO_ERROR;
-        }
-        FdGuard guard = std::move(*socket);
-        const NativeSocket fd = guard.get();
-        const DialResult dial = dial_socket(fd, *address, options_.connect_timeout_ms);
-        if (dial.status == DialResult::Status::TIMED_OUT) {
-            return ErrorCode::CONNECTION_TIMEOUT;
-        }
-        if (dial.status == DialResult::Status::FAILED) {
-            // This client answers a dial it could not complete the same way, refused or not: a
-            // caller holding an h2 connection has nothing to do with the difference.
-            return ErrorCode::HTTP_CONNECTION_REFUSED;
-        }
-        (void)set_socket_option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
-
-        // Where the record layer comes from: the [tls] section this client carries, or a context
-        // handed over directly. Resolved before the preface is written, so a wiring mistake is an
-        // error the caller reads instead of a frame the peer rejects.
+        (void)address;
+        // A wiring mistake is answered here, before a socket exists, exactly as the blocking
+        // client answered it: the loop wires the same two sources again when it dials.
         const auto wired = resolve_tls(tls_, custom_layer(), tls::Endpoint::connect(ip));
         if (!wired) {
             return wired.error();
-        }
-        if (wired.value() != nullptr) {
-            transport_ = (*wired.value())(std::move(guard));
-        } else {
-            transport_ = std::make_unique<PlainTransport>(std::move(guard));
-        }
-        if (transport_ == nullptr || !is_valid_native_socket(transport_->fd())) {
-            transport_.reset();
-            return ErrorCode::SOCKET_IO_ERROR;
         }
         authority_ = bracketed_host(ip);
         authority_ += ':';
         authority_ += std::to_string(port);
 
+        auto& owner = static_cast<net::internal::EndpointOwner&>(*this);
+        endpoint_ = std::make_unique<net::internal::ClientEndpoint>(owner, resolver_,
+                                                                    std::string(ip), port);
+        const Expected<void> opened =
+            endpoint_->open(tls_, custom_layer(), options_.connect_timeout_ms);
+        if (!opened) {
+            close();
+            return opened.error();
+        }
+        const std::uint64_t attempt = endpoint_->attempt();
         const Clock::time_point deadline =
             Clock::now() + std::chrono::milliseconds(options_.request_timeout_ms);
-        const Expected<void> plaintext = await_plaintext(deadline);
-        if (!plaintext) {
-            close();
-            return plaintext.error();
+        std::uint64_t seen = mailbox_seq();
+        for (;;) {
+            ErrorCode failure = ErrorCode::OK;
+            {
+                std::lock_guard<std::mutex> guard(mailbox_mutex_);
+                if (peer_ready_) {
+                    return make_ok();
+                }
+                failure = connect_error_;
+            }
+            if (failure != ErrorCode::OK) {
+                close();
+                return failure;
+            }
+            if (endpoint_->failed_attempt() == attempt) {
+                // This client answers a dial it could not complete the same way, refused or not:
+                // a caller holding an h2 connection has nothing to do with the difference. The
+                // one case it does distinguish is a budget that ran out, which is not a peer that
+                // said no.
+                const ErrorCode reason = endpoint_->close_reason();
+                close();
+                return reason == ErrorCode::CONNECTION_TIMEOUT ? reason
+                                                               : ErrorCode::HTTP_CONNECTION_REFUSED;
+            }
+            if (!wait_mailbox(seen, deadline)) {
+                close();
+                return ErrorCode::CONNECTION_TIMEOUT;
+            }
+            seen = mailbox_seq();
         }
-        // The handshake is the only point where both facts hold at once: the peer agreed on a
-        // protocol, and not one application byte has left. A protocol this client does not
-        // speak is answered here, instead of by the peer's frame parser -- and over TLS, so is
-        // *no* protocol: RFC 9113 section 3.2 makes ALPN part of speaking h2 over `https`, so a
-        // handshake that settled on nothing is a server that declined, not an h2c endpoint.
-        // (A plaintext dial negotiates nothing by definition and must keep working.)
-        protocol_ = std::string(transport_->negotiated_protocol());
-        if (!::tinyrpc::tls::alpn_permits_h2(protocol_) || (protocol_.empty() && tls_active())) {
-            ::tinyrpc::tls::note_alpn_rejection(options_.metrics, ::tinyrpc::tls::AlpnRole::Client,
-                                                protocol_);
-            close();
-            return ErrorCode::TLS_ALPN_MISMATCH;
-        }
-        std::string greeting(::tinyrpc::http2::internal::CLIENT_PREFACE);
-        greeting += ::tinyrpc::http2::internal::make_settings_frame(client_settings(), 0);
-        const Expected<void> sent = send_all(BufferView(greeting), deadline);
-        if (!sent) {
-            close();
-            return sent.error();
-        }
-        // The peer's SETTINGS, and nothing else, is what makes the connection callable: until it
-        // arrives the frame sizes and window this client would use are guesses.
-        peer_ready_ = false;
-        const Expected<void> settled = read_until([this]() { return peer_ready_; }, deadline);
-        if (!settled) {
-            close();
-            return settled.error();
-        }
-        return make_ok();
     }
 
     // One unary call. `path` is the gRPC method path, `/package.Service/Method`, and `message`
@@ -330,8 +324,8 @@ public:
     Expected<CallResult> unary(std::string_view path, BufferView message,
                                std::uint32_t timeout_ms = 0,
                                const std::vector<HeaderField>& extra_headers = {}) {
-        if (transport_ == nullptr || !peer_ready_) {
-            return ErrorCode::CONNECTION_CLOSED;
+        if (!callable()) {
+            return unavailable();
         }
         // Framed before a stream is spent on it: a message this client will not send is not a
         // reason to open one and write its head.
@@ -350,13 +344,7 @@ public:
             return opened.error();
         }
         StreamHandle stream = std::move(opened.value());
-        const std::uint32_t stream_id = stream.id();
-        const Stream* record = find_stream(stream_id);
-        if (record == nullptr) {
-            return ErrorCode::INVALID_ARGUMENT;
-        }
-        const Expected<void> body =
-            write_data(stream_id, BufferView(framed.value()), record->deadline, true);
+        const Expected<void> body = write_all(stream.id(), framed.value());
         if (!body) {
             // The same split as above: a stream the peer reset while the body was going out is
             // this call's answer having been decided, not a reason to take the connection away
@@ -369,22 +357,47 @@ public:
         return stream.recv();
     }
 
-    // Waits for one stream's answer, reading this connection until it is complete, and decodes it.
-    // The record leaves the table here, which is also what closes the stream: an id below
-    // `next_stream_id_` with no record is one this client is finished with.
+    // Waits for one stream's answer and decodes it. The wait is on the mailbox: the loop reads
+    // the frames and leaves the finished record here, and this collects it -- which is also what
+    // closes the stream, since an id below `next_stream_id_` with no record is one this client is
+    // finished with.
     Expected<CallResult> receive_stream(std::uint32_t stream_id) {
-        const Stream* record = find_stream(stream_id);
-        if (record == nullptr) {
-            return ErrorCode::INVALID_ARGUMENT;
+        const Clock::time_point deadline = stream_deadline(stream_id);
+        Outcome answer;
+        std::uint64_t seen = mailbox_seq();
+        for (;;) {
+            ErrorCode failure = ErrorCode::OK;
+            bool collected = false;
+            {
+                std::lock_guard<std::mutex> guard(mailbox_mutex_);
+                const auto found = finished_.find(stream_id);
+                if (found != finished_.end()) {
+                    answer = std::move(found->second);
+                    finished_.erase(found);
+                    deadlines_.erase(stream_id);
+                    collected = true;
+                } else {
+                    failure = connect_error_;
+                }
+            }
+            if (collected) {
+                // Taken here, closed there: the table belongs to the loop, so the record goes on
+                // the loop rather than under the caller's hand.
+                (void)post_task([this, stream_id]() { forget_on_loop(stream_id); });
+                break;
+            }
+            if (failure != ErrorCode::OK) {
+                close();
+                return failure;
+            }
+            if (!wait_mailbox(seen, deadline)) {
+                // Out of budget: the stream is given up and the connection with it, which is what
+                // the blocking client did when its read ran out of time.
+                close();
+                return ErrorCode::CONNECTION_TIMEOUT;
+            }
+            seen = mailbox_seq();
         }
-        const Clock::time_point deadline = record->deadline;
-        const Expected<void> received =
-            read_until([this, stream_id]() { return stream_done(stream_id); }, deadline);
-        if (!received) {
-            close();
-            return received.error();
-        }
-        Stream answer = take_stream(stream_id);
         if (answer.send_error != ErrorCode::OK) {
             return answer.send_error;
         }
@@ -451,17 +464,32 @@ public:
     Expected<StreamHandle> open_stream(std::string_view path,
                                        const std::vector<HeaderField>& extra_headers = {},
                                        std::uint32_t timeout_ms = 0) {
+        if (!callable()) {
+            return unavailable();
+        }
         // A budget of zero means the one this connection was configured with. Either way it is
-        // written as the header the peer reads *and* spent as the local deadline, so the two
-        // numbers are never different and the far end never works towards a moment this client has
-        // already stopped waiting at.
+        // written as the header the peer reads *and* kept as the local deadline, so the two
+        // numbers are never different and the far end never works towards a moment this client
+        // has already stopped waiting at.
         const std::uint32_t budget_ms = timeout_ms == 0 ? options_.request_timeout_ms : timeout_ms;
         const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(budget_ms);
-        const auto opened = start_stream(request_headers(path, extra_headers, budget_ms), deadline);
-        if (!opened) {
-            return opened.error();
+        auto op = std::make_shared<Op>();
+        if (!post_task([this, headers = request_headers(path, extra_headers, budget_ms),
+                        op]() mutable { open_on_loop(std::move(headers), op); })) {
+            return unavailable();
         }
-        return StreamHandle(this, opened.value());
+        if (!wait_op(op, deadline)) {
+            close();
+            return ErrorCode::CONNECTION_TIMEOUT;
+        }
+        if (op->error != ErrorCode::OK) {
+            return op->error;
+        }
+        {
+            std::lock_guard<std::mutex> guard(mailbox_mutex_);
+            deadlines_[op->stream_id] = deadline;
+        }
+        return StreamHandle(this, op->stream_id);
     }
 
     // One gRPC message as it goes on the wire: the five byte prefix and the bytes it counts. This
@@ -497,27 +525,52 @@ public:
     std::size_t max_message_size() const noexcept { return options_.max_message_size; }
 
     void close() noexcept {
-        transport_.reset();
+        // Order matters. The loop reads `endpoint_` while it runs, so the pointer is cleared only
+        // after the thread behind it is gone: release what the loop owns, end the loop, join it,
+        // then reset. Resetting first would store null into a pointer the loop thread is reading
+        // at that moment, and the reader would go on to use an endpoint whose last reference is
+        // already being destroyed. A close reported from the loop itself cannot join its own
+        // thread, so that caller leaves the endpoint in place for its owner to destroy.
+        tearing_down_.store(true, std::memory_order_release);
+        if (endpoint_ != nullptr) {
+            endpoint_->close();
+            if (endpoint_->stop()) {
+                endpoint_.reset();
+            }
+        }
+        tearing_down_.store(false, std::memory_order_release);
         incoming_.clear();
         streams_.clear();
         open_header_block_.reset();
         peer_ready_ = false;
+        peer_ready_atomic_.store(false, std::memory_order_release);
+        draining_ = false;
+        draining_atomic_.store(false, std::memory_order_release);
         protocol_.clear();
         peer_ = ::tinyrpc::http2::internal::PeerSettings{};
         conn_send_window_ =
             static_cast<std::int64_t>(::tinyrpc::http2::internal::DEFAULT_INITIAL_WINDOW_SIZE);
         next_stream_id_ = 1;
-        // A new connection is a peer that has said nothing about draining, and a latch kept from
-        // the last one would refuse every stream this one is opened for.
-        draining_ = false;
         last_answered_stream_ = 0;
+        {
+            std::lock_guard<std::mutex> guard(mailbox_mutex_);
+            connect_error_ = ErrorCode::OK;
+            finished_.clear();
+            deadlines_.clear();
+            ++seq_;
+        }
+        mailbox_cv_.notify_all();
     }
 
-    bool connected() const noexcept { return transport_ != nullptr; }
+    bool connected() const noexcept { return endpoint_ != nullptr; }
 
     // What ALPN settled on, empty on a plaintext connection. `h2` is the only answer a server
-    // that also speaks HTTP/1 gives when the call is allowed through.
-    std::string_view negotiated_protocol() const noexcept { return protocol_; }
+    // that also speaks HTTP/1 gives when the call is allowed through. Read on the loop, so the
+    // copy is the caller's to keep.
+    std::string negotiated_protocol() const {
+        std::lock_guard<std::mutex> guard(mailbox_mutex_);
+        return protocol_;
+    }
 
 private:
     // A control frame is small and has no deadline of its own: it is bounded by this so a peer
@@ -552,9 +605,14 @@ private:
         // This end has written its END_STREAM, so nothing more may go out on this stream. The
         // peer may still be answering it.
         bool local_closed = false;
-        // What the caller allowed this stream when it opened it. A handle writes under the same
-        // budget as the call that would have owned the stream, not under one of its own.
-        Clock::time_point deadline;
+        // What this stream still owes the peer: the bytes the windows would not take yet, and the
+        // frame that ends it once they have gone. The caller's budget lives beside the caller --
+        // the loop spends no deadline of its own.
+        std::string pending;
+        std::size_t pending_offset = 0;
+        bool ending = false;
+        bool has_final = false;
+        std::string final_frame;
     };
 
     static std::vector<Setting> client_settings() {
@@ -569,251 +627,119 @@ private:
         };
     }
 
-    static bool wait_ready(NativeSocket fd, bool readable, bool writable,
-                           Clock::time_point deadline) {
-        for (;;) {
-            const auto remaining =
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now())
-                    .count();
-            if (remaining <= 0) {
-                return false;
-            }
-            const int ready = wait_socket_ready(
-                fd, readable, writable, remaining > 1000 ? 1000 : static_cast<int>(remaining));
-            if (ready > 0) {
-                return true;
-            }
-            if (ready == 0) {
-                continue;  // the budget, not the wait, is what ends this
-            }
-            if (socket_error_interrupted(::tinyrpc::net::internal::last_socket_error())) {
-                continue;
-            }
-            return false;
+    // ---- the loop's side -----------------------------------------------------------------
+
+    // Loop thread. A frame decided here leaves through the endpoint, which owns the ordering, the
+    // backlog and the partial writes: every string handed over is whole, which is the property a
+    // truncated write would break.
+    Expected<void> send_frame(std::string bytes) {
+        if (endpoint_ == nullptr) {
+            return ErrorCode::CONNECTION_CLOSED;
         }
+        return endpoint_->send(std::move(bytes));
     }
 
-    // Drives a transport level handshake to completion. A plain socket is ready immediately, so
-    // this costs one branch; a record layer needs several readiness turns, and only the socket
-    // can say when. Nothing above this decides what to send before it returns, because what was
-    // negotiated is only known once it does.
-    Expected<void> await_plaintext(Clock::time_point deadline) {
-        while (!transport_->plaintext_ready()) {
-            // The empty write is what drives the handshake: it produces the next flight and
-            // pushes what the record layer owes. That same call can be the one that finishes
-            // it, so its verdict is read here -- waiting on a socket that has nothing left to
-            // deliver would turn a finished handshake into a timeout.
-            (void)transport_->write(BufferView{});
-            if (transport_->plaintext_ready()) {
-                break;
-            }
-            const std::optional<IoStatus> status = transport_->last_status();
-            if (status == IoStatus::FAILED) {
-                return ErrorCode::IO_ERROR;
-            }
-            if (status == IoStatus::PEER_CLOSED) {
-                return ErrorCode::CONNECTION_CLOSED;
-            }
-            if (!wait_ready(transport_->fd(), true, true, deadline)) {
-                return ErrorCode::CONNECTION_TIMEOUT;
-            }
+    // Loop thread, the endpoint's ready callback. The connection is up and not one application
+    // byte has left, which is the only moment the preface may be queued and the only moment both
+    // facts -- a protocol, and a wire nothing was written on -- hold at once.
+    void on_endpoint_ready(net::internal::ClientEndpoint& endpoint) override {
+        {
+            std::lock_guard<std::mutex> guard(mailbox_mutex_);
+            protocol_ = std::string(endpoint.negotiated_protocol());
         }
-        return make_ok();
-    }
-
-    // Writes what a caller asked for, and first whatever a control path queued: a reset for a
-    // stream whose handle went away. Queueing it rather than writing it where it was decided keeps
-    // the frame whole -- a write on a non blocking socket may take part of it, and a truncated
-    // frame desyncs the connection -- so the queue leaves through the same loop as every other
-    // frame.
-    Expected<void> send_all(BufferView bytes, Clock::time_point deadline) {
-        if (!reset_queue_.empty()) {
-            std::string queued;
-            queued.swap(reset_queue_);
-            const Expected<void> flushed = write_raw(BufferView(queued), deadline);
-            if (!flushed) {
-                return flushed.error();
-            }
+        // Over TLS the handshake is the only point where both facts hold at once: the peer agreed
+        // on a protocol, and not one application byte has left. A protocol this client does not
+        // speak is answered here, instead of by the peer's frame parser -- and over TLS, so is
+        // *no* protocol: RFC 9113 section 3.2 makes ALPN part of speaking h2 over `https`, so a
+        // handshake that settled on nothing is a server that declined, not an h2c endpoint.
+        // (A plaintext dial negotiates nothing by definition and must keep working.)
+        if (!::tinyrpc::tls::alpn_permits_h2(protocol_) || (protocol_.empty() && tls_active())) {
+            ::tinyrpc::tls::note_alpn_rejection(options_.metrics, ::tinyrpc::tls::AlpnRole::Client,
+                                                protocol_);
+            fail_connection(ErrorCode::TLS_ALPN_MISMATCH);
+            return;
         }
-        return write_raw(bytes, deadline);
-    }
-
-    Expected<void> write_raw(BufferView bytes, Clock::time_point deadline) {
-        std::size_t offset = 0;
-        while (offset < bytes.size()) {
-            const std::ptrdiff_t sent =
-                transport_->write(BufferView(bytes.data() + offset, bytes.size() - offset));
-            if (sent > 0) {
-                offset += static_cast<std::size_t>(sent);
-                continue;
-            }
-            const IoStatus status =
-                sent == 0 ? IoStatus::WOULD_BLOCK
-                          : ::tinyrpc::net::internal::io_status_after(
-                                *transport_, ::tinyrpc::net::internal::last_socket_error());
-            if (status == IoStatus::INTERRUPTED) {
-                continue;
-            }
-            if (status == IoStatus::WOULD_BLOCK) {
-                if (!wait_ready(transport_->fd(), false, true, deadline)) {
-                    return ErrorCode::CONNECTION_TIMEOUT;
-                }
-                continue;
-            }
-            return ErrorCode::IO_ERROR;
-        }
-        return make_ok();
-    }
-
-    // Writes bytes as DATA frames on a stream that is already open: everything the caller hands
-    // over goes out, sliced by the peer's frame size and by the two windows that bound it. Both
-    // credits are spent as the frames leave, because both apply and the smaller one wins.
-    Expected<void> write_data(std::uint32_t stream_id, BufferView bytes, Clock::time_point deadline,
-                              bool end_stream) {
-        BufferView pending = bytes;
-        bool first = true;
-        while (!pending.empty() || first) {
-            Stream* stream = find_stream(stream_id);
-            if (stream == nullptr) {
-                // The stream went away under the write: its answer is already decided, and there
-                // is nothing left to send it to. The connection is not what failed.
-                return ErrorCode::INVALID_ARGUMENT;
-            }
-            std::int64_t allowed =
-                std::min<std::int64_t>({stream->send_window, conn_send_window_,
-                                        static_cast<std::int64_t>(peer_.max_frame_size)});
-            if (allowed <= 0) {
-                // Nothing may go out until the peer grants window. Reading is the only way that
-                // grant arrives, so the frames that come meanwhile are processed here.
-                if (!wait_ready(transport_->fd(), true, false, deadline)) {
-                    return ErrorCode::CONNECTION_TIMEOUT;
-                }
-                const Expected<void> pumped = pump_frames(deadline);
-                if (!pumped) {
-                    return pumped.error();
-                }
-                continue;
-            }
-            const auto length = static_cast<std::size_t>(
-                std::min<std::int64_t>(allowed, static_cast<std::int64_t>(pending.size())));
-            // The frame that ends the stream is the one that carries the last of the bytes, and an
-            // empty body still needs one frame to say so.
-            const bool last = end_stream && length >= pending.size();
-            const BufferView part = pending.subview(0, length);
-            std::string frame;
-            ::tinyrpc::http2::internal::append_frame(
-                frame, ::tinyrpc::http2::internal::FrameType::Data,
-                last ? ::tinyrpc::http2::internal::FLAG_END_STREAM : 0, stream_id,
-                part.as_string_view());
-            if (last) {
-                stream->local_closed = true;
-            }
-            const Expected<void> sent = send_all(BufferView(frame), deadline);
-            if (!sent) {
-                return sent.error();
-            }
-            stream->send_window -= static_cast<std::int64_t>(length);
-            conn_send_window_ -= static_cast<std::int64_t>(length);
-            pending = pending.drop(length);
-            first = false;
-        }
-        return make_ok();
-    }
-
-    // Part of a body its caller is still writing.
-    Expected<void> send_stream_data(std::uint32_t stream_id, BufferView bytes) {
-        const Stream* stream = find_stream(stream_id);
-        if (stream == nullptr || stream->local_closed) {
-            return ErrorCode::INVALID_ARGUMENT;
-        }
-        const Clock::time_point deadline = stream->deadline;
-        const Expected<void> sent = write_data(stream_id, bytes, deadline, false);
+        std::string greeting(::tinyrpc::http2::internal::CLIENT_PREFACE);
+        greeting += ::tinyrpc::http2::internal::make_settings_frame(client_settings(), 0);
+        const Expected<void> sent = send_frame(std::move(greeting));
         if (!sent) {
-            if (!local_failure(sent.error())) {
-                close();
-            }
-            return sent.error();
+            fail_connection(sent.error());
+            return;
         }
-        return make_ok();
+        // Not callable yet: the frame sizes and the window this client would spend are guesses
+        // until the peer's SETTINGS arrives, and `handle_settings` is what says it did.
     }
 
-    // Ends a body: trailers as the second header block when the caller has any, an empty DATA
-    // frame otherwise. Trailers are the only place fields may follow a stream's data.
-    Expected<void> send_stream_end(std::uint32_t stream_id,
-                                   const std::vector<HeaderField>& trailers) {
-        Stream* stream = find_stream(stream_id);
-        if (stream == nullptr || stream->local_closed) {
-            return ErrorCode::INVALID_ARGUMENT;
-        }
-        const Clock::time_point deadline = stream->deadline;
-        std::vector<std::pair<std::string, std::string>> fields;
-        for (const HeaderField& field : trailers) {
-            // A pseudo header belongs to a head, not to trailers, and a field with no name is not
-            // a field: both are dropped rather than written as something the peer must reject.
-            if (field.name.empty() || field.name.front() == ':') {
-                continue;
-            }
-            fields.emplace_back(field.name, field.value);
-        }
-        if (fields.empty()) {
-            const Expected<void> ended = write_data(stream_id, BufferView(), deadline, true);
-            if (!ended) {
-                if (!local_failure(ended.error())) {
-                    close();
-                }
-                return ended.error();
-            }
-            return make_ok();
-        }
-        const std::string block = encoder_.encode(fields);
-        if (block.size() > peer_.max_frame_size) {
-            return ErrorCode::LIMIT_EXCEEDED;
-        }
-        stream = find_stream(stream_id);
-        if (stream == nullptr || stream->local_closed) {
-            return ErrorCode::INVALID_ARGUMENT;
-        }
-        stream->local_closed = true;
-        std::string frame;
-        ::tinyrpc::http2::internal::append_frame(frame,
-                                                 ::tinyrpc::http2::internal::FrameType::Headers,
-                                                 ::tinyrpc::http2::internal::FLAG_END_HEADERS |
-                                                     ::tinyrpc::http2::internal::FLAG_END_STREAM,
-                                                 stream_id, block);
-        const Expected<void> sent = send_all(BufferView(frame), deadline);
-        if (!sent) {
-            close();
-            return sent.error();
-        }
-        return make_ok();
-    }
-
-    // Reads whatever the socket has and handles every complete frame in it.
-    Expected<void> pump_frames(Clock::time_point deadline) {
-        std::uint8_t chunk[4096];
+    // Loop thread, the endpoint's readable callback: whatever the socket has, then every whole
+    // frame in it.
+    void on_endpoint_readable(net::internal::ClientEndpoint& endpoint) override {
         for (;;) {
-            const std::ptrdiff_t received =
-                transport_->read(MutableBufferView(chunk, sizeof(chunk)));
-            if (received > 0) {
-                incoming_.append(chunk, static_cast<std::size_t>(received));
+            std::uint8_t chunk[16384];
+            const IoResult got = endpoint.read(MutableBufferView(chunk, sizeof(chunk)));
+            if (got.ok()) {
+                if (got.bytes <= 0) {
+                    return;
+                }
+                incoming_.append(chunk, static_cast<std::size_t>(got.bytes));
+                const Expected<void> parsed = parse_incoming();
+                if (!parsed) {
+                    fail_connection(parsed.error());
+                    return;
+                }
                 continue;
             }
-            if (received == 0) {
-                return ErrorCode::CONNECTION_CLOSED;
-            }
-            const IoStatus status = ::tinyrpc::net::internal::io_status_after(
-                *transport_, ::tinyrpc::net::internal::last_socket_error());
-            if (status == IoStatus::INTERRUPTED) {
+            if (got.interrupted()) {
                 continue;
             }
-            if (status == IoStatus::WOULD_BLOCK) {
-                break;
+            if (got.would_block()) {
+                return;
             }
-            if (status == IoStatus::PEER_CLOSED) {
-                return ErrorCode::CONNECTION_CLOSED;
+            if (got.peer_closed()) {
+                // An h2 connection ends with GOAWAY and END_STREAM: a close that arrives first is
+                // a truncated connection, which is how the blocking read loop read it too.
+                fail_connection(ErrorCode::CONNECTION_CLOSED);
+                return;
             }
-            return ErrorCode::IO_ERROR;
+            // Not a peer close and not a wait: the transport itself broke.
+            fail_connection(ErrorCode::IO_ERROR);
+            return;
         }
+    }
+
+    // Loop thread, once per tick. Every deadline in this client belongs to the caller waiting on
+    // that stream, and the dial and handshake deadline belongs to `ClientConnection`, so nothing
+    // is expired here.
+    void on_endpoint_tick(net::internal::ClientEndpoint& endpoint, std::uint64_t now) override {
+        (void)endpoint;
+        (void)now;
+    }
+
+    void on_endpoint_closed(net::internal::ClientEndpoint& endpoint, ErrorCode reason) override {
+        (void)endpoint;
+        fail_connection(reason == ErrorCode::OK ? ErrorCode::CONNECTION_CLOSED : reason);
+    }
+
+    // Loop thread. The connection is over: every caller still waiting hears the same reason, and
+    // the connection is retired so no later verb writes into it.
+    void fail_connection(ErrorCode reason) {
+        {
+            std::lock_guard<std::mutex> guard(mailbox_mutex_);
+            if (connect_error_ == ErrorCode::OK) {
+                connect_error_ = reason;
+            }
+            peer_ready_ = false;
+            ++seq_;
+        }
+        peer_ready_atomic_.store(false, std::memory_order_release);
+        mailbox_cv_.notify_all();
+        if (endpoint_ != nullptr && !tearing_down_.load(std::memory_order_acquire)) {
+            endpoint_->close();
+        }
+    }
+
+    // Loop thread. Every whole frame in `incoming_` and nothing else: the bytes were read by the
+    // callback above, so what is left here is the parser.
+    Expected<void> parse_incoming() {
         for (;;) {
             const BufferView pending = incoming_.view();
             if (pending.size() < ::tinyrpc::http2::internal::FRAME_HEADER_SIZE) {
@@ -832,7 +758,7 @@ private:
             }
             const BufferView payload =
                 pending.subview(::tinyrpc::http2::internal::FRAME_HEADER_SIZE, frame.length);
-            const Expected<void> handled = handle_frame(frame, payload, deadline);
+            const Expected<void> handled = handle_frame(frame, payload);
             incoming_.consume(::tinyrpc::http2::internal::FRAME_HEADER_SIZE + frame.length);
             if (!handled) {
                 return handled.error();
@@ -840,28 +766,394 @@ private:
         }
     }
 
-    Expected<void> read_until(const std::function<bool()>& done, Clock::time_point deadline) {
-        while (!done()) {
-            // The transport is drained before the socket is armed for a wait: a record layer
-            // answers from its own buffer first, and a stream it has already seen close says
-            // the connection is gone. Waiting first would let a descriptor that cannot report
-            // readiness turn that close into a timeout.
-            const Expected<void> pumped = pump_frames(deadline);
-            if (!pumped) {
-                return pumped.error();
+    // ---- one caller and the loop ---------------------------------------------------------
+
+    // A verb that needs an answer rather than a notification -- an opening, a body being
+    // scheduled, a cancel. The caller keeps it alive across the wait; the loop fills it in.
+    struct Op {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        ErrorCode error = ErrorCode::OK;
+        std::uint32_t stream_id = 0;
+    };
+
+    // The record a finished stream leaves for its caller: everything the loop decoded, handed
+    // over whole so the decoding rules stay in one place.
+    struct Outcome {
+        CallResult reply;
+        std::string body;
+        std::string encoding;
+        ErrorCode send_error = ErrorCode::OK;
+    };
+
+    std::uint64_t mailbox_seq() const {
+        std::lock_guard<std::mutex> guard(mailbox_mutex_);
+        return seq_;
+    }
+
+    void notify_mailbox() {
+        {
+            std::lock_guard<std::mutex> guard(mailbox_mutex_);
+            ++seq_;
+        }
+        mailbox_cv_.notify_all();
+    }
+
+    bool wait_mailbox(std::uint64_t seen, Clock::time_point deadline) {
+        std::unique_lock<std::mutex> guard(mailbox_mutex_);
+        return mailbox_cv_.wait_until(guard, deadline, [this, seen]() { return seq_ != seen; });
+    }
+
+    static bool wait_op(const std::shared_ptr<Op>& op, Clock::time_point deadline) {
+        std::unique_lock<std::mutex> guard(op->mutex);
+        return op->cv.wait_until(guard, deadline, [&op]() { return op->done; });
+    }
+
+    static void complete_op(const std::shared_ptr<Op>& op, ErrorCode error,
+                            std::uint32_t stream_id = 0) {
+        {
+            std::lock_guard<std::mutex> guard(op->mutex);
+            if (op->done) {
+                return;
             }
-            if (done()) {
-                break;
+            op->done = true;
+            op->error = error;
+            op->stream_id = stream_id;
+        }
+        op->cv.notify_all();
+    }
+
+    bool post_task(std::function<void()> task) {
+        return endpoint_ != nullptr && endpoint_->run(std::move(task)).has_value();
+    }
+
+    // Whether a stream may be opened at all, from any thread: the connection is up and its
+    // preface has been answered.
+    bool callable() const {
+        return endpoint_ != nullptr && peer_ready_atomic_.load(std::memory_order_acquire);
+    }
+
+    // Any thread. The reason this connection ended, `OK` while it has not: a caller that arrives
+    // after the wire died reads why, instead of a bare CONNECTION_CLOSED that hides a protocol
+    // error the peer's own frames produced.
+    ErrorCode connection_error() const {
+        std::lock_guard<std::mutex> guard(mailbox_mutex_);
+        return connect_error_;
+    }
+
+    // What a verb answers when the connection cannot carry it: the recorded cause when there is
+    // one, the plain "closed" when the loop simply is not there.
+    ErrorCode unavailable() const {
+        const ErrorCode recorded = connection_error();
+        return recorded != ErrorCode::OK ? recorded : ErrorCode::CONNECTION_CLOSED;
+    }
+
+    // Any thread but the loop: the budget this stream was opened under. A stream whose opening
+    // the caller has not recorded yet gets the connection's own budget, which is what it would
+    // have had.
+    Clock::time_point stream_deadline(std::uint32_t stream_id) const {
+        {
+            std::lock_guard<std::mutex> guard(mailbox_mutex_);
+            const auto found = deadlines_.find(stream_id);
+            if (found != deadlines_.end()) {
+                return found->second;
             }
-            if (!wait_ready(transport_->fd(), true, false, deadline)) {
-                return ErrorCode::CONNECTION_TIMEOUT;
+        }
+        return Clock::now() + std::chrono::milliseconds(options_.request_timeout_ms);
+    }
+
+    // ---- what the caller hands the loop -------------------------------------------------
+
+    // Loop thread. What a write that found the wire already gone means to the caller: the
+    // connection's own reason when it has one. The endpoint says "closed" for every retirement,
+    // and the recorded cause is what tells a protocol error from a plain close.
+    ErrorCode write_failure(ErrorCode code) const {
+        return code == ErrorCode::CONNECTION_CLOSED ? unavailable() : code;
+    }
+
+    // Loop thread. Why a verb that found no stream to act on failed: the connection's own reason
+    // when it has one -- the record is gone because the wire is -- and a bad argument only while
+    // the connection is still up and the id simply is not one this client opened.
+    ErrorCode no_stream_reason() const {
+        const ErrorCode recorded = connection_error();
+        return recorded != ErrorCode::OK ? recorded : ErrorCode::INVALID_ARGUMENT;
+    }
+
+    // Loop thread. Opens a stream and writes its head, then hands the id back.
+    void open_on_loop(std::vector<std::pair<std::string, std::string>> headers,
+                      const std::shared_ptr<Op>& op) {
+        const Expected<std::uint32_t> opened = start_stream(headers);
+        if (!opened) {
+            // A peer still setting up is "closed" only for this call; once the wire itself is gone
+            // that is the answer, not a bare "closed" that hides why.
+            const ErrorCode reason = write_failure(opened.error());
+            if (!local_failure(reason)) {
+                fail_connection(reason);
             }
+            complete_op(op, reason);
+            return;
+        }
+        complete_op(op, ErrorCode::OK, opened.value());
+    }
+
+    // Loop thread. Takes body bytes for a stream and schedules them. What does not fit the
+    // windows waits inside the stream for the peer's grant, so the caller is not held while a
+    // peer that has stopped reading is not granting any.
+    void queue_body_on_loop(std::uint32_t stream_id, std::string bytes, bool end_stream,
+                            const std::shared_ptr<Op>& op) {
+        Stream* stream = find_stream(stream_id);
+        if (stream == nullptr || stream->local_closed || stream->ending) {
+            // The stream went away under the write: its answer is already decided, and there is
+            // nothing left to send it to. Why it went away is the caller's to hear.
+            complete_op(op, no_stream_reason());
+            return;
+        }
+        stream->pending.append(bytes);
+        if (end_stream) {
+            stream->ending = true;
+        }
+        const Expected<void> drained = drain_stream(stream_id);
+        complete_op(op, drained ? ErrorCode::OK : drained.error());
+    }
+
+    // Loop thread. Ends a body: trailers as the second header block when the caller has any, an
+    // empty DATA frame otherwise. The end is emitted after whatever the stream still owes, so the
+    // frame ordering is the body's, not the caller's.
+    void queue_end_on_loop(std::uint32_t stream_id, std::vector<HeaderField> trailers,
+                           const std::shared_ptr<Op>& op) {
+        Stream* stream = find_stream(stream_id);
+        if (stream == nullptr || stream->local_closed || stream->ending) {
+            complete_op(op, no_stream_reason());
+            return;
+        }
+        std::vector<std::pair<std::string, std::string>> fields;
+        for (const HeaderField& field : trailers) {
+            // A pseudo header belongs to a head, not to trailers, and a field with no name is not
+            // a field: both are dropped rather than written as something the peer must reject.
+            if (field.name.empty() || field.name.front() == ':') {
+                continue;
+            }
+            fields.emplace_back(field.name, field.value);
+        }
+        if (!fields.empty()) {
+            const std::string block = encoder_.encode(fields);
+            if (block.size() > peer_.max_frame_size) {
+                complete_op(op, ErrorCode::LIMIT_EXCEEDED);
+                return;
+            }
+            std::string frame;
+            ::tinyrpc::http2::internal::append_frame(
+                frame, ::tinyrpc::http2::internal::FrameType::Headers,
+                ::tinyrpc::http2::internal::FLAG_END_HEADERS |
+                    ::tinyrpc::http2::internal::FLAG_END_STREAM,
+                stream_id, block);
+            stream->final_frame = std::move(frame);
+            stream->has_final = true;
+        }
+        stream->ending = true;
+        const Expected<void> drained = drain_stream(stream_id);
+        complete_op(op, drained ? ErrorCode::OK : drained.error());
+    }
+
+    // Loop thread. Tells the peer to stop and closes the stream here. The record goes even when
+    // the write fails: its caller has said it does not want the answer, so holding a slot for it
+    // would only spend the ceiling on a stream nobody reads.
+    void cancel_on_loop(std::uint32_t stream_id, const std::shared_ptr<Op>& op) {
+        const auto found = streams_.find(stream_id);
+        if (found == streams_.end()) {
+            complete_op(op, no_stream_reason());
+            return;
+        }
+        streams_.erase(found);
+        if (endpoint_ == nullptr) {
+            complete_op(op, ErrorCode::CONNECTION_CLOSED);
+            return;
+        }
+        const Expected<void> sent = send_frame(::tinyrpc::http2::internal::make_rst_stream(
+            stream_id, ::tinyrpc::http2::internal::FrameError::Cancel));
+        complete_op(op, sent ? ErrorCode::OK : write_failure(sent.error()));
+    }
+
+    // Loop thread. A handle went away: the record goes now, because the slot is what another
+    // stream is waiting for, and the reset goes out in order with everything else.
+    void abandon_on_loop(std::uint32_t stream_id) {
+        if (streams_.erase(stream_id) == 0 || endpoint_ == nullptr) {
+            // The stream is already gone -- answered, cancelled, or reset by the peer -- so a
+            // reset about it would be a frame the peer has to answer for nothing.
+            return;
+        }
+        (void)send_frame(::tinyrpc::http2::internal::make_rst_stream(
+            stream_id, ::tinyrpc::http2::internal::FrameError::Cancel));
+    }
+
+    // Loop thread. Writes whatever the peer's windows allow of what a stream still owes, and the
+    // frame that ends it once nothing is left. Both credits are spent as the frames leave,
+    // because both apply and the smaller one wins.
+    Expected<void> drain_stream(std::uint32_t stream_id) {
+        Stream* stream = find_stream(stream_id);
+        if (stream == nullptr) {
+            return ErrorCode::INVALID_ARGUMENT;
+        }
+        while (stream->pending_offset < stream->pending.size()) {
+            const std::int64_t allowed =
+                std::min<std::int64_t>({stream->send_window, conn_send_window_,
+                                        static_cast<std::int64_t>(peer_.max_frame_size)});
+            if (allowed <= 0) {
+                // Nothing may go out until the peer grants window, and the grant arrives as a
+                // frame: the scheduler resumes from the WINDOW_UPDATE that carries it.
+                return make_ok();
+            }
+            const std::size_t length = static_cast<std::size_t>(std::min<std::int64_t>(
+                allowed,
+                static_cast<std::int64_t>(stream->pending.size() - stream->pending_offset)));
+            std::string frame;
+            ::tinyrpc::http2::internal::append_frame(
+                frame, ::tinyrpc::http2::internal::FrameType::Data, 0, stream_id,
+                std::string_view(stream->pending).substr(stream->pending_offset, length));
+            const Expected<void> sent = send_frame(std::move(frame));
+            if (!sent) {
+                return write_failure(sent.error());
+            }
+            stream->pending_offset += length;
+            stream->send_window -= static_cast<std::int64_t>(length);
+            conn_send_window_ -= static_cast<std::int64_t>(length);
+        }
+        if (!stream->ending || stream->local_closed) {
+            return make_ok();
+        }
+        // The frame that ends the stream carries the last of the bytes, and an empty body still
+        // needs one frame to say so.
+        std::string frame = stream->final_frame;
+        if (!stream->has_final) {
+            ::tinyrpc::http2::internal::append_frame(
+                frame, ::tinyrpc::http2::internal::FrameType::Data,
+                ::tinyrpc::http2::internal::FLAG_END_STREAM, stream_id, std::string_view{});
+        }
+        const Expected<void> sent = send_frame(std::move(frame));
+        if (!sent) {
+            return write_failure(sent.error());
+        }
+        stream->local_closed = true;
+        return make_ok();
+    }
+
+    // Loop thread. Credit arrived, for one stream or for the connection: every stream that was
+    // waiting on it is scheduled now. The ids are collected first, because a frame that fails to
+    // land takes the connection down and the records with it.
+    void drain_waiting_streams() {
+        std::vector<std::uint32_t> waiting;
+        waiting.reserve(streams_.size());
+        for (const auto& entry : streams_) {
+            if (entry.second.pending_offset < entry.second.pending.size() ||
+                (entry.second.ending && !entry.second.local_closed)) {
+                waiting.push_back(entry.first);
+            }
+        }
+        for (const std::uint32_t stream_id : waiting) {
+            const Expected<void> drained = drain_stream(stream_id);
+            if (!drained) {
+                fail_connection(drained.error());
+                return;
+            }
+        }
+    }
+
+    // ---- the caller's verbs -------------------------------------------------------------
+
+    // Part of a body its caller is still writing. Returns once the bytes are scheduled, not once
+    // they are on the wire: what does not fit the windows goes out when the peer grants it.
+    Expected<void> send_stream_data(std::uint32_t stream_id, BufferView bytes) {
+        return schedule_body(stream_id, bytes.as_string_view(), false);
+    }
+
+    // Ends a body: trailers as the second header block when the caller has any, an empty DATA
+    // frame otherwise. Trailers are the only place fields may follow a stream's data.
+    Expected<void> send_stream_end(std::uint32_t stream_id,
+                                   const std::vector<HeaderField>& trailers) {
+        if (endpoint_ == nullptr) {
+            return unavailable();
+        }
+        const Clock::time_point deadline = stream_deadline(stream_id);
+        auto op = std::make_shared<Op>();
+        if (!post_task([this, stream_id, carried = trailers, op]() mutable {
+                queue_end_on_loop(stream_id, std::move(carried), op);
+            })) {
+            return unavailable();
+        }
+        if (!wait_op(op, deadline)) {
+            close();
+            return ErrorCode::CONNECTION_TIMEOUT;
+        }
+        if (op->error != ErrorCode::OK) {
+            if (!local_failure(op->error)) {
+                close();
+            }
+            return op->error;
         }
         return make_ok();
     }
 
+    // One whole message body, scheduled and ended in one hop: what a unary call writes.
+    Expected<void> write_all(std::uint32_t stream_id, std::string_view body) {
+        return schedule_body(stream_id, body, true);
+    }
+
+    Expected<void> schedule_body(std::uint32_t stream_id, std::string_view bytes, bool end) {
+        if (endpoint_ == nullptr) {
+            return unavailable();
+        }
+        const Clock::time_point deadline = stream_deadline(stream_id);
+        auto op = std::make_shared<Op>();
+        if (!post_task([this, stream_id, copy = std::string(bytes), end, op]() mutable {
+                queue_body_on_loop(stream_id, std::move(copy), end, op);
+            })) {
+            return unavailable();
+        }
+        if (!wait_op(op, deadline)) {
+            close();
+            return ErrorCode::CONNECTION_TIMEOUT;
+        }
+        if (op->error != ErrorCode::OK) {
+            if (!local_failure(op->error)) {
+                close();
+            }
+            return op->error;
+        }
+        return make_ok();
+    }
+
+    // Tells the peer to stop and closes the stream here: an answer already on the wire is
+    // dropped, which is what cancelling means. A control frame is small and has no deadline of
+    // its own, so it is bounded by the control budget rather than by the stream's.
+    Expected<void> cancel_stream(std::uint32_t stream_id) {
+        if (endpoint_ == nullptr) {
+            return unavailable();
+        }
+        auto op = std::make_shared<Op>();
+        if (!post_task([this, stream_id, op]() { cancel_on_loop(stream_id, op); })) {
+            return unavailable();
+        }
+        if (!wait_op(op, Clock::now() + std::chrono::milliseconds(CONTROL_WRITE_TIMEOUT_MS))) {
+            return ErrorCode::CONNECTION_TIMEOUT;
+        }
+        // OK is the absence of an error rather than one to carry: an Expected built from it would
+        // hold "failed with OK", which reads as neither.
+        if (op->error != ErrorCode::OK) {
+            return op->error;
+        }
+        return make_ok();
+    }
+
+    // The same reset for the path that cannot wait: handed to the loop and forgotten, because a
+    // destructor is not a place to wake a thread, let alone to wait on a socket. The record goes
+    // on the loop, in order with every frame, before the reset.
+    void abandon_stream(std::uint32_t stream_id) noexcept {
+        (void)post_task([this, stream_id]() { abandon_on_loop(stream_id); });
+    }
+
     Expected<void> handle_frame(const ::tinyrpc::http2::internal::FrameHeader& frame,
-                                BufferView payload, Clock::time_point deadline) {
+                                BufferView payload) {
         if (open_header_block_.has_value() &&
             frame.type != ::tinyrpc::http2::internal::FrameType::Continuation) {
             // RFC 9113 section 6.2: a header block is CONTINUATION frames and nothing
@@ -872,7 +1164,7 @@ private:
             case ::tinyrpc::http2::internal::FrameType::Settings:
                 return handle_settings(frame, payload);
             case ::tinyrpc::http2::internal::FrameType::Ping:
-                return handle_ping(frame, payload, deadline);
+                return handle_ping(frame, payload);
             case ::tinyrpc::http2::internal::FrameType::Headers:
                 return handle_headers_frame(frame, payload);
             case ::tinyrpc::http2::internal::FrameType::Continuation:
@@ -891,6 +1183,7 @@ private:
                     if (!::tinyrpc::http2::internal::add_window(conn_send_window_, delta)) {
                         return ErrorCode::HTTP2_STREAM_ERROR;
                     }
+                    drain_waiting_streams();
                     return make_ok();
                 }
                 Stream* stream = find_stream(frame.stream_id);
@@ -905,6 +1198,7 @@ private:
                 if (!::tinyrpc::http2::internal::add_window(stream->send_window, delta)) {
                     return ErrorCode::HTTP2_STREAM_ERROR;
                 }
+                drain_waiting_streams();
                 return make_ok();
             }
             case ::tinyrpc::http2::internal::FrameType::RstStream: {
@@ -921,12 +1215,12 @@ private:
                     }
                     return make_ok();
                 }
-                finish_stream(*stream);
                 stream->reply.status = GrpcStatus::Unavailable;
                 stream->reply.status_message = "stream reset by the peer";
                 if (error.value() == ::tinyrpc::http2::internal::FrameError::Cancel) {
                     stream->reply.status = GrpcStatus::Cancelled;
                 }
+                finish_stream(stream->id);
                 return make_ok();
             }
             case ::tinyrpc::http2::internal::FrameType::GoAway: {
@@ -943,18 +1237,24 @@ private:
                     return ErrorCode::HTTP2_PROTOCOL_ERROR;
                 }
                 draining_ = true;
+                draining_atomic_.store(true, std::memory_order_release);
                 last_answered_stream_ = announced.value().last_stream_id;
                 // The streams the peer has just said it will not answer are over now, and saying
                 // so here is what keeps their callers from waiting out a deadline for a frame
                 // that is not coming. The ones at or below the line keep reading: those are the
-                // answers the peer promised.
+                // answers the peer promised. The ids are collected first, because finishing a
+                // stream takes its record out of the table this loop is walking.
+                std::vector<std::uint32_t> refused;
                 for (auto& entry : streams_) {
                     if (entry.first > last_answered_stream_ && !entry.second.finished) {
-                        finish_stream(entry.second);
                         entry.second.reply.status = GrpcStatus::Unavailable;
                         entry.second.reply.status_message =
                             "the peer is going away and will not answer this stream";
+                        refused.push_back(entry.first);
                     }
+                }
+                for (const std::uint32_t stream_id : refused) {
+                    finish_stream(stream_id);
                 }
                 return make_ok();
             }
@@ -992,14 +1292,21 @@ private:
                     return ErrorCode::HTTP2_STREAM_ERROR;
                 }
             }
+            drain_waiting_streams();
         }
-        peer_ready_ = true;
+        {
+            std::lock_guard<std::mutex> guard(mailbox_mutex_);
+            peer_ready_ = true;
+            ++seq_;
+        }
+        peer_ready_atomic_.store(true, std::memory_order_release);
+        mailbox_cv_.notify_all();
         const std::string ack = ::tinyrpc::http2::internal::make_settings_ack();
-        return send_all(BufferView(ack), Clock::now() + std::chrono::milliseconds(1000));
+        return send_frame(ack);
     }
 
     Expected<void> handle_ping(const ::tinyrpc::http2::internal::FrameHeader& frame,
-                               BufferView payload, Clock::time_point deadline) {
+                               BufferView payload) {
         if (payload.size() != 8) {
             return ErrorCode::HTTP2_MALFORMED_FRAME;
         }
@@ -1009,7 +1316,7 @@ private:
         std::array<std::uint8_t, 8> echoed{};
         std::memcpy(echoed.data(), payload.data(), echoed.size());
         const std::string ack = ::tinyrpc::http2::internal::make_ping(true, echoed);
-        return send_all(BufferView(ack), deadline);
+        return send_frame(ack);
     }
 
     // A HEADERS frame that opens a response header block. Splitting the block across
@@ -1147,7 +1454,7 @@ private:
             return ErrorCode::HTTP2_PROTOCOL_ERROR;
         }
         if (stream.header_block_end_stream) {
-            finish_stream(stream);
+            finish_stream(stream.id);
         }
         return make_ok();
     }
@@ -1180,7 +1487,7 @@ private:
         if (body.empty()) {
             if (::tinyrpc::http2::internal::has_flag(frame,
                                                      ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
-                finish_stream(*stream);
+                finish_stream(stream->id);
             }
             return make_ok();
         }
@@ -1189,7 +1496,7 @@ private:
             // keeps a peer from filling memory before it gets there. The frame that crossed it is
             // still credited back to the connection, for the same reason as above.
             stream->send_error = ErrorCode::LIMIT_EXCEEDED;
-            finish_stream(*stream);
+            finish_stream(stream->id);
             return return_connection_credit(payload.size());
         }
         stream->body.append(body.as_string_view());
@@ -1200,15 +1507,14 @@ private:
             frame.stream_id, static_cast<std::uint32_t>(payload.size()));
         credit += ::tinyrpc::http2::internal::make_window_update(
             0, static_cast<std::uint32_t>(payload.size()));
-        const Expected<void> sent = send_all(
-            BufferView(credit), Clock::now() + std::chrono::milliseconds(CONTROL_WRITE_TIMEOUT_MS));
+        const Expected<void> sent = send_frame(std::move(credit));
         if (!sent) {
             // One stream's write failure is that stream's verdict, not another's.
             stream->send_error = sent.error();
         }
         if (::tinyrpc::http2::internal::has_flag(frame,
                                                  ::tinyrpc::http2::internal::FLAG_END_STREAM)) {
-            finish_stream(*stream);
+            finish_stream(stream->id);
         }
         return make_ok();
     }
@@ -1220,34 +1526,44 @@ private:
 
     // Claims the next client id and registers its record before the request is written: a frame
     // that arrives while the request is still going out has to land somewhere.
-    std::uint32_t open_stream_record(Clock::time_point deadline) {
+    std::uint32_t open_stream_record() {
         const std::uint32_t stream_id = next_stream_id_;
         next_stream_id_ += 2U;
         Stream fresh;
         fresh.id = stream_id;
         fresh.send_window = static_cast<std::int64_t>(peer_.initial_window_size);
-        fresh.deadline = deadline;
         streams_.emplace(stream_id, std::move(fresh));
         return stream_id;
     }
 
-    bool stream_done(std::uint32_t stream_id) const {
-        const auto found = streams_.find(stream_id);
-        return found != streams_.end() && found->second.finished;
-    }
-
-    // Takes the record out of the table, which is also what closes the stream.
-    Stream take_stream(std::uint32_t stream_id) {
-        const auto found = streams_.find(stream_id);
-        if (found == streams_.end()) {
-            return Stream{};
+    // Loop thread. The answer is complete: the record leaves the table -- which is also what
+    // closes the id, since an id below `next_stream_id_` with no record is one this client is
+    // finished with -- and the caller waiting for it finds the whole thing in the mailbox.
+    void finish_stream(std::uint32_t stream_id) {
+        Stream* stream = find_stream(stream_id);
+        if (stream == nullptr || stream->finished) {
+            return;
         }
-        Stream taken = std::move(found->second);
-        streams_.erase(found);
-        return taken;
+        stream->finished = true;
+        Outcome outcome;
+        outcome.reply = std::move(stream->reply);
+        outcome.body = std::move(stream->body);
+        outcome.encoding = std::move(stream->encoding);
+        outcome.send_error = stream->send_error;
+        {
+            std::lock_guard<std::mutex> guard(mailbox_mutex_);
+            finished_[stream_id] = std::move(outcome);
+            ++seq_;
+        }
+        mailbox_cv_.notify_all();
+        // The record stays in the table until its caller collects the answer: the id is closed by
+        // the collection, not by the frame that completed it. Dropping it here would make a peer
+        // that answers early look like a stream that never existed, and a caller still writing its
+        // body would be told its own stream had gone.
     }
 
-    static void finish_stream(Stream& stream) noexcept { stream.finished = true; }
+    // Loop thread. The caller has the answer: the record goes now, which is what closes the id.
+    void forget_on_loop(std::uint32_t stream_id) { streams_.erase(stream_id); }
 
     // The connection survives these: this end refused the work, or the stream it was for is
     // already gone, and either way nothing was written that the peer has to be told about. A peer
@@ -1256,7 +1572,8 @@ private:
     bool local_failure(ErrorCode code) const noexcept {
         return code == ErrorCode::RESOURCE_EXHAUSTED || code == ErrorCode::LIMIT_EXCEEDED ||
                code == ErrorCode::INVALID_ARGUMENT ||
-               (code == ErrorCode::CONNECTION_CLOSED && draining_);
+               (code == ErrorCode::CONNECTION_CLOSED &&
+                draining_atomic_.load(std::memory_order_acquire));
     }
 
     // RFC 9113 section 6.9: bytes that arrived against the connection's window are accounted for
@@ -1267,8 +1584,7 @@ private:
         }
         const std::string update =
             ::tinyrpc::http2::internal::make_window_update(0, static_cast<std::uint32_t>(bytes));
-        return send_all(BufferView(update),
-                        Clock::now() + std::chrono::milliseconds(CONTROL_WRITE_TIMEOUT_MS));
+        return send_frame(update);
     }
 
     // RFC 9113 section 5.1: a frame about a stream this client has closed is a stream error about
@@ -1277,16 +1593,14 @@ private:
     Expected<void> refuse_closed_stream(const ::tinyrpc::http2::internal::FrameHeader& frame) {
         const std::string reset = ::tinyrpc::http2::internal::make_rst_stream(
             frame.stream_id, ::tinyrpc::http2::internal::FrameError::StreamClosed);
-        return send_all(BufferView(reset),
-                        Clock::now() + std::chrono::milliseconds(CONTROL_WRITE_TIMEOUT_MS));
+        return send_frame(reset);
     }
 
     // Writes the request head and hands back the id: the one place a stream starts, so the
     // ceiling the peer set is judged where every opening goes through it.
     Expected<std::uint32_t> start_stream(
-        const std::vector<std::pair<std::string, std::string>>& headers,
-        Clock::time_point deadline) {
-        if (transport_ == nullptr || !peer_ready_) {
+        const std::vector<std::pair<std::string, std::string>>& headers) {
+        if (endpoint_ == nullptr || !peer_ready_) {
             return ErrorCode::CONNECTION_CLOSED;
         }
         // After GOAWAY the peer will not answer a stream it has not seen, so opening one spends an
@@ -1307,12 +1621,12 @@ private:
         if (block.size() > peer_.max_frame_size) {
             return ErrorCode::LIMIT_EXCEEDED;
         }
-        const std::uint32_t stream_id = open_stream_record(deadline);
+        const std::uint32_t stream_id = open_stream_record();
         std::string wire;
         ::tinyrpc::http2::internal::append_frame(
             wire, ::tinyrpc::http2::internal::FrameType::Headers,
             ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, block);
-        const Expected<void> sent = send_all(BufferView(wire), deadline);
+        const Expected<void> sent = send_frame(std::move(wire));
         if (!sent) {
             streams_.erase(stream_id);
             return sent.error();
@@ -1367,39 +1681,6 @@ private:
         return headers;
     }
 
-    // Tells the peer to stop and closes the stream here. The record goes even when the write
-    // fails: its caller has said it does not want the answer, so holding a slot for it would only
-    // spend the ceiling on a stream nobody reads.
-    Expected<void> cancel_stream(std::uint32_t stream_id) {
-        const auto found = streams_.find(stream_id);
-        if (found == streams_.end()) {
-            return ErrorCode::INVALID_ARGUMENT;
-        }
-        streams_.erase(found);
-        if (transport_ == nullptr) {
-            return ErrorCode::CONNECTION_CLOSED;
-        }
-        const std::string reset = ::tinyrpc::http2::internal::make_rst_stream(
-            stream_id, ::tinyrpc::http2::internal::FrameError::Cancel);
-        return send_all(BufferView(reset),
-                        Clock::now() + std::chrono::milliseconds(CONTROL_WRITE_TIMEOUT_MS));
-    }
-
-    // The same reset for the path that cannot wait: queued for the next write, and the record goes
-    // now, because the slot is what another stream is waiting for.
-    void abandon_stream(std::uint32_t stream_id) noexcept {
-        if (streams_.erase(stream_id) == 0) {
-            // The stream is already gone -- answered, cancelled, or reset by the peer -- so a
-            // reset about it would be a frame the peer has to answer for nothing.
-            return;
-        }
-        if (transport_ == nullptr) {
-            return;
-        }
-        reset_queue_.append(::tinyrpc::http2::internal::make_rst_stream(
-            stream_id, ::tinyrpc::http2::internal::FrameError::Cancel));
-    }
-
     static GrpcStatus status_from_text(std::string_view text) noexcept {
         std::uint32_t value = 0;
         if (text.empty() || text.size() > 3) {
@@ -1429,7 +1710,25 @@ private:
     tls::Custom custom_layer() const {
         return tls_context_ != nullptr ? tls::Custom::from_context(tls_context_) : tls::Custom{};
     }
-    std::unique_ptr<Transport> transport_;
+    // The loop this client dials through, the resolver it dials with, and the mailbox that
+    // carries the loop's answers back to the callers.
+    Resolver resolver_;
+    std::unique_ptr<net::internal::ClientEndpoint> endpoint_;
+    mutable std::mutex mailbox_mutex_;
+    std::condition_variable mailbox_cv_;
+    std::uint64_t seq_ = 0;
+    ErrorCode connect_error_ = ErrorCode::OK;
+    // Finished streams, by id, and the budget each open stream was given. Written by the loop and
+    // read by the caller under `mailbox_mutex_`.
+    std::unordered_map<std::uint32_t, Outcome> finished_;
+    std::unordered_map<std::uint32_t, Clock::time_point> deadlines_;
+    // The two facts a caller cannot read out of loop-owned state: whether a stream may be opened,
+    // and whether the peer is draining.
+    std::atomic<bool> peer_ready_atomic_{false};
+    std::atomic<bool> draining_atomic_{false};
+    // Set while close() is destroying the endpoint, so a teardown reported from inside that
+    // destruction is not answered on the object being destroyed.
+    std::atomic<bool> tearing_down_{false};
     Buffer incoming_;
     ::tinyrpc::http2::internal::HpackEncoder encoder_;
     ::tinyrpc::http2::internal::HpackDecoder decoder_;
@@ -1450,9 +1749,7 @@ private:
     // peer will still answer, and the reason a stream above it is over before its answer is.
     bool draining_ = false;
     std::uint32_t last_answered_stream_ = 0;
-    // Resets decided where nothing may wait -- a stream whose handle went away -- written by the
-    // next call that writes anything.
-    std::string reset_queue_;
+    // Loop thread: whether the peer's SETTINGS has arrived. Mirrored above for the callers.
     bool peer_ready_ = false;
 };
 
