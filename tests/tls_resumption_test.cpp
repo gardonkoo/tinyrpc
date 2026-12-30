@@ -62,18 +62,6 @@ Assembly client_assembly(const tinyrpc::test::CertificateFiles& files, std::stri
     return assembly.has_value() ? assembly.value() : Assembly{};
 }
 
-// The provider this test needs: one whose registry entry claims the capability. Asking the
-// registry rather than naming a backend keeps the test honest when a build carries only one.
-std::string_view resuming_provider() {
-    for (std::string_view name : tinyrpc::tls::available_providers()) {
-        const Capabilities* capabilities = tinyrpc::tls::find_capabilities(name);
-        if (capabilities != nullptr && capabilities->session_reuse) {
-            return name;
-        }
-    }
-    return {};
-}
-
 void call_echo(RpcChannel& channel) {
     const auto answer = channel.call("Echo", "Call", BufferView(std::string_view("ping")), 5000);
     if (!answer.has_value()) {
@@ -85,20 +73,21 @@ void call_echo(RpcChannel& channel) {
     EXPECT_EQ(got, "secured:ping");
 }
 
-// The capability, per backend, pinned by name: the one that implements the whole path says yes,
-// and the one that cannot observe a resumption keeps saying no. Either change alters what the
-// registry promises a deployment, and neither should pass without editing this test.
+// The capability, per backend, pinned by name: both backends implement the whole path, so both
+// say yes. Either change alters what the registry promises a deployment, and neither should pass
+// without editing this test.
 TEST(TlsResumptionTest, TheCapabilityIsPinnedPerBackend) {
     for (std::string_view name : tinyrpc::tls::available_providers()) {
         SCOPED_TRACE(std::string(name));
         const Capabilities* capabilities = tinyrpc::tls::find_capabilities(name);
         ASSERT_NE(capabilities, nullptr);
-        if (name == "openssl") {
+        if (name == "openssl" || name == "mbedtls") {
             EXPECT_TRUE(capabilities->session_reuse);
-        } else if (name == "mbedtls") {
-            // 3.5.2 offers no way to ask a finished handshake whether it resumed, so this layer
-            // can neither report a rate nor prove the shortcut happened.
-            EXPECT_FALSE(capabilities->session_reuse);
+            // Whether a deployment key can be installed is pinned where it is proven rather than
+            // here: `tls_ticket_key_test.cpp` makes a server accept a ticket key and only runs on
+            // a provider that claims this, and the backend that denies it refuses the key. The
+            // bit is therefore consistent with the behaviour in both directions without this test
+            // having to know which OpenSSL the build found.
         }
     }
 }
@@ -136,6 +125,12 @@ TEST(TlsResumptionTest, TheKeyCoversTheWholePeerIdentity) {
     EXPECT_NE(base,
               tinyrpc::tls::peer_key(tinyrpc::tls::Endpoint::connect("127.0.0.1"), other_alpn));
 
+    const PeerKey other_port =
+        tinyrpc::tls::peer_key(tinyrpc::tls::Endpoint::connect("127.0.0.1", 8443), options);
+    EXPECT_NE(base, other_port) << "the same address on another port is another server";
+    EXPECT_EQ(other_port,
+              tinyrpc::tls::peer_key(tinyrpc::tls::Endpoint::connect("127.0.0.1", 8443), options));
+
     // The tuple decides where the material goes; the store then keeps the halves apart.
     SessionStore store;
     PeerKey elsewhere = base;
@@ -146,45 +141,53 @@ TEST(TlsResumptionTest, TheKeyCoversTheWholePeerIdentity) {
 }
 
 TEST(TlsResumptionTest, TheSecondConnectionToTheSamePeerResumes) {
-    const std::string_view provider = resuming_provider();
-    if (provider.empty()) {
+    bool carried_any = false;
+    for (std::string_view provider : tinyrpc::tls::available_providers()) {
+        const Capabilities* capabilities = tinyrpc::tls::find_capabilities(provider);
+        if (capabilities == nullptr || !capabilities->session_reuse) {
+            continue;
+        }
+        carried_any = true;
+        SCOPED_TRACE(std::string(provider));
+        tinyrpc::test::CertificateFiles files;
+        ASSERT_TRUE(files.ok());
+
+        RpcServer::Options options;
+        options.tls = server_assembly(files, provider);
+        ASSERT_TRUE(options.tls.enabled()) << "the [tls] section did not resolve";
+
+        RpcServer server(1, options);
+        ASSERT_TRUE(server.register_service("Echo", echo).has_value());
+        ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
+        server.start_background();
+
+        // One assembly, so one store: two channels handed the same handle share what the first
+        // learns, which is the shape a process that opens a channel per worker actually has.
+        const Assembly shared = client_assembly(files, provider);
+        ASSERT_TRUE(shared.enabled());
+        ASSERT_NE(shared.client_store(), nullptr);
+
+        RpcChannel first("127.0.0.1", server.port());
+        first.set_tls(shared);
+        call_echo(first);
+        call_echo(first);
+        first.close();
+
+        RpcChannel second("127.0.0.1", server.port());
+        second.set_tls(shared);
+        call_echo(second);
+        second.close();
+
+        const SessionStore::Counters counters = shared.client_store()->counters();
+        EXPECT_EQ(counters.full, 1U) << "the first dial cannot resume anything";
+        EXPECT_EQ(counters.resumed, 1U) << "the second dial to the same peer has to resume";
+        EXPECT_EQ(shared.client_store()->size(), 1U) << "one peer, one session";
+
+        server.stop();
+    }
+    if (!carried_any) {
         GTEST_SKIP() << "this build carries no provider that can resume a session";
     }
-    tinyrpc::test::CertificateFiles files;
-    ASSERT_TRUE(files.ok());
-
-    RpcServer::Options options;
-    options.tls = server_assembly(files, provider);
-    ASSERT_TRUE(options.tls.enabled()) << "the [tls] section did not resolve";
-
-    RpcServer server(1, options);
-    ASSERT_TRUE(server.register_service("Echo", echo).has_value());
-    ASSERT_TRUE(server.start("127.0.0.1", 0).has_value());
-    server.start_background();
-
-    // One assembly, so one store: two channels handed the same handle share what the first
-    // learns, which is the shape a process that opens a channel per worker actually has.
-    const Assembly shared = client_assembly(files, provider);
-    ASSERT_TRUE(shared.enabled());
-    ASSERT_NE(shared.client_store(), nullptr);
-
-    RpcChannel first("127.0.0.1", server.port());
-    first.set_tls(shared);
-    call_echo(first);
-    call_echo(first);
-    first.close();
-
-    RpcChannel second("127.0.0.1", server.port());
-    second.set_tls(shared);
-    call_echo(second);
-    second.close();
-
-    const SessionStore::Counters counters = shared.client_store()->counters();
-    EXPECT_EQ(counters.full, 1U) << "the first dial cannot resume anything";
-    EXPECT_EQ(counters.resumed, 1U) << "the second dial to the same peer has to resume";
-    EXPECT_EQ(shared.client_store()->size(), 1U) << "one peer, one session";
-
-    server.stop();
 }
 
 }  // namespace
