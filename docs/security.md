@@ -68,6 +68,53 @@ Decode happens in three staged checkpoints, before any body allocation:
 `idl/binary_codec.hpp` enforces field number, nesting depth, repeated
 element count and string/bytes length limits during encode and decode.
 
+### 2.5 TLS session resumption
+
+A resumed handshake exchanges neither the certificate chain nor the peer name, so what is
+cached, what is re-checked and what a deployment has to keep is stated here rather than
+assumed:
+
+- What is cached is the session the server issued -- a TLS 1.3 ticket or a TLS 1.2 session id or
+  ticket -- never a verdict about the peer. It is filed under `tls::PeerKey` (the address and port
+  reached, the SNI name, the ALPN offered) and offered only to that tuple, so material from one
+  peer cannot be presented to another. A change of address, port, name or protocol is a full
+  handshake, not a failure.
+- A resumed handshake keeps the authentication the first one established: the session was bound
+  to the chain and name that were verified then, and the connection is re-keyed under that
+  binding. `verify_peer` and `verify_hostname` are read from the same `[tls]` section as always;
+  a client that refuses a name refuses it resumed or not, and no path here weakens either check
+  to gain a resumption.
+- Material that cannot be used is never an error: an unknown ticket key, a ticket past its
+  lifetime, or a store entry past its age cap all fall back to a full handshake. The counters
+  below are how the two outcomes are told apart.
+- Client material lives in memory for the life of the process, is capped at
+  `RPC_TLS_SESSION_CACHE_MAX_ENTRIES` entries and `RPC_TLS_SESSION_MAX_AGE_SECONDS` of age, and
+  is never written to disk.
+- `tls::SessionStore::Counters` is what a deployment reads to check the feature is doing
+  anything: `resumed` counts handshakes that resumed, `full` counts those that did not, and
+  `hits` / `misses` / `stored` / `expired` / `evicted` say why. `assembly.client_store()` is the
+  store a dial through that handle files under, and `SessionStore::publish_to(registry)` puts
+  those numbers on the metrics plane as `tinyrpc_tls_session_handshakes_total{result}`,
+  `tinyrpc_tls_session_cache_events_total{event}` and `tinyrpc_tls_session_cache_entries`; wire it
+  from `AdminServer::set_metrics_refresher`, which runs once per scrape and is the seam this
+  exists for. A `resumed` of zero with `misses` moving is a client that never filed material;
+  `expired` or `evicted` moving means the caps above are binding.
+- Server side the ticket material is either the engine's per-process key -- resumption then dies
+  with the process, so every restart and every pool member behind a load balancer costs each
+  peer a full handshake -- or the deployment's own file, `[tls] ticket_key`, holding exactly one
+  80-byte key (16-byte name, 32-byte AES key, 32-byte HMAC key) written as one line of 160 hex
+  characters. Both backends read that same file: OpenSSL uses all three fields and mbedTLS uses
+  the AES key and the first four bytes of the name. Rotating means writing a new key; tickets
+  wrapped in the old one are refused and the peer pays one full handshake, never an error. The
+  format and refusals are in `docs/config_spec.md`.
+- `tls::Capabilities::session_reuse` is true on both backends in this tree: each exports a
+  finished session, accepts material on the next dial, and reports whether the handshake resumed
+  (OpenSSL through `SSL_session_reused`, mbedTLS through its ticket-parse and session-cache
+  callbacks). `session_ticket_key` is true on both as well, since both install the same
+  deployment key file; a backend that answered false would have `[tls] ticket_key` refused with
+  `NOT_SUPPORTED` at startup instead of being accepted and ignored. mbedTLS in the bundled
+  configuration resumes over TLS 1.2, because TLS 1.3 is switched off there.
+
 ## 3. Enforced upper bounds
 
 ### 3.1 Protocol and connection
@@ -299,7 +346,9 @@ tree and what it does not cover — so neither half is mistaken for the other:
    `tinyrpc_tls_reload_total{trigger,result}`. A reload replaces the engine and nothing
    else -- `enabled`, `provider` and `role` cannot move under a running listener -- and a
    file that no longer loads leaves the previous engine serving, so a bad rotation is a
-   logged warning rather than an outage. What remains out of reach is revocation: a
+   logged warning rather than an outage. Resumption has its own rules: what a resumed
+   handshake keeps and what a deployment must configure are §2.5, and the two capability
+   bits that gate it are `session_reuse` and `session_ticket_key`. What remains out of reach is revocation: a
    certificate withdrawn by its CA keeps working here until it expires or the process
    restarts with new anchors, because deciding "is this chain still vouched for" needs a
    network this library does not reach out to on its own. The refusals above are executed rather than described:
