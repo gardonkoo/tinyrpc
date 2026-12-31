@@ -278,6 +278,16 @@ numbers themselves are written down once, in
   dynamic table, because no peer will reference an entry the closed connection put there. The
   sender needed no counterpart, since `HpackEncoder` only emits static-table indices and
   literals without indexing.
+- A reply whose write fails now ends the connection it failed on (#205). `Connection` returned
+  `SOCKET_IO_ERROR` from a failed scatter write without marking the connection closed, while the
+  backlog path closed on the same failure, and three call sites in the request server threw the
+  result away (`(void)manager->send_response(...)`). A reply that never reached the socket
+  therefore left a peer listed, readable and apparently healthy, with the request's in-flight slot
+  already given back -- the client waited out its own deadline and the server kept accepting work
+  on a connection whose write path had broken once. Every writer now reports through one
+  `fail_write()` that closes the connection, `ConnectionManager::send_response()` erases it on the
+  spot so the close hook runs while per-connection state can still hear it, and the posted frames
+  in `rpc_server_impl.hpp` report their failure instead of discarding it.
 - A descriptor that leaves the reactor while a batch of events is in flight is no longer
   dispatched (#195). `EpollReactor::dispatch()` walked the array a single `epoll_wait()` returned
   and never asked whether the handler a tag named was still registered, but a wakeup in the middle

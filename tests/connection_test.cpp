@@ -669,6 +669,52 @@ TEST_F(ConnectionScriptedTest, ClosesWhenTheWriteFails) {
     EXPECT_TRUE(connection.closed());
 }
 
+// A write that fails ends the connection instead of leaving it readable: the reply is never
+// going to move, and the slot the request held goes with the connection rather than staying open
+// behind a write path that already broke. The failure here is found where an answer waits behind
+// bytes the socket had already refused, which is the case that used to leave the peer listed.
+TEST_F(ConnectionScriptedTest, ClosesAndDropsItsSlotWhenTheAnswerWriteFails) {
+    std::uint64_t request_id = 0;
+    tinyrpc::Connection& connection =
+        make_connection([&request_id](tinyrpc::Connection&, const Frame& frame) {
+            request_id = frame.header.request_id;
+            return true;
+        });
+    std::string request = encode_request(31, "held").to_string();
+    reads_.push_back(ReadStep{static_cast<std::ptrdiff_t>(request.size()), 0, request});
+    ASSERT_TRUE(connection.handle_read());
+    ASSERT_EQ(request_id, 31U);
+    ASSERT_FALSE(connection.closed());
+
+    // One frame is owed when the answer arrives: the socket refused it, so the answer queues
+    // behind it and the flush that follows is the one that finds the write broken.
+    FrameHeader queued;
+    queued.type = MessageType::UNARY_RESPONSE;
+    queued.request_id = request_id;
+    queued.status = RpcStatus::OK;
+    writes_.push_back(WriteStep{0, errc(std::errc::resource_unavailable_try_again)});
+    const tinyrpc::BufferView queued_body(std::string_view("already owed"));
+    ASSERT_TRUE(connection
+                    .send_frame(queued, tinyrpc::BufferView(std::string_view("echo")),
+                                tinyrpc::BufferView(std::string_view("say")), queued_body)
+                    .has_value());
+    ASSERT_FALSE(connection.closed());
+
+    writes_.push_back(WriteStep{-1, errc(std::errc::bad_file_descriptor)});
+    FrameHeader header;
+    header.type = MessageType::UNARY_RESPONSE;
+    header.request_id = request_id;
+    header.status = RpcStatus::OK;
+    const std::string body = "a reply that never leaves";
+    const auto result =
+        connection.send_frame_scattered(header, "echo", "say", tinyrpc::BufferView(body));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), tinyrpc::ErrorCode::SOCKET_IO_ERROR);
+    EXPECT_TRUE(connection.closed());
+    EXPECT_FALSE(connection.finish_request(request_id))
+        << "the slot went with the connection, so nothing holds the window open";
+}
+
 TEST_F(ConnectionScriptedTest, ClosesWhenTheResponseCannotBeQueued) {
     tinyrpc::Connection& connection = make_connection(echo_handler());
     transport_->set_fd(tinyrpc::INVALID_NATIVE_SOCKET);
