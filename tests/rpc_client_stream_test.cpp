@@ -8,6 +8,7 @@
 #include <chrono>  // IWYU pragma: keep
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -81,6 +82,27 @@ Buffer text(std::string_view value) {
     Buffer buffer;
     buffer.append(value);
     return buffer;
+}
+
+// The handle is the caller's to keep, and the client that opened it need not outlive it. The core
+// therefore outlives the facade: closing the handle afterwards still settles its attempt against a
+// live breaker and still reports the outcome, rather than reaching into a freed client.
+TEST_F(RpcClientStreamTest, AStreamHandleOutlivesTheClientThatOpenedIt) {
+    std::optional<RpcClient::ClientStream> held;
+    {
+        RpcClient client;
+        ASSERT_TRUE(client.add_node("node", "127.0.0.1", server_->port()).has_value());
+        Expected<RpcClient::ClientStream> opened = client.open_stream("Stream", "Echo");
+        ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
+        held.emplace(std::move(opened.value()));
+        EXPECT_TRUE(held->valid());
+    }
+
+    ASSERT_TRUE(held.has_value());
+    held->close();
+    EXPECT_FALSE(held->valid());
+    const Expected<void> late = held->send(text("late").view());
+    EXPECT_FALSE(late.has_value());
 }
 
 // A stream is a connection held for its lifetime, so a caller that lets the handle go

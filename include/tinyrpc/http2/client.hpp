@@ -136,11 +136,20 @@ public:
     // A handle to one stream: move only, one owner, driven from the thread that drives this
     // client. It carries the id and nothing else yet -- the body and the answer join it as the
     // streaming paths land -- but it is the thing that decides when a stream is released.
+    //
+    // The client it points at may be a stack object and is not shared with the handle, so the
+    // handle holds a token the client sets false when it goes away. A verb on such a handle
+    // answers CONNECTION_CLOSED and stops pointing at the client; without the token the handle
+    // would dereference freed memory, which is what a caller that keeps a handle past its client
+    // -- through a moved-out stream object, or a lambda that outlived the scope -- does today.
     class StreamHandle {
     public:
         StreamHandle() noexcept = default;
         StreamHandle(StreamHandle&& other) noexcept
-            : client_(other.client_), stream_id_(other.stream_id_) {
+            : client_(other.client_),
+              stream_id_(other.stream_id_),
+              alive_(std::move(other.alive_)),
+              owner_lost_(other.owner_lost_) {
             other.client_ = nullptr;
             other.stream_id_ = 0;
         }
@@ -149,6 +158,8 @@ public:
                 abandon();
                 client_ = other.client_;
                 stream_id_ = other.stream_id_;
+                alive_ = std::move(other.alive_);
+                owner_lost_ = other.owner_lost_;
                 other.client_ = nullptr;
                 other.stream_id_ = 0;
             }
@@ -165,7 +176,10 @@ public:
         // peer's window or frame size is sliced here, so a caller does not have to know either.
         Expected<void> send(BufferView data) {
             if (client_ == nullptr) {
-                return ErrorCode::INVALID_ARGUMENT;
+                return spent();
+            }
+            if (owner_gone()) {
+                return forget(ErrorCode::CONNECTION_CLOSED);
             }
             return client_->send_stream_data(stream_id_, data);
         }
@@ -174,7 +188,10 @@ public:
         // is half closed here and only the answer is left.
         Expected<void> finish(const std::vector<HeaderField>& trailers = {}) {
             if (client_ == nullptr) {
-                return ErrorCode::INVALID_ARGUMENT;
+                return spent();
+            }
+            if (owner_gone()) {
+                return forget(ErrorCode::CONNECTION_CLOSED);
             }
             return client_->send_stream_end(stream_id_, trailers);
         }
@@ -183,7 +200,10 @@ public:
         // leaves the table with it, so nothing is left for the handle to abandon afterwards.
         Expected<CallResult> recv() {
             if (client_ == nullptr) {
-                return ErrorCode::INVALID_ARGUMENT;
+                return spent();
+            }
+            if (owner_gone()) {
+                return forget(ErrorCode::CONNECTION_CLOSED);
             }
             Client* const client = client_;
             const std::uint32_t stream_id = stream_id_;
@@ -196,7 +216,10 @@ public:
         // the wire is dropped, which is what cancelling means.
         Expected<void> cancel() {
             if (client_ == nullptr) {
-                return ErrorCode::INVALID_ARGUMENT;
+                return spent();
+            }
+            if (owner_gone()) {
+                return forget(ErrorCode::CONNECTION_CLOSED);
             }
             Client* const client = client_;
             const std::uint32_t stream_id = stream_id_;
@@ -207,29 +230,60 @@ public:
 
     private:
         friend class Client;
-        StreamHandle(Client* client, std::uint32_t stream_id) noexcept
-            : client_(client), stream_id_(stream_id) {}
+        StreamHandle(Client* client, std::uint32_t stream_id,
+                     std::shared_ptr<std::atomic<bool>> alive) noexcept
+            : client_(client), stream_id_(stream_id), alive_(std::move(alive)) {}
 
         // A stream whose handle went away is one nobody will read, so the peer is told so. The
         // reset is queued rather than written: a destructor is not a place to wait on a socket,
         // and a write that only partly lands would desync the connection.
         void abandon() noexcept {
-            if (client_ != nullptr) {
+            if (client_ != nullptr && !owner_gone()) {
                 client_->abandon_stream(stream_id_);
-                client_ = nullptr;
-                stream_id_ = 0;
             }
+            client_ = nullptr;
+            stream_id_ = 0;
+            alive_.reset();
+        }
+
+        // Whether the client this handle points at has gone away. Read before every verb, so a
+        // handle outliving its client reports the connection closed instead of writing through a
+        // dead pointer.
+        bool owner_gone() const noexcept {
+            return alive_ == nullptr || !alive_->load(std::memory_order_acquire);
+        }
+
+        // Stops pointing at the client and answers `code` from then on: the stream is over as far
+        // as this handle is concerned, and there is nobody left to send a reset to.
+        ErrorCode forget(ErrorCode code) noexcept {
+            client_ = nullptr;
+            stream_id_ = 0;
+            alive_.reset();
+            owner_lost_ = true;
+            return code;
+        }
+
+        // What a handle answers once it has stopped pointing at a client: the error that stopped
+        // it, or INVALID_ARGUMENT when it was spent by a finished call rather than by an owner that
+        // went away. Two different things happened, so two different answers.
+        ErrorCode spent() const noexcept {
+            return owner_lost_ ? ErrorCode::CONNECTION_CLOSED : ErrorCode::INVALID_ARGUMENT;
         }
 
         Client* client_ = nullptr;
         std::uint32_t stream_id_ = 0;
+        std::shared_ptr<std::atomic<bool>> alive_;
+        bool owner_lost_ = false;
     };
 
     using Clock = std::chrono::steady_clock;
 
     explicit Client(ClientOptions options = {}) : options_(std::move(options)) {}
 
-    ~Client() override { close(); }
+    ~Client() override {
+        *alive_ = false;
+        close();
+    }
 
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
@@ -489,7 +543,7 @@ public:
             std::lock_guard<std::mutex> guard(mailbox_mutex_);
             deadlines_[op->stream_id] = deadline;
         }
-        return StreamHandle(this, op->stream_id);
+        return StreamHandle(this, op->stream_id, alive_);
     }
 
     // One gRPC message as it goes on the wire: the five byte prefix and the bytes it counts. This
@@ -1726,6 +1780,10 @@ private:
     // and whether the peer is draining.
     std::atomic<bool> peer_ready_atomic_{false};
     std::atomic<bool> draining_atomic_{false};
+    // Shared with every handle this client hands out, and cleared before close() runs in the
+    // destructor: a handle is move only but the client need not outlive it, so this is what tells
+    // a handle that its owner is gone.
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     // Set while close() is destroying the endpoint, so a teardown reported from inside that
     // destruction is not answered on the object being destroyed.
     std::atomic<bool> tearing_down_{false};
