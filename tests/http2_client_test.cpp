@@ -1418,6 +1418,48 @@ TEST(Http2ClientWireTest, ReadsTheAnswerThroughTheStreamHandle) {
     // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
+// A caller's budget expiring is that stream's business. Closing the connection on it -- what the
+// client used to do -- takes every sibling stream down for one caller that gave up, and never
+// tells the peer which stream it gave up on.
+TEST(Http2ClientWireTest, ResetsOnlyTheStreamWhoseDeadlineExpired) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
+    tinyrpc::http2::internal::HpackEncoder encoder;
+    std::vector<std::string> answer;
+    answer.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 3, response_head_block()));
+    answer.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3,
+                                 encoder.encode({{"grpc-status", "0"}})));
+    // The peer answers the second stream and says nothing about the first.
+    ScriptedServer server({}, std::move(answer), 3);
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    const Expected<void> connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
+
+    auto opened = client.open_stream("/echo/Echo", {}, 30);
+    ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
+    const std::uint32_t abandoned = opened.value().id();
+
+    // Past the budget the head was written under: the next verb has nothing left to wait with.
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const auto ended = opened.value().finish();
+    ASSERT_FALSE(ended.has_value());
+    EXPECT_EQ(ended.error(), tinyrpc::ErrorCode::CONNECTION_TIMEOUT);
+
+    EXPECT_TRUE(client.connected()) << "one stream's budget is not the connection's";
+    const std::optional<ScriptedServer::Reset> reset = server.wait_for_reset(abandoned, 2000);
+    ASSERT_TRUE(reset.has_value()) << "the peer was never told to stop working on the stream";
+    EXPECT_EQ(reset->stream_id, abandoned);
+    EXPECT_EQ(reset->error,
+              static_cast<std::uint32_t>(tinyrpc::http2::internal::FrameError::Cancel));
+
+    // The sibling stream opened after it gets its answer on the same connection.
+    const auto answered = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(answered.has_value()) << tinyrpc::to_string(answered.error());
+    EXPECT_EQ(answered.value().status, GrpcStatus::Ok);
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
 // One message is the shape an answer has here. A peer that sends two is told so: handing back the
 // first and dropping the rest would be a truncation the caller could not see.
 TEST(Http2ClientWireTest, RefusesAnAnswerThatCarriesTwoMessages) {
