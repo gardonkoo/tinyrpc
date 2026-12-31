@@ -479,7 +479,10 @@ public:
             return unavailable();
         }
         if (!wait_op(op, deadline)) {
-            close();
+            // The stream id is the loop's, so the reset is decided there: a head the loop had
+            // already written is cancelled with RST_STREAM, and one it never wrote leaves nothing
+            // to take back. Either way the connection keeps serving the streams it carries.
+            (void)post_task([this, op]() { abandon_on_loop(op->stream_id); });
             return ErrorCode::CONNECTION_TIMEOUT;
         }
         if (op->error != ErrorCode::OK) {
@@ -1082,7 +1085,9 @@ private:
             return unavailable();
         }
         if (!wait_op(op, deadline)) {
-            close();
+            // One stream's budget is that stream's business: the peer is told to stop working on
+            // it, and every other stream this connection carries is untouched.
+            (void)post_task([this, stream_id]() { abandon_on_loop(stream_id); });
             return ErrorCode::CONNECTION_TIMEOUT;
         }
         if (op->error != ErrorCode::OK) {

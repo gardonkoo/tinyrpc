@@ -269,6 +269,13 @@ numbers themselves are written down once, in
   resolve ran before the timer started, so a slow resolver outlived the budget the caller set.
 
 ### Fixed
+- A caller's deadline expiring on an HTTP/2 stream no longer tears down the connection it shares
+  (#206). `open_stream()`, `send_stream_end()` and the body scheduler all answered `close()` when
+  `wait_op()` ran out, so one slow or wedged stream took every sibling stream with it -- the one
+  thing multiplexing is supposed to prevent -- and the peer was never told which stream the client
+  gave up on. The expiry now cancels that stream with `RST_STREAM(CANCEL)`, decided on the loop
+  thread because the stream id lives there, and the connection carries on. A timeout that lands
+  before the loop wrote the head has no stream to reset and leaves nothing to take back.
 - A descriptor that leaves the reactor while a batch of events is in flight is no longer
   dispatched (#195). `EpollReactor::dispatch()` walked the array a single `epoll_wait()` returned
   and never asked whether the handler a tag named was still registered, but a wakeup in the middle
