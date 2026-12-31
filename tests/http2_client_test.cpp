@@ -1453,6 +1453,66 @@ TEST(Http2ClientWireTest, ReadsTheAnswerThroughTheStreamHandle) {
     // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
+// A request head the peer's frame size cannot hold goes out as HEADERS plus CONTINUATION. The peer
+// takes 16 KiB frames -- the smallest a peer may announce -- and a caller with a handful of large
+// metadata values is a call this client used to refuse locally over that size, before a byte was
+// written.
+TEST(Http2ClientWireTest, SplitsARequestHeadThePeerFrameSizeCannotHold) {
+    tinyrpc::http2::internal::HpackEncoder encoder;
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, response_head_block()));
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1,
+                                 encoder.encode({{"grpc-status", "0"}})));
+    ScriptedServer server(std::move(frames));
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    const Expected<void> connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
+
+    std::vector<tinyrpc::http2::HeaderField> metadata;
+    for (int index = 0; index < 6; ++index) {
+        tinyrpc::http2::HeaderField field;
+        field.name = "x-trace-" + std::to_string(index);
+        field.value = std::string(3000, 't');
+        metadata.push_back(std::move(field));
+    }
+    auto opened = client.open_stream("/echo/Echo", metadata);
+    ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
+
+    const auto framed = client.encode_request_message(BufferView(std::string_view("ask")));
+    ASSERT_TRUE(framed.has_value()) << tinyrpc::to_string(framed.error());
+    ASSERT_TRUE(opened.value().send(BufferView(framed.value())).has_value());
+    ASSERT_TRUE(opened.value().finish().has_value());
+    const auto answered = opened.value().recv();
+    ASSERT_TRUE(answered.has_value()) << tinyrpc::to_string(answered.error());
+    EXPECT_EQ(answered.value().status, GrpcStatus::Ok);
+    ASSERT_TRUE(server.wait_for_body(1, 2000).has_value()) << "the request never reached the peer";
+
+    // Header type 1 on stream 1, then continuation type 9 on the same stream: the block was
+    // written as more than one frame.
+    const std::string types = server.frame_types();
+    EXPECT_NE(types.find("1b"), std::string::npos) << "the head is missing: " << types;
+    EXPECT_NE(types.find("9b"), std::string::npos) << "no CONTINUATION carried the rest: " << types;
+}
+
+// Fragmentation has a ceiling of its own: a caller cannot make one open write without bound.
+TEST(Http2ClientWireTest, RefusesARequestHeadBeyondItsOwnCeiling) {
+    ScriptedServer server({});
+    ASSERT_NE(server.port(), 0U);
+    Client client;
+    const Expected<void> connected = client.connect("127.0.0.1", server.port());
+    ASSERT_TRUE(connected.has_value()) << tinyrpc::to_string(connected.error());
+
+    std::vector<tinyrpc::http2::HeaderField> metadata;
+    tinyrpc::http2::HeaderField huge;
+    huge.name = "x-huge";
+    huge.value = std::string(70U * 1024U, 'h');
+    metadata.push_back(std::move(huge));
+    const auto opened = client.open_stream("/echo/Echo", metadata);
+    ASSERT_FALSE(opened.has_value());
+    EXPECT_EQ(opened.error(), tinyrpc::ErrorCode::LIMIT_EXCEEDED);
+}
+
 // One message is the shape an answer has here. A peer that sends two is told so: handing back the
 // first and dropping the rest would be a truncation the caller could not see.
 TEST(Http2ClientWireTest, RefusesAnAnswerThatCarriesTwoMessages) {
