@@ -12,6 +12,16 @@ numbers themselves are written down once, in
 ## [Unreleased]
 
 ### Added
+- An HTTP/2 request head larger than the peer's frame size is written as HEADERS plus CONTINUATION
+  frames instead of being refused with `LIMIT_EXCEEDED` (#207). A caller with a handful of large
+  metadata values -- an `authorization` token, baggage, a trace state -- reached
+  `SETTINGS_MAX_FRAME_SIZE`, and the call failed locally before anything was written, so a service
+  that accepted those calls from every other gRPC client rejected them from this one. The block is
+  now carried in as many frames as the peer's frame size needs, END_HEADERS only on the last
+  fragment and END_STREAM on the first, all of it written as one uninterrupted sequence because
+  nothing may be written between a header block's frames. Trailers take the same path. The client's
+  own ceiling stays: a block beyond four times the header list budget it accepts is still
+  `LIMIT_EXCEEDED`, so a caller cannot make one open write megabytes of frames.
 - `AsyncDial` connects without a waiting thread (#195). It tries the addresses it is given in
   order on the loop's thread and answers through one callback with either the socket or why the
   last address refused; `IoDriver` grew the two-step `connect()` / `connect_settled()` seam it

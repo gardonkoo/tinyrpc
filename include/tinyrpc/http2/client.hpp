@@ -938,16 +938,12 @@ private:
         }
         if (!fields.empty()) {
             const std::string block = encoder_.encode(fields);
-            if (block.size() > peer_.max_frame_size) {
+            if (block.size() > MAX_HEADER_BLOCK_BYTES) {
                 complete_op(op, ErrorCode::LIMIT_EXCEEDED);
                 return;
             }
             std::string frame;
-            ::tinyrpc::http2::internal::append_frame(
-                frame, ::tinyrpc::http2::internal::FrameType::Headers,
-                ::tinyrpc::http2::internal::FLAG_END_HEADERS |
-                    ::tinyrpc::http2::internal::FLAG_END_STREAM,
-                stream_id, block);
+            append_header_block(frame, block, stream_id, true);
             stream->final_frame = std::move(frame);
             stream->has_final = true;
         }
@@ -1596,6 +1592,45 @@ private:
         return send_frame(reset);
     }
 
+    // The encoded block, as the frames the peer's MAX_FRAME_SIZE allows: HEADERS first and
+    // CONTINUATION for what is left, END_HEADERS on the last fragment only, END_STREAM on the
+    // first -- that flag ends the stream, not the block. All of it lands in one string, so nothing
+    // can be written between the fragments, which is the rule a header block lives under.
+    //
+    // The ceiling is this client's own, four times the header list budget it accepts: a caller
+    // with large metadata is carried, while one that would make this write megabytes of headers is
+    // still stopped before an id is spent.
+    void append_header_block(std::string& out, std::string_view block, std::uint32_t stream_id,
+                             bool end_stream) {
+        const std::size_t limit = peer_.max_frame_size == 0
+                                      ? ::tinyrpc::http2::internal::DEFAULT_MAX_FRAME_SIZE
+                                      : peer_.max_frame_size;
+        std::size_t offset = 0;
+        bool first = true;
+        for (;;) {
+            const std::size_t remaining = block.size() - offset;
+            const std::size_t take = remaining < limit ? remaining : limit;
+            const bool last = offset + take >= block.size();
+            std::uint8_t flags = 0;
+            if (first && end_stream) {
+                flags |= ::tinyrpc::http2::internal::FLAG_END_STREAM;
+            }
+            if (last) {
+                flags |= ::tinyrpc::http2::internal::FLAG_END_HEADERS;
+            }
+            ::tinyrpc::http2::internal::append_frame(
+                out,
+                first ? ::tinyrpc::http2::internal::FrameType::Headers
+                      : ::tinyrpc::http2::internal::FrameType::Continuation,
+                flags, stream_id, block.substr(offset, take));
+            offset += take;
+            first = false;
+            if (last) {
+                return;
+            }
+        }
+    }
+
     // Writes the request head and hands back the id: the one place a stream starts, so the
     // ceiling the peer set is judged where every opening goes through it.
     Expected<std::uint32_t> start_stream(
@@ -1614,18 +1649,15 @@ private:
         if (streams_.size() >= static_cast<std::size_t>(peer_.max_concurrent_streams)) {
             return ErrorCode::RESOURCE_EXHAUSTED;
         }
-        // One HEADERS frame carries the block, as the server's own heads and trailers do. A block
-        // the peer's frame size cannot hold would be a frame it has to reject, so the caller hears
-        // about it before an id is claimed.
+        // The block goes out in as many frames as the peer's frame size needs, so a head a
+        // CONTINUATION frame can carry is not refused over the frame size its peer chose.
         const std::string block = encoder_.encode(headers);
-        if (block.size() > peer_.max_frame_size) {
+        if (block.size() > MAX_HEADER_BLOCK_BYTES) {
             return ErrorCode::LIMIT_EXCEEDED;
         }
         const std::uint32_t stream_id = open_stream_record();
         std::string wire;
-        ::tinyrpc::http2::internal::append_frame(
-            wire, ::tinyrpc::http2::internal::FrameType::Headers,
-            ::tinyrpc::http2::internal::FLAG_END_HEADERS, stream_id, block);
+        append_header_block(wire, block, stream_id, false);
         const Expected<void> sent = send_frame(std::move(wire));
         if (!sent) {
             streams_.erase(stream_id);
@@ -1731,6 +1763,11 @@ private:
     std::atomic<bool> tearing_down_{false};
     Buffer incoming_;
     ::tinyrpc::http2::internal::HpackEncoder encoder_;
+    // What one header block may grow to before this client refuses it. Four times the list budget
+    // it accepts is the same margin the server applies, and it is what keeps a caller from making
+    // one open write megabytes of CONTINUATION frames.
+    static constexpr std::size_t MAX_HEADER_BLOCK_BYTES =
+        ::tinyrpc::HTTP2_MAX_HEADER_LIST_SIZE * 4U;
     ::tinyrpc::http2::internal::HpackDecoder decoder_;
     ::tinyrpc::http2::internal::PeerSettings peer_;
     // The streams this connection is carrying, by id. The pump finds the record a frame belongs
