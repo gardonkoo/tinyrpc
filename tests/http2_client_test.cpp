@@ -1171,6 +1171,39 @@ TEST(Http2ClientWireTest, AbandonsAStreamWhoseHandleWentAway) {
     // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
+// A handle is the caller's to keep, and the client that handed it out need not outlive it: the
+// two are not related by ownership. Every verb on such a handle answers CONNECTION_CLOSED and
+// stops pointing at the client -- without that, a caller holding a moved-out handle past its
+// client writes through freed memory.
+TEST(Http2ClientWireTest, AHandleOutlivingItsClientAnswersClosed) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- a gtest assertion is a guard this
+    // check cannot follow; each access below is one the case has already asserted.
+    ScriptedServer server({});
+    ASSERT_NE(server.port(), 0U);
+    std::optional<Client::StreamHandle> held;
+    {
+        Client client;
+        const Expected<void> h2_connected = client.connect("127.0.0.1", server.port());
+        ASSERT_TRUE(h2_connected.has_value()) << tinyrpc::to_string(h2_connected.error());
+        auto opened = client.open_stream("/echo/Echo");
+        ASSERT_TRUE(opened.has_value()) << tinyrpc::to_string(opened.error());
+        held.emplace(std::move(opened.value()));
+    }
+    ASSERT_TRUE(held.has_value());
+
+    const Expected<void> sent = held->send(BufferView("late"));
+    ASSERT_FALSE(sent.has_value());
+    EXPECT_EQ(sent.error(), tinyrpc::ErrorCode::CONNECTION_CLOSED);
+    const Expected<void> ended = held->finish();
+    ASSERT_FALSE(ended.has_value());
+    EXPECT_EQ(ended.error(), tinyrpc::ErrorCode::CONNECTION_CLOSED);
+    const Expected<tinyrpc::http2::CallResult> answer = held->recv();
+    ASSERT_FALSE(answer.has_value());
+    EXPECT_EQ(answer.error(), tinyrpc::ErrorCode::CONNECTION_CLOSED);
+    EXPECT_FALSE(static_cast<bool>(*held));
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
 // What a caller hands over goes out as it handed it over: the client cuts a body only where the
 // peer's frame size or window forces a cut, not where it would be convenient.
 TEST(Http2ClientWireTest, SendsABodyInPiecesAndEndsTheStream) {

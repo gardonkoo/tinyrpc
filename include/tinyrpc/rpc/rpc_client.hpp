@@ -316,7 +316,12 @@ public:
     static std::uint64_t now_millis() noexcept;
 
 private:
-    std::unique_ptr<detail::RpcClientCore> core_;
+    // Shared rather than owned outright, because two things outlive the call that made them: a
+    // stream handle, whose lease and attempt guard live in the core, and the collector behind an
+    // async call, which may be read long after this object is gone. Both hold a reference, so the
+    // core -- and with it the breaker, the balancer and the pools -- stays alive until the last
+    // of them is done. The core does not point back here, so this is not a cycle.
+    std::shared_ptr<detail::RpcClientCore> core_;
 };
 
 }  // namespace tinyrpc::rpc

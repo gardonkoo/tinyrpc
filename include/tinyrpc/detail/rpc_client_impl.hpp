@@ -52,7 +52,9 @@ class RpcClientCore;
 }
 
 struct RpcClient::ClientStream::Impl {
-    detail::RpcClientCore* owner = nullptr;
+    // A reference, not a bare pointer: a caller may keep the handle after the client went away,
+    // and the core owns the lease, the stream and the attempt guard this handle settles on close.
+    std::shared_ptr<detail::RpcClientCore> owner;
     // Declared before the stream so the connection outlives the handle that writes on
     // it: the stream's destructor sends its END through the channel this lease owns.
     ConnectionLease lease;
@@ -67,11 +69,11 @@ struct RpcClient::ClientStream::Impl {
     const RpcClient::TracePipeline* pipeline = nullptr;
     trace::Span span;
 
-    Impl(detail::RpcClientCore* owner_, ConnectionLease lease_, RpcChannel::Stream stream_,
-         RpcClient::BackendNode* node_, ::tinyrpc::governance::AttemptGuard attempt_,
-         std::string node_name_, std::string service_, std::string method_,
-         const RpcClient::TracePipeline* pipeline_, const trace::Span& span_)
-        : owner(owner_),
+    Impl(std::shared_ptr<detail::RpcClientCore> owner_, ConnectionLease lease_,
+         RpcChannel::Stream stream_, RpcClient::BackendNode* node_,
+         ::tinyrpc::governance::AttemptGuard attempt_, std::string node_name_, std::string service_,
+         std::string method_, const RpcClient::TracePipeline* pipeline_, const trace::Span& span_)
+        : owner(std::move(owner_)),
           lease(std::move(lease_)),
           stream(std::move(stream_)),
           node(node_),
@@ -85,7 +87,9 @@ struct RpcClient::ClientStream::Impl {
 
 namespace detail {
 
-class RpcClientCore {
+// Shared, because a stream handle and an async collector both outlive the facade call that
+// produced them and both reach into the core: the breaker, the balancer, the pools.
+class RpcClientCore : public std::enable_shared_from_this<RpcClientCore> {
 public:
     using Clock = RpcClient::Clock;
     using BackendNode = RpcClient::BackendNode;
@@ -488,10 +492,15 @@ public:
         const std::string routing_key_copy(routing_key);
         return std::async(
             std::launch::deferred,
-            [this, pipeline, trace_id, traced, span, node_name, service_name, method_name,
-             routing_key_copy, options, deadline, call_budget_ms, declared_repeatable,
-             held = std::move(held), repeatable_request, first_report, attempt = std::move(attempt),
-             channel = std::move(channel), inner = std::move(inner)]() mutable -> Expected<Buffer> {
+            // `keep_alive` is the core, not just this: the body below reads the breaker, the
+            // retry policy and the backoff, and the future may be read after the client that
+            // started it is gone. Capturing the reference is what makes that safe.
+            [this, keep_alive = shared_from_this(), pipeline, trace_id, traced, span, node_name,
+             service_name, method_name, routing_key_copy, options, deadline, call_budget_ms,
+             declared_repeatable, held = std::move(held), repeatable_request, first_report,
+             attempt = std::move(attempt), channel = std::move(channel),
+             inner = std::move(inner)]() mutable -> Expected<Buffer> {
+                (void)keep_alive;
                 // Held until the answer is in: the slot is this call's while the attempt
                 // is out, and the entry is not the pool's to drop while a call rides it.
                 (void)channel;
@@ -834,8 +843,9 @@ public:
         // may retire the node while the stream is still open, and the span must still be
         // able to name where the stream went.
         return ClientStream(std::make_unique<ClientStream::Impl>(
-            this, std::move(lease.value()), std::move(opened.value()), node, std::move(attempt),
-            node->name(), std::string(service), std::string(method), pipeline, span));
+            shared_from_this(), std::move(lease.value()), std::move(opened.value()), node,
+            std::move(attempt), node->name(), std::string(service), std::string(method), pipeline,
+            span));
     }
 
     // The opener a generated client stub wants: same chain, wrapped in the callback shape
@@ -843,9 +853,12 @@ public:
     std::function<Expected<std::unique_ptr<idl::MessageStream>>(std::string_view, std::string_view,
                                                                 BufferView)>
     stream_opener() {
-        return [this](std::string_view service, std::string_view method,
-                      BufferView first) -> Expected<std::unique_ptr<idl::MessageStream>> {
-            Expected<ClientStream> opened = open_stream(service, method, first);
+        // The opener is kept by a generated stub, which may outlive this client: holding the core
+        // rather than a bare this is what keeps the chain underneath it alive.
+        return [core = shared_from_this()](
+                   std::string_view service, std::string_view method,
+                   BufferView first) -> Expected<std::unique_ptr<idl::MessageStream>> {
+            Expected<ClientStream> opened = core->open_stream(service, method, first);
             if (!opened) {
                 return opened.error();
             }
@@ -1384,7 +1397,7 @@ TINYRPC_CORE_INLINE void RpcClient::ClientStream::close() {
     if (impl_ == nullptr || impl_->owner == nullptr) {
         return;
     }
-    detail::RpcClientCore* owner = std::exchange(impl_->owner, nullptr);
+    std::shared_ptr<detail::RpcClientCore> owner = std::exchange(impl_->owner, nullptr);
     const std::optional<ErrorCode> failure = impl_->stream.failure();
     const std::uint64_t now_ms = RpcClient::now_millis();
     // Three ways a stream ends and only two of them are a verdict about the node: the backend
@@ -1414,7 +1427,7 @@ TINYRPC_CORE_INLINE void RpcClient::ClientStream::close() {
 }
 
 TINYRPC_CORE_INLINE RpcClient::RpcClient(Options options)
-    : core_(std::make_unique<detail::RpcClientCore>(std::move(options))) {}
+    : core_(std::make_shared<detail::RpcClientCore>(std::move(options))) {}
 TINYRPC_CORE_INLINE RpcClient::~RpcClient() = default;
 TINYRPC_CORE_INLINE Expected<void> RpcClient::add_node(std::string name, std::string host,
                                                        std::uint16_t port, std::uint32_t weight,

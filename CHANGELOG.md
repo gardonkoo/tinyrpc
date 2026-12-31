@@ -269,6 +269,15 @@ numbers themselves are written down once, in
   resolve ran before the timer started, so a slow resolver outlived the budget the caller set.
 
 ### Fixed
+- A stream handle and an async answer collector no longer outlive the objects they reach into
+  without saying so (#208). Both were documented as "must not outlive the owner" and both hold
+  bare pointers: a handle that outlived its `http2::Client` wrote through the pointer, and a
+  `call_async` future read the breaker, the retry policy and the pools of a facade that may
+  already be gone. `http2::Client` now hands each handle a token it clears in its destructor and
+  every verb answers `CONNECTION_CLOSED` once it is clear; `RpcClient`'s core is shared rather
+  than owned outright, held by each open stream's handle, by the stream opener a generated stub
+  keeps, and by the deferred collector behind an async call, so the core -- and the governance
+  state inside it -- lives until the last of them is done.
 - A descriptor that leaves the reactor while a batch of events is in flight is no longer
   dispatched (#195). `EpollReactor::dispatch()` walked the array a single `epoll_wait()` returned
   and never asked whether the handler a tag named was still registered, but a wakeup in the middle
