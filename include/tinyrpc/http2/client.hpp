@@ -542,6 +542,9 @@ public:
         incoming_.clear();
         streams_.clear();
         open_header_block_.reset();
+        // HPACK is per connection state: the table budget the last peer's header blocks named
+        // and the entries it put there must not be enforced on, or kept for, the next peer.
+        decoder_.reset();
         peer_ready_ = false;
         peer_ready_atomic_.store(false, std::memory_order_release);
         draining_ = false;

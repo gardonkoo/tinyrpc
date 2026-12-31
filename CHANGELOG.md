@@ -269,6 +269,15 @@ numbers themselves are written down once, in
   resolve ran before the timer started, so a slow resolver outlived the budget the caller set.
 
 ### Fixed
+- An HTTP/2 client that reconnects no longer enforces the HPACK table budget the previous peer
+  chose (#204). `Client::close()` cleared every other piece of per-connection state but left the
+  decoder, so a `dynamic table size update` inside one connection's header block permanently
+  lowered the ceiling `HTTP2_COMPRESSION_ERROR` is measured against -- and the next peer, whose
+  header block announced the table size its own connection allows, was killed for it. The decoder
+  now has `reset()`: `close()` restores the budget the constructor was given and drops the
+  dynamic table, because no peer will reference an entry the closed connection put there. The
+  sender needed no counterpart, since `HpackEncoder` only emits static-table indices and
+  literals without indexing.
 - A descriptor that leaves the reactor while a batch of events is in flight is no longer
   dispatched (#195). `EpollReactor::dispatch()` walked the array a single `epoll_wait()` returned
   and never asked whether the handler a tag named was still registered, but a wakeup in the middle
