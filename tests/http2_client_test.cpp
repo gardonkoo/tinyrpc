@@ -1335,6 +1335,41 @@ TEST(Http2ClientWireTest, ForgetsTheDrainStateWhenItReconnects) {
     EXPECT_EQ(answered.value().status, GrpcStatus::Ok);
 }
 
+// The table size a peer's header block names is a fact about one connection, so a client that
+// reuses its decoder across a reconnect must forget it: the second peer announces the 4096 its
+// own connection allows, which over a ceiling the first peer set to zero is an error.
+TEST(Http2ClientWireTest, ForgetsTheHpackTableSizeAPeerChoseWhenItReconnects) {
+    tinyrpc::http2::internal::HpackEncoder encoder;
+    std::string lowered;
+    tinyrpc::http2::internal::detail::append_integer(lowered, 0, 5, 0x20U);
+    lowered += response_head_block();
+    std::vector<std::string> frames;
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, lowered));
+    frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1,
+                                 encoder.encode({{"grpc-status", "0"}})));
+    ScriptedServer first(std::move(frames));
+    ASSERT_NE(first.port(), 0U);
+    Client client;
+    ASSERT_TRUE(client.connect("127.0.0.1", first.port()).has_value());
+    const auto answered = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(answered.has_value()) << tinyrpc::to_string(answered.error());
+    EXPECT_EQ(answered.value().status, GrpcStatus::Ok);
+
+    std::string raised;
+    tinyrpc::http2::internal::detail::append_integer(raised, 4096, 5, 0x20U);
+    raised += response_head_block();
+    std::vector<std::string> fresh_frames;
+    fresh_frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS, 1, raised));
+    fresh_frames.push_back(frame_bytes(FrameType::Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1,
+                                       encoder.encode({{"grpc-status", "0"}})));
+    ScriptedServer second(std::move(fresh_frames));
+    ASSERT_NE(second.port(), 0U);
+    ASSERT_TRUE(client.connect("127.0.0.1", second.port()).has_value());
+    const auto reconnected = client.unary("/echo/Echo", BufferView(std::string_view("x")));
+    ASSERT_TRUE(reconnected.has_value()) << tinyrpc::to_string(reconnected.error());
+    EXPECT_EQ(reconnected.value().status, GrpcStatus::Ok);
+}
+
 // Bytes thrown away still counted against the connection's window when they arrived, so the
 // credit goes back even though the stream they came on is refused. Nothing else in this test
 // spends credit: both answers are trailers only.

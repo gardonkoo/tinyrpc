@@ -326,4 +326,27 @@ TEST(Http2HpackTest, StillReadsTheDynamicTableSizeUpdatePrefix) {
     EXPECT_EQ(decoder.max_table_size(), 100U);
 }
 
+TEST(Http2HpackTest, ResetForgetsTheTableAndTheSizeTheLastPeerChose) {
+    // The ceiling a header block names outlives the block: over a connection that lowered it to
+    // zero, a peer announcing the 4096 its own connection allows is an error. Reset is what a
+    // reconnecting client calls, so the number has to come back with it.
+    ::tinyrpc::http2::internal::HpackDecoder decoder;
+    (void)decode_ok(decoder, hex("400a637573746f6d2d6b65790d637573746f6d2d686561646572"));
+    ASSERT_EQ(decoder.table_entry_count(), 1U);
+    const auto lowered = decoder.decode(BufferView(hex("20")));
+    ASSERT_TRUE(lowered.has_value());
+    ASSERT_EQ(decoder.max_table_size(), 0U);
+
+    decoder.reset();
+    EXPECT_EQ(decoder.max_table_size(), 4096U) << "the budget the constructor was given";
+    EXPECT_EQ(decoder.table_entry_count(), 0U) << "no peer will reference the old entries";
+    EXPECT_EQ(decoder.table_size(), 0U);
+
+    // 0x3f 0xe1 0x1f is 31 + 97 + 31 * 128: a size update of 4096.
+    const Fields fields = decode_ok(decoder, hex("3fe11fba"));
+    ASSERT_EQ(fields.size(), 1U);
+    EXPECT_EQ(fields[0].first, "user-agent");
+    EXPECT_EQ(decoder.max_table_size(), 4096U);
+}
+
 }  // namespace

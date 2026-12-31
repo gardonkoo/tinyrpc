@@ -332,7 +332,7 @@ inline Expected<std::uint32_t> static_index_for(std::string_view name, std::stri
 class HpackDecoder {
 public:
     explicit HpackDecoder(std::size_t max_table_size = HTTP2_HEADER_TABLE_SIZE)
-        : max_size_(max_table_size) {}
+        : max_size_(max_table_size), initial_max_size_(max_table_size) {}
 
     // The peer's SETTINGS_HEADER_TABLE_SIZE: the largest table it may ask us to keep. A size
     // update inside a header block can only go down from here, and lowering this one evicts
@@ -349,6 +349,18 @@ public:
     std::size_t table_size() const noexcept { return table_size_; }
 
     std::size_t table_entry_count() const noexcept { return dynamic_.size(); }
+
+    // Back to the state a freshly constructed decoder is in. The table size a peer's header
+    // block asked for with a size update is a fact about that connection, not about this
+    // object: a client that keeps one decoder across a reconnect would enforce the ceiling the
+    // last peer picked on the next one, and refuse a peer announcing a table its own connection
+    // allows with HTTP2_COMPRESSION_ERROR. The entries go with the ceiling, because the next
+    // peer will never reference an entry the closed connection put there.
+    void reset() noexcept {
+        max_size_ = initial_max_size_;
+        table_size_ = 0;
+        dynamic_.clear();
+    }
 
     // Decodes one complete header block -- every HEADERS plus CONTINUATION fragment
     // already concatenated -- into the field list it names.
@@ -496,6 +508,8 @@ private:
     std::vector<Entry> dynamic_;
     std::size_t max_size_ = HTTP2_HEADER_TABLE_SIZE;
     std::size_t table_size_ = 0;
+    // The budget the constructor named, so reset() restores it rather than assuming the default.
+    std::size_t initial_max_size_ = HTTP2_HEADER_TABLE_SIZE;
 };
 
 // The encoder. Stateless on purpose: nothing it writes needs a table on the other side, so
