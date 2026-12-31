@@ -269,6 +269,16 @@ public:
         // that was posted to the reactor, with its own buffer — so it is written from there.
         const Expected<void> sent =
             connection.send_frame_scattered(header, service_name, method_name, payload);
+        if (!sent.has_value() && connection.closed()) {
+            // The write path broke, and the reply is never going to move: the connection is over
+            // and the slot it held went with it. Erasing here runs the close hook while whoever
+            // keeps per-connection state can still hear it, instead of leaving a dead peer listed
+            // until the next sweep.
+            TINYRPC_LOG_WARN("answer to connection id=%llu failed: %s", id,
+                             std::string(tinyrpc::to_string(sent.error())).c_str());
+            erase_connection(iterator);
+            return sent;
+        }
         if (connection.finish_request(header.request_id) && !connection.closed()) {
             (void)connection.pump_frames();
         }

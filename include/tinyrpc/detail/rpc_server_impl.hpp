@@ -60,6 +60,25 @@
 // NOLINTBEGIN(misc-definitions-in-headers)
 namespace tinyrpc::rpc {
 
+// A frame a handler thread posted to the reactor, once the manager has tried to write it. The
+// manager ends a connection whose write path broke, so there is nothing to retry here; what is
+// left is saying so, at a level that does not turn a peer that hung up mid stream into one log
+// line per message it already sent.
+TINYRPC_CORE_INLINE void report_posted_frame(const Expected<void>& sent,
+                                             std::uint64_t connection_id,
+                                             std::uint64_t request_id) {
+    if (sent.has_value()) {
+        return;
+    }
+    if (sent.error() == ErrorCode::CONNECTION_CLOSED || sent.error() == ErrorCode::NOT_FOUND) {
+        TINYRPC_LOG_DEBUG("connection id=%llu request id=%llu frame dropped: the peer is gone",
+                          connection_id, request_id);
+        return;
+    }
+    TINYRPC_LOG_WARN("connection id=%llu request id=%llu frame dropped: %s", connection_id,
+                     request_id, std::string(tinyrpc::to_string(sent.error())).c_str());
+}
+
 struct RpcServer::RequestContext::State {
     std::function<void(Expected<Buffer>&&)> complete;
     // Settles a call that was retired before its handler answered: cancels the
@@ -256,8 +275,10 @@ TINYRPC_CORE_INLINE Expected<bool> RpcServer::ServerStream::recv(Buffer& out) {
                 header.request_id = request_id;
                 std::uint8_t bytes[RPC_STREAM_WINDOW_UPDATE_PAYLOAD_SIZE];
                 codec::encode_window_update(credit, bytes);
-                (void)manager->send_response(connection_id, header, BufferView{}, BufferView{},
-                                             BufferView(bytes, sizeof(bytes)));
+                const Expected<void> sent =
+                    manager->send_response(connection_id, header, BufferView{}, BufferView{},
+                                           BufferView(bytes, sizeof(bytes)));
+                report_posted_frame(sent, connection_id, request_id);
             });
         }
         return true;
@@ -452,8 +473,9 @@ TINYRPC_CORE_INLINE Expected<void> RpcServer::ServerStream::end(ErrorCode error)
         return ErrorCode::CONNECTION_CLOSED;
     }
     reactor->post([manager = std::move(manager), connection_id, header]() {
-        (void)manager->send_response(connection_id, header, BufferView{}, BufferView{},
-                                     BufferView{});
+        const Expected<void> sent =
+            manager->send_response(connection_id, header, BufferView{}, BufferView{}, BufferView{});
+        report_posted_frame(sent, connection_id, header.request_id);
     });
     return make_ok();
 }
@@ -2868,8 +2890,9 @@ private:
             return;
         }
         reactor->post([manager = std::move(manager), connection_id, header]() {
-            (void)manager->send_response(connection_id, header, BufferView{}, BufferView{},
-                                         BufferView{});
+            const Expected<void> sent = manager->send_response(connection_id, header, BufferView{},
+                                                               BufferView{}, BufferView{});
+            report_posted_frame(sent, connection_id, header.request_id);
         });
     }
 

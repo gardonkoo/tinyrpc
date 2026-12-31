@@ -180,9 +180,9 @@ public:
         const bool keep = decode_frames();
         --batch_depth_;
         if (keep && batch_depth_ == 0) {
-            if (const auto flushed = flush_writes(); !flushed.has_value()) {
-                TINYRPC_LOG_WARN("connection id=%llu send failed", id_);
-                closed_ = true;
+            // flush_writes() ends the connection itself when the socket refuses a write, so
+            // all a failure decides here is whether decoding carries on.
+            if (!flush_writes().has_value()) {
                 return false;
             }
         }
@@ -190,13 +190,9 @@ public:
     }
 
     bool handle_write() override {
-        const auto flushed = flush_writes();
-        if (!flushed.has_value()) {
-            TINYRPC_LOG_WARN("connection id=%llu send failed", id_);
-            closed_ = true;
-            return false;
-        }
-        return true;
+        // flush_writes() already ended the connection if the write broke, so this only reports
+        // that there is nothing left to serve on this descriptor.
+        return flush_writes().has_value();
     }
 
     void handle_error() override {
@@ -398,7 +394,7 @@ public:
             driver_holder_.get().write_scatter(*transport_, parts.data(), parts.size());
         if (accepted.failed()) {
             write_.resize(start);
-            return ErrorCode::SOCKET_IO_ERROR;
+            return fail_write();
         }
         if (accepted.interrupted() || accepted.would_block() || accepted.bytes <= 0) {
             // Interrupted or would-block before a byte moved: the frame waits behind its
@@ -564,6 +560,18 @@ private:
                                   std::chrono::milliseconds(CONNECTION_FRAME_ASSEMBLY_TIMEOUT_MS);
     }
 
+    // A write that failed for a reason other than congestion ends the connection: the bytes it
+    // owes will never move, and a connection that keeps reading while its write path is broken
+    // answers the next request with the same failure. A reply that never reached the socket is
+    // silence otherwise, which is what the peer would see as a server that stopped answering on
+    // a connection it still believes in. Every writer reports through here, so the rule holds
+    // wherever the failure is found.
+    ErrorCode fail_write() noexcept {
+        TINYRPC_LOG_WARN("connection id=%llu send failed, closing it", id_);
+        close();
+        return ErrorCode::SOCKET_IO_ERROR;
+    }
+
     Expected<void> flush_writes() {
         while (!write_.empty()) {
             const IoResult sent = driver_holder_.get().write(*transport_, write_.view());
@@ -580,7 +588,7 @@ private:
             if ((sent.ok() && sent.bytes == 0) || sent.would_block()) {
                 return set_write_interest(true);
             }
-            return ErrorCode::SOCKET_IO_ERROR;
+            return fail_write();
         }
         // The backlog is empty, but a buffering transport may still owe bytes. write(empty)
         // is the seam's way of saying "flush what you already hold", and skipping it would
@@ -589,7 +597,7 @@ private:
         if (transport_->pending_output() != 0) {
             const IoResult flushed = driver_holder_.get().write(*transport_, BufferView{});
             if (flushed.failed()) {
-                return ErrorCode::SOCKET_IO_ERROR;
+                return fail_write();
             }
             if (transport_->pending_output() != 0) {
                 // Still owed: the socket is full, and the next write event retries it.
