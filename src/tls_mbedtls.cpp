@@ -28,8 +28,15 @@
 #include "mbedtls/error.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/ssl.h"
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_TICKET_C)
+#include "mbedtls/ssl_ticket.h"
+#endif
+#if defined(MBEDTLS_SSL_CACHE_C)
+#include "mbedtls/ssl_cache.h"
+#endif
 #include "mbedtls/x509_crt.h"
 
+#include <algorithm>
 #include <cerrno>  // IWYU pragma: keep
 #include <cstdint>
 #include <cstring>
@@ -40,6 +47,7 @@
 #include <vector>
 
 #include "tls_socket_io.hpp"
+#include "tls_ticket_key.hpp"
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -54,6 +62,56 @@
 namespace tinyrpc::tls {
 namespace {
 
+// mbedTLS 3.5 exposes no call that answers "did the handshake that finished resume?". What it
+// does expose is what makes a resumption happen: on the server, the ticket parse callback and
+// the session-id cache get callback both returning 0 during the handshake that then takes the
+// abbreviated path. A thread-local flag raised by those two callbacks and read back right after
+// the engine call that ran them answers the same question without touching a private structure:
+// mbedtls_ssl_handshake runs the callback and returns on the same thread, so the flag cannot be
+// seen by another session's handshake step.
+thread_local bool g_resumption_observed = false;
+
+// Where the legacy session identifier sits in mbedTLS's serialized TLS 1.2 session:
+// 5-byte version/config header, 1-byte protocol version, the 8-byte start time when the library
+// carries one, 2-byte ciphersuite, then the length byte followed by a fixed 32-byte buffer.
+// Used only to leave that field out when comparing two exports of the same connection; the
+// compare stays inside one mbedTLS version because the serialized form carries its version.
+#if defined(MBEDTLS_HAVE_TIME)
+inline constexpr std::size_t SESSION_LEGACY_ID_LENGTH_OFFSET = 16;
+#else
+inline constexpr std::size_t SESSION_LEGACY_ID_LENGTH_OFFSET = 8;
+#endif
+inline constexpr std::size_t SESSION_LEGACY_ID_END = SESSION_LEGACY_ID_LENGTH_OFFSET + 1 + 32;
+
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_TICKET_C)
+int ticket_write_cb(void* context, const mbedtls_ssl_session* session, unsigned char* start,
+                    const unsigned char* end, size_t* length, std::uint32_t* lifetime) {
+    return mbedtls_ssl_ticket_write(static_cast<mbedtls_ssl_ticket_context*>(context), session,
+                                    start, end, length, lifetime);
+}
+
+int ticket_parse_cb(void* context, mbedtls_ssl_session* session, unsigned char* buffer,
+                    size_t length) {
+    const int result = mbedtls_ssl_ticket_parse(static_cast<mbedtls_ssl_ticket_context*>(context),
+                                                session, buffer, length);
+    if (result == 0) {
+        g_resumption_observed = true;
+    }
+    return result;
+}
+#endif
+
+#if defined(MBEDTLS_SSL_CACHE_C)
+int cache_get_cb(void* context, const unsigned char* session_id, size_t session_id_length,
+                 mbedtls_ssl_session* session) {
+    const int result = mbedtls_ssl_cache_get(context, session_id, session_id_length, session);
+    if (result == 0) {
+        g_resumption_observed = true;
+    }
+    return result;
+}
+#endif
+
 // What this build of mbedTLS can do. TLS 1.3 is a compile time property of the library:
 // mbedTLS 2.x cannot negotiate it at all, and a build of 3.x can have it switched off, so
 // the answer is read from the configuration rather than assumed from the version number.
@@ -66,9 +124,18 @@ Capabilities mbedtls_capabilities() noexcept {
     capabilities.client_certificate = true;
     capabilities.alpn = true;
     capabilities.sni = true;
-    // Tickets exist, but this layer does not persist or resume a session yet, and claiming
-    // a capability the seam cannot exercise would make the registry's gate a lie.
-    capabilities.session_reuse = false;
+    // Both halves of resumption exist here: the server wraps tickets in a context that can also
+    // be handed its own key, and keeps a bounded session-id cache; the client exports the
+    // session the handshake produced, offers it on the next connection and can say whether that
+    // connection resumed. TLS 1.3 is off in the bundled configuration, so what resumes is
+    // TLS 1.2 -- tickets and session ids, whichever the peer offered.
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_TICKET_C) && \
+    defined(MBEDTLS_SSL_CACHE_C)
+    capabilities.session_reuse = true;
+    // `[tls] ticket_key` reaches mbedtls_ssl_ticket_rotate: the AES key and the first four bytes
+    // of the key name out of the same 80-byte file OpenSSL reads.
+    capabilities.session_ticket_key = true;
+#endif
     return capabilities;
 }
 
@@ -153,7 +220,15 @@ public:
             return HandshakeStatus::Done;
         }
         for (;;) {
+            g_resumption_observed = false;
             const int result = mbedtls_ssl_handshake(&ssl_);
+            if (g_resumption_observed) {
+                // A ticket was parsed or a cached session id was found during this very step:
+                // the engine is taking the abbreviated path. Kept because the flag is cleared
+                // again on the next step.
+                resumed_ = true;
+                g_resumption_observed = false;
+            }
             if (result == 0) {
                 done_ = true;
                 return drain() ? HandshakeStatus::Done : fail();
@@ -272,6 +347,85 @@ public:
         return std::string(selected);
     }
 
+    // The serialized session is mbedTLS's own wire form, so the engine that reads it back is
+    // also the one that decides what a usable session looks like. A session larger than the
+    // seam's bound is dropped rather than truncated.
+    //
+    // mbedTLS 3.x lets a session be exported exactly once -- `mbedtls_ssl_get_session` marks
+    // it exported and refuses a second call -- while this seam asks more than once (the
+    // handshake callback wants both the answer to `resumed()` and the material, and the close
+    // callback wants the material again). Capturing it once and handing the same copy back
+    // keeps both callbacks consistent and keeps the engine's one-shot rule intact.
+    std::string ensure_material() const {
+        if (!material_ready_) {
+            material_ready_ = true;
+            material_ = serialized_session();
+        }
+        return material_;
+    }
+
+    std::string export_session() override {
+        if (failed_ || !done_ || options_->role != Role::Client) {
+            return {};
+        }
+        return ensure_material();
+    }
+
+    // Loading and installing a session is the client half of resumption. A refusal here --
+    // material another version wrote, or a server that no longer holds the ticket key -- is
+    // not an error: the handshake then runs in full.
+    bool offer_session(std::string_view material) override {
+        if (failed_ || done_ || material.empty() || options_->role != Role::Client) {
+            return false;
+        }
+        if (material.size() > RPC_TLS_MAX_SESSION_MATERIAL) {
+            return false;
+        }
+        mbedtls_ssl_session session;
+        mbedtls_ssl_session_init(&session);
+        const int loaded = mbedtls_ssl_session_load(
+            &session, reinterpret_cast<const unsigned char*>(material.data()), material.size());
+        if (loaded != 0) {
+            mbedtls_ssl_session_free(&session);
+            return false;
+        }
+        const int installed = mbedtls_ssl_set_session(&ssl_, &session);
+        mbedtls_ssl_session_free(&session);
+        if (installed != 0) {
+            return false;
+        }
+        offered_.assign(material.data(), material.size());
+        return true;
+    }
+
+    // Server: the ticket parse or session-id cache callback fired during the handshake, which is
+    // what taking the abbreviated path means here. Client: a resumed handshake keeps the master
+    // secret the offered session carried, while a full handshake derives a new one, so comparing
+    // the serialized sessions outside the legacy session identifier answers the same question.
+    //
+    // The identifier itself has to be left out of the comparison: mbedTLS generates a fresh
+    // 32-byte legacy session id whenever a client presents a ticket (RFC 5077 section 3.4) and
+    // the server echoes it back, so that one field changes on every resumed handshake even
+    // though the session -- master secret, ciphersuite, ticket -- is the one that was offered.
+    bool resumed() const noexcept override {
+        if (failed_ || !done_) {
+            return false;
+        }
+        if (options_->role == Role::Server) {
+            return resumed_;
+        }
+        if (offered_.empty()) {
+            return false;
+        }
+        const std::string now = ensure_material();
+        if (now.size() != offered_.size() || now.size() < SESSION_LEGACY_ID_END) {
+            return false;
+        }
+        return now.substr(0, SESSION_LEGACY_ID_LENGTH_OFFSET) ==
+                   offered_.substr(0, SESSION_LEGACY_ID_LENGTH_OFFSET) &&
+               now.substr(SESSION_LEGACY_ID_END) == offered_.substr(SESSION_LEGACY_ID_END);
+    }
+
     void shutdown() noexcept override {
         if (failed_) {
             return;
@@ -281,6 +435,32 @@ public:
     }
 
 private:
+    std::string serialized_session() const {
+        mbedtls_ssl_session session;
+        mbedtls_ssl_session_init(&session);
+        if (mbedtls_ssl_get_session(&ssl_, &session) != 0) {
+            mbedtls_ssl_session_free(&session);
+            return {};
+        }
+        size_t length = 0;
+        int result = mbedtls_ssl_session_save(&session, nullptr, 0, &length);
+        if (length == 0 || length > RPC_TLS_MAX_SESSION_MATERIAL ||
+            (result != 0 && result != MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL)) {
+            mbedtls_ssl_session_free(&session);
+            return {};
+        }
+        std::string material(length, '\0');
+        size_t written = 0;
+        result = mbedtls_ssl_session_save(
+            &session, reinterpret_cast<unsigned char*>(material.data()), material.size(), &written);
+        mbedtls_ssl_session_free(&session);
+        if (result != 0 || written == 0) {
+            return {};
+        }
+        material.resize(written);
+        return material;
+    }
+
     // Always accepts: the bytes are ours now, and drain() is the only place that touches the
     // socket. Returning a short count here would only make mbedTLS retry inside a call the
     // reactor is not making.
@@ -381,6 +561,14 @@ private:
     std::size_t in_offset_ = 0;
     bool done_ = false;
     bool failed_ = false;
+    // Server: a ticket or cached session id was accepted during the handshake.
+    bool resumed_ = false;
+    // Client: the material this connection offered, kept so the finished session can be
+    // compared against it.
+    std::string offered_;
+    // Client: the engine's one-shot export, captured the first time it is asked for.
+    mutable std::string material_;
+    mutable bool material_ready_ = false;
 };
 
 // What the default verification would have done minus the hostname comparison: the chain is
@@ -417,6 +605,11 @@ public:
         mbedtls_pk_init(&private_key_);
         mbedtls_entropy_init(&entropy_);
         mbedtls_ctr_drbg_init(&drbg_);
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_TICKET_C) && \
+    defined(MBEDTLS_SSL_CACHE_C)
+        mbedtls_ssl_ticket_init(&ticket_ctx_);
+        mbedtls_ssl_cache_init(&cache_ctx_);
+#endif
         build();
     }
 
@@ -427,6 +620,11 @@ public:
         mbedtls_x509_crt_free(&trusted_ca_);
         mbedtls_x509_crt_free(&certificate_);
         mbedtls_ssl_config_free(&config_);
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_TICKET_C) && \
+    defined(MBEDTLS_SSL_CACHE_C)
+        mbedtls_ssl_ticket_free(&ticket_ctx_);
+        mbedtls_ssl_cache_free(&cache_ctx_);
+#endif
     }
 
     MbedTlsContext(const MbedTlsContext&) = delete;
@@ -445,6 +643,10 @@ public:
     std::string_view provider() const noexcept override { return "mbedtls"; }
 
     bool valid() const noexcept { return valid_; }
+
+    // Why build() stopped: OK when it did not, INVALID_ARGUMENT for a ticket_key file that could
+    // not be used, NOT_SUPPORTED when this build of the library lacks the pieces.
+    ErrorCode build_error() const noexcept { return build_error_; }
 
 private:
     void build() {
@@ -526,6 +728,57 @@ private:
             mbedtls_ssl_conf_alpn_protocols(&config_, alpn_pointers_.data());
         }
 
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_TICKET_C) && \
+    defined(MBEDTLS_SSL_CACHE_C)
+        if (options_.role == Role::Server) {
+            if (mbedtls_ssl_ticket_setup(&ticket_ctx_, mbedtls_ctr_drbg_random, &drbg_,
+                                         MBEDTLS_CIPHER_AES_256_GCM,
+                                         RPC_TLS_SERVER_SESSION_LIFETIME_SECONDS) != 0) {
+                TINYRPC_LOG_WARN("tls: mbedtls could not set up the session ticket context");
+                return;
+            }
+            if (!options_.ticket_key.empty()) {
+                const auto key = detail::read_ticket_key(options_.ticket_key);
+                if (!key) {
+                    build_error_ = key.error();
+                    return;
+                }
+                // mbedTLS names a ticket key with four bytes and owns the AES key: the first
+                // four bytes of the shared name and the AES field of the shared file.
+                const int rotated = mbedtls_ssl_ticket_rotate(
+                    &ticket_ctx_, key.value().name.data(), detail::TICKET_KEY_NAME_BYTES,
+                    key.value().aes_key.data(), detail::TICKET_KEY_AES_BYTES,
+                    RPC_TLS_SERVER_SESSION_LIFETIME_SECONDS);
+                if (rotated != 0) {
+                    TINYRPC_LOG_WARN("tls: mbedtls refused the ticket_key file %s: %s",
+                                     options_.ticket_key.c_str(),
+                                     mbedtls_error_text(rotated).c_str());
+                    build_error_ = ErrorCode::INVALID_ARGUMENT;
+                    return;
+                }
+            }
+            // Providing the callbacks is what turns tickets on for a server.
+            mbedtls_ssl_conf_session_tickets_cb(&config_, &ticket_write_cb, &ticket_parse_cb,
+                                                &ticket_ctx_);
+            mbedtls_ssl_cache_set_timeout(
+                &cache_ctx_, static_cast<int>(RPC_TLS_SERVER_SESSION_LIFETIME_SECONDS));
+            mbedtls_ssl_cache_set_max_entries(
+                &cache_ctx_, static_cast<int>(RPC_TLS_SERVER_SESSION_CACHE_MAX_ENTRIES));
+            mbedtls_ssl_conf_session_cache(&config_, &cache_ctx_, &cache_get_cb,
+                                           &mbedtls_ssl_cache_set);
+        }
+#if defined(MBEDTLS_SSL_CLI_C)
+        else {
+            mbedtls_ssl_conf_session_tickets(&config_, MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
+        }
+#endif
+#else
+        if (!options_.ticket_key.empty()) {
+            build_error_ = ErrorCode::NOT_SUPPORTED;
+            return;
+        }
+#endif
+
         valid_ = true;
     }
 
@@ -538,7 +791,13 @@ private:
     mbedtls_ctr_drbg_context drbg_{};
     std::vector<std::string> alpn_storage_;
     std::vector<const char*> alpn_pointers_;
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_TICKET_C) && \
+    defined(MBEDTLS_SSL_CACHE_C)
+    mbedtls_ssl_ticket_context ticket_ctx_{};
+    mbedtls_ssl_cache_context cache_ctx_{};
+#endif
     Capabilities capabilities_ = mbedtls_capabilities();
+    ErrorCode build_error_ = ErrorCode::OK;
     bool valid_ = false;
 };
 
@@ -573,7 +832,10 @@ Expected<std::shared_ptr<Context>> build_context(const Options& options) {
 
     auto context = std::make_shared<MbedTlsContext>(options);
     if (!context->valid()) {
-        return ErrorCode::INTERNAL_ERROR;
+        // A ticket_key file that could not be read is the caller's file to fix, not an internal
+        // error; everything else build() refuses stays INTERNAL_ERROR as before.
+        return context->build_error() != ErrorCode::OK ? context->build_error()
+                                                       : ErrorCode::INTERNAL_ERROR;
     }
     return std::shared_ptr<Context>(std::move(context));
 }
@@ -602,6 +864,8 @@ Options options_from(const tinyrpc_tls_config_v1& config) {
     options.server_name = config.server_name != nullptr ? config.server_name : "";
     // Absent means "compare": that is what every provider did before the field existed.
     options.verify_hostname = config.verify_hostname != 0;
+    // Read so the refusal in build_context can name it; nothing below uses it.
+    options.ticket_key = config.ticket_key != nullptr ? config.ticket_key : "";
     if (config.alpn != nullptr) {
         for (const char* const* name = config.alpn; *name != nullptr; ++name) {
             options.alpn.emplace_back(*name);
@@ -704,6 +968,33 @@ size_t abi_negotiated_alpn(void* session, char* out, size_t length) {
     return copied;
 }
 
+// The three session-material calls below answer "nothing" rather than being absent: the ABI
+// shape is the same for every provider, and a session that cannot resume is a session whose
+// material is empty. mbedTLS is here because it cannot report whether a finished handshake
+// resumed, not because the functions were left unwritten.
+size_t abi_session_export(void* session, unsigned char* out, size_t length) {
+    const std::string material = static_cast<Session*>(session)->export_session();
+    if (material.empty()) {
+        return 0;
+    }
+    if (out != nullptr && length >= material.size()) {
+        std::copy_n(material.begin(), static_cast<std::ptrdiff_t>(material.size()), out);
+    }
+    return material.size();
+}
+
+int abi_session_import(void* session, const unsigned char* source, size_t length) {
+    if (source == nullptr || length == 0) {
+        return 0;
+    }
+    const std::string_view material(reinterpret_cast<const char*>(source), length);
+    return static_cast<Session*>(session)->offer_session(material) ? 1 : 0;
+}
+
+int abi_session_reused(void* session) {
+    return static_cast<Session*>(session)->resumed() ? 1 : 0;
+}
+
 }  // namespace
 }  // namespace tinyrpc::tls
 
@@ -711,13 +1002,25 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_mbedtls_v1(void) 
     static const tinyrpc_tls_provider_v1 provider = {
         TINYRPC_TLS_ABI_VERSION,
         "mbedtls",
-        {1U,
+        {
+            1U,
 #if defined(MBEDTLS_SSL_PROTO_TLS1_3)
-         static_cast<unsigned int>(1),
+            static_cast<unsigned int>(1),
 #else
-         0U,
+            0U,
 #endif
-         1U, 1U, 1U, 0U},
+            1U,
+            1U,
+            1U,
+#if defined(MBEDTLS_SSL_SESSION_TICKETS) && defined(MBEDTLS_SSL_TICKET_C) && \
+    defined(MBEDTLS_SSL_CACHE_C)
+            1U,
+            1U,
+#else
+            0U,
+            0U,
+#endif
+        },
         &tinyrpc::tls::abi_context_new,
         &tinyrpc::tls::abi_context_free,
         &tinyrpc::tls::abi_session_new,
@@ -730,6 +1033,9 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_mbedtls_v1(void) 
         &tinyrpc::tls::abi_peer_identity,
         &tinyrpc::tls::abi_shutdown,
         &tinyrpc::tls::abi_negotiated_alpn,
+        &tinyrpc::tls::abi_session_export,
+        &tinyrpc::tls::abi_session_import,
+        &tinyrpc::tls::abi_session_reused,
     };
     return &provider;
 }

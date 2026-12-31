@@ -202,6 +202,7 @@ is what keeps this section from drifting away from the only readers it has.
 | `min_version` | string | `1.2` | `1.2` \| `1.3`; refused at startup if the backend cannot reach it | `Options::min_version` |
 | `alpn` | string | empty | Comma separated protocol names, most wanted first. Empty entries are refused; the value is capped by `INI_MAX_VALUE_LENGTH` | `Options::alpn` |
 | `server_name` | string | empty | Client only: the name sent in SNI and checked against the certificate | `Options::server_name` |
+| `ticket_key` | string | none | Server only: a file holding one 80-byte key written as one line of 160 hex characters -- 16-byte name, 32-byte AES key, 32-byte HMAC key. Read by both OpenSSL and mbedTLS. Empty keeps the backend's per-process key, which a restart discards. Rotating means writing a new key; tickets wrapped in the old one fall back to a full handshake. A missing, truncated, multi-line or repeated-byte file is refused with `INVALID_ARGUMENT`. A client that sets it is refused whichever built the settings -- `CONFIG_VALUE_OUT_OF_RANGE` from the INI reader, `INVALID_ARGUMENT` when built by hand -- and a backend whose `session_ticket_key` capability is false refuses the section with `NOT_SUPPORTED` | `Options::ticket_key` |
 | `reload_interval` | int | `0` | Seconds between re-reads of the material; `0` means never. `1`-`86400`, anything else is `CONFIG_VALUE_OUT_OF_RANGE` | `TlsSettings::reload_interval` |
 
 Notes:

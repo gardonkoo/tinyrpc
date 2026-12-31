@@ -202,6 +202,29 @@ inline constexpr std::size_t RPC_TLS_MAX_PEER_IDENTITY = 256;
 // magnitude; a longer one is truncated, because the value is read to choose a protocol and
 // compared against a list this layer wrote in the first place.
 inline constexpr std::size_t RPC_TLS_MAX_PROTOCOL_NAME = 64;
+// Bytes of session material this layer moves between two connections. Sized for a whole TLS
+// 1.2 session rather than for a ticket: that shape carries the peer's certificate chain, so
+// the bound has to fit a chain and a ticket, not the ticket alone. Material larger than this
+// is dropped with a log line rather than truncated, because half a session is not a session.
+inline constexpr std::size_t RPC_TLS_MAX_SESSION_MATERIAL = 8'192;
+// Peers whose session material one process keeps. One entry is one peer, so this is the width
+// of the fleet a process can remember; it is also the bound that keeps the store from growing
+// with every address ever dialed. Big enough that a healthy client fleet is remembered whole,
+// small enough that the map is a rounding error next to a connection.
+inline constexpr std::size_t RPC_TLS_SESSION_CACHE_MAX_ENTRIES = 256;
+// How long session material is offered for. A ticket's own lifetime is what really decides
+// when a server stops accepting it (see below); the client keeps a tighter bound so an idle
+// process stops presenting material it no longer needs.
+inline constexpr std::uint32_t RPC_TLS_SESSION_MAX_AGE_SECONDS = 3'600;
+// Lifetime hint a server writes into the tickets and session cache entries it issues, and the
+// timeout after which its TLS 1.2 session-id cache drops an entry. A day matches what the
+// engines pick on their own and lets a ticket stay useful across an idle night without letting
+// a leaked one live for weeks.
+inline constexpr std::uint32_t RPC_TLS_SERVER_SESSION_LIFETIME_SECONDS = 86'400;
+// TLS 1.2 session-id entries one server context keeps. Stateless tickets do not touch this
+// bound; it is the in-process cache a client resuming by session id lands on, and the ceiling
+// that keeps that map from growing with every client that ever connected.
+inline constexpr std::size_t RPC_TLS_SERVER_SESSION_CACHE_MAX_ENTRIES = 1'024;
 // Bounds on `[tls] reload_interval`, the periodic re-read of the material files. A second is
 // the shortest interval that is not a busy loop, and a day is the longest that still counts as
 // "periodic" -- a certificate that rotates less often than that has a restart in its future

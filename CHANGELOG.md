@@ -24,6 +24,26 @@ numbers themselves are written down once, in
   one place (`shares_address`), and `association_name()` names the peer a dial has to resolve
   besides the host it dials. The existing `resolve_tls(Assembly, Custom, Endpoint)` forwards with
   no answer supplied, so synchronous callers are unchanged.
+- TLS session resumption, both halves, on both backends, so `tls::Capabilities::session_reuse`
+  describes something this framework does rather than something the library under it could do
+  (#191). A client keeps the session a server issued -- keyed by the address and port reached, the
+  SNI name and the ALPN offered, in a store bounded to `RPC_TLS_SESSION_CACHE_MAX_ENTRIES`
+  entries and `RPC_TLS_SESSION_MAX_AGE_SECONDS` of age -- and offers it on the next dial to that
+  peer; the server resumes instead of repeating the handshake. `[tls] ticket_key` moves the ticket
+  material from the engine's per-process key to a file holding one 80-byte key written as one line
+  of 160 hex characters (16-byte name, 32-byte AES key, 32-byte HMAC key), so a ticket outlives
+  the process that issued it and survives a deploy. The same file format is read by OpenSSL and
+  mbedTLS, so switching `provider` does not change what starts; rotating it means writing a new
+  key, after which tickets wrapped in the old one fall back to a full handshake once. mbedTLS
+  resumes over TLS 1.2 (its bundled configuration has TLS 1.3 off) and reports a resumption from
+  its ticket-parse and session-cache callbacks. `tls::SessionStore::Counters` reports resumed
+  versus full handshakes, plus hits, misses, stores, expiries and evictions, and
+  `SessionStore::publish_to()` puts them on the metrics plane as
+  `tinyrpc_tls_session_handshakes_total{result}`, `tinyrpc_tls_session_cache_events_total{event}`
+  and `tinyrpc_tls_session_cache_entries` -- the store does not reach into the registry on its
+  own, so a scrape-time call from the metrics refresher is what publishes them. What a resumed
+  handshake keeps and what material a deployment must configure are stated in `docs/security.md`
+  §2.5.
 
 ### Changed
 - The client channel is driven by its own event loop instead of waiting inside the call (#195).

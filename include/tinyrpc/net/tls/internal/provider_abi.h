@@ -34,6 +34,12 @@ extern "C" {
  * record layer. Removing a field from the middle moves every field after it, so a provider
  * built against version 1 or 2 is refused rather than read through a layout its struct does
  * not have.
+ *
+ * The session material functions at the bottom of the provider struct were appended while
+ * version 3 was still the only shape in the tree and nothing had shipped, so they carry no
+ * number of their own: a version names a layout someone could have built against, and no
+ * release has handed one out. Appending at the end is what makes the shape a single one
+ * rather than a choice between two.
  */
 #define TINYRPC_TLS_ABI_VERSION 3u
 #define TINYRPC_TLS_ABI_VERSION_MIN 3u
@@ -58,6 +64,13 @@ typedef struct tinyrpc_tls_caps_v1 {
     unsigned int alpn;
     unsigned int sni;
     unsigned int session_reuse;
+    /*
+     * Whether a context from this provider can wrap tickets in a key the deployment supplies
+     * (`ticket_key`), so a ticket outlives the process. Appended for the same reason the field
+     * above it was: a provider that never read it is one that cannot install such a key, which
+     * is exactly what 0 says.
+     */
+    unsigned int session_ticket_key;
 } tinyrpc_tls_caps_v1;
 
 // NOLINTNEXTLINE(modernize-use-using)
@@ -80,6 +93,14 @@ typedef struct tinyrpc_tls_config_v1 {
      * than accept an unchecked one.
      */
     int verify_hostname;
+    /*
+     * Server side: a file holding one 80-byte ticket key written as one line of 160 hex
+     * characters (16-byte name, 32-byte AES key, 32-byte HMAC key). Appended for the same
+     * reason the field above was: a provider that never reads it keeps the engine's own
+     * per-process key, which is what it did before the field existed. An engine that cannot
+     * install such a key must say so rather than accept the path and ignore it.
+     */
+    const char* ticket_key;
 } tinyrpc_tls_config_v1;
 
 /*
@@ -121,6 +142,25 @@ typedef struct tinyrpc_tls_provider_v1 {
      * serves one protocol does not need the negotiation to have happened.
      */
     size_t (*negotiated_alpn)(void* session, char* out, size_t length);
+    /*
+     * Session material, appended at the end for the same reason `verify_hostname` was: a
+     * provider that never read these three still answers everything above them correctly.
+     *
+     * session_export returns the size of the material this session can hand to a later
+     * connection, and copies it out only when `out` is non-NULL and `length` is that size or
+     * more; 0 means "nothing to reuse", which is also the answer from an engine that cannot
+     * resume at all. A caller asks once with a null buffer to learn the size, then once with a
+     * buffer of exactly that size.
+     *
+     * session_import offers material from an earlier handshake and returns 1 when the engine
+     * took it, 0 otherwise. A refusal is not an error: the handshake then runs in full.
+     *
+     * session_reused reports whether the handshake that finished resumed, as 0 or 1; 0 before
+     * it finished, and 0 from an engine that has no way to tell.
+     */
+    size_t (*session_export)(void* session, unsigned char* out, size_t length);
+    int (*session_import)(void* session, const unsigned char* source, size_t length);
+    int (*session_reused)(void* session);
 } tinyrpc_tls_provider_v1;
 
 /*

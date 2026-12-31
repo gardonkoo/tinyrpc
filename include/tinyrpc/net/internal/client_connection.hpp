@@ -163,6 +163,7 @@ public:
         deadline_ms_ = deadline_ms;
         max_write_backlog_ = target.max_write_backlog;
         snapshot_ = target.tls.snapshot();
+        session_store_ = target.tls.client_store();
         custom_ = std::move(target.custom);
 
         // The configuration that names a different peer than it dials needs that name resolved
@@ -452,8 +453,8 @@ private:
             association.named = named_;
         }
         const Expected<std::shared_ptr<const tls::Factory>> wired =
-            tls::resolve_tls(snapshot_, custom_, tls::Endpoint::connect(host_),
-                             target_name_.empty() ? nullptr : &association);
+            tls::resolve_tls(snapshot_, custom_, tls::Endpoint::connect(host_, port_),
+                             target_name_.empty() ? nullptr : &association, session_store_);
         if (!wired) {
             fail(wired.error());
             return;
@@ -664,6 +665,10 @@ private:
     std::uint64_t deadline_ms_ = 0;
     std::size_t max_write_backlog_ = CONNECTION_MAX_WRITE_BACKLOG_SIZE;
     std::shared_ptr<const tls::Snapshot> snapshot_;
+    // Where a finished handshake files its session material, taken from the same handle as the
+    // snapshot so a reload replaces the engine and not the peers. Null for a plaintext dial or
+    // when TLS was handed over as a ready factory.
+    std::shared_ptr<tls::SessionStore> session_store_;
     tls::Custom custom_;
     // The configured peer name that has to be resolved besides host_, empty when none.
     std::string target_name_;

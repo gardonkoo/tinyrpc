@@ -10,6 +10,7 @@
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
 #include "tinyrpc/expected.hpp"
+#include "tinyrpc/log/logger.hpp"
 #include "tinyrpc/net/socket_handle.hpp"
 #include "tinyrpc/net/tls/internal/provider_abi.h"
 #include "tinyrpc/net/tls/tls.hpp"
@@ -87,6 +88,46 @@ public:
         }
     }
 
+    std::string export_session() override {
+        if (provider_->session_export == nullptr) {
+            return {};
+        }
+        const std::size_t needed = provider_->session_export(handle_, nullptr, 0);
+        if (needed == 0) {
+            return {};
+        }
+        if (needed > RPC_TLS_MAX_SESSION_MATERIAL) {
+            // Dropped rather than truncated: half a session is not a session, and the bound
+            // exists so a peer cannot make this layer hold an arbitrary number of bytes.
+            TINYRPC_LOG_WARN("tls: session material is %zu bytes, above the %zu byte bound", needed,
+                             RPC_TLS_MAX_SESSION_MATERIAL);
+            return {};
+        }
+        std::string material(needed, '\0');
+        const std::size_t written = provider_->session_export(
+            handle_, reinterpret_cast<unsigned char*>(material.data()), material.size());
+        if (written != needed) {
+            return {};
+        }
+        return material;
+    }
+
+    bool offer_session(std::string_view material) override {
+        if (provider_->session_import == nullptr || material.empty()) {
+            return false;
+        }
+        return provider_->session_import(handle_,
+                                         reinterpret_cast<const unsigned char*>(material.data()),
+                                         material.size()) != 0;
+    }
+
+    bool resumed() const noexcept override {
+        if (provider_->session_reused == nullptr) {
+            return false;
+        }
+        return provider_->session_reused(handle_) != 0;
+    }
+
 private:
     const tinyrpc_tls_provider_v1* provider_;
     void* handle_;
@@ -104,6 +145,7 @@ public:
         capabilities_.alpn = caps.alpn != 0;
         capabilities_.sni = caps.sni != 0;
         capabilities_.session_reuse = caps.session_reuse != 0;
+        capabilities_.session_ticket_key = caps.session_ticket_key != 0;
     }
 
     ~AbiContext() override {

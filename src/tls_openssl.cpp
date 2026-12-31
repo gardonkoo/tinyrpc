@@ -6,19 +6,27 @@
 #endif
 
 #include <openssl/bio.h>
+#include <openssl/core_names.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>  // IWYU pragma: keep
+#include <openssl/params.h>
+#include <openssl/rand.h>    // IWYU pragma: keep
 #include <openssl/ssl.h>     // IWYU pragma: keep
 #include <openssl/x509v3.h>  // IWYU pragma: keep
 
+#include <algorithm>
+#include <array>
 #include <cerrno>  // IWYU pragma: keep
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "tls_socket_io.hpp"
+#include "tls_ticket_key.hpp"
 
 #include "tinyrpc/constants.hpp"
 #include "tinyrpc/error_code.hpp"
@@ -68,11 +76,19 @@ Capabilities openssl_capabilities() noexcept {
     capabilities.client_certificate = true;
     capabilities.alpn = true;
     capabilities.sni = true;
-    // OpenSSL can resume a session, but this layer keeps no cache, stores no ticket material
-    // and never calls SSL_set_session or SSL_session_reused, so nothing it builds is ever
-    // resumed. Reporting the library's ability as this seam's ability would make the
-    // registry's gate a lie; #191 is what turns this back on.
-    capabilities.session_reuse = false;
+    // Both halves exist here now: a server context leaves OpenSSL's session cache and ticket
+    // issuing on (the default), and a client exports the session it gets, offers it back on the
+    // next connection to the same peer, and can say whether the handshake that finished resumed
+    // (SSL_session_reused). The ticket material is OpenSSL's own per-process choice, so a
+    // restart makes the sessions issued before it unusable; `[tls] ticket_key` is what moves
+    // that material to a file.
+    capabilities.session_reuse = true;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    // The engine's ticket callback with an EVP-MAC context is the 3.x interface; that is the
+    // only one this file carries, so that is the only version that can install a deployment's
+    // key.
+    capabilities.session_ticket_key = true;
+#endif
     return capabilities;
 }
 
@@ -90,7 +106,7 @@ std::string last_error_text() {
 class OpenSslSession final : public Session {
 public:
     OpenSslSession(SSL_CTX* context, const Options* options, FdGuard socket)
-        : socket_(std::move(socket)) {
+        : socket_(std::move(socket)), role_(options->role) {
         ssl_.reset(SSL_new(context));
         if (ssl_ == nullptr) {
             failed_ = true;
@@ -335,6 +351,62 @@ public:
         (void)drain();
     }
 
+    // The session as the wire form OpenSSL itself serializes: one blob, no private fields
+    // re-declared here.
+    std::string export_session() override {
+        if (ssl_ == nullptr || !done_ || failed_) {
+            return {};
+        }
+        SSL_SESSION* session = SSL_get1_session(ssl_.get());
+        if (session == nullptr) {
+            return {};
+        }
+        const int length = i2d_SSL_SESSION(session, nullptr);
+        if (length <= 0) {
+            SSL_SESSION_free(session);
+            return {};
+        }
+        std::string material(static_cast<std::size_t>(length), '\0');
+        auto* cursor = reinterpret_cast<unsigned char*>(material.data());
+        const int written = i2d_SSL_SESSION(session, &cursor);
+        SSL_SESSION_free(session);
+        if (written != length) {
+            return {};
+        }
+        return material;
+    }
+
+    // Only a client resumes through material: what makes a later connection short is the
+    // session it presents, and a server has nothing to present. A refusal here -- material
+    // OpenSSL cannot parse, or a server policy that no longer holds the master key -- leaves
+    // the handshake to run in full.
+    bool offer_session(std::string_view material) override {
+        if (ssl_ == nullptr || done_ || failed_ || material.empty()) {
+            return false;
+        }
+        if (role_ != Role::Client) {
+            return false;
+        }
+        const auto* source = reinterpret_cast<const unsigned char*>(material.data());
+        SSL_SESSION* session =
+            d2i_SSL_SESSION(nullptr, &source, static_cast<long>(material.size()));
+        if (session == nullptr) {
+            ERR_clear_error();
+            return false;
+        }
+        const int accepted = SSL_set_session(ssl_.get(), session);
+        SSL_SESSION_free(session);
+        if (accepted != 1) {
+            ERR_clear_error();
+            return false;
+        }
+        return true;
+    }
+
+    bool resumed() const noexcept override {
+        return done_ && !failed_ && ssl_ != nullptr && SSL_session_reused(ssl_.get()) == 1;
+    }
+
 private:
     static std::vector<std::uint8_t> encode_alpn(const std::vector<std::string>& names) {
         std::vector<std::uint8_t> wire;
@@ -451,6 +523,10 @@ private:
 
     FdGuard socket_;
     std::unique_ptr<SSL, SslDeleter> ssl_;
+    // The role this engine was built for. Only a client can be handed material to resume, and
+    // asking the SSL object instead would mean trusting a state flag to answer a question the
+    // configuration already answered.
+    Role role_ = Role::Server;
     // Owned by ssl_ from the SSL_set_bio call onwards.
     BIO* read_bio_ = nullptr;
     BIO* write_bio_ = nullptr;
@@ -483,13 +559,87 @@ int alpn_select(SSL* /*ssl*/, const unsigned char** out, unsigned char* out_leng
     return SSL_TLSEXT_ERR_NOACK;
 }
 
+// Ticket keys: the file and its layout live in tls_ticket_key.hpp because mbedTLS reads the same
+// file. What stays here is how OpenSSL's callback reads the three fields out of it.
+//
+// The callback is asked on every ticket the context wraps or unwraps, in both TLS 1.2 and TLS
+// 1.3 (libssl routes both versions through its stateless-ticket construction, which calls this
+// callback with `encrypt` 1 to wrap and 0 to unwrap). Returning 1 accepts the key, 0 refuses --
+// the peer then sees no resumption and runs a full handshake, which is the right answer for a
+// ticket wrapped in a key this process no longer holds.
+//
+// The digest the ticket MAC runs on, as the parameter set EVP_MAC_init needs. OpenSSL hands the
+// callback a MAC context that carries no parameters of its own, and initialising it with an
+// empty set fails without queueing an error -- which is exactly the shape of a bug that only
+// shows up as "tickets are issued but never resume".
+struct MacDigestParams {
+    char name[7] = {'S', 'H', 'A', '2', '5', '6', '\0'};
+    OSSL_PARAM params[2];
+
+    MacDigestParams() {
+        params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, name, 0);
+        params[1] = OSSL_PARAM_construct_end();
+    }
+};
+
+// The MAC digest is named here rather than inherited: the context libssl hands over carries no
+// parameters, and EVP_MAC_init with an empty parameter set fails without saying why. Both
+// protocol versions wrap tickets with HMAC-SHA256, so naming it is the same choice libssl makes
+// for its own key, said out loud.
+int ticket_wrap(SSL* handshake, unsigned char key_name[16], unsigned char iv[EVP_MAX_IV_LENGTH],
+                EVP_CIPHER_CTX* cipher, EVP_MAC_CTX* mac, int encrypt) {
+    SSL_CTX* context = SSL_get_SSL_CTX(handshake);
+    auto* key = static_cast<detail::TicketKey*>(SSL_CTX_get_app_data(context));
+    if (key == nullptr) {
+        return 0;
+    }
+    if (encrypt != 0) {
+        if (RAND_bytes(iv, EVP_MAX_IV_LENGTH) <= 0) {
+            return 0;
+        }
+        std::memcpy(key_name, key->name.data(), detail::TICKET_KEY_NAME_BYTES);
+        if (EVP_EncryptInit_ex(cipher, EVP_aes_256_cbc(), nullptr, key->aes_key.data(), iv) <= 0) {
+            return 0;
+        }
+        MacDigestParams digest;
+        if (EVP_MAC_init(mac, key->hmac_key.data(), detail::TICKET_KEY_HMAC_BYTES, digest.params) <=
+            0) {
+            return 0;
+        }
+        return 1;
+    }
+
+    if (std::memcmp(key_name, key->name.data(), detail::TICKET_KEY_NAME_BYTES) != 0) {
+        return 0;
+    }
+    if (EVP_DecryptInit_ex(cipher, EVP_aes_256_cbc(), nullptr, key->aes_key.data(), iv) <= 0) {
+        return 0;
+    }
+    MacDigestParams digest;
+    if (EVP_MAC_init(mac, key->hmac_key.data(), detail::TICKET_KEY_HMAC_BYTES, digest.params) <=
+        0) {
+        return 0;
+    }
+    return 1;
+}
+
 class OpenSslContext final : public Context {
 public:
-    OpenSslContext(std::unique_ptr<SSL_CTX, CtxDeleter> context, Options options)
-        : context_(std::move(context)), options_(std::move(options)) {
+    OpenSslContext(std::unique_ptr<SSL_CTX, CtxDeleter> context, Options options,
+                   bool has_ticket_key, detail::TicketKey ticket_key)
+        : context_(std::move(context)),
+          options_(std::move(options)),
+          ticket_key_(ticket_key),
+          has_ticket_key_(has_ticket_key) {
         if (options_.role == Role::Server && !options_.alpn.empty()) {
             // The callback borrows options_, which lives exactly as long as this context.
             SSL_CTX_set_alpn_select_cb(context_.get(), &alpn_select, &options_);
+        }
+        if (has_ticket_key_) {
+            // Second argument is the object the callback reads the key from; it lives in this
+            // context, which is exactly as long as the `SSL_CTX` it is installed on.
+            SSL_CTX_set_app_data(context_.get(), &ticket_key_);
+            SSL_CTX_set_tlsext_ticket_key_evp_cb(context_.get(), &ticket_wrap);
         }
     }
 
@@ -504,6 +654,8 @@ public:
 private:
     std::unique_ptr<SSL_CTX, CtxDeleter> context_;
     Options options_;
+    detail::TicketKey ticket_key_{};
+    bool has_ticket_key_ = false;
     Capabilities capabilities_ = openssl_capabilities();
 };
 
@@ -588,8 +740,41 @@ Expected<std::shared_ptr<Context>> build_context(const Options& options) {
         verify_mode = SSL_VERIFY_PEER;
     }
     SSL_CTX_set_verify(context.get(), verify_mode, nullptr);
+    if (options.role == Role::Server) {
+        // Both server halves share the bounds in constants.hpp: the session-id cache is what a
+        // TLS 1.2 client resuming by id lands on, and the timeout is the lifetime hint a ticket
+        // carries. Sized here rather than left to OpenSSL's defaults so a deployment sees one
+        // number regardless of provider.
+        (void)SSL_CTX_set_timeout(context.get(), RPC_TLS_SERVER_SESSION_LIFETIME_SECONDS);
+        (void)SSL_CTX_sess_set_cache_size(context.get(), RPC_TLS_SERVER_SESSION_CACHE_MAX_ENTRIES);
+    }
 
-    return std::shared_ptr<Context>(std::make_shared<OpenSslContext>(std::move(context), options));
+    // Read before the context is handed out: a path that cannot be read is a startup failure,
+    // not a silent return to the per-process key that the operator was trying to escape.
+    detail::TicketKey ticket_key;
+    bool has_ticket_key = false;
+    if (options.role == Role::Server && !options.ticket_key.empty()) {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+        const auto loaded = detail::read_ticket_key(options.ticket_key);
+        if (!loaded) {
+            return loaded.error();
+        }
+        ticket_key = loaded.value();
+        has_ticket_key = true;
+#else
+        // The EVP-MAC ticket callback is an OpenSSL 3 interface; on 2.x only the deprecated
+        // HMAC_CTX one exists, and this file is not going to carry two implementations of the
+        // same wrapper.
+        TINYRPC_LOG_WARN(
+            "tls: ticket_key needs OpenSSL 3; this build has %s, so tickets keep the "
+            "per-process key",
+            OPENSSL_VERSION_TEXT);
+        return ErrorCode::NOT_SUPPORTED;
+#endif
+    }
+
+    return std::shared_ptr<Context>(
+        std::make_shared<OpenSslContext>(std::move(context), options, has_ticket_key, ticket_key));
 }
 
 // ---- the C ABI ----------------------------------------------------------------
@@ -616,6 +801,7 @@ Options options_from(const tinyrpc_tls_config_v1& config) {
     options.server_name = config.server_name != nullptr ? config.server_name : "";
     // Absent means "compare": that is what every provider did before the field existed.
     options.verify_hostname = config.verify_hostname != 0;
+    options.ticket_key = config.ticket_key != nullptr ? config.ticket_key : "";
     if (config.alpn != nullptr) {
         for (const char* const* name = config.alpn; *name != nullptr; ++name) {
             options.alpn.emplace_back(*name);
@@ -720,6 +906,29 @@ size_t abi_negotiated_alpn(void* session, char* out, size_t length) {
     return copied;
 }
 
+size_t abi_session_export(void* session, unsigned char* out, size_t length) {
+    const std::string material = static_cast<Session*>(session)->export_session();
+    if (material.empty()) {
+        return 0;
+    }
+    if (out != nullptr && length >= material.size()) {
+        std::copy_n(material.begin(), static_cast<std::ptrdiff_t>(material.size()), out);
+    }
+    return material.size();
+}
+
+int abi_session_import(void* session, const unsigned char* source, size_t length) {
+    if (source == nullptr || length == 0) {
+        return 0;
+    }
+    const std::string_view material(reinterpret_cast<const char*>(source), length);
+    return static_cast<Session*>(session)->offer_session(material) ? 1 : 0;
+}
+
+int abi_session_reused(void* session) {
+    return static_cast<Session*>(session)->resumed() ? 1 : 0;
+}
+
 }  // namespace
 }  // namespace tinyrpc::tls
 
@@ -728,7 +937,7 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_openssl_v1(void) 
         TINYRPC_TLS_ABI_VERSION,
         "openssl",
         {1U, static_cast<unsigned int>(OPENSSL_VERSION_NUMBER >= 0x10101000L ? 1 : 0), 1U, 1U, 1U,
-         1U},
+         1U, static_cast<unsigned int>(OPENSSL_VERSION_NUMBER >= 0x30000000L ? 1 : 0)},
         &tinyrpc::tls::abi_context_new,
         &tinyrpc::tls::abi_context_free,
         &tinyrpc::tls::abi_session_new,
@@ -741,6 +950,9 @@ extern "C" const tinyrpc_tls_provider_v1* tinyrpc_tls_provider_openssl_v1(void) 
         &tinyrpc::tls::abi_peer_identity,
         &tinyrpc::tls::abi_shutdown,
         &tinyrpc::tls::abi_negotiated_alpn,
+        &tinyrpc::tls::abi_session_export,
+        &tinyrpc::tls::abi_session_import,
+        &tinyrpc::tls::abi_session_reused,
     };
     return &provider;
 }

@@ -38,13 +38,14 @@ inline constexpr std::string_view VERIFY_HOSTNAME = "verify_hostname";
 inline constexpr std::string_view MIN_VERSION = "min_version";
 inline constexpr std::string_view ALPN = "alpn";
 inline constexpr std::string_view SERVER_NAME = "server_name";
+inline constexpr std::string_view TICKET_KEY = "ticket_key";
 inline constexpr std::string_view RELOAD_INTERVAL = "reload_interval";
 
 // Every key the section accepts. Anything else in `[tls]` is refused by name: a misspelled
 // `certificate_chn` would otherwise leave `certificate_chain` empty and quietly change what
 // the process does. No other section does this -- the INI dialect carries no schema -- but a
 // section that decides whether traffic is encrypted can afford to be the exception.
-inline constexpr std::array<std::string_view, 13> KNOWN_KEYS = {
+inline constexpr std::array<std::string_view, 14> KNOWN_KEYS = {
     ENABLED,
     PROVIDER,
     ROLE,
@@ -57,6 +58,7 @@ inline constexpr std::array<std::string_view, 13> KNOWN_KEYS = {
     MIN_VERSION,
     ALPN,
     SERVER_NAME,
+    TICKET_KEY,
     RELOAD_INTERVAL,
 };
 
@@ -240,6 +242,13 @@ inline Expected<TlsSettings> parse_tls_settings(const config::IniDocument& docum
         }
         settings.options.server_name.assign(name.value());
     }
+    if (document.has_key(section, keys::TICKET_KEY)) {
+        const auto path = document.get(section, keys::TICKET_KEY);
+        if (!path) {
+            return path.error();
+        }
+        settings.options.ticket_key.assign(path.value());
+    }
     // Seconds. Zero is the documented "off", so it is accepted rather than refused; everything
     // outside the range in `constants.hpp` is out of range, including a negative number, because a
     // timer asked to fire every -5 seconds would either spin or silently do nothing.
@@ -300,6 +309,15 @@ inline Expected<TlsSettings> parse_tls_settings(const config::IniDocument& docum
             "[tls] a verifying client has no server_name to check; set server_name, or set "
             "verify_hostname = false to check the chain only");
         return ErrorCode::CONFIG_KEY_NOT_FOUND;
+    }
+    // A ticket key belongs to the side that issues tickets. Writing one under a client would
+    // read as "this client's material is durable", which it is not: the client stores what the
+    // server wrapped and has no key of its own.
+    if (!settings.options.ticket_key.empty() && settings.options.role != Role::Server) {
+        TINYRPC_LOG_ERROR(
+            "[tls] ticket_key is a server-side file; this section is a client. Remove it, or "
+            "make the section a server if it is meant to issue durable tickets");
+        return ErrorCode::CONFIG_VALUE_OUT_OF_RANGE;
     }
     return settings;
 }

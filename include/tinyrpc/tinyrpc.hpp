@@ -74,6 +74,7 @@
 #include "tinyrpc/net/tls/registry.hpp"
 #include "tinyrpc/net/tls/reloader.hpp"
 #include "tinyrpc/net/tls/resolve.hpp"
+#include "tinyrpc/net/tls/session_store.hpp"
 #include "tinyrpc/net/tls/tls.hpp"
 #include "tinyrpc/net/tls/tls_options.hpp"
 #include "tinyrpc/net/tls/tls_transport.hpp"

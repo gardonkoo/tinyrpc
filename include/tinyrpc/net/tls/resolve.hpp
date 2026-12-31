@@ -26,24 +26,28 @@ namespace tinyrpc::tls {
 class Endpoint {
 public:
     // An accepted connection: the side that presents the certificate.
-    static Endpoint accept() noexcept { return Endpoint(Side::Accept, {}); }
+    static Endpoint accept() noexcept { return Endpoint(Side::Accept, {}, 0); }
 
     // A connection we dial. `host` is borrowed from the request target and read only during
-    // `resolve_tls`, so it does not have to outlive the call.
-    static Endpoint connect(std::string_view host) noexcept {
-        return Endpoint(Side::Connect, host);
+    // `resolve_tls`, so it does not have to outlive the call. `port` is part of the peer: a
+    // session belongs to one server, and the same address on another port is another server.
+    static Endpoint connect(std::string_view host, std::uint16_t port = 0) noexcept {
+        return Endpoint(Side::Connect, host, port);
     }
 
     bool is_accept() const noexcept { return side_ == Side::Accept; }
     std::string_view host() const noexcept { return host_; }
+    std::uint16_t port() const noexcept { return port_; }
 
 private:
     enum class Side { Accept, Connect };
 
-    Endpoint(Side side, std::string_view host) noexcept : side_(side), host_(host) {}
+    Endpoint(Side side, std::string_view host, std::uint16_t port) noexcept
+        : side_(side), host_(host), port_(port) {}
 
     Side side_;
     std::string_view host_;
+    std::uint16_t port_ = 0;
 };
 
 // A record layer a surface was handed directly, if it still accepts one.
@@ -179,6 +183,24 @@ inline bool dial_reaches(const std::string& host, const std::string& name) {
     return shares_address(dialed.value(), named.value());
 }
 
+// What a dial files its material under: the address and port it reaches, the name it presents,
+// and the protocols it offers, all read from the same two places the handshake itself reads them
+// -- the endpoint and the resolved options -- so the key cannot drift from the connection it
+// describes.
+inline PeerKey peer_key(const Endpoint& endpoint, const Options& options) {
+    PeerKey key;
+    key.host = std::string(endpoint.host());
+    key.port = endpoint.port();
+    key.server_name = options.server_name;
+    for (const std::string& name : options.alpn) {
+        if (!key.alpn_offer.empty()) {
+            key.alpn_offer.push_back(',');
+        }
+        key.alpn_offer += name;
+    }
+    return key;
+}
+
 // The three refusals come before a provider is asked for anything, and each names what the
 // operator has to change. They are errors rather than handshake failures because all three are
 // configuration bugs that a first connection would otherwise surface as an unexplained alert.
@@ -189,7 +211,7 @@ inline bool dial_reaches(const std::string& host, const std::string& name) {
 // has always done. `snapshot` null reads as "nothing configured", the same as a disabled assembly.
 inline Expected<std::shared_ptr<const Factory>> resolve_tls(
     const std::shared_ptr<const Snapshot>& snapshot, Custom custom, Endpoint endpoint,
-    const Association* known = nullptr) {
+    const Association* known = nullptr, const std::shared_ptr<SessionStore>& store = nullptr) {
     const bool configured = snapshot != nullptr && snapshot->context != nullptr;
 
     if (configured && custom.given()) {
@@ -234,6 +256,56 @@ inline Expected<std::shared_ptr<const Factory>> resolve_tls(
         }
     }
 
+    // A dial files its material per peer, so the factory a client gets is built here, once per
+    // connection, closing over that peer's key: the assembly's own factory is one object for
+    // every dial and knows nothing about who is being reached. One shared_ptr per connect is
+    // the whole cost, next to a handshake that is orders of magnitude larger.
+    //
+    // Only a context that reports session_reuse reaches this path. A backend that cannot tell a
+    // resumed handshake from a full one keeps the plain factory, so nothing about a capability
+    // this process does not have is exercised on the connect path.
+    if (!endpoint.is_accept() && snapshot->context->capabilities().session_reuse &&
+        store != nullptr) {
+        {
+            const PeerKey key = peer_key(endpoint, options);
+            const std::shared_ptr<Context> context = snapshot->context;
+            return std::make_shared<const Factory>(
+                [context, store, key](FdGuard socket) -> std::unique_ptr<Transport> {
+                    std::string material = store->take(key);
+                    std::unique_ptr<Session> session = context->create(std::move(socket));
+                    if (session == nullptr) {
+                        return nullptr;
+                    }
+                    if (!material.empty()) {
+                        // A refusal is not an error: material from another version, or one the
+                        // server's rotated key no longer covers, leaves the handshake to run in
+                        // full, which is what a connection without material would have done.
+                        (void)session->offer_session(material);
+                    }
+                    return std::make_unique<TlsTransport>(
+                        std::move(session),
+                        [store, key](Session& finished) {
+                            store->note_handshake(finished.resumed());
+                            std::string produced = finished.export_session();
+                            if (!produced.empty()) {
+                                store->put(key, std::move(produced));
+                            }
+                        },
+                        [store, key](Session& finished) {
+                            // What the close adds is material that only exists after the
+                            // handshake finished: a TLS 1.3 ticket arrives with the first
+                            // post-handshake flight, not with the Finished message. It replaces
+                            // what the handshake stored, because it is the same peer's newer
+                            // session.
+                            std::string produced = finished.export_session();
+                            if (!produced.empty()) {
+                                store->put(key, std::move(produced));
+                            }
+                        });
+                });
+        }
+    }
+
     return snapshot->factory;
 }
 
@@ -241,7 +313,8 @@ inline Expected<std::shared_ptr<const Factory>> resolve_tls(
 // function above. Kept as a separate overload so those call sites do not change.
 inline Expected<std::shared_ptr<const Factory>> resolve_tls(const Assembly& assembly, Custom custom,
                                                             Endpoint endpoint) {
-    return resolve_tls(assembly.snapshot(), std::move(custom), endpoint, nullptr);
+    return resolve_tls(assembly.snapshot(), std::move(custom), endpoint, nullptr,
+                       assembly.client_store());
 }
 
 }  // namespace tinyrpc::tls
